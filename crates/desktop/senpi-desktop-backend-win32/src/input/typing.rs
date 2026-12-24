@@ -1,17 +1,17 @@
 //! Text input: one foreground focus guard for the entire request, with
-//! interruption between complete Unicode scalars.
+//! interruption between complete Unicode scalars. Desktop text has no target
+//! window, so every unit is checked against the window then in front.
 
-use enigo::Keyboard;
 use senpi_desktop_core::backend::DeliveryMode;
 use senpi_desktop_core::error::CoreResult;
 use senpi_desktop_core::types::Target;
 
-use super::dispatch::{enigo_error, Via, Win32Input};
-use super::keys::VK_RETURN;
+use super::dispatch::Win32Input;
 use super::native::Window;
 use super::typing_progress::run_text_steps;
-use super::{background, system};
+use super::{background, native, system};
 use crate::delivery::{text_units, TextUnit};
+use crate::integrity::IntegrityRid;
 
 impl Win32Input {
     pub(crate) fn type_text(
@@ -21,10 +21,12 @@ impl Win32Input {
         mode: DeliveryMode,
     ) -> CoreResult<()> {
         match (target, mode) {
-            (Target::Desktop, _) => self.enigo.text(text).map_err(enigo_error),
+            (Target::Desktop, _) => {
+                self.type_text_interruptible(target, text, mode, &|| Ok(()), &mut || {})
+            }
             (Target::Window(id), DeliveryMode::Foreground) => {
-                self.with_foreground(id, |input, target| {
-                    text_units(text).try_for_each(|unit| foreground_unit(input, unit, target))
+                self.with_foreground(id, |_, target| {
+                    text_units(text).try_for_each(|unit| system::text_unit(unit, Some(target)))
                 })
             }
             (Target::Window(id), DeliveryMode::Background) => {
@@ -43,11 +45,11 @@ impl Win32Input {
     ) -> CoreResult<()> {
         match (target, mode) {
             (Target::Window(id), DeliveryMode::Foreground) => {
-                self.with_foreground(id, |input, target| {
+                self.with_foreground(id, |_, target| {
                     run_text_steps(
                         text,
                         check_stop,
-                        |unit| foreground_unit(input, unit, target),
+                        |unit| system::text_unit(unit, Some(target)),
                         delivered,
                     )
                 })
@@ -59,35 +61,34 @@ impl Win32Input {
                     let mut encoded = [0; 4];
                     let text = match unit {
                         TextUnit::Enter => "\n",
+                        TextUnit::Tab => "\t",
                         TextUnit::Char(character) => character.encode_utf8(&mut encoded),
                     };
                     background::post_text(id, self.integrity, text)
                 },
                 delivered,
             ),
-            (Target::Desktop, _) => {
-                for character in text.chars() {
-                    check_stop()?;
-                    self.enigo
-                        .text(&character.to_string())
-                        .map_err(enigo_error)?;
-                    delivered();
-                }
-                Ok(())
-            }
+            (Target::Desktop, _) => run_text_steps(
+                text,
+                check_stop,
+                |unit| {
+                    desktop_unit(native::foreground(), self.integrity, unit, |unit| {
+                        system::text_unit(unit, None)
+                    })
+                },
+                delivered,
+            ),
         }
     }
 }
 
-fn foreground_unit(input: &mut Win32Input, unit: TextUnit, target: Window) -> CoreResult<()> {
-    match unit {
-        TextUnit::Enter => input.holding(Via::SendInput(Some(target)), &[VK_RETURN], |_| Ok(())),
-        TextUnit::Char(character) => {
-            let mut units = [0; 2];
-            system::unicode_text(
-                character.encode_utf16(&mut units).iter().copied(),
-                Some(target),
-            )
-        }
-    }
+/// Hands `unit` to `send` unless `front`, the window in front, is elevated.
+pub(super) fn desktop_unit(
+    front: Option<Window>,
+    own: IntegrityRid,
+    unit: TextUnit,
+    send: impl FnOnce(TextUnit) -> CoreResult<()>,
+) -> CoreResult<()> {
+    native::refuse_elevated_front(front, own)?;
+    send(unit)
 }

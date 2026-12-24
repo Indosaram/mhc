@@ -3,16 +3,21 @@
 use senpi_desktop_core::backend::{Modifiers, MouseButton};
 use senpi_desktop_core::error::ErrorCode;
 use senpi_desktop_core::keys::KeyName;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT_KEYBOARD, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+};
 
+use super::events::text_unit_events;
 use super::held::{Held, HeldButton, HeldKey, Route};
 use super::keys::{
-    chord_virtual_keys, key_message, modifier_virtual_keys, named_virtual_key, Stroke, VK_CONTROL,
-    VK_DELETE, VK_ESCAPE, VK_F1, VK_LWIN, VK_MENU, VK_SHIFT, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
-    WM_SYSKEYUP,
+    chord_layout, chord_virtual_keys, key_message, latin_fallback, modifier_virtual_keys,
+    named_virtual_key, Stroke, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F1, VK_LWIN, VK_MENU,
+    VK_RETURN, VK_SHIFT, VK_TAB, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 use super::messages::{
     absolute_coordinate, button_messages, modifier_flags, packed_point, scroll_steps, wheel_wparam,
 };
+use crate::delivery::text_units;
 
 #[test]
 fn named_keys_map_to_their_virtual_keys() {
@@ -46,6 +51,83 @@ fn layout_scan_splits_into_key_and_implicit_modifiers() {
     assert_eq!(upper.press_order(), [VK_SHIFT, 0x41]);
     assert_eq!(alt_gr.press_order(), [VK_CONTROL, VK_MENU, 0x51]);
     assert_eq!(Stroke::from_scan(-1), None);
+}
+
+#[test]
+fn letters_and_digits_keep_their_own_key_on_layouts_without_them() {
+    assert_eq!(latin_fallback('c'), Some(0x43));
+    assert_eq!(latin_fallback('C'), Some(0x43));
+    assert_eq!(latin_fallback('7'), Some(0x37));
+    for character in [';', '/', ' ', '\u{441}', '\u{ff}'] {
+        assert_eq!(latin_fallback(character), None, "{character:?}");
+    }
+}
+
+#[test]
+fn a_thread_without_a_known_layout_uses_the_layout_of_the_calling_thread() {
+    let own = std::ptr::without_provenance_mut(0x040c);
+    let theirs = std::ptr::without_provenance_mut(0x0419);
+    let layout_of = |thread: u32| match thread {
+        0 => own,
+        7 => theirs,
+        _ => std::ptr::null_mut(),
+    };
+
+    assert_eq!(chord_layout(Some(7), layout_of), theirs);
+    assert_eq!(chord_layout(Some(8), layout_of), own);
+    assert_eq!(chord_layout(None, layout_of), own);
+}
+
+/// The (virtual key, scan code, flags) of every event typing `text` sends.
+fn typed_events(text: &str) -> Vec<(u16, u16, u32)> {
+    text_units(text)
+        .flat_map(text_unit_events)
+        .map(|event| {
+            assert_eq!(event.r#type, INPUT_KEYBOARD);
+            // SAFETY: [Category 5 - Invalid values] the tag checked above
+            // selects the keyboard member.
+            let key = unsafe { event.Anonymous.ki };
+            (key.wVk, key.wScan, key.dwFlags)
+        })
+        .collect()
+}
+
+#[test]
+fn every_typed_character_is_pressed_and_released_exactly_once() {
+    let up = KEYEVENTF_KEYUP;
+    let unicode = KEYEVENTF_UNICODE;
+    let (a, b, c) = (u16::from(b'a'), u16::from(b'b'), u16::from(b'c'));
+
+    assert_eq!(
+        typed_events("a\nb\tc"),
+        [
+            (0, a, unicode),
+            (0, a, unicode | up),
+            (VK_RETURN, 0x1C, 0),
+            (VK_RETURN, 0x1C, up),
+            (0, b, unicode),
+            (0, b, unicode | up),
+            (VK_TAB, 0x0F, 0),
+            (VK_TAB, 0x0F, up),
+            (0, c, unicode),
+            (0, c, unicode | up),
+        ]
+    );
+}
+
+#[test]
+fn a_character_outside_the_basic_plane_is_sent_as_both_of_its_units() {
+    let (up, unicode) = (KEYEVENTF_KEYUP, KEYEVENTF_UNICODE);
+
+    assert_eq!(
+        typed_events("\u{1f642}"),
+        [
+            (0, 0xd83d, unicode),
+            (0, 0xd83d, unicode | up),
+            (0, 0xde42, unicode),
+            (0, 0xde42, unicode | up),
+        ]
+    );
 }
 
 #[test]

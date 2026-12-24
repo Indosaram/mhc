@@ -8,10 +8,10 @@ use std::mem::size_of;
 use senpi_desktop_core::backend::MouseButton;
 use senpi_desktop_core::error::{CoreResult, DesktopError};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
-    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+    GetAsyncKeyState, SendInput, INPUT, KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -19,10 +19,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::barrier;
 use super::cursor_placement::{self, Mover};
-use super::events::{key_event, mouse_event};
+use super::events::{key_event, mouse_event, text_unit_events};
 use super::messages::absolute_coordinate;
 use super::native::{self, Window};
 use super::recovery::release_accepted_prefix;
+use crate::delivery::TextUnit;
 
 /// An unassigned virtual key (no layout or command maps it): the delivery
 /// barrier's sentinel.
@@ -76,24 +77,10 @@ pub(super) fn key(vk: u16, down: bool, target: Option<Window>) -> CoreResult<()>
     )
 }
 
-/// Types UTF-16 units layout-independently (`KEYEVENTF_UNICODE`), all in
-/// one `SendInput` call.
-pub(super) fn unicode_text(
-    units: impl Iterator<Item = u16>,
-    target: Option<Window>,
-) -> CoreResult<()> {
-    let events = units
-        .flat_map(|unit| {
-            [
-                key_event(0, unit, KEYEVENTF_UNICODE),
-                key_event(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
-            ]
-        })
-        .collect::<Vec<_>>();
-    if events.is_empty() {
-        return Ok(());
-    }
-    send(&events, target)
+/// Types one unit of text, every press with its release, in one `SendInput`
+/// call.
+pub(super) fn text_unit(unit: TextUnit, target: Option<Window>) -> CoreResult<()> {
+    send(&text_unit_events(unit), target)
 }
 
 /// Presses (`down`) or releases the barrier sentinel key.

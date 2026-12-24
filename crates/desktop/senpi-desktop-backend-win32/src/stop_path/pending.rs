@@ -1,8 +1,8 @@
 //! The hook-to-worker handoff, independent of Win32 registration.
 //!
-//! mhc base: the stop is a `RegisterHotKey` `WM_HOTKEY` drained on the
-//! listener thread (no `WH_KEYBOARD_LL` hook yet), so the listener requests
-//! and completes in the same drain; the split still commits each requested
+//! mhc base: a `WM_HOTKEY` and a chord the keyboard hook flagged are both
+//! drained on the listener thread, so the listener requests and completes in
+//! the same drain; the split still commits each requested
 //! generation exactly once.
 use std::sync::atomic::{AtomicBool, Ordering};
 

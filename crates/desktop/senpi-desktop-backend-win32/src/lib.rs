@@ -3,7 +3,7 @@
 //! accessibility, the mandatory integrity label of the engine and of each
 //! window's process, `SendInput`/enigo input behind the
 //! `SetForegroundWindow` focus guard, `PostMessageW` background input gated
-//! by the toolkit class matrix, and the `RegisterHotKey` kill switch (the
+//! by the toolkit class matrix, and the stop-chord kill switch (the
 //! `Global` stop path).
 //!
 //! The class matrix ([`delivery`]), the key vocabulary ([`input::keys`]),
