@@ -5,7 +5,7 @@ use crate::{
 };
 
 /// The permissions whose targets are paths.
-const PATH_PERMISSIONS: [&str; 6] = [
+pub(crate) const PATH_PERMISSIONS: [&str; 6] = [
     "read",
     "edit",
     "list",

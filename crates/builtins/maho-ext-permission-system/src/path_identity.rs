@@ -190,6 +190,17 @@ fn rule_form(pattern: &str, cwd: &Path) -> RuleForm {
     }
 }
 
+/// Whether `pattern` names some files and not all of them: a folder that is no root, or a part of the names.
+pub(crate) fn names_some_files(pattern: &str, cwd: &Path) -> bool {
+    if pattern.starts_with(['*', '?']) {
+        return pattern.contains(char::is_alphanumeric);
+    }
+    // The canonical root is empty, or the bare drive on Windows.
+    rule_form(pattern, cwd)
+        .folder
+        .is_some_and(|folder| folder.contains('/'))
+}
+
 /// The path rules of one decision, by the files they name.
 pub struct RuleIdentities<'a> {
     cwd: &'a Path,

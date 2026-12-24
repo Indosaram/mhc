@@ -1,7 +1,10 @@
 use crate::config::expand;
-use crate::evaluate::evaluate;
+use crate::evaluate::{PATH_PERMISSIONS, evaluate};
+use crate::path_identity::names_some_files;
 use crate::types::{Action, PermissionPresetName, Rule, Ruleset};
+use crate::wildcard;
 use std::fmt;
+use std::path::Path;
 
 /// Why a `--permission` entry sets no rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,9 +103,53 @@ fn parse_permission_entry(entry: &str) -> Result<Rule, DropReason> {
     })
 }
 
+/// Whether the pattern `wide` matches whatever `narrow` matches. A `?` in it does not stand for a `*`.
+fn covers(wide: &str, narrow: &str) -> bool {
+    ["", "\u{1}\u{1}"]
+        .iter()
+        .all(|any| wildcard::matches(&narrow.replace('*', any), wide))
+}
+
+/// Whether some permission may match both names. Only a name without a wildcard can rule that out.
+fn may_overlap(one: &str, other: &str) -> bool {
+    if !one.contains(['*', '?']) {
+        wildcard::matches(one, other)
+    } else {
+        other.contains(['*', '?']) || wildcard::matches(other, one)
+    }
+}
+
+/// Whether `rule` is certain to lift only a part of what `deny` refuses. Path rules also match by the
+/// file, which has many spellings, so a rule never counts as an exception to the deny of a path.
+fn is_exception(rule: &Rule, deny: &Rule, cwd: &Path) -> bool {
+    if !covers(&deny.permission, &rule.permission) || !covers(&deny.pattern, &rule.pattern) {
+        return false;
+    }
+    if deny.pattern == "*"
+        && rule.permission.contains(char::is_alphanumeric)
+        && !wildcard::matches(&deny.permission, &rule.permission)
+    {
+        // One tool of several.
+        return true;
+    }
+    if wildcard::matches(&deny.pattern, &rule.pattern) {
+        return false;
+    }
+    if PATH_PERMISSIONS
+        .iter()
+        .any(|path| wildcard::matches(path, &rule.permission))
+    {
+        deny.pattern == "*" && names_some_files(&rule.pattern, cwd)
+    } else {
+        rule.pattern.contains(char::is_alphanumeric)
+    }
+}
+
 /// The value of `--permission` or `--permission-preset` (`flag`) after it was given again: every
-/// `--permission` counts, in order, as if the rules stood in one value. An error says why the two
-/// values cannot be combined: two modes, or a later rule that would lift an earlier deny altogether.
+/// `--permission` counts, in order, as if the rules stood in one value. An earlier deny is repeated
+/// behind a later rule that could lift more of it than an exception does, so it still decides. An
+/// error says why the two values cannot be combined: two modes, a later rule that contradicts an
+/// earlier deny, or a deny that cannot be repeated without undoing its own exception.
 pub fn combine_permission_flag(flag: &str, earlier: &str, later: &str) -> Result<String, String> {
     if flag == maho_ext_api::PERMISSION_PRESET_FLAG {
         if earlier.trim() == later.trim() {
@@ -136,7 +183,50 @@ pub fn combine_permission_flag(flag: &str, earlier: &str, later: &str) -> Result
             ));
         }
     }
-    Ok(combined)
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let later_rules = rules(later);
+    let lifts = |rule: &Rule, deny: &Rule| {
+        rule.action != Action::Deny
+            && may_overlap(&rule.permission, &deny.permission)
+            && !is_exception(rule, deny, &cwd)
+    };
+    let mut kept: Vec<String> = Vec::new();
+    for (index, (deny, written)) in before
+        .iter()
+        .zip(parse_permission_flag(earlier))
+        .enumerate()
+        .filter(|(_, (deny, _))| deny.action == Action::Deny)
+    {
+        let own = || {
+            before[index + 1..]
+                .iter()
+                .filter(|rule| rule.action != Action::Deny)
+        };
+        let lifted = own().any(|rule| {
+            covers(&rule.permission, &deny.permission) && covers(&rule.pattern, &deny.pattern)
+        });
+        if lifted || !later_rules.iter().any(|rule| lifts(rule, deny)) {
+            continue;
+        }
+        if let Some(exception) = own().find(|rule| {
+            covers(&deny.permission, &rule.permission)
+                && covers(&deny.pattern, &rule.pattern)
+                && evaluate(&rule.permission, &rule.pattern, &[&before]).action != Action::Deny
+        }) {
+            return Err(format!(
+                "--{flag} \"{later}\" could lift the rule {}:{}=deny of an earlier --{flag}, which has an exception for {}:{}. Write all rules in one value, separated by commas, where the last match wins.",
+                deny.permission, deny.pattern, exception.permission, exception.pattern
+            ));
+        }
+        let entry = format!("{}:{}=deny", written.permission, written.pattern);
+        if !kept.contains(&entry) {
+            kept.push(entry);
+        }
+    }
+    Ok(std::iter::once(combined)
+        .chain(kept)
+        .collect::<Vec<_>>()
+        .join(","))
 }
 
 pub fn parse_permission_preset_name(value: &str) -> Option<PermissionPresetName> {
