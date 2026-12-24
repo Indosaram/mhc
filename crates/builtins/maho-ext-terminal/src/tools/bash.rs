@@ -4,6 +4,7 @@ use super::context::{
 use super::spawn::describe_exit;
 use crate::manager::TerminalManager;
 use crate::output_format::format_terminal_tool_output;
+use crate::runtime_session::TerminalRuntimeSession;
 use crate::settings::ShellPolicy;
 use crate::shared::FOREGROUND_ENV_OVERRIDES;
 use maho_pty::PtyExit;
@@ -32,8 +33,9 @@ impl Drop for ForegroundSessionGuard {
         {
             if let Err(error) = runtime.kill() {
                 maho_ext_api::diagnostic(&format!("terminal foreground cleanup failed: {error}"));
+            } else {
+                runtime.settle_cancelled();
             }
-            runtime.settle_cancelled();
         }
     }
 }
@@ -133,11 +135,23 @@ pub fn session_env_overrides(
     env
 }
 const PIPE_BACKEND_NOTE: &str = "(native PTY unavailable \u{2014} running via pipe fallback; bash_input/bash_resize are limited.)";
-/// Tells the model when a foreground command ran without a terminal.
-fn with_backend_note(mut result: TerminalToolResult, backend: &str) -> TerminalToolResult {
-    if backend == "pipe-fallback" {
-        result.content.push(model_only_part(PIPE_BACKEND_NOTE));
+const TERMINAL_HELD_NOTE: &str =
+    "(the command ended, but a detached process still holds its terminal and was not killed.)";
+/// What the model must know about how a foreground command ran and ended.
+fn session_notes(runtime: &TerminalRuntimeSession) -> Vec<&'static str> {
+    let mut notes = Vec::new();
+    if runtime.backend() == "pipe-fallback" {
+        notes.push(PIPE_BACKEND_NOTE);
     }
+    if runtime.terminal_held() {
+        notes.push(TERMINAL_HELD_NOTE);
+    }
+    notes
+}
+fn with_session_notes(mut result: TerminalToolResult, notes: &[&str]) -> TerminalToolResult {
+    result
+        .content
+        .extend(notes.iter().map(|note| model_only_part(*note)));
     result
 }
 /// setTimeout's 32-bit delay range (bash.ts `MAX_TIMEOUT_MS`).
@@ -558,14 +572,15 @@ pub async fn execute_configured_bash_with_context(
     {
         if let Err(error) = runtime.kill() {
             maho_ext_api::diagnostic(&format!("terminal abort cleanup failed: {error}"));
+        } else {
+            runtime.settle_cancelled();
         }
-        runtime.settle_cancelled();
     }
     let mut manager = manager
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let runtime = manager.get(&id).ok_or("terminal session missing")?;
-    let backend = runtime.backend();
+    let notes = session_notes(runtime);
     let formatted =
         format_terminal_tool_output(&runtime.full_output().map_err(|error| error.to_string())?);
     if call.signal.is_aborted() {
@@ -589,7 +604,7 @@ pub async fn execute_configured_bash_with_context(
             "{output_prefix}Command timed out after {} seconds",
             call.params.get("timeout").unwrap_or(&Value::Null)
         ));
-        with_backend_note(result, backend)
+        with_session_notes(result, &notes)
     };
     if timed_out_grace {
         return Ok(timed_out_after());
@@ -612,10 +627,10 @@ pub async fn execute_configured_bash_with_context(
                     let mut result = text_result(final_text);
                     result.details = json!({"trust": trust}).as_object().cloned();
                     result.is_error = Some(true);
-                    return Ok(with_backend_note(result, backend));
+                    return Ok(with_session_notes(result, &notes));
                 }
             }
-            return Ok(with_backend_note(error_result(text), backend));
+            return Ok(with_session_notes(error_result(text), &notes));
         }
         let mut result = noticed_result(
             if formatted.text.is_empty() {
@@ -631,7 +646,7 @@ pub async fn execute_configured_bash_with_context(
                 .ok_or("exit details missing")?
                 .clone(),
         );
-        return Ok(with_backend_note(result, backend));
+        return Ok(with_session_notes(result, &notes));
     }
     let description = call.params.get("description").and_then(Value::as_str);
     let auto_reap_minutes = call.params.get("auto_reap_minutes").and_then(Value::as_f64);
@@ -693,7 +708,7 @@ pub async fn execute_configured_bash_with_context(
         details["droppedChars"] = json!(delta.dropped_chars);
     }
     result.details = details.as_object().cloned();
-    Ok(with_backend_note(result, backend))
+    Ok(with_session_notes(result, &notes))
 }
 #[cfg(test)]
 mod tests {
@@ -1099,6 +1114,37 @@ mod tests {
             "setsid sh -c 'while :; do echo orphan-tick; sleep 0.05; done' & echo $! > '{}'; while :; do sleep 1; done",
             pid_file.display()
         )
+    }
+    /// A server started with `setsid` keeps the terminal open after the command's shell is gone.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_command_ends_and_says_so_when_a_detached_process_holds_its_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("holder.pid");
+        let command = crate::shared::detached_holder_command(dir.path(), &pid_file);
+        let manager = Arc::new(Mutex::new(TerminalManager::default()));
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            execute_bash(
+                manager.clone(),
+                call(json!({"command": command, "timeout": 60})),
+            ),
+        )
+        .await
+        .expect("the held terminal must not keep the command")
+        .unwrap();
+        crate::shared::kill_recorded_pid(&pid_file).expect("the holder was left running");
+        assert_ne!(result.is_error, Some(true));
+        assert!(
+            text_of(&result).contains("holder ready"),
+            "{}",
+            text_of(&result)
+        );
+        assert_eq!(
+            result.content.last().map(|part| part.text.as_str()),
+            Some(TERMINAL_HELD_NOTE)
+        );
+        crate::manager::teardown_shared(&manager).await.unwrap();
     }
     #[cfg(target_os = "linux")]
     fn kill_escaped(pid_file: &std::path::Path) {

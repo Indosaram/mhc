@@ -4,11 +4,15 @@ use std::io::Error as IoError;
 use std::{mem, ptr};
 use winapi::shared::minwindef::DWORD;
 use winapi::um::processthreadsapi::*;
+use winapi::um::winnt::HANDLE;
 
 const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x00020016;
+const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002000D;
 
 pub struct ProcThreadAttributeList {
     data: Vec<u8>,
+    /// The list keeps a pointer to this value, not a copy, so it needs an address of its own.
+    job: Option<Box<HANDLE>>,
 }
 
 impl ProcThreadAttributeList {
@@ -37,7 +41,7 @@ impl ProcThreadAttributeList {
             "InitializeProcThreadAttributeList failed: {}",
             IoError::last_os_error()
         );
-        Ok(Self { data })
+        Ok(Self { data, job: None })
     }
 
     pub fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
@@ -59,6 +63,32 @@ impl ProcThreadAttributeList {
         ensure!(
             res != 0,
             "UpdateProcThreadAttribute failed: {}",
+            IoError::last_os_error()
+        );
+        Ok(())
+    }
+
+    /// Create the process inside `job`, so it cannot start a child outside of it first.
+    /// The caller keeps the job open until the process is created.
+    pub fn set_job(&mut self, job: HANDLE) -> Result<(), Error> {
+        let list = self.as_mut_ptr();
+        let value: *mut HANDLE = &mut **self.job.insert(Box::new(job));
+        // SAFETY: `list` is initialized, and `value` points to one handle that lives in this struct
+        // until after the list is deleted.
+        let res = unsafe {
+            UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                value as *mut _,
+                mem::size_of::<HANDLE>(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        ensure!(
+            res != 0,
+            "UpdateProcThreadAttribute failed for the job: {}",
             IoError::last_os_error()
         );
         Ok(())

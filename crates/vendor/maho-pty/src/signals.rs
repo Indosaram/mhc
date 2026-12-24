@@ -1,105 +1,336 @@
+#[cfg(unix)]
+use crate::process_descendants::{signal_known, snapshot, KnownProcess};
 use crate::{PtyError, PtyResult};
-use portable_pty::{ChildKiller, MasterPty};
+#[cfg(windows)]
+use portable_pty::win::WinChildKiller;
+#[cfg(windows)]
+use portable_pty::ChildKiller;
+use portable_pty::{Child, MasterPty};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+#[cfg(unix)]
+use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PtySignal {
+    Hangup,
+    Interrupt,
+    Terminate,
+    Kill,
+}
+
+impl PtySignal {
+    pub(crate) fn parse(signal: &str) -> PtyResult<Self> {
+        match signal.to_ascii_uppercase().as_str() {
+            "HUP" | "SIGHUP" => Ok(Self::Hangup),
+            "INT" | "SIGINT" => Ok(Self::Interrupt),
+            "TERM" | "SIGTERM" => Ok(Self::Terminate),
+            "KILL" | "SIGKILL" => Ok(Self::Kill),
+            other => Err(PtyError::new(format!("unsupported signal: {other}"))),
+        }
+    }
+
+    #[cfg(unix)]
+    fn number(self) -> i32 {
+        match self {
+            Self::Hangup => libc::SIGHUP,
+            Self::Interrupt => libc::SIGINT,
+            Self::Terminate => libc::SIGTERM,
+            Self::Kill => libc::SIGKILL,
+        }
+    }
+}
+
+/// The processes of one session and what they were told, shared by the session, its deadline and
+/// its waiter. Signals work until [`close`](Self::close): a process of the command can outlive the
+/// shell and still hold the terminal.
+pub(crate) struct ProcessTree {
+    #[cfg(unix)]
+    root: Option<u32>,
+    #[cfg(unix)]
+    reaped: AtomicBool,
+    process_group: Option<i32>,
+    state: Mutex<TreeState>,
+}
+
+struct TreeState {
+    closed: bool,
+    #[cfg(unix)]
+    stopping: Stopping,
+    /// What earlier tree signals reached: still ours after its parent exited.
+    #[cfg(unix)]
+    known: Vec<KnownProcess>,
+    #[cfg(windows)]
+    processes: WindowsProcesses,
+}
+
+/// When the tree was last told to end.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Stopping {
+    pub(crate) terminated_at: Option<Instant>,
+    pub(crate) killed_at: Option<Instant>,
+}
+
+impl ProcessTree {
+    pub(crate) fn new(master: &dyn MasterPty, child: &dyn Child) -> PtyResult<Self> {
+        let root = child.process_id();
+        Ok(Self {
+            process_group: process_group(master).or_else(|| root.and_then(|pid| i32::try_from(pid).ok())),
+            #[cfg(unix)]
+            reaped: AtomicBool::new(false),
+            state: Mutex::new(TreeState {
+                closed: false,
+                #[cfg(unix)]
+                stopping: Stopping::default(),
+                #[cfg(unix)]
+                known: Vec::new(),
+                #[cfg(windows)]
+                processes: WindowsProcesses::new(child)?,
+            }),
+            #[cfg(unix)]
+            root,
+        })
+    }
+
+    pub(crate) fn process_group(&self) -> Option<i32> {
+        self.process_group
+    }
+
+    fn state(&self) -> MutexGuard<'_, TreeState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the shell exited and was waited for.
+    #[cfg(unix)]
+    fn reaped(&self) -> bool {
+        self.reaped.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.state().closed
+    }
+
+    /// From here on the pid of the shell may name a stranger.
+    #[cfg(unix)]
+    pub(crate) fn set_reaped(&self) {
+        self.reaped.store(true, Ordering::SeqCst);
+    }
+
+    /// The session ended. No signal is under way when this returns and none is sent later.
+    pub(crate) fn close(&self) {
+        self.state().closed = true;
+    }
+
+    /// Terminate and Kill reach the whole tree, the others the process group. A process that is
+    /// already gone is a success; one that refuses is an error.
+    #[cfg(unix)]
+    pub(crate) fn signal(&self, signal: PtySignal) -> PtyResult<()> {
+        let mut state = self.state();
+        if state.closed {
+            return Err(PtyError::Closed);
+        }
+        let whole_tree = match signal {
+            PtySignal::Terminate => {
+                state.stopping.terminated_at = Some(Instant::now());
+                true
+            }
+            PtySignal::Kill => {
+                state.stopping.killed_at = Some(Instant::now());
+                true
+            }
+            PtySignal::Hangup | PtySignal::Interrupt => false,
+        };
+        let running_root = self.root.filter(|_| !self.reaped());
+        if whole_tree {
+            // Before the signal: an exiting parent hands its children to init.
+            for process in running_root.map(snapshot).unwrap_or_default() {
+                if !state.known.contains(&process) {
+                    state.known.push(process);
+                }
+            }
+        }
+        let number = signal.number();
+        let outcome = if self.reaped() {
+            match self.leftover_group().map(|group| send(-group, number)) {
+                // macOS refuses a signal to a group whose members are all exiting.
+                Some(Err(error))
+                    if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EPERM) =>
+                {
+                    Ok(())
+                }
+                outcome => outcome.unwrap_or(Ok(())),
+            }
+        } else {
+            self.signal_running(running_root, number)
+        };
+        let descendants = if whole_tree {
+            // A group signal succeeds when it reached any member, so each process is killed by itself
+            // too: that is what tells about one that refused.
+            let signalled_group = self.process_group.filter(|_| signal != PtySignal::Kill);
+            signal_known(&state.known, signalled_group, number)
+        } else {
+            Ok(())
+        };
+        outcome?;
+        // Only a refused kill leaves something running for good.
+        if signal == PtySignal::Kill {
+            descendants?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn signal_running(&self, root: Option<u32>, signal: i32) -> std::io::Result<()> {
+        let direct = |outcome| match root.and_then(|pid| i32::try_from(pid).ok()) {
+            Some(pid) => send(pid, signal),
+            None => outcome,
+        };
+        let Some(group) = self.process_group else {
+            return direct(Ok(()));
+        };
+        match kill(-group, signal) {
+            // No such group, or (macOS) a group of exiting processes only: ask the shell itself.
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EPERM)) => {
+                direct(classify_signal_error(error))
+            }
+            outcome => outcome,
+        }
+    }
+
+    /// The group of the exited shell while it still has members. They keep its id from being reused,
+    /// so a process with that very pid means that the group emptied and the id has a new owner.
+    #[cfg(unix)]
+    fn leftover_group(&self) -> Option<i32> {
+        let group = self.process_group?;
+        (!exists(group) && exists(-group)).then_some(group)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn stopping(&self) -> Stopping {
+        self.state().stopping
+    }
+
+    /// Whether anything is left that this session may still signal after the shell exited.
+    #[cfg(unix)]
+    pub(crate) fn has_leftovers(&self) -> bool {
+        self.leftover_group().is_some() || self.state().known.iter().any(KnownProcess::is_running)
+    }
+
+    /// Interrupt never comes here: the session types it into the console. Windows has no softer end
+    /// for the other signals, so each one is a forced kill.
+    #[cfg(windows)]
+    pub(crate) fn signal(&self, _signal: PtySignal) -> PtyResult<()> {
+        let mut state = self.state();
+        if state.closed {
+            return Err(PtyError::Closed);
+        }
+        state.processes.kill().map_err(PtyError::from)
+    }
+
+    /// Let what a finished command started on purpose live on after the session is forgotten.
+    #[cfg(windows)]
+    pub(crate) fn keep_leftovers(&self) -> PtyResult<()> {
+        self.state()
+            .processes
+            .killer
+            .keep_leftovers()
+            .map_err(PtyError::from)
+    }
+}
 
 #[cfg(unix)]
-pub(crate) fn process_group(master: &dyn MasterPty) -> Option<i32> {
-    master.process_group_leader()
+fn process_group(master: &dyn MasterPty) -> Option<i32> {
+    // SAFETY: getpgrp takes nothing and always succeeds.
+    let own = unsafe { libc::getpgrp() };
+    // Group 1 must never be signalled: kill(-1) reaches every process of the user.
+    master
+        .process_group_leader()
+        .filter(|group| *group > 1 && *group != own)
 }
 
 #[cfg(not(unix))]
-pub(crate) fn process_group(_master: &dyn MasterPty) -> Option<i32> {
+fn process_group(_master: &dyn MasterPty) -> Option<i32> {
     None
 }
 
 #[cfg(unix)]
-pub(crate) fn send_signal(
-    process_group: Option<i32>,
-    signal: i32,
-    fallback: &mut dyn ChildKiller,
-) -> PtyResult<()> {
-    if let Some(process_group) = process_group {
-        // SAFETY: libc::kill does not dereference Rust pointers. The process group id and signal
-        // are plain integers from portable-pty/libc constants, and the negative pid intentionally
-        // targets the child process group.
-        let result = unsafe { libc::kill(-process_group, signal) };
-        if result == 0 {
-            return Ok(());
-        }
-        let error = std::io::Error::last_os_error();
-        // macOS answers EPERM (not ESRCH) for a group whose members are all exiting zombies, so a
-        // signal racing the child's exit must fall back to the direct child like a vanished group.
-        if !matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EPERM)) {
-            return Err(PtyError::from(error));
-        }
+fn kill(target: i32, signal: i32) -> std::io::Result<()> {
+    // SAFETY: kill takes plain integers; a negative target names a process group.
+    if unsafe { libc::kill(target, signal) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
-    fallback.kill().map_err(PtyError::from)
+}
+
+/// Signal a pid, or a group when negative. One that is gone needs no signal.
+#[cfg(unix)]
+pub(crate) fn send(target: i32, signal: i32) -> std::io::Result<()> {
+    kill(target, signal).or_else(classify_signal_error)
+}
+
+#[cfg(unix)]
+fn classify_signal_error(error: std::io::Error) -> std::io::Result<()> {
+    match error.raw_os_error() {
+        Some(libc::ESRCH) => Ok(()),
+        _ => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn exists(target: i32) -> bool {
+    match kill(target, 0) {
+        Ok(()) => true,
+        Err(error) => error.raw_os_error() == Some(libc::EPERM),
+    }
+}
+
+/// How a Windows session ends its processes: through the job the shell was created in, or, when the
+/// system refused the job, through a walk over the process table.
+#[cfg(windows)]
+struct WindowsProcesses {
+    /// Holds the handle of the shell, so its pid is not reused while the session lives.
+    killer: Box<WinChildKiller>,
+    /// The pid and creation time of the shell, for the walk.
+    root: Option<(u32, u64)>,
 }
 
 #[cfg(windows)]
-pub(crate) fn send_signal(
-    process_group: Option<i32>,
-    _signal: i32,
-    fallback: &mut dyn ChildKiller,
-) -> PtyResult<()> {
-    // Terminate the whole tree, not just the direct child: descendants still attached to the
-    // pseudoconsole keep its output pipe open, so the reader and the exit wait would block until
-    // they exit on their own (see process_tree_windows.rs).
-    if let Some(pid) = process_group.filter(|&pid| pid > 0) {
-        if crate::process_tree_windows::terminate_process_tree(pid as u32) {
-            return Ok(());
+impl WindowsProcesses {
+    fn new(child: &dyn Child) -> PtyResult<Self> {
+        let killer: Box<dyn ChildKiller> = child.clone_killer();
+        let killer = killer
+            .downcast::<WinChildKiller>()
+            .map_err(|_| PtyError::new("the terminal started an unexpected kind of process"))?;
+        let root = child
+            .process_id()
+            .and_then(|pid| Some((pid, crate::process_tree_windows::creation_time(pid)?)));
+        Ok(Self { killer, root })
+    }
+
+    fn kill(&mut self) -> std::io::Result<()> {
+        if self.killer.has_job() {
+            return self.killer.kill();
+        }
+        match self.root {
+            Some((pid, created)) => crate::process_tree_windows::terminate_process_tree(pid, created),
+            None => self.killer.kill(),
         }
     }
-    match fallback.kill() {
-        Ok(()) => Ok(()),
-        Err(err)
-            if err.raw_os_error() == Some(5)
-                || err.raw_os_error() == Some(6)
-                || err.raw_os_error() == Some(2)
-                || err.to_string().contains("Access is denied")
-                || err.to_string().contains("No such process")
-                || err.to_string().contains("os error 5")
-                || err.to_string().contains("os error 6")
-                || err.to_string().contains("os error 2") =>
-        {
-            Ok(())
-        }
-        Err(err) => Err(PtyError::from(err)),
+}
+
+/// Windows refuses to terminate a process that already exited with ERROR_ACCESS_DENIED, the same
+/// code as for a process it protects.
+#[cfg(any(windows, test))]
+pub(crate) fn classify_terminate_error(error: std::io::Error, exited: bool) -> std::io::Result<()> {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    if exited && error.raw_os_error() == Some(ERROR_ACCESS_DENIED) {
+        Ok(())
+    } else {
+        Err(error)
     }
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn send_signal(
-    _process_group: Option<i32>,
-    _signal: i32,
-    fallback: &mut dyn ChildKiller,
-) -> PtyResult<()> {
-    fallback.kill().map_err(PtyError::from)
-}
-
-#[cfg(unix)]
-pub(crate) fn signal_signal(signal: &str) -> PtyResult<i32> {
-    match signal.to_ascii_uppercase().as_str() {
-        "HUP" | "SIGHUP" => Ok(libc::SIGHUP),
-        "INT" | "SIGINT" => Ok(libc::SIGINT),
-        "TERM" | "SIGTERM" => Ok(libc::SIGTERM),
-        "KILL" | "SIGKILL" => Ok(libc::SIGKILL),
-        other => Err(PtyError::new(format!("unsupported signal: {other}"))),
-    }
-}
-
-#[cfg(not(unix))]
-pub(crate) fn signal_signal(_signal: &str) -> PtyResult<i32> {
-    Ok(0)
-}
-
-#[cfg(unix)]
-pub(crate) fn kill_signal() -> i32 {
-    libc::SIGKILL
-}
-
-#[cfg(not(unix))]
-pub(crate) fn kill_signal() -> i32 {
-    0
 }
 
 /// Whether `pid` names a live process. Access denied counts as alive: the process exists but
@@ -130,4 +361,52 @@ pub fn process_alive(pid: u32) -> bool {
     // SAFETY: `handle` came from OpenProcess and is closed exactly once.
     unsafe { CloseHandle(handle) };
     queried != 0 && exit_code == STILL_ACTIVE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Error;
+
+    #[test]
+    fn a_refused_terminate_counts_only_when_the_process_had_exited() {
+        for (code, exited, ended) in [
+            (5, true, true),
+            (5, false, false),
+            // ERROR_NOT_SUPPORTED: its text also contains "os error 5".
+            (50, false, false),
+            (50, true, false),
+            // ERROR_INVALID_HANDLE.
+            (6, false, false),
+        ] {
+            let outcome = classify_terminate_error(Error::from_raw_os_error(code), exited);
+            assert_eq!(outcome.is_ok(), ended, "{code} {exited}");
+            if let Err(error) = outcome {
+                assert_eq!(error.raw_os_error(), Some(code));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_signal_is_an_error_and_a_gone_process_is_not() {
+        assert!(classify_signal_error(Error::from_raw_os_error(libc::ESRCH)).is_ok());
+        for code in [libc::EPERM, libc::EINVAL] {
+            let error = classify_signal_error(Error::from_raw_os_error(code)).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(code));
+        }
+    }
+
+    #[test]
+    fn signal_names_parse_with_and_without_the_prefix() {
+        for (name, expected) in [
+            ("SIGHUP", PtySignal::Hangup),
+            ("int", PtySignal::Interrupt),
+            ("SIGTERM", PtySignal::Terminate),
+            ("kill", PtySignal::Kill),
+        ] {
+            assert_eq!(PtySignal::parse(name).unwrap(), expected);
+        }
+        assert!(PtySignal::parse("SIGWINCH").is_err());
+    }
 }

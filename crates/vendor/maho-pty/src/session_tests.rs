@@ -1,4 +1,4 @@
-use super::{PtySession, PtySessionOptions};
+use super::{PtyExit, PtySession, PtySessionOptions};
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -325,13 +325,6 @@ fn dropping_a_running_session_leaves_the_deadline_armed() {
 #[cfg(windows)]
 #[test]
 fn windows_pty_session_kill_terminates_the_grandchild() {
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    const WAIT_OBJECT_0: u32 = 0;
-    unsafe extern "system" {
-        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut std::ffi::c_void;
-        fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
-        fn CloseHandle(object: *mut std::ffi::c_void) -> i32;
-    }
     let (started_tx, started_rx) = mpsc::channel();
     let mut transcript = Vec::new();
     let mut session = PtySession::start(
@@ -352,19 +345,9 @@ fn windows_pty_session_kill_terminates_the_grandchild() {
     // ping printed its banner, so it is running as cmd's child.
     started_rx.recv_timeout(Duration::from_secs(60)).unwrap();
     let cmd = session.pid().unwrap();
-    let ping = crate::process_tree_windows::process_table()
-        .into_iter()
-        .find_map(|(pid, parent)| (parent == cmd).then_some(pid))
-        .expect("ping runs as a child of cmd.exe");
-    // SAFETY: OpenProcess takes plain integers; the handle is checked before use.
-    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, ping) };
-    assert!(!handle.is_null());
+    let ping = ChildProcess::of(cmd);
     session.kill().unwrap();
-    // SAFETY: `handle` is a live process handle opened with SYNCHRONIZE.
-    let waited = unsafe { WaitForSingleObject(handle, 10_000) };
-    // SAFETY: `handle` came from OpenProcess and is closed exactly once.
-    unsafe { CloseHandle(handle) };
-    assert_eq!(waited, WAIT_OBJECT_0, "ping (pid {ping}) outlived the kill");
+    assert!(ping.ended_within(10_000), "ping outlived the kill");
     assert!(session.wait().unwrap().cancelled);
 }
 
@@ -610,4 +593,322 @@ fn process_exists(pid: u32) -> bool {
     // SAFETY: libc::kill with signal 0 performs existence/permission checking only. The pid comes
     // from test child output and no Rust memory is shared with libc.
     unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+/// Wait on another thread, so a session that never ends fails the test instead of hanging it.
+fn wait_bounded(session: &mut PtySession) -> PtyExit {
+    let waiter = session.wait_in_background().expect("the only waiter");
+    let (done, exited) = mpsc::channel();
+    std::thread::spawn(move || done.send(waiter.join()));
+    exited
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the session did not end")
+        .expect("the waiter panicked")
+        .expect("an exit status")
+}
+
+/// Start the command and hand its output back as a channel.
+fn start_observed(options: PtySessionOptions) -> (PtySession, mpsc::Receiver<Vec<u8>>) {
+    let (sender, output) = mpsc::channel();
+    let session = PtySession::start(options, move |chunk| {
+        let _ = sender.send(chunk.to_vec());
+    })
+    .expect("the session starts");
+    (session, output)
+}
+
+/// Read output until the wanted part of it is there.
+fn read_until<T>(output: &mpsc::Receiver<Vec<u8>>, find: impl Fn(&str) -> Option<T>) -> T {
+    let mut seen = Vec::new();
+    loop {
+        if let Some(found) = find(&String::from_utf8_lossy(&seen)) {
+            return found;
+        }
+        match output.recv_timeout(Duration::from_secs(60)) {
+            Ok(chunk) => seen.extend(chunk),
+            Err(error) => panic!("{error} after {:?}", String::from_utf8_lossy(&seen)),
+        }
+    }
+}
+
+fn read_until_text(output: &mpsc::Receiver<Vec<u8>>, text: &str) {
+    read_until(output, |seen| seen.contains(text).then_some(()));
+}
+
+/// Tells when every process that has the write end of the FIFO at the returned path is gone.
+#[cfg(unix)]
+fn exit_watch(tag: &str) -> (String, mpsc::Receiver<()>) {
+    use std::io::Read;
+    let path = std::env::temp_dir().join(format!("maho-pty-{tag}-{}", std::process::id()));
+    let path = path.to_str().expect("a UTF-8 temp dir").to_owned();
+    let name = std::ffi::CString::new(path.clone()).expect("a path without NUL");
+    // SAFETY: `name` is a live, NUL-terminated string.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let (sender, ended) = mpsc::channel();
+    let fifo = path.clone();
+    std::thread::spawn(move || {
+        // Blocks until the first writer, then until the last one closed it.
+        let mut reader = std::fs::File::open(&fifo).expect("the FIFO opens");
+        std::fs::remove_file(&fifo).expect("the FIFO is removed");
+        reader.read_to_end(&mut Vec::new()).expect("the FIFO ends");
+        let _ = sender.send(());
+    });
+    (path, ended)
+}
+
+#[cfg(unix)]
+const HOLDER_ENV: &str = "MAHO_PTY_TEST_HOLDER";
+
+/// Not a test of its own: the tests below run it in their session as the process that detaches,
+/// because macOS has no setsid program.
+#[cfg(unix)]
+#[test]
+fn detached_holder() {
+    use std::os::unix::process::CommandExt;
+    if std::env::var_os(HOLDER_ENV).is_none() {
+        return;
+    }
+    // SAFETY: setsid takes nothing; it fails for a group leader, which a shell's child is not.
+    assert_ne!(unsafe { libc::setsid() }, -1);
+    println!("holder={}", std::process::id());
+    let error = std::process::Command::new("sleep").arg("300").exec();
+    panic!("{error}");
+}
+
+/// A shell that runs `prelude`, starts the detached holder, and exits with 0 on a line of input.
+/// Returns once the holder detached.
+#[cfg(unix)]
+fn holder_session(tag: &str, prelude: &str) -> (PtySession, i32, mpsc::Receiver<()>) {
+    let (fifo, ended) = exit_watch(tag);
+    let program = std::env::current_exe().expect("this test program");
+    let (session, output) = start_observed(
+        PtySessionOptions::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "{prelude} \"$0\" --exact session_tests::detached_holder --nocapture 3>\"$1\" & read _; exit 0"
+            ))
+            .arg(program.to_str().expect("a UTF-8 program path"))
+            .arg(fifo)
+            .env(HOLDER_ENV, "1")
+            .timeout(Duration::from_secs(120)),
+    );
+    let holder = read_until(&output, |seen| {
+        let (pid, _) = seen.split_once("holder=")?.1.split_once('\r')?;
+        pid.parse().ok()
+    });
+    (session, holder, ended)
+}
+
+/// The detached process keeps the terminal open, but its parent is gone: the session ends anyway,
+/// says so, and leaves the process alone.
+#[cfg(unix)]
+#[test]
+fn a_detached_process_does_not_keep_the_session() {
+    let (mut session, holder, ended) = holder_session("detached", "");
+
+    session.write(b"\n").unwrap();
+    let exit = wait_bounded(&mut session);
+
+    assert_eq!(exit.exit_code, Some(0));
+    assert!(!exit.cancelled);
+    // macOS takes the terminal from every process when the session leader exits.
+    assert_eq!(session.terminal_held(), !cfg!(target_os = "macos"));
+    assert_eq!(ended.try_recv(), Err(mpsc::TryRecvError::Empty));
+    // SAFETY: kill takes plain integers; the FIFO shows that the holder still runs.
+    assert_eq!(unsafe { libc::kill(holder, libc::SIGKILL) }, 0);
+    ended.recv_timeout(Duration::from_secs(20)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_kill_reaches_a_process_that_left_the_group() {
+    let (mut session, _, ended) = holder_session("left-group", "");
+
+    session.kill().unwrap();
+    let exit = wait_bounded(&mut session);
+
+    assert!(exit.cancelled);
+    assert!(!session.terminal_held());
+    ended.recv_timeout(Duration::from_secs(20)).unwrap();
+}
+
+/// The kill after a stop still reaches what the stop reached, although init is its parent by then.
+#[cfg(unix)]
+#[test]
+fn a_kill_after_a_stop_reaches_what_the_shell_left_behind() {
+    let (mut session, _, ended) = holder_session("escalation", "trap '' TERM;");
+
+    session.signal("TERM").unwrap();
+    session.write(b"\n").unwrap();
+    session.reap_shell();
+    session.kill().unwrap();
+
+    ended.recv_timeout(Duration::from_secs(20)).unwrap();
+}
+
+/// A background process that ignores the hang-up outlives the shell inside its process group.
+#[cfg(unix)]
+#[test]
+fn a_kill_after_the_shell_exited_reaches_its_process_group() {
+    let (fifo, ended) = exit_watch("group");
+    let (mut session, output) = start_observed(
+        PtySessionOptions::new("sh")
+            .arg("-c")
+            .arg("trap '' HUP; (exec 3>\"$0\"; echo ready; exec sleep 300) & read _; exit 0")
+            .arg(fifo),
+    );
+    read_until_text(&output, "ready");
+
+    session.write(b"\n").unwrap();
+    session.reap_shell();
+    session.kill().unwrap();
+
+    ended.recv_timeout(Duration::from_secs(20)).unwrap();
+}
+
+/// An open handle of a process that a session's cmd.exe started.
+#[cfg(windows)]
+struct ChildProcess(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut std::ffi::c_void;
+    fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+    fn TerminateProcess(process: *mut std::ffi::c_void, exit_code: u32) -> i32;
+    fn CloseHandle(object: *mut std::ffi::c_void) -> i32;
+}
+
+#[cfg(windows)]
+impl ChildProcess {
+    fn of(parent: u32) -> Self {
+        const PROCESS_TERMINATE: u32 = 0x0001;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        let pid = crate::process_tree_windows::process_table()
+            .into_iter()
+            .find_map(|(pid, candidate)| (candidate == parent).then_some(pid))
+            .expect("a child of cmd.exe");
+        // SAFETY: OpenProcess takes plain integers; the handle is checked before use.
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid) };
+        assert!(!handle.is_null());
+        Self(handle)
+    }
+
+    fn ended_within(&self, milliseconds: u32) -> bool {
+        const WAIT_OBJECT_0: u32 = 0;
+        // SAFETY: the handle is open and allows SYNCHRONIZE.
+        unsafe { WaitForSingleObject(self.0, milliseconds) == WAIT_OBJECT_0 }
+    }
+
+    fn terminate(&self) {
+        // SAFETY: the handle is open and allows PROCESS_TERMINATE.
+        assert_ne!(unsafe { TerminateProcess(self.0, 1) }, 0);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ChildProcess {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from OpenProcess and is closed exactly once.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+#[cfg(windows)]
+fn cmd(command: &str) -> PtySessionOptions {
+    PtySessionOptions::new("cmd.exe")
+        .arg("/d")
+        .arg("/q")
+        .arg("/c")
+        .arg(command)
+        .timeout(Duration::from_secs(120))
+}
+
+/// A session whose cmd.exe already exited while the ping it started still runs in the same console.
+#[cfg(windows)]
+fn orphaned_ping() -> (PtySession, u64, ChildProcess) {
+    let (mut session, output) = start_observed(cmd("start /b ping -n 120 127.0.0.1"));
+    read_until_text(&output, "127.0.0.1");
+    let shell = session.pid().expect("the pid of cmd.exe");
+    let created = crate::process_tree_windows::creation_time(shell).expect("its creation time");
+    let ping = ChildProcess::of(shell);
+    session.reap_shell();
+    (session, created, ping)
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_kill_after_the_shell_exited_ends_its_child() {
+    let (mut session, _, ping) = orphaned_ping();
+
+    session.kill().unwrap();
+
+    assert!(ping.ended_within(10_000), "ping outlived the kill");
+}
+
+/// The walk that stands in for the job where Windows refuses one.
+#[cfg(windows)]
+#[test]
+fn windows_process_walk_ends_the_child_of_an_exited_shell() {
+    let (session, created, ping) = orphaned_ping();
+    let shell = session.pid().unwrap();
+
+    crate::process_tree_windows::terminate_process_tree(shell, created).unwrap();
+
+    assert!(ping.ended_within(10_000), "ping outlived the walk");
+}
+
+/// A session whose cmd.exe started ping in a console of its own, so that closing the session's
+/// console does not end it.
+#[cfg(windows)]
+fn ping_in_its_own_console() -> (PtySession, ChildProcess) {
+    let (session, output) = start_observed(cmd(
+        "start /min ping -n 120 127.0.0.1 & echo started & set /p line=",
+    ));
+    read_until_text(&output, "started");
+    let ping = ChildProcess::of(session.pid().expect("the pid of cmd.exe"));
+    (session, ping)
+}
+
+/// What happens when mhc dies: Windows closes its handles, and the job ends the background command.
+#[cfg(windows)]
+#[test]
+fn windows_closing_the_job_ends_the_whole_command() {
+    let (mut session, ping) = ping_in_its_own_console();
+
+    // Without its deadline nothing but the session holds the job.
+    session.release_deadline();
+    drop(session);
+
+    assert!(ping.ended_within(10_000), "ping outlived its job");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_what_a_finished_command_started_lives_on() {
+    let (mut session, ping) = ping_in_its_own_console();
+
+    session.write(b"\r\n").unwrap();
+    let exit = wait_bounded(&mut session);
+    drop(session);
+
+    assert!(!exit.cancelled);
+    assert!(!ping.ended_within(1_000), "the finished session took ping down");
+    ping.terminate();
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_interrupt_is_typed_as_ctrl_c() {
+    let (mut session, output) = start_observed(
+        PtySessionOptions::new("ping.exe")
+            .arg("-t")
+            .arg("127.0.0.1")
+            .timeout(Duration::from_secs(120)),
+    );
+    read_until_text(&output, "127.0.0.1");
+
+    session.signal("SIGINT").unwrap();
+    let exit = wait_bounded(&mut session);
+
+    assert!(!exit.cancelled && !exit.timed_out);
 }

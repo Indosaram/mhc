@@ -3,6 +3,31 @@ use crate::manager::TerminalManager;
 pub fn kill_bash_schema() -> serde_json::Value {
     serde_json::json!({"type":"object","properties":{"bash_id":{"type":"string","description":"Session id to tree-kill."},"all":{"type":"boolean","description":"Tree-kill every live background session."}},"required":[]})
 }
+/// What a kill reports for a session that ended. A detached process whose parent is gone cannot be
+/// told from a daemon the user wants, so it is named instead of killed.
+fn killed_text(id: &str, terminal_held: bool) -> String {
+    if terminal_held {
+        format!(
+            "Session {id} ended, but a detached process still holds its terminal and was not killed."
+        )
+    } else {
+        format!("Killed {id}.")
+    }
+}
+fn killed_all_text(count: usize, held: &[String]) -> String {
+    let mut text = format!("Killed {count} session(s).");
+    for id in held {
+        text.push('\n');
+        text.push_str(&killed_text(id, true));
+    }
+    text
+}
+fn terminal_held(manager: &std::sync::Mutex<TerminalManager>, id: &str) -> bool {
+    manager
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .terminal_held(id)
+}
 pub fn execute_kill_bash(
     manager: &mut TerminalManager,
     id: Option<&str>,
@@ -10,8 +35,8 @@ pub fn execute_kill_bash(
 ) -> TerminalToolResult {
     if all {
         let count = manager.size();
-        return match manager.teardown() {
-            Ok(()) => text_result(format!("Killed {count} session(s).")),
+        return match manager.stop_all() {
+            Ok(held) => text_result(killed_all_text(count, &held)),
             Err(error) => error_result(error.to_string()),
         };
     }
@@ -20,7 +45,7 @@ pub fn execute_kill_bash(
     };
     let resolved = resolve_terminal_id(manager, id);
     match manager.stop(&resolved) {
-        Ok(true) => text_result(format!("Killed {id}.")),
+        Ok(true) => text_result(killed_text(id, manager.terminal_held(&resolved))),
         Ok(false) => error_result(format!("No terminal session found with id: {id}")),
         Err(error) => error_result(error.to_string()),
     }
@@ -37,8 +62,8 @@ pub async fn execute_kill_bash_shared(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .size();
-        return match crate::manager::teardown_shared(manager).await {
-            Ok(()) => text_result(format!("Killed {count} session(s).")),
+        return match crate::manager::stop_all_shared(manager).await {
+            Ok(held) => text_result(killed_all_text(count, &held)),
             Err(error) => error_result(error.to_string()),
         };
     }
@@ -52,7 +77,7 @@ pub async fn execute_kill_bash_shared(
         id,
     );
     match crate::manager::stop_shared(manager, &resolved).await {
-        Ok(true) => text_result(format!("Killed {id}.")),
+        Ok(true) => text_result(killed_text(id, terminal_held(manager, &resolved))),
         Ok(false) => error_result(format!("No terminal session found with id: {id}")),
         Err(error) => error_result(error.to_string()),
     }
@@ -102,17 +127,18 @@ pub async fn execute_kill_bash_with_monitors(
             monitors.stop_all_commands();
             (monitor_ids, file_count, rpc_count)
         };
-        if let Err(error) = crate::manager::teardown_shared(manager).await {
-            return error_result(error.to_string());
-        }
+        let held = match crate::manager::stop_all_shared(manager).await {
+            Ok(held) => held,
+            Err(error) => return error_result(error.to_string()),
+        };
         for monitor_id in &monitor_ids {
             drop_state_dir(Some(monitor_id));
         }
         // kill-bash.ts counts `terminalCount + fileCount + rpcCount`: a command watch is one of the
         // terminal sessions already counted above, never a second session of its own.
-        return text_result(format!(
-            "Killed {} session(s).",
-            terminal_count + file_count + rpc_count
+        return text_result(killed_all_text(
+            terminal_count + file_count + rpc_count,
+            &held,
         ));
     }
     let Some(id) = id.filter(|id| !id.is_empty()) else {
@@ -145,7 +171,7 @@ pub async fn execute_kill_bash_with_monitors(
     match crate::manager::stop_shared(manager, &resolved).await {
         Ok(true) => {
             drop_state_dir(monitor_id.as_deref());
-            text_result(format!("Killed {id}."))
+            text_result(killed_text(id, terminal_held(manager, &resolved)))
         }
         Ok(false) => {
             // No live runtime: only a command watch whose process is already dead or evicted still
@@ -181,6 +207,62 @@ mod tests {
             )),
             tempfile::tempdir().unwrap(),
         )
+    }
+    /// A process that detached and outlived the shell keeps its terminal: the session still ends, and
+    /// the kill names what it left alone. Linux only: `setsid` is a util-linux binary.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_detached_holder_is_reported_by_every_kill() {
+        let (manager, monitors, terminal) = shared_fixture();
+        let pid_file = terminal.path().join("holder.pid");
+        let id = manager
+            .lock()
+            .unwrap()
+            .create(
+                "holder",
+                crate::shared::test_sh_options(&crate::shared::detached_holder_command(
+                    terminal.path(),
+                    &pid_file,
+                )),
+            )
+            .unwrap();
+        let mut exit = manager.lock().unwrap().get(&id).unwrap().subscribe_exit();
+        let settled = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            exit.wait_for(Option::is_some),
+        )
+        .await
+        .expect("the held terminal must not keep the session")
+        .unwrap()
+        .clone()
+        .unwrap()
+        .unwrap();
+        assert_eq!(settled.exit_code, Some(0));
+        assert!(!settled.cancelled);
+        let held = format!(
+            "Session {id} ended, but a detached process still holds its terminal and was not killed."
+        );
+        let peek = crate::tools::bash_output::execute_bash_output(
+            manager.lock().unwrap().get(&id).map(|runtime| &*runtime),
+            &id,
+            None,
+        )
+        .unwrap();
+        assert!(
+            peek.content[0].text.contains(
+                "exit_code: 0\na detached process still holds the terminal and was not killed\n"
+            ),
+            "{}",
+            peek.content[0].text
+        );
+        let one = execute_kill_bash_shared(&manager, Some(&id), false).await;
+        assert_eq!(one.content[0].text, held);
+        let watched =
+            execute_kill_bash_with_monitors(&manager, &monitors, None, Some(&id), false).await;
+        assert_eq!(watched.content[0].text, held);
+        let all = execute_kill_bash_with_monitors(&manager, &monitors, None, None, true).await;
+        assert_eq!(all.content[0].text, format!("Killed 1 session(s).\n{held}"));
+        crate::shared::kill_recorded_pid(&pid_file).expect("the holder was left running");
     }
     #[tokio::test]
     async fn explicit_kill_drops_the_watch_state_dir_by_monitor_or_runtime_id() {

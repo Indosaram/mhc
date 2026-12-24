@@ -1,4 +1,4 @@
-use super::WinChild;
+use super::{Job, WinChild};
 use crate::cmdbuilder::CommandBuilder;
 use crate::win::procthreadattr::ProcThreadAttributeList;
 use anyhow::{bail, ensure, Error};
@@ -10,7 +10,7 @@ use std::io::Error as IoError;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::{mem, ptr};
 use winapi::shared::minwindef::DWORD;
 use winapi::shared::winerror::{HRESULT, S_OK};
@@ -105,7 +105,21 @@ impl PsuedoCon {
         Ok(())
     }
 
+    /// MAHO-PATCH: the child runs in a job of its own, which ends its whole process tree.
     pub fn spawn_command(&self, cmd: CommandBuilder) -> anyhow::Result<WinChild> {
+        match Job::new() {
+            Ok(job) => match self.spawn_in(&cmd, Some(job)) {
+                Ok(child) => return Ok(child),
+                // This process may itself run in a job that allows no nested one. Any other failure
+                // comes back from the second attempt.
+                Err(err) => log::warn!("spawn in a job object failed: {err:#}"),
+            },
+            Err(err) => log::warn!("cannot create a job object: {err}"),
+        }
+        self.spawn_in(&cmd, None)
+    }
+
+    fn spawn_in(&self, cmd: &CommandBuilder, job: Option<Job>) -> anyhow::Result<WinChild> {
         let mut si: STARTUPINFOEXW = unsafe { mem::zeroed() };
         si.StartupInfo.cb = mem::size_of::<STARTUPINFOEXW>() as u32;
         // Explicitly set the stdio handles as invalid handles otherwise
@@ -119,8 +133,11 @@ impl PsuedoCon {
         si.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
         si.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
 
-        let mut attrs = ProcThreadAttributeList::with_capacity(1)?;
+        let mut attrs = ProcThreadAttributeList::with_capacity(2)?;
         attrs.set_pty(self.con)?;
+        if let Some(job) = &job {
+            attrs.set_job(job.as_raw_handle() as _)?;
+        }
         si.lpAttributeList = attrs.as_mut_ptr();
 
         let mut pi: PROCESS_INFORMATION = unsafe { mem::zeroed() };
@@ -154,7 +171,6 @@ impl PsuedoCon {
                 cwd.as_ref().map(|c| OsString::from_wide(c)),
                 err
             );
-            log::error!("{}", msg);
             bail!("{}", msg);
         }
 
@@ -165,6 +181,7 @@ impl PsuedoCon {
 
         Ok(WinChild {
             proc: Mutex::new(proc),
+            job: job.map(Arc::new),
         })
     }
 }
