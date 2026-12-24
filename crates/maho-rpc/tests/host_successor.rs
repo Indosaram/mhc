@@ -42,6 +42,27 @@ fn preparing_successor_inherits_policy_and_does_not_replace_public_socket() {
     assert!(generation_paths(&paths, "new").settings_file.exists());
 }
 #[test]
+fn a_socket_bound_after_the_predecessor_ended_is_never_taken_for_the_replaced_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("s");
+    let predecessor = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let paths = create_host_daemon_paths(socket.to_str().unwrap(), temp.path());
+    create_daemon_directories(&paths).unwrap();
+    let prepared =
+        prepare_successor(socket.to_str().unwrap(), &paths, 2, "new", None, &[]).unwrap();
+    drop(predecessor);
+    std::fs::remove_file(&socket).unwrap();
+    let _other = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let _successor = std::os::unix::net::UnixListener::bind(&prepared.bind_socket).unwrap();
+    maho_rpc::socket_ownership::adopt_public_socket(
+        std::path::Path::new(&prepared.bind_socket),
+        &socket,
+        Some(prepared.replaced),
+    )
+    .expect_err("another listener has the name");
+    assert_eq!(abort_reason(&socket, prepared.replaced), "socket_replaced");
+}
+#[test]
 fn overlong_successor_path_refuses_before_writing_state() {
     let temp = tempfile::tempdir().unwrap();
     let paths = create_host_daemon_paths("s", temp.path());

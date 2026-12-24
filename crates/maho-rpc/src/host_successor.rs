@@ -321,6 +321,10 @@ async fn abandon_successor(
 pub struct SuccessorPreparation {
     pub bind_socket: String,
     pub replaced: SocketFileIdentity,
+    /// Keeps `replaced` the name of this one entry until the handoff is over: the successor compares numbers only, and
+    /// the predecessor can end before that.
+    #[cfg(unix)]
+    pub pinned: maho_support::pinned_entry::PinnedEntry,
     pub argv: Vec<String>,
 }
 #[derive(Debug, thiserror::Error)]
@@ -346,8 +350,15 @@ pub fn prepare_successor(
     if bind_socket.len() > crate::socket_ownership::MAX_SOCKET_PATH_BYTES {
         return Err(PrepareSuccessorError::SocketPathTooLong(bind_socket));
     }
+    #[cfg(unix)]
+    let pinned = crate::host_socket_bind::pin_socket_entry(socket)?
+        .ok_or(PrepareSuccessorError::SocketReplaced)?;
     let replaced = stat_socket_identity(std::path::Path::new(socket))?
         .ok_or(PrepareSuccessorError::SocketReplaced)?;
+    #[cfg(unix)]
+    if pinned.state()? != maho_support::pinned_entry::PinnedEntryState::Pinned {
+        return Err(PrepareSuccessorError::SocketReplaced);
+    }
     let running = crate::host_daemon_state::read_host_settings(paths)?;
     let cold_start = policy
         .map(|policy| policy.cold_start.clone())
@@ -396,6 +407,8 @@ pub fn prepare_successor(
     Ok(SuccessorPreparation {
         bind_socket,
         replaced,
+        #[cfg(unix)]
+        pinned,
         argv,
     })
 }

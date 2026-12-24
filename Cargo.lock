@@ -5008,6 +5008,7 @@ dependencies = [
  "maho-agent",
  "maho-ai",
  "maho-chord",
+ "maho-support",
  "rusqlite",
  "serde",
  "serde_json",

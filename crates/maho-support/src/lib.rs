@@ -19,6 +19,8 @@ pub mod http;
 pub mod jsonc;
 pub mod misc;
 pub mod paths;
+#[cfg(unix)]
+pub mod pinned_entry;
 pub mod process_env;
 pub mod process_probe;
 pub mod program;
