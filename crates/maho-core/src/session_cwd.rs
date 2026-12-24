@@ -1,7 +1,11 @@
 //! Port of senpi packages/coding-agent/src/core/session-cwd.ts.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use maho_support::rename_over;
+
+use crate::session_file_replace::{RenameFn, run_rename};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionCwdIssue {
@@ -288,6 +292,7 @@ async fn move_session_file_with_hook<F>(
     target: &Path,
     cwd: &str,
     before_rename: Option<F>,
+    rename: RenameFn,
 ) -> Result<std::path::PathBuf, std::io::Error>
 where
     F: std::future::Future<Output = Result<(), std::io::Error>>,
@@ -315,46 +320,81 @@ where
     serialized.push('\n');
     serialized.push_str(&rest);
 
-    tokio::fs::write(&temp_path, serialized.as_bytes()).await?;
-    if target != source {
-        move_session_sidecars(
-            source.parent().unwrap_or_else(|| Path::new(".")),
-            target_dir,
-            &header.id,
-        )
-        .await?;
-    }
-    if let Some(hook) = before_rename
-        && let Err(error) = hook.await
-    {
-        let _ = tokio::fs::remove_file(&temp_path).await;
+    // What this rebind has put in place so far, for the way back.
+    let mut written = temp_path.as_path();
+    let mut moved_sidecars = Vec::new();
+    let rebound = async {
+        tokio::fs::write(&temp_path, serialized.as_bytes()).await?;
         if target != source {
-            let _ = move_session_sidecars(
-                target_dir,
+            move_session_sidecars(
                 source.parent().unwrap_or_else(|| Path::new(".")),
+                target_dir,
                 &header.id,
+                rename,
+                &mut moved_sidecars,
             )
-            .await;
+            .await?;
         }
-        return Err(error);
+        if let Some(hook) = before_rename {
+            hook.await?;
+        }
+        run_rename(rename, &temp_path, target).await?;
+        if target != source {
+            written = target;
+            remove_file_if_present(source).await?;
+        }
+        Ok::<(), std::io::Error>(())
     }
-    tokio::fs::rename(&temp_path, target).await?;
-    if target != source {
-        match tokio::fs::remove_file(source).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+    .await;
+    match rebound {
+        Ok(()) => Ok(target.to_path_buf()),
+        Err(error) => Err(undo_rebind(error, written, &moved_sidecars, rename).await),
+    }
+}
+
+/// Puts a session back where a failed rebind took it from: `written` is the new session file, still
+/// under its temporary name or already at the target. What cannot be put back is told with the error.
+async fn undo_rebind(
+    error: std::io::Error,
+    written: &Path,
+    moved_sidecars: &[(PathBuf, PathBuf)],
+    rename: RenameFn,
+) -> std::io::Error {
+    let mut left = Vec::new();
+    if let Err(cleanup) = remove_file_if_present(written).await {
+        left.push(format!("cannot remove {}: {cleanup}", written.display()));
+    }
+    for (from, to) in moved_sidecars.iter().rev() {
+        if let Err(restore) = move_path(to, from, rename, &mut Vec::new()).await {
+            left.push(format!(
+                "cannot move {} back to {}: {restore}",
+                to.display(),
+                from.display()
+            ));
         }
     }
-    Ok(target.to_path_buf())
+    if left.is_empty() {
+        return error;
+    }
+    with_note(error, &left.join("; "))
+}
+
+async fn remove_file_if_present(path: &Path) -> Result<(), std::io::Error> {
+    match tokio::fs::remove_file(path).await {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 // Per-session extension state lives at `<sessionDir>/extensions/<extension>/<encoded id>.json`
 // (goal, loop, terminal monitors); without it a rebound session would lose its goal and monitors.
+// Each `(from, to)` that moved is added to `moved`, also when a later one fails.
 async fn move_session_sidecars(
     from_dir: &Path,
     to_dir: &Path,
     session_id: &str,
+    rename: RenameFn,
+    moved: &mut Vec<(PathBuf, PathBuf)>,
 ) -> Result<(), std::io::Error> {
     let extensions_dir = from_dir.join("extensions");
     let sidecar_name = format!(
@@ -369,44 +409,118 @@ async fn move_session_sidecars(
             }
             let from = extension.path().join(&sidecar_name);
             if path_exists(&from).await {
-                move_path(
-                    &from,
-                    &to_dir
-                        .join("extensions")
-                        .join(extension.file_name())
-                        .join(&sidecar_name),
-                )
-                .await?;
+                let to = to_dir
+                    .join("extensions")
+                    .join(extension.file_name())
+                    .join(&sidecar_name);
+                move_path(&from, &to, rename, moved).await?;
             }
         }
     }
     let blobs = from_dir.join("resident-blobs").join(session_id);
     if path_exists(&blobs).await {
-        move_path(&blobs, &to_dir.join("resident-blobs").join(session_id)).await?;
+        let to = to_dir.join("resident-blobs").join(session_id);
+        move_path(&blobs, &to, rename, moved).await?;
     }
     Ok(())
 }
 
-async fn move_path(from: &Path, to: &Path) -> Result<(), std::io::Error> {
-    if path_exists(to).await {
-        return Ok(());
-    }
-    if let Some(parent) = to.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    match tokio::fs::rename(from, to).await {
-        Ok(()) => Ok(()),
-        // Cross-device rename: copy, then remove the source. `ErrorKind::CrossesDevices` keeps this
-        // platform-portable (raw errno 18 is Linux-only).
-        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-            copy_tree(from, to).await?;
-            if tokio::fs::metadata(from).await?.is_dir() {
-                tokio::fs::remove_dir_all(from).await
-            } else {
-                tokio::fs::remove_file(from).await
+/// A hidden name beside `path`, so a rename between the two stays on one file system.
+fn hidden_sibling(path: &Path) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()))
+}
+
+/// Moves `from` to `to` and adds each part that moved to `moved`. A `to` that exists was left by an
+/// interrupted rebind, and the session went on with `from` since: a file of `from` replaces it, and
+/// what only a folder at `to` holds stays there.
+fn move_path<'a>(
+    from: &'a Path,
+    to: &'a Path,
+    rename: RenameFn,
+    moved: &'a mut Vec<(PathBuf, PathBuf)>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), std::io::Error>> + Send + 'a>> {
+    Box::pin(async move {
+        let from_is_dir = tokio::fs::metadata(from).await?.is_dir();
+        if from_is_dir && tokio::fs::metadata(to).await.is_ok_and(|to| to.is_dir()) {
+            let mut entries = tokio::fs::read_dir(from).await?;
+            let mut names = Vec::new();
+            while let Some(entry) = entries.next_entry().await? {
+                names.push(entry.file_name());
             }
+            for name in names {
+                move_path(&from.join(&name), &to.join(&name), rename, moved).await?;
+            }
+            // An empty folder that stays behind holds nothing.
+            let _ = tokio::fs::remove_dir(from).await;
+            return Ok(());
         }
+        if let Some(parent) = to.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        match run_rename(rename, from, to).await {
+            // `ErrorKind::CrossesDevices` keeps this platform-portable (raw errno 18 is Linux-only).
+            Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+                move_across_devices(from, to, rename).await?;
+            }
+            result => result?,
+        }
+        moved.push((from.to_owned(), to.to_owned()));
+        Ok(())
+    })
+}
+
+/// Copies `from` beside `to` and then only renames, so each of the two names holds all files or none:
+/// `from` stays whole until `to` is, and an error leaves `from` whole.
+async fn move_across_devices(
+    from: &Path,
+    to: &Path,
+    rename: RenameFn,
+) -> Result<(), std::io::Error> {
+    let staged = hidden_sibling(to);
+    let copied = match copy_tree(from, &staged).await {
+        Ok(()) => run_rename(rename, &staged, to).await,
         Err(error) => Err(error),
+    };
+    if let Err(error) = copied {
+        return Err(discard(error, &staged).await);
+    }
+    let aside = hidden_sibling(from);
+    if let Err(error) = run_rename(rename, from, &aside).await {
+        // The copy is not the session's state: take it away in one step too.
+        return Err(match run_rename(rename, to, &staged).await {
+            Ok(()) => discard(error, &staged).await,
+            Err(kept) => with_note(error, &format!("a copy stays at {}: {kept}", to.display())),
+        });
+    }
+    if let Err(error) = remove_tree(&aside).await {
+        // The move is complete; only the old files take up space.
+        crate::hidden_stdout_log::append_debug_note(&format!(
+            "cannot remove {} after a session move: {error}",
+            aside.display()
+        ));
+    }
+    Ok(())
+}
+
+async fn discard(error: std::io::Error, path: &Path) -> std::io::Error {
+    match remove_tree(path).await {
+        Err(kept) if kept.kind() != std::io::ErrorKind::NotFound => {
+            with_note(error, &format!("cannot remove {}: {kept}", path.display()))
+        }
+        _ => error,
+    }
+}
+
+fn with_note(error: std::io::Error, note: &str) -> std::io::Error {
+    std::io::Error::new(error.kind(), format!("{error}; {note}"))
+}
+
+async fn remove_tree(path: &Path) -> Result<(), std::io::Error> {
+    if tokio::fs::metadata(path).await?.is_dir() {
+        tokio::fs::remove_dir_all(path).await
+    } else {
+        tokio::fs::remove_file(path).await
     }
 }
 
@@ -459,9 +573,11 @@ where
 {
     let source = tokio::fs::canonicalize(source_path)
         .await
+        .map(crate::paths::strip_verbatim_prefix)
         .unwrap_or_else(|_| source_path.to_path_buf());
     let cwd = tokio::fs::canonicalize(target_cwd)
         .await
+        .map(crate::paths::strip_verbatim_prefix)
         .unwrap_or_else(|_| target_cwd.to_path_buf());
     let default_dir = crate::session_manager::get_default_session_dir(&cwd.to_string_lossy());
     let target_dir = session_dir
@@ -488,28 +604,28 @@ where
             holders,
         ))
     };
-    let moved =
-        crate::session_move::session_lock::with_session_move_lock(
-            &source,
-            async {
-                let holders = match live_holders_of(&source, &header.id, probes).await {
-                    Ok(holders) => holders,
-                    Err(error) => return Ok(Err(error)),
-                };
-                if !holders.is_empty() {
-                    return Ok(Err(held(holders)));
-                }
-                Ok(move_session_file_with_hook(
-                    &source,
-                    &target,
-                    &cwd.to_string_lossy(),
-                    before_rename,
-                )
-                .await)
-            },
-            None,
-        )
-        .await;
+    let moved = crate::session_move::session_lock::with_session_move_lock(
+        &source,
+        async {
+            let holders = match live_holders_of(&source, &header.id, probes).await {
+                Ok(holders) => holders,
+                Err(error) => return Ok(Err(error)),
+            };
+            if !holders.is_empty() {
+                return Ok(Err(held(holders)));
+            }
+            Ok(move_session_file_with_hook(
+                &source,
+                &target,
+                &cwd.to_string_lossy(),
+                before_rename,
+                rename_over,
+            )
+            .await)
+        },
+        None,
+    )
+    .await;
     match moved {
         Ok(result) => result,
         // The lock itself refused because a live holder or another mover has the session: name the holders
@@ -786,6 +902,224 @@ mod tests {
         ) -> bool {
             self.ended
         }
+    }
+
+    /// A session with extension state and blobs in `from`, to be moved to the returned target.
+    fn session_with_sidecars(root: &Path) -> (PathBuf, PathBuf, [PathBuf; 2]) {
+        let from = root.join("from");
+        let sidecars = [
+            from.join("extensions").join("goal").join("s1.json"),
+            from.join("resident-blobs").join("s1").join("a.blob"),
+        ];
+        for sidecar in &sidecars {
+            std::fs::create_dir_all(sidecar.parent().expect("parent")).expect("dir");
+            std::fs::write(sidecar, "state").expect("sidecar");
+        }
+        let source = from.join("s.jsonl");
+        std::fs::write(
+            &source,
+            "{\"type\":\"session\",\"id\":\"s1\",\"cwd\":\"/old\"}\n",
+        )
+        .expect("session");
+        (source, root.join("to").join("s.jsonl"), sidecars)
+    }
+
+    fn assert_nothing_moved(source: &Path, target: &Path, sidecars: &[PathBuf]) {
+        assert!(source.is_file());
+        for sidecar in sidecars {
+            assert_eq!(std::fs::read_to_string(sidecar).expect("sidecar"), "state");
+        }
+        for entry in std::fs::read_dir(target.parent().expect("parent")).expect("target dir") {
+            let name = entry.expect("entry").file_name();
+            assert!(!name.to_string_lossy().ends_with(".tmp"), "{name:?}");
+        }
+    }
+
+    type NoHook = futures::future::Ready<Result<(), std::io::Error>>;
+
+    #[tokio::test]
+    async fn a_failed_sidecar_move_puts_the_session_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (source, target, sidecars) = session_with_sidecars(dir.path());
+        // The extension state moves first; a file in the way of the blob folder stops the second move.
+        let blocked = target.with_file_name("resident-blobs");
+        std::fs::create_dir_all(target.parent().expect("parent")).expect("dir");
+        std::fs::write(&blocked, "").expect("block");
+        move_session_file_with_hook::<NoHook>(&source, &target, "/new", None, rename_over)
+            .await
+            .expect_err("blocked");
+        assert_nothing_moved(&source, &target, &sidecars);
+        assert!(!target.exists());
+        std::fs::remove_file(&blocked).expect("unblock");
+        move_session_file_with_hook::<NoHook>(&source, &target, "/new", None, rename_over)
+            .await
+            .expect("a second try works");
+        assert!(target.is_file() && !source.exists() && !sidecars[0].exists());
+    }
+
+    /// Two file systems: only a rename inside one folder works.
+    fn across_devices(from: &Path, to: &Path) -> std::io::Result<()> {
+        if from.parent() == to.parent() {
+            std::fs::rename(from, to)
+        } else {
+            Err(std::io::ErrorKind::CrossesDevices.into())
+        }
+    }
+
+    /// The same, while another program has the blobs under `from` open.
+    fn with_locked_source(from: &Path, to: &Path) -> std::io::Result<()> {
+        if from.ends_with("from/resident-blobs/s1") && from.parent() == to.parent() {
+            return Err(std::io::Error::other("source locked"));
+        }
+        across_devices(from, to)
+    }
+
+    /// The same, while the copy at the target is open too.
+    fn with_both_locked(from: &Path, to: &Path) -> std::io::Result<()> {
+        if from.ends_with("to/resident-blobs/s1") {
+            return Err(std::io::Error::other("copy locked"));
+        }
+        with_locked_source(from, to)
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_move_across_devices_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (source, target, sidecars) = session_with_sidecars(dir.path());
+        move_session_file_with_hook::<NoHook>(&source, &target, "/new", None, across_devices)
+            .await
+            .expect("moved");
+        let blobs = dir.path().join("to").join("resident-blobs");
+        assert_eq!(names(&blobs), ["s1"]);
+        assert_eq!(names(&blobs.join("s1")), ["a.blob"]);
+        assert!(names(&dir.path().join("from").join("resident-blobs")).is_empty());
+        assert!(!source.exists() && !sidecars[0].exists());
+    }
+
+    #[tokio::test]
+    async fn a_locked_source_on_another_device_stays_whole() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (source, target, sidecars) = session_with_sidecars(dir.path());
+        let error = move_session_file_with_hook::<NoHook>(
+            &source,
+            &target,
+            "/new",
+            None,
+            with_locked_source,
+        )
+        .await
+        .expect_err("locked");
+        assert_eq!(error.to_string(), "source locked");
+        assert_nothing_moved(&source, &target, &sidecars);
+        assert!(names(&dir.path().join("to").join("resident-blobs")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_stays_is_named_and_a_retry_takes_the_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (source, target, sidecars) = session_with_sidecars(dir.path());
+        let copy = dir.path().join("to").join("resident-blobs").join("s1");
+        let error =
+            move_session_file_with_hook::<NoHook>(&source, &target, "/new", None, with_both_locked)
+                .await
+                .expect_err("locked")
+                .to_string();
+        assert!(
+            error.contains("source locked") && error.contains("copy locked"),
+            "{error}"
+        );
+        assert!(error.contains(&copy.display().to_string()), "{error}");
+        assert_nothing_moved(&source, &target, &sidecars);
+        // The session goes on at the source before the retry.
+        std::fs::write(&sidecars[1], "newer").expect("blob");
+        std::fs::write(sidecars[1].with_file_name("b.blob"), "added").expect("blob");
+        move_session_file_with_hook::<NoHook>(&source, &target, "/new", None, across_devices)
+            .await
+            .expect("retry");
+        for (name, text) in [("a.blob", "newer"), ("b.blob", "added")] {
+            assert_eq!(
+                std::fs::read_to_string(copy.join(name)).expect("blob"),
+                text
+            );
+        }
+        assert!(!sidecars[1].exists());
+    }
+
+    #[tokio::test]
+    async fn a_failed_final_rename_puts_the_session_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (source, target, sidecars) = session_with_sidecars(dir.path());
+        // A folder that appears at the target after the check makes the rename fail.
+        let block = async { std::fs::create_dir(&target) };
+        move_session_file_with_hook(&source, &target, "/new", Some(block), rename_over)
+            .await
+            .expect_err("blocked");
+        assert_nothing_moved(&source, &target, &sidecars);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_locked_blob_puts_the_session_back() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (source, target, sidecars) = session_with_sidecars(dir.path());
+        let lock = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&sidecars[1])
+            .expect("lock");
+        move_session_file_with_hook::<NoHook>(&source, &target, "/new", None, rename_over)
+            .await
+            .expect_err("locked");
+        drop(lock);
+        assert_nothing_moved(&source, &target, &sidecars);
+        assert!(!target.exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_rebound_session_holds_no_verbatim_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session_file = dir.path().join("s.jsonl");
+        std::fs::write(
+            &session_file,
+            "{\"type\":\"session\",\"id\":\"s1\",\"cwd\":\"/old\"}\n",
+        )
+        .expect("write");
+        let target_cwd = dir.path().join("new");
+        std::fs::create_dir_all(&target_cwd).expect("target cwd");
+        let moved = rebind_session_file(
+            &session_file,
+            &target_cwd,
+            Some(&dir.path().join("sessions")),
+            None,
+            &Probes {
+                ended: false,
+                boot_at_ms: 0,
+            },
+        )
+        .await
+        .expect("rebind");
+        assert!(!moved.to_string_lossy().starts_with(r"\\?\"), "{moved:?}");
+        let text = std::fs::read_to_string(&moved).expect("read");
+        let header: serde_json::Value =
+            serde_json::from_str(text.lines().next().expect("header")).expect("json");
+        let cwd = header["cwd"].as_str().expect("cwd");
+        assert!(!cwd.starts_with(r"\\?\"), "{cwd}");
+        assert!(cwd.ends_with("new"), "{cwd}");
     }
 
     #[tokio::test]

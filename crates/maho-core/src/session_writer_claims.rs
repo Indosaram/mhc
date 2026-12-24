@@ -3,13 +3,15 @@
 //!
 //! The terminal builtin's process identity (`process-identity.ts`, `process-start-probe.ts`) lives in
 //! maho-ext-terminal, which maho-core cannot depend on; the real probes reuse the schedule runner's
-//! own-process identity, `same_boot` tolerance and per-pid start probe instead.
+//! own-process identity, `same_process` rule and per-pid start probe instead.
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::schedule::native_probes::read_process_start_ms;
-use crate::schedule::runner_lease::{native_identity, native_pid_alive, same_boot};
+use crate::schedule::runner_lease::{
+    BOOT_INSTANT_TOLERANCE_MS, Boot, native_identity, native_pid_alive, same_process,
+};
 
 const WRITERS_DIR: &str = "session-writers";
 
@@ -25,6 +27,9 @@ pub struct WriterClaim {
     pub boot_at_ms: u64,
     pub process_started_at_ms: u64,
     pub canonical_path: String,
+    /// The Linux boot the writer ran in (`WriterProbes::boot_id`); older claims do not hold it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
 }
 
 /// senpi `WriterProbes`.
@@ -36,6 +41,10 @@ pub trait WriterProbes: Sync {
     fn host(&self) -> String;
     /// `(pid, process_started_at_ms)` of this process.
     fn own(&self) -> (u32, u64);
+    /// Names the running boot where the system has such a name (Linux `boot_id`).
+    fn boot_id(&self) -> Option<String> {
+        None
+    }
 }
 
 /// senpi `SessionWriterBusyError` (`session_writer_busy`) and `SessionWriterClaimError`
@@ -92,7 +101,6 @@ impl WriterProbes for RealWriterProbes {
         tokio::task::spawn_blocking(move || read_process_start_ms(pid, boot))
             .await
             .ok()
-            .and_then(Result::ok)
             .flatten()
     }
     fn boot_at_ms(&self) -> u64 {
@@ -103,6 +111,9 @@ impl WriterProbes for RealWriterProbes {
     }
     fn own(&self) -> (u32, u64) {
         self.own
+    }
+    fn boot_id(&self) -> Option<String> {
+        crate::kernel_process_identity::linux_boot_id()
     }
 }
 
@@ -161,6 +172,7 @@ pub async fn acquire_writer_claim(
         boot_at_ms: probes.boot_at_ms(),
         process_started_at_ms,
         canonical_path: canonical_path.to_owned(),
+        boot_id: probes.boot_id(),
     };
     let content = serde_json::to_string(&claim).map_err(std::io::Error::other)?;
     match publish_linked(&dir.join(format!("{}.json", claim.generation)), &content).await {
@@ -253,7 +265,16 @@ async fn owner_gone(
     if claim.host != probes.host() {
         return Ok(false);
     }
-    if !same_boot(probes.boot_at_ms(), claim.boot_at_ms) {
+    let recorded = Boot {
+        at_ms: claim.boot_at_ms,
+        id: claim.boot_id.as_deref(),
+    };
+    let boot_id = probes.boot_id();
+    let observed = Boot {
+        at_ms: probes.boot_at_ms(),
+        id: boot_id.as_deref(),
+    };
+    if !recorded.is_same(&observed) {
         return Ok(true);
     }
     if !probes.pid_alive(claim.pid) {
@@ -262,8 +283,12 @@ async fn owner_gone(
     let Some(started_at_ms) = probes.read_process_start_ms(claim.pid).await else {
         return Ok(false);
     };
-    // senpi compares the start instants with BOOT_INSTANT_TOLERANCE_MS, the same_boot tolerance.
-    Ok(!same_boot(started_at_ms, claim.process_started_at_ms))
+    // senpi compares the start instants with BOOT_INSTANT_TOLERANCE_MS too.
+    Ok(!same_process(
+        (recorded, claim.process_started_at_ms),
+        (observed, started_at_ms),
+        BOOT_INSTANT_TOLERANCE_MS,
+    ))
 }
 
 async fn released_with(dir: &Path, claim: &WriterClaim) -> Result<bool, WriterClaimError> {
@@ -326,6 +351,7 @@ mod tests {
         alive: HashSet<u32>,
         starts: HashMap<u32, u64>,
         boot: u64,
+        boot_id: Option<&'static str>,
     }
 
     fn world() -> World {
@@ -333,6 +359,7 @@ mod tests {
             alive: HashSet::from([100, 200]),
             starts: HashMap::from([(100, 1_000), (200, 2_000)]),
             boot: 50,
+            boot_id: None,
         }
     }
 
@@ -373,6 +400,9 @@ mod tests {
                 self.pid,
                 self.world.starts.get(&self.pid).copied().unwrap_or(0),
             )
+        }
+        fn boot_id(&self) -> Option<String> {
+            self.world.boot_id.map(str::to_owned)
         }
     }
 
@@ -478,6 +508,36 @@ mod tests {
             .await
             .expect("older boot");
         assert_eq!(claim.generation, 2);
+    }
+
+    #[tokio::test]
+    async fn a_clock_step_does_not_displace_a_live_writer() {
+        const STEP: u64 = 600_000;
+        for (boot_id, start, alive, displaced) in [
+            ("a", 1_000 + STEP, true, false),
+            ("a", 1_000 + 3 * STEP, true, true),
+            ("b", 1_000 + STEP, true, true),
+            ("a", 1_000 + STEP, false, true),
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let mut w = world();
+            w.boot_id = Some("a");
+            acquire_writer_claim(dir.path(), "/s.jsonl", &probes_for(&w, 100))
+                .await
+                .expect("first");
+            w.boot += STEP;
+            w.boot_id = Some(boot_id);
+            w.starts.insert(100, start);
+            if !alive {
+                w.alive.remove(&100);
+            }
+            let second = acquire_writer_claim(dir.path(), "/s.jsonl", &probes_for(&w, 200)).await;
+            assert_eq!(
+                second.is_ok(),
+                displaced,
+                "boot {boot_id}, start {start}, alive {alive}"
+            );
+        }
     }
 
     #[tokio::test]

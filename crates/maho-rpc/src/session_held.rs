@@ -144,6 +144,9 @@ impl<P: ProcessProbes> ProcessProbes for HostGenerationProbes<'_, P> {
     async fn process_start_ms(&self, pid: u32) -> maho_core::schedule::Result<Option<u64>> {
         self.inner.process_start_ms(pid).await
     }
+    fn boot_id(&self) -> Option<String> {
+        self.inner.boot_id()
+    }
 }
 #[async_trait::async_trait]
 impl<P: ProcessProbes> SessionHolderProbes for HostGenerationProbes<'_, P> {

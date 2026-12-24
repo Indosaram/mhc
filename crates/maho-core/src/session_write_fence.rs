@@ -43,7 +43,7 @@ pub fn advance_session_fence(session_file: &str) -> std::io::Result<()> {
     ));
     let result = (|| -> std::io::Result<()> {
         open_private(&temporary)?.write_all(format!("{}\n", uuid::Uuid::new_v4()).as_bytes())?;
-        std::fs::rename(&temporary, &file)
+        maho_support::rename_over(&temporary, std::path::Path::new(&file))
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);

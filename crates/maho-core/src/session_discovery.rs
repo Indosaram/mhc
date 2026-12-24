@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use crate::paths::{PathInputOptions, resolve_path};
+use crate::paths::SameCwd;
 use crate::session_summary_cache::{
     read_cached_session_summary, read_cached_session_summary_with_index,
 };
@@ -309,11 +309,63 @@ pub fn list_sessions_from_dir_without_text(dir: &str) -> Vec<SessionInfo> {
     rows
 }
 
+/// Which sessions of a directory a lookup for one cwd takes, by the cwd in their headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CwdFilter {
+    cwd: String,
+    own_dir: bool,
+}
+
+impl CwdFilter {
+    /// For a directory that several projects share: only sessions recorded in `cwd`.
+    pub fn shared_dir(cwd: &str) -> Self {
+        Self {
+            cwd: cwd.to_owned(),
+            own_dir: false,
+        }
+    }
+
+    /// For the default directory of `cwd`: also sessions that recorded no cwd. Two cwds can fold to one
+    /// default directory name, so it may hold sessions of another project.
+    pub fn own_dir(cwd: &str) -> Self {
+        Self {
+            cwd: cwd.to_owned(),
+            own_dir: true,
+        }
+    }
+
+    pub fn is_own_dir(&self) -> bool {
+        self.own_dir
+    }
+
+    pub(crate) fn matcher(&self) -> CwdMatcher {
+        CwdMatcher {
+            same: SameCwd::new(&self.cwd),
+            own_dir: self.own_dir,
+        }
+    }
+}
+
+pub(crate) struct CwdMatcher {
+    same: SameCwd,
+    own_dir: bool,
+}
+
+impl CwdMatcher {
+    pub(crate) fn accepts(&self, recorded: &str) -> bool {
+        if recorded.is_empty() {
+            self.own_dir
+        } else {
+            self.same.matches(recorded)
+        }
+    }
+}
+
 /// One directory participating in header-only session ID lookup.
 #[derive(Debug, Clone)]
 pub struct SessionLookupScope {
     pub dir: PathBuf,
-    pub filter_cwd: Option<String>,
+    pub filter_cwd: Option<CwdFilter>,
     pub is_shared: bool,
 }
 
@@ -330,7 +382,6 @@ pub fn find_session_by_id_in_scopes(
     query: &str,
     exact_only: bool,
 ) -> Option<(String, String)> {
-    let options = PathInputOptions::default();
     let mut seen_paths = std::collections::HashSet::<String>::new();
     #[derive(Clone)]
     struct MatchCandidate {
@@ -346,10 +397,7 @@ pub fn find_session_by_id_in_scopes(
     let mut own_paths = std::collections::HashSet::<String>::new();
 
     for scope in scopes {
-        let resolved_filter = scope
-            .filter_cwd
-            .as_deref()
-            .map(|cwd| resolve_path(cwd, cwd, &options));
+        let filter = scope.filter_cwd.as_ref().map(CwdFilter::matcher);
         let files = session_files_newest_first(std::slice::from_ref(&scope.dir));
         for file in files {
             if !seen_paths.insert(file.clone()) {
@@ -372,9 +420,7 @@ pub fn find_session_by_id_in_scopes(
                 .get("cwd")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            if let Some(expected) = resolved_filter.as_deref()
-                && (cwd.is_empty() || resolve_path(cwd, cwd, &options) != expected)
-            {
+            if filter.as_ref().is_some_and(|filter| !filter.accepts(cwd)) {
                 continue;
             }
             let Some(id) = header.get("id").and_then(Value::as_str) else {
@@ -445,13 +491,13 @@ pub fn find_session_by_id_in_dirs(
     dirs: &[PathBuf],
     query: &str,
     exact_only: bool,
-    filter_cwd: Option<&str>,
+    filter_cwd: Option<&CwdFilter>,
 ) -> Option<(String, String)> {
     let scopes: Vec<SessionLookupScope> = dirs
         .iter()
         .map(|dir| SessionLookupScope {
             dir: dir.clone(),
-            filter_cwd: filter_cwd.map(str::to_owned),
+            filter_cwd: filter_cwd.cloned(),
             is_shared: false,
         })
         .collect();
@@ -663,13 +709,41 @@ mod tests {
             None
         );
         assert_eq!(
-            find_session_by_id_in_dirs(&dirs, "alpha-1234", true, Some("/proj/other")),
+            find_session_by_id_in_dirs(
+                &dirs,
+                "alpha-1234",
+                true,
+                Some(&CwdFilter::own_dir("/proj/other"))
+            ),
             None
         );
         assert_eq!(
-            find_session_by_id_in_dirs(&dirs, "alpha-1234", true, Some("/proj/a")),
+            find_session_by_id_in_dirs(
+                &dirs,
+                "alpha-1234",
+                true,
+                Some(&CwdFilter::own_dir("/proj/a"))
+            ),
             Some((a, "/proj/a".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_session_without_a_cwd_shows_only_in_the_own_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = write(
+            tmp.path(),
+            "2026-01-01T00-00-00Z_plain-1.jsonl",
+            &json!({ "type": "session", "id": "plain-1" }).to_string(),
+        );
+        let find = |filter: &CwdFilter| {
+            find_session_by_id_in_dirs(&[tmp.path().to_path_buf()], "plain-1", true, Some(filter))
+        };
+        assert_eq!(
+            find(&CwdFilter::own_dir("/proj/a")),
+            Some((file, String::new()))
+        );
+        assert_eq!(find(&CwdFilter::shared_dir("/proj/a")), None);
     }
 
     #[test]
@@ -700,7 +774,7 @@ mod tests {
             },
             SessionLookupScope {
                 dir: shared_dir.clone(),
-                filter_cwd: Some("/proj/a".to_owned()),
+                filter_cwd: Some(CwdFilter::shared_dir("/proj/a")),
                 is_shared: true,
             },
         ];

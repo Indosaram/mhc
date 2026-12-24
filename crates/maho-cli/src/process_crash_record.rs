@@ -1,3 +1,4 @@
+use maho_core::schedule::runner_lease::native_pid_alive;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -146,43 +147,6 @@ fn report_error(error: &io::Error) {
     let _ = writeln!(io::stderr(), "Process crash evidence: {error}");
 }
 
-fn is_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        let Ok(pid) = i32::try_from(pid) else {
-            return false;
-        };
-        match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) {
-            Ok(()) | Err(nix::errno::Errno::EPERM) => true,
-            Err(nix::errno::Errno::ESRCH) => false,
-            Err(error) => {
-                report_error(&io::Error::other(error));
-                true
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        match std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .output()
-        {
-            Ok(output) if output.status.success() => {
-                String::from_utf8_lossy(&output.stdout).lines().any(|line| {
-                    line.split(',')
-                        .nth(1)
-                        .is_some_and(|value| value.trim_matches('"') == pid.to_string())
-                })
-            }
-            Ok(_) => true,
-            Err(error) => {
-                report_error(&error);
-                true
-            }
-        }
-    }
-}
-
 pub struct ProcessLifetime {
     marker: PathBuf,
     heartbeat: tokio::task::JoinHandle<()>,
@@ -204,7 +168,7 @@ pub fn record_process_lifetime(
     kind: &str,
     supervised: bool,
 ) -> Option<ProcessLifetime> {
-    sweep_dead_process_markers(agent, std::process::id(), is_alive);
+    sweep_dead_process_markers(agent, std::process::id(), native_pid_alive);
     if supervised {
         return None;
     }
@@ -247,6 +211,8 @@ pub fn record_process_lifetime(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maho_core::schedule::runner_lease::may_be_alive;
+    use maho_support::process_probe::ProcessProbe;
     #[test]
     fn sweeps_dead_peers_once_and_bounds_records() {
         let dir = tempfile::tempdir().expect("directory");
@@ -275,6 +241,34 @@ mod tests {
                 .count(),
             PROCESS_CRASH_RECORD_LIMIT
         );
+    }
+    #[test]
+    fn only_a_proven_exit_turns_a_marker_into_a_record() {
+        let dir = tempfile::tempdir().expect("directory");
+        let live = dir.path().join("process-crashes/live");
+        private_dir(&live).expect("live directory");
+        for pid in 1..=3 {
+            fs::write(
+                live.join(format!("{pid}.json")),
+                json!({"kind":"print","startedAt":0,"senpiVersion":"test"}).to_string(),
+            )
+            .expect("marker");
+        }
+        let probed = |pid| match pid {
+            1 => ProcessProbe::Unknown,
+            2 => ProcessProbe::Alive {
+                start: None,
+                started_ms: None,
+            },
+            _ => ProcessProbe::Dead,
+        };
+        assert_eq!(
+            sweep_dead_process_markers(dir.path(), 100, |pid| may_be_alive(&probed(pid))),
+            1
+        );
+        assert!(live.join("1.json").exists());
+        assert!(live.join("2.json").exists());
+        assert!(!live.join("3.json").exists());
     }
     #[tokio::test(start_paused = true)]
     async fn clean_disposal_removes_marker_and_supervised_process_never_creates_one() {

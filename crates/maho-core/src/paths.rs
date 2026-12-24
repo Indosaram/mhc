@@ -1,5 +1,7 @@
 //! Port of senpi `packages/coding-agent/src/utils/paths.ts` (the subset maho-core uses).
 
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -73,6 +75,57 @@ pub fn canonicalize_path_strict(path: &str) -> std::io::Result<String> {
     std::fs::canonicalize(path)
         .map(strip_verbatim_prefix)
         .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Tells whether recorded working directories are one given directory, also when they are written
+/// another way: through a symlink, in another case or with other separators on Windows. The disk is
+/// asked only when the text differs, and once per distinct text; a missing directory is compared as text.
+pub struct SameCwd {
+    resolved: String,
+    real: OnceCell<String>,
+    seen: RefCell<HashMap<String, bool>>,
+}
+
+impl SameCwd {
+    pub fn new(cwd: &str) -> Self {
+        Self {
+            resolved: resolve_path(cwd, cwd, &PathInputOptions::default()),
+            real: OnceCell::new(),
+            seen: RefCell::new(HashMap::new()),
+        }
+    }
+
+    pub fn matches(&self, cwd: &str) -> bool {
+        if let Some(same) = self.seen.borrow().get(cwd) {
+            return *same;
+        }
+        let resolved = resolve_path(cwd, cwd, &PathInputOptions::default());
+        let same = same_path_text(&resolved, &self.resolved, cfg!(windows))
+            || same_path_text(
+                &canonicalize_path(&resolved),
+                self.real.get_or_init(|| canonicalize_path(&self.resolved)),
+                cfg!(windows),
+            );
+        self.seen.borrow_mut().insert(cwd.to_owned(), same);
+        same
+    }
+}
+
+/// Whether two absolute paths are one path as text. Windows ignores case, takes both separators and
+/// writes one path with or without the verbatim prefix.
+fn same_path_text(left: &str, right: &str, windows: bool) -> bool {
+    if !windows {
+        return left == right;
+    }
+    let fold = |path: &str| {
+        let path = path.replace('/', "\\").to_lowercase();
+        let path = match path.strip_prefix(r"\\?\unc\") {
+            Some(share) => format!(r"\\{share}"),
+            None => path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned(),
+        };
+        path.trim_end_matches('\\').to_owned()
+    };
+    fold(left) == fold(right)
 }
 
 /// `getFileRevision`: `dev:ino:size:mtimeNs:ctimeNs`, or `None` when stat fails.
@@ -296,6 +349,54 @@ mod tests {
         assert_eq!(normalize_path("~/x/y", &options), expected_xy);
         let abs = if cfg!(windows) { "C:\\abs" } else { "/abs" };
         assert_eq!(normalize_path(abs, &options), abs);
+    }
+
+    #[test]
+    fn windows_paths_are_compared_without_case_separator_or_prefix() {
+        for (left, right, same) in [
+            (r"C:\Proj", r"c:\proj", true),
+            (r"C:\Proj", "c:/proj/", true),
+            (r"\\?\C:\Proj", r"C:\Proj", true),
+            (r"\\?\UNC\host\share\p", r"\\HOST\share\p", true),
+            (r"C:\Größe", r"c:\GRÖßE", true),
+            (r"C:\", "c:/", true),
+            (r"C:\Proj", r"D:\Proj", false),
+            (r"C:\a-b", r"C:\a\b", false),
+        ] {
+            assert_eq!(same_path_text(left, right, true), same, "{left} {right}");
+        }
+        assert!(!same_path_text("/Proj", "/proj", false));
+        assert!(same_path_text("/proj", "/proj", false));
+    }
+
+    #[test]
+    fn a_missing_cwd_is_compared_as_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gone = dir.path().join("gone");
+        let same = SameCwd::new(&gone.to_string_lossy());
+        assert!(
+            same.matches(
+                &dir.path()
+                    .join("x")
+                    .join("..")
+                    .join("gone")
+                    .to_string_lossy()
+            )
+        );
+        assert!(!same.matches(&dir.path().join("other").to_string_lossy()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cwd_reached_through_a_symlink_is_the_same_cwd() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (real, link) = (dir.path().join("real"), dir.path().join("link"));
+        std::fs::create_dir(&real).expect("dir");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let (real, link) = (real.to_string_lossy(), link.to_string_lossy());
+        assert!(SameCwd::new(&real).matches(&link));
+        assert!(SameCwd::new(&link).matches(&real));
+        assert!(!SameCwd::new(&link).matches(&dir.path().to_string_lossy()));
     }
 
     #[test]

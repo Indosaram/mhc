@@ -238,7 +238,7 @@ pub async fn write_atomic(
             .await
             .map_err(|error| SidecarError::Io(error.to_string()))?;
         set_mode(&temp_path, 0o600);
-        tokio::fs::rename(&temp_path, file_path)
+        crate::session_file_replace::rename_over_async(&temp_path, Path::new(file_path))
             .await
             .map_err(|error| SidecarError::Io(error.to_string()))
     }
