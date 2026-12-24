@@ -14,6 +14,7 @@
 //! downloads) and [`bridge`] (`src/bridge-transport.js` + `src/bridge-schemas.js`: the extension
 //! bridge). The page console capture is core.js `CONSOLE_INTERCEPTOR_SCRIPT`/`PageConsole`.
 use crate::cdp::CdpClient;
+use crate::interrupt;
 use crate::keys;
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -75,6 +76,8 @@ pub const PAGE_WORLD: &str = include_str!("../assets/page-snapshot.js");
 pub const ACTION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Navigation budget.
 pub const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(30);
+/// Wait for a command that ends what an aborted call started.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// When a navigation counts as done.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -321,9 +324,49 @@ impl Page {
             .is_some()
     }
 
+    /// The outcome of a navigation; one whose tool call was aborted also stops loading.
+    fn navigated<T>(&self, outcome: Result<T, String>) -> Result<T, String> {
+        let outcome = outcome.and_then(|value| interrupt::check().map(|()| value));
+        if interrupt::is_aborted() && interrupt::cleanup(|| self.stop_loading()).is_err() {
+            interrupt::doubt(
+                "The browser did not confirm that the page stopped loading, so the navigation may still finish.",
+            );
+        }
+        outcome
+    }
+
+    fn stop_loading(&self) -> Result<(), String> {
+        self.send_cleanup("Page.stopLoading").map(drop)
+    }
+
+    /// Sends a command that ends what an aborted call started; it must not hold up the user.
+    fn send_cleanup(&self, method: &str) -> Result<Value, String> {
+        self.client
+            .send_with_timeout(method, json!({}), Some(&self.session_id), CLEANUP_TIMEOUT)
+    }
+
+    /// Ends the script an aborted `evaluate` was waiting for.
+    pub fn stop_script(&self) {
+        let stopped = interrupt::cleanup(|| self.send_cleanup("Runtime.terminateExecution"));
+        interrupt::doubt(match stopped {
+            Ok(_) => {
+                "The page was told to stop the script, but what the script already scheduled (timers, requests) may still run."
+            }
+            Err(_) => {
+                "The browser did not confirm that the page stopped the script, so it may still run."
+            }
+        });
+    }
+
     /// Navigates and waits for `wait`. `Ok(false)` means the page had not settled within
     /// `timeout` (it is still usable).
     pub fn goto(&mut self, url: &str, wait: WaitUntil, timeout: Duration) -> Result<bool, String> {
+        interrupt::check()?;
+        let outcome = self.navigate(url, wait, timeout);
+        self.navigated(outcome)
+    }
+
+    fn navigate(&mut self, url: &str, wait: WaitUntil, timeout: Duration) -> Result<bool, String> {
         let cursor = self.client.event_cursor();
         let navigated = self.send("Page.navigate", json!({"url": url}))?;
         if let Some(error) = navigated
@@ -349,15 +392,12 @@ impl Page {
 
     /// Reloads the page.
     pub fn reload(&mut self, wait: WaitUntil, timeout: Duration) -> Result<bool, String> {
+        interrupt::check()?;
         let cursor = self.client.event_cursor();
-        self.send("Page.reload", json!({}))?;
-        Ok(self.wait_lifecycle(
-            cursor,
-            self.main_frame.clone().as_deref(),
-            None,
-            wait,
-            timeout,
-        ))
+        let settled = self
+            .send("Page.reload", json!({}))
+            .map(|_| self.wait_lifecycle(cursor, self.main_frame.as_deref(), None, wait, timeout));
+        self.navigated(settled)
     }
 
     /// Moves `delta` entries through the session history (-1 back, 1 forward).
@@ -390,14 +430,10 @@ impl Page {
         };
         let id = entry.get("id").cloned().unwrap_or(Value::Null);
         let cursor = self.client.event_cursor();
-        self.send("Page.navigateToHistoryEntry", json!({"entryId": id}))?;
-        Ok(self.wait_lifecycle(
-            cursor,
-            self.main_frame.clone().as_deref(),
-            None,
-            wait,
-            timeout,
-        ))
+        let settled = self
+            .send("Page.navigateToHistoryEntry", json!({"entryId": id}))
+            .map(|_| self.wait_lifecycle(cursor, self.main_frame.as_deref(), None, wait, timeout));
+        self.navigated(settled)
     }
 
     /// Evaluates `expression` (promises awaited) and returns its value by JSON.
@@ -528,31 +564,37 @@ impl Page {
         Ok(())
     }
 
+    /// Presses a button at (`x`, `y`). A press that was cut off by an abort is released at once.
+    fn mouse_press(&self, x: f64, y: f64, button: &str, clicks: u32) -> Result<(), String> {
+        interrupt::check()?;
+        let pressed = self.mouse_event("mousePressed", x, y, button, button_mask(button), clicks);
+        if pressed.is_err() && interrupt::is_aborted() {
+            self.mouse_release(x, y, button, clicks)?;
+        }
+        pressed
+    }
+
+    /// Releases a button, also in an aborted call: it must not stay down.
+    fn mouse_release(&self, x: f64, y: f64, button: &str, clicks: u32) -> Result<(), String> {
+        interrupt::cleanup(|| self.mouse_event("mouseReleased", x, y, button, 0, clicks))
+    }
+
     /// Presses or releases a button at the pointer.
     pub fn mouse_button(&mut self, down: bool, button: &str) -> Result<(), String> {
         let (x, y) = self.mouse;
-        let mask = button_mask(button);
-        self.mouse_event(
-            if down {
-                "mousePressed"
-            } else {
-                "mouseReleased"
-            },
-            x,
-            y,
-            button,
-            if down { mask } else { 0 },
-            1,
-        )
+        if down {
+            self.mouse_press(x, y, button, 1)
+        } else {
+            self.mouse_release(x, y, button, 1)
+        }
     }
 
     /// Clicks `count` times at viewport point (`x`, `y`).
     pub fn mouse_click(&mut self, x: f64, y: f64, button: &str, count: u32) -> Result<(), String> {
         self.mouse_move(x, y)?;
-        let mask = button_mask(button);
         for click in 1..=count.max(1) {
-            self.mouse_event("mousePressed", x, y, button, mask, click)?;
-            self.mouse_event("mouseReleased", x, y, button, 0, click)?;
+            self.mouse_press(x, y, button, click)?;
+            self.mouse_release(x, y, button, click)?;
         }
         Ok(())
     }
@@ -666,10 +708,25 @@ impl Page {
         self.send("Input.dispatchKeyEvent", params).map(drop)
     }
 
+    /// Presses a key. A press that was cut off by an abort is released at once.
+    fn key_press(&self, descriptor: &keys::KeyDescriptor) -> Result<(), String> {
+        interrupt::check()?;
+        let pressed = self.key_event(true, descriptor, false);
+        if pressed.is_err() && interrupt::is_aborted() {
+            self.key_release(descriptor)?;
+        }
+        pressed
+    }
+
+    /// Releases a key, also in an aborted call: it must not stay down.
+    fn key_release(&self, descriptor: &keys::KeyDescriptor) -> Result<(), String> {
+        interrupt::cleanup(|| self.key_event(false, descriptor, false))
+    }
+
     /// Holds a key (modifiers stay held for later input).
     pub fn key_down(&mut self, name: &str) -> Result<(), String> {
         let descriptor = keys::resolve(name, &self.modifiers)?;
-        self.key_event(true, &descriptor, false)?;
+        self.key_press(&descriptor)?;
         if let Some(modifier) = keys::modifier_name(name)
             && !self.modifiers.contains(&modifier)
         {
@@ -684,7 +741,7 @@ impl Page {
         if let Some(modifier) = keys::modifier_name(name) {
             self.modifiers.retain(|held| *held != modifier);
         }
-        self.key_event(false, &descriptor, false)
+        self.key_release(&descriptor)
     }
 
     /// Presses a key or chord such as `Enter` or `Control+a` (omowright `keyboard.press`).
@@ -726,8 +783,8 @@ impl Page {
                 continue;
             }
             let descriptor = keys::resolve(&as_string, &self.modifiers)?;
-            self.key_event(true, &descriptor, false)?;
-            self.key_event(false, &descriptor, false)?;
+            self.key_press(&descriptor)?;
+            self.key_release(&descriptor)?;
         }
         Ok(())
     }
@@ -762,8 +819,7 @@ impl Page {
             }
         };
         self.mouse_wheel(x, y, dx, dy)?;
-        std::thread::sleep(Duration::from_millis(150));
-        Ok(())
+        interrupt::sleep(Duration::from_millis(150))
     }
 
     /// PNG screenshot of the viewport, the whole page, or one element.
@@ -894,7 +950,7 @@ impl Page {
                 json!(text)
             ),
             (None, None) => {
-                std::thread::sleep(timeout);
+                interrupt::sleep(timeout)?;
                 return Ok(true);
             }
         };
@@ -903,7 +959,7 @@ impl Page {
             // A navigation can wipe the page world between polls; re-inject and retry.
             let found = match self.evaluate(&check) {
                 Ok(value) => value == Value::Bool(true),
-                Err(_) if selector.is_some() => {
+                Err(_) if selector.is_some() && !interrupt::is_aborted() => {
                     let _ = self.ensure_world();
                     false
                 }
@@ -915,7 +971,7 @@ impl Page {
             if Instant::now() >= deadline {
                 return Ok(false);
             }
-            std::thread::sleep(Duration::from_millis(100));
+            interrupt::sleep(Duration::from_millis(100))?;
         }
     }
 }
@@ -973,6 +1029,84 @@ mod tests {
                 .is_some_and(|expression| expression.contains("drain({\"limit\":5})"))
         );
         assert!(!CONSOLE_INTERCEPTOR.contains("__omowright"));
+    }
+
+    /// Runs `action` on a page whose browser reports each command to `answer`, as one tool call that
+    /// `answer` can abort. Yields what the call returned and the commands the browser received.
+    fn aborted_call<R>(
+        mut answer: impl FnMut(&interrupt::Interrupt, &str, &Value) -> Result<Value, String>
+        + Send
+        + 'static,
+        action: impl FnOnce(&mut Page) -> Result<R, String>,
+    ) -> (Option<String>, Vec<fake_cdp::Call>) {
+        let call = interrupt::Interrupt::default();
+        let aborted = call.clone();
+        let cdp = fake_cdp::FakeCdp::new(Box::new(
+            move |method: &str, params: &Value, _: Option<&str>| match method {
+                "Target.attachToTarget" => Ok(json!({"sessionId": "S"})),
+                _ => answer(&aborted, method, params),
+            },
+        ));
+        let mut page =
+            Page::attach(cdp.client.clone(), "T").unwrap_or_else(|error| panic!("{error}"));
+        let outcome = call.enter(|| action(&mut page));
+        cdp.flush();
+        (outcome.err(), cdp.calls())
+    }
+
+    #[test]
+    fn typing_ends_at_an_abort_with_no_key_left_down() {
+        // The abort arrives while the third key goes down.
+        let mut downs = 0;
+        let (error, calls) = aborted_call(
+            move |call, _, params| {
+                if params["type"] == "keyDown" {
+                    downs += 1;
+                    if downs == 3 {
+                        call.abort("stopped");
+                    }
+                }
+                Ok(json!({}))
+            },
+            |page| page.type_text(&"a".repeat(4_000)),
+        );
+        assert_eq!(error.as_deref(), Some("stopped"));
+        let keys: Vec<&Value> = calls
+            .iter()
+            .filter(|call| call.method == "Input.dispatchKeyEvent")
+            .map(|call| &call.params["type"])
+            .collect();
+        assert_eq!(keys, ["keyDown", "keyUp"].repeat(3));
+    }
+
+    #[test]
+    fn an_aborted_navigation_or_script_is_stopped_in_the_page() {
+        type Action = fn(&mut Page) -> Result<(), String>;
+        let actions: [(&str, &str, Action); 2] = [
+            ("Page.navigate", "Page.stopLoading", |page| {
+                page.goto("https://example.test", WaitUntil::Load, NAVIGATION_TIMEOUT)
+                    .map(drop)
+            }),
+            ("Runtime.evaluate", "Runtime.terminateExecution", |page| {
+                let outcome = page.evaluate("for (;;) {}").map(drop);
+                page.stop_script();
+                outcome
+            }),
+        ];
+        for (held, stop, action) in actions {
+            let (error, calls) = aborted_call(
+                move |call, method, _| {
+                    if method == held {
+                        call.abort("stopped");
+                        return Err(fake_cdp::NO_REPLY.into());
+                    }
+                    Ok(json!({}))
+                },
+                action,
+            );
+            assert_eq!(error.as_deref(), Some("stopped"), "{held}");
+            assert_eq!(calls.last().map(|call| call.method.as_str()), Some(stop));
+        }
     }
 
     #[test]

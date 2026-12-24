@@ -17,6 +17,7 @@
 //! `/computer resume`; no tool path can resume a latched stop.
 use crate::computer::ensure_private_dir;
 use crate::extension::{Output, clip, number_param, str_param, string_list};
+use crate::interrupt::{self, Call, Calls, DesktopUse, Warn};
 use base64::Engine as _;
 use maho_ext_api::{AbortSignal, ToolContent, ToolError, ToolPermissionRequest, ToolResult};
 use serde_json::{Map, Value, json};
@@ -65,6 +66,11 @@ const NOT_ON: &str =
 pub const HOST_DESKTOP_OFF: &str =
     "The host desktop needs computer use: ask the user to run /computer on, or start a sandbox.";
 const CLOSE_WHILE_STOPPED: &str = "The user stopped computer input, so the desktop engine session stays open. Only the user can lift the stop (with /computer resume); wait for them.";
+
+/// Reason of an action ended by `/computer off`.
+pub const TURNED_OFF: &str = "The user turned computer use off while this action was running.";
+/// Doubt about an action whose end the engine did not confirm.
+const STOP_UNCONFIRMED: &str = "The desktop engine was told to stop the running action but did not confirm that it ended, so it may still finish. /computer stop blocks all further computer input.";
 
 const STOPPED_AGAIN: &str = "Computer input was stopped again after this /computer resume, so it stays stopped. Run /computer resume once more to allow it.";
 
@@ -401,6 +407,11 @@ impl EngineError {
         self.code == Some(SUSPENDED_CODE) || self.engine_code.as_deref() == Some("Suspended")
     }
 
+    /// Whether the engine answered that it gave the request up.
+    fn is_cancelled(&self) -> bool {
+        self.engine_code.as_deref() == Some("Cancelled")
+    }
+
     fn is_stop_path_unavailable(&self) -> bool {
         self.engine_code.as_deref() == Some("StopPathUnavailable")
     }
@@ -437,8 +448,10 @@ struct EngineLink {
 }
 
 impl EngineLink {
-    /// Sends one request and waits for its reply.
+    /// Sends one request and waits for its reply. The engine is told to give the request up when the
+    /// current tool call is aborted.
     fn call(&self, method: &str, params: Value, timeout: Duration) -> Reply {
+        interrupt::check().map_err(EngineError::message)?;
         let (id, receiver) = {
             let mut inbox = lock(&self.inbox);
             if inbox.closed {
@@ -458,12 +471,14 @@ impl EngineLink {
                 "cannot write to the desktop engine: {error}"
             ))));
         }
+        // Registered after the request was written: the engine ignores a cancel that comes first.
+        let link = self.clone();
+        let _cancel = interrupt::on_abort(move || link.cancel(id));
         match receiver.recv_timeout(timeout) {
             Ok(reply) => reply,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 lock(&self.inbox).pending.remove(&id);
-                let cancel = json!({"jsonrpc": "2.0", "method": "$/cancel", "params": {"id": id}});
-                let _ = write_line_to(&self.input, &cancel);
+                self.cancel(id);
                 Err(EngineError::message(format!(
                     "{method} timed out after {:.0}s",
                     timeout.as_secs_f64()
@@ -471,6 +486,12 @@ impl EngineLink {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.gone()),
         }
+    }
+
+    /// Tells the engine to give a request up. One that is gone has nothing left to stop.
+    fn cancel(&self, id: u64) {
+        let cancel = json!({"jsonrpc": "2.0", "method": "$/cancel", "params": {"id": id}});
+        let _ = write_line_to(&self.input, &cancel);
     }
 
     fn gone(&self) -> EngineError {
@@ -603,7 +624,11 @@ impl EngineClient {
 
     /// Closes the session, ends the engine and reports how it exited, with the end of its standard
     /// error when it did not close by itself.
-    pub fn shutdown(mut self) -> Option<String> {
+    pub fn shutdown(self) -> Option<String> {
+        interrupt::cleanup(|| self.close())
+    }
+
+    fn close(mut self) -> Option<String> {
         self.stop_heartbeat();
         let failed = self.exited()
             || self
@@ -907,6 +932,8 @@ pub struct NativeDesktop {
     /// Latest capture frame per target, so pointer coordinates are screenshot pixels.
     frames: HashMap<String, String>,
     active: Arc<AtomicBool>,
+    /// Wait for the engine to confirm that a cancelled action ended.
+    stop_timeout: Duration,
 }
 
 impl NativeDesktop {
@@ -929,6 +956,7 @@ impl NativeDesktop {
             stop,
             frames: HashMap::new(),
             active: Arc::new(AtomicBool::new(false)),
+            stop_timeout: CLOSE_TIMEOUT,
         }
     }
 
@@ -1144,9 +1172,10 @@ impl NativeDesktop {
         self.stop.reason().is_some()
     }
 
-    /// Ends the engine session, first carrying a stop it latched over into the stop handle.
+    /// Ends the engine session, first carrying a stop it latched over into the stop handle. An abort
+    /// of the current tool call does not leave it half closed.
     fn close_engine(&mut self) {
-        self.stop_latched();
+        interrupt::cleanup(|| self.stop_latched());
         self.stop.detach();
         if let Some(engine) = self.engine.take() {
             self.last_exit = engine.shutdown().or(self.last_exit.take());
@@ -1187,10 +1216,11 @@ impl NativeDesktop {
             ));
         }
         if self.stop.attach(engine.link.clone()) {
-            // Re-latch the stop the user has not lifted yet.
-            if let Ok(status) =
+            // Re-latch the stop the user has not lifted yet, also in an aborted call.
+            let stopped = interrupt::cleanup(|| {
                 engine.call("stopPath.stop", json!({"source": "api"}), REQUEST_TIMEOUT)
-            {
+            });
+            if let Ok(status) = stopped {
                 engine.set_stop(status);
             }
         }
@@ -1380,7 +1410,9 @@ impl NativeDesktop {
             return Err(HOST_DESKTOP_OFF.into());
         }
         self.ensure_engine()?;
-        self.input_guard()
+        self.input_guard()?;
+        interrupt::uses_desktop(DesktopUse::Daemon);
+        Ok(())
     }
 
     /// Runs one `native` backend action of the `computer` tool.
@@ -1391,6 +1423,7 @@ impl NativeDesktop {
         if !self.on {
             return Err(NOT_ON.into());
         }
+        interrupt::uses_desktop(DesktopUse::Engine);
         if action == "close" {
             if self.stop_latched() {
                 return Err(CLOSE_WHILE_STOPPED.into());
@@ -1418,11 +1451,30 @@ impl NativeDesktop {
                 self.stop.latch("stopped by the user".into());
                 Err(USER_STOPPED.into())
             }
+            Err(error) if error.is_cancelled() && interrupt::is_aborted() => {
+                if !READ_ACTIONS.contains(&action) {
+                    self.confirm_stopped();
+                }
+                Err(error.message)
+            }
             Err(error) if error.is_stop_path_unavailable() => Err(blocked_input_text(
                 &error.message,
                 cfg!(target_os = "linux"),
             )),
             Err(error) => Err(error.message),
+        }
+    }
+
+    /// Waits until a cancelled action has ended. The engine answers a cancel before the action has
+    /// stopped, but it serves requests one by one, so its next answer comes after it.
+    fn confirm_stopped(&self) {
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        let answered = interrupt::cleanup(|| engine.call("displays", json!({}), self.stop_timeout));
+        // An error the engine answered is an answer, and nothing runs in an engine that is gone.
+        if answered.is_err_and(|error| error.code.is_none()) && !engine.exited() {
+            interrupt::doubt(STOP_UNCONFIRMED);
         }
     }
 
@@ -1591,36 +1643,48 @@ fn request_timeout(action: &str, params: &Value) -> Result<Duration, String> {
     Ok(timeout)
 }
 
-/// Runs `job` on the desktop inside `shared` on a blocking thread, holding the lock only for it.
-async fn with_desktop<T, R>(
-    shared: &Arc<Mutex<T>>,
+/// A `computer_actions` call on the desktop inside `shared`.
+struct CuaCall<'a, T> {
+    shared: Arc<Mutex<T>>,
     desktop: fn(&mut T) -> &mut NativeDesktop,
-    job: impl FnOnce(&mut NativeDesktop) -> R + Send + 'static,
-) -> Result<R, ToolError>
-where
-    T: Send + 'static,
-    R: Send + 'static,
-{
-    let shared = Arc::clone(shared);
-    tokio::task::spawn_blocking(move || {
-        let mut guard = lock(&shared);
-        job(desktop(&mut *guard))
-    })
-    .await
-    .map_err(|error| ToolError::Message(format!("computer_actions task failed: {error}")))
+    call: Call,
+    signal: &'a AbortSignal,
+    warn: &'a Warn,
+}
+
+impl<T: Send + 'static> CuaCall<'_, T> {
+    /// Runs `job` on the desktop on a blocking thread, holding the lock only for it.
+    async fn with_desktop<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut NativeDesktop) -> Result<R, String> + Send + 'static,
+    ) -> Result<Result<R, String>, ToolError> {
+        let shared = Arc::clone(&self.shared);
+        let desktop = self.desktop;
+        self.call
+            .run(self.signal, self.warn, move || {
+                let mut guard = lock(&shared);
+                // The call may have been aborted while it waited for the lock.
+                interrupt::check()?;
+                job(desktop(&mut *guard))
+            })
+            .await
+    }
 }
 
 /// Runs a `computer_actions` call on the desktop inside `shared` (`desktop` picks it out).
 ///
 /// The lock is held for one step at a time and never while a `wait` sleeps, so `/computer stop`,
-/// `off` and `status` and session shutdown are not held up by a batch. Before every step the
-/// call ends when `signal` is aborted; from the second step on it also ends when computer use was
-/// turned off or the user latched a stop.
+/// `off` and `status` and session shutdown are not held up by a batch. The call, and the step it is
+/// running, end when `signal` is aborted or `calls` aborts it; from the second step on it also ends
+/// when computer use was turned off or the user latched a stop. `warn` hears of a step that may go
+/// on after the call.
 pub async fn run_cua<T: Send + 'static>(
     shared: Arc<Mutex<T>>,
     desktop: fn(&mut T) -> &mut NativeDesktop,
     params: Value,
     signal: AbortSignal,
+    calls: &Calls,
+    warn: &Warn,
 ) -> Result<ToolResult, ToolError> {
     if let Err(message) = validate_cua(&params, false) {
         return Ok(cua_error(INVALID_ARGUMENTS, &message, None));
@@ -1643,16 +1707,21 @@ pub async fn run_cua<T: Send + 'static>(
         };
         cua_error("COMPUTER_ACTION_FAILED", &message, index)
     };
+    let call = CuaCall {
+        shared,
+        desktop,
+        call: calls.begin(),
+        signal: &signal,
+        warn,
+    };
     let mut texts = Vec::new();
     let mut image = None;
     for (index, step) in steps.iter().enumerate() {
         signal.check()?;
         let wait = step.get("action").and_then(Value::as_str) == Some("wait");
         let first = step.clone();
-        let started = with_desktop(
-            &shared,
-            desktop,
-            move |native: &mut NativeDesktop| -> Result<Option<Output>, String> {
+        let started = call
+            .with_desktop(move |native| {
                 if index > 0 {
                     native.cua_gate()?;
                 }
@@ -1661,9 +1730,8 @@ pub async fn run_cua<T: Send + 'static>(
                 } else {
                     native.cua_step(&first).map(Some)
                 }
-            },
-        )
-        .await?;
+            })
+            .await?;
         let outcome = match started {
             Ok(Some(output)) => Ok(output),
             Ok(None) => {
@@ -1674,10 +1742,8 @@ pub async fn run_cua<T: Send + 'static>(
                 }
                 let waited = text_output(format!("Waited {ms} ms"));
                 let step = step.clone();
-                with_desktop(&shared, desktop, move |native| {
-                    native.after_cua(&step, waited)
-                })
-                .await?
+                call.with_desktop(move |native| native.after_cua(&step, waited))
+                    .await?
             }
             Err(message) => Err(message),
         };
@@ -1693,10 +1759,9 @@ pub async fn run_cua<T: Send + 'static>(
     }
     if batch && params.get("include_screenshot").and_then(Value::as_bool) == Some(true) {
         signal.check()?;
-        let shot = with_desktop(&shared, desktop, |native| {
-            native.run("screenshot", &json!({}))
-        })
-        .await?;
+        let shot = call
+            .with_desktop(|native| native.run("screenshot", &json!({})))
+            .await?;
         match shot {
             Ok(output) => {
                 texts.push(output.text);

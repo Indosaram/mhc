@@ -16,9 +16,12 @@
 //! the managed browser over a system Chrome because a daemon launched from the user's
 //! `Google Chrome.app` shares its LaunchServices identity and can swallow link clicks (#8673).
 use super::{EXECUTABLE_ENV, find_system_executable, stealth::is_microsoft_edge_executable};
+use crate::interrupt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 /// The managed browser once installed (`chromiumExecutablePromise`): one download per process.
 static MANAGED_EXECUTABLE: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -161,24 +164,49 @@ pub fn cache_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     )
 }
 
+/// How often a running `curl` or `unzip` is checked for its end.
+const EXIT_POLL: Duration = Duration::from_millis(50);
+
 /// Downloads `url` to the file at the second path.
 pub type Fetch<'a> = &'a dyn Fn(&str, &Path) -> Result<(), String>;
 /// Unpacks the archive at the first path into the directory at the second.
 pub type Unpack<'a> = &'a dyn Fn(&Path, &Path) -> Result<(), String>;
 
+/// Runs `command` to its end; it is killed when the current tool call is aborted.
 fn run(command: &mut Command, what: &str) -> Result<(), String> {
-    let output = command
-        .output()
-        .map_err(|error| format!("cannot run {what}: {error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "{what} failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
+    let cannot_run = |error: std::io::Error| format!("cannot run {what}: {error}");
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(cannot_run)?;
+    // Read on the side, so that a long error message cannot block the command.
+    let errors = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = stderr.read_to_end(&mut text);
+            String::from_utf8_lossy(&text).trim().to_owned()
+        })
+    });
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(cannot_run)? {
+            break status;
+        }
+        if let Err(aborted) = interrupt::sleep(EXIT_POLL) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(aborted);
+        }
+    };
+    if status.success() {
+        return Ok(());
     }
+    let errors = errors.and_then(|reader| reader.join().ok());
+    Err(format!(
+        "{what} failed ({status}): {}",
+        errors.unwrap_or_default()
+    ))
 }
 
 /// `downloadFile` over the system `curl`.
@@ -340,7 +368,11 @@ fn resolve_executable(resolve: &Resolve<'_>) -> Result<Option<PathBuf>, String> 
     memoised(resolve.resolved, || match (resolve.managed)() {
         Ok(path) => Ok(path),
         Err(error) => {
-            if prefer_managed && let Some(system) = (resolve.system)() {
+            // A download the user stopped says nothing about the browser to use from now on.
+            if prefer_managed
+                && !interrupt::is_aborted()
+                && let Some(system) = (resolve.system)()
+            {
                 eprintln!(
                     "Chrome for Testing unavailable ({error}); falling back to the system Chrome bundle {}. On macOS this can let the headless browser daemon capture your link clicks (#8673). Set PUPPETEER_EXECUTABLE_PATH to a dedicated Chromium to avoid this.",
                     system.display()
@@ -468,6 +500,21 @@ mod tests {
         let explicit = |key: &str| (key == "MAHO_BROWSER_CACHE").then(|| "/m".to_owned());
         assert_eq!(cache_dir(&explicit), Some(PathBuf::from("/m")));
         assert_eq!(cache_dir(&|_: &str| None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_abort_ends_the_running_download() {
+        let call = interrupt::Interrupt::default();
+        let (sender, outcome) = std::sync::mpsc::channel();
+        let download = call.clone();
+        std::thread::spawn(move || {
+            let ran = download.enter(|| run(Command::new("sleep").arg("600"), "sleep"));
+            let _ = sender.send(ran);
+        });
+        call.abort("stopped");
+        let ran = outcome.recv_timeout(Duration::from_secs(30));
+        assert_eq!(ran, Ok(Err("stopped".to_owned())));
     }
 
     #[test]

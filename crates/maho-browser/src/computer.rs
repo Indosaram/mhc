@@ -9,6 +9,7 @@
 //!   shapes, target encoding). The daemon itself is the vendored `python/daemon.py`
 //!   (`assets/desktop-daemon.py`); it needs Python 3.12/3.13 with the `cua` package, so this
 //!   backend is best effort and reports what is missing.
+use crate::interrupt;
 use crate::page::Page;
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -237,11 +238,27 @@ pub struct DesktopDaemon {
     pub ready: DaemonReady,
     pub target: DesktopTarget,
     request_timeout: Duration,
+    /// Whether it was asked for a sandbox. The sandboxes it started end with it.
+    sandboxes: bool,
 }
 
 /// pi-cua-integration defaults.
 pub const DAEMON_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 pub const DAEMON_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Daemon methods that change nothing, so an abandoned call needs no stop.
+const READ_METHODS: &[&str] = &["ping", "screenshot", "list_sandboxes"];
+
+/// Wakes the waits on a daemon's `state` when the current tool call is aborted.
+fn wake_on_abort(state: &Arc<(Mutex<DaemonState>, Condvar)>) -> interrupt::OnAbort {
+    let state = Arc::clone(state);
+    interrupt::on_abort(move || {
+        let (lock, changed) = &*state;
+        // Under the lock, so that no wait starts between its check and this wake-up.
+        let _state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        changed.notify_all();
+    })
+}
 
 fn parse_ready(value: &Value) -> Option<DaemonReady> {
     (value.get("type").and_then(Value::as_str) == Some("ready")).then(|| DaemonReady {
@@ -379,12 +396,16 @@ impl DesktopDaemon {
                 changed.notify_all();
             });
         let deadline = Instant::now() + startup_timeout;
+        let _wake = wake_on_abort(&state);
         let ready = {
             let (lock, changed) = &*state;
             let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
                 if let Some(ready) = guard.ready.clone() {
                     break Ok(ready);
+                }
+                if let Err(aborted) = interrupt::check() {
+                    break Err(aborted);
                 }
                 if guard.exited.is_some() {
                     // Give the stderr reader a moment to collect the traceback.
@@ -423,6 +444,7 @@ impl DesktopDaemon {
                 ready,
                 target: DesktopTarget::Localhost,
                 request_timeout: DAEMON_REQUEST_TIMEOUT,
+                sandboxes: false,
             }),
             Err(error) => {
                 let _ = child.kill();
@@ -432,17 +454,45 @@ impl DesktopDaemon {
         }
     }
 
-    /// Sends one request and waits for its response.
+    /// Whether the daemon process has ended.
+    pub fn has_exited(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Ends what an aborted `method` call still does, as far as the daemon can: it has no request
+    /// for that, so an action on the host desktop is stopped by ending the daemon. Not when it
+    /// holds sandboxes, which would end with it.
+    fn stop_action(&mut self, method: &str) {
+        if READ_METHODS.contains(&method) {
+            return;
+        }
+        let lifecycle = matches!(method, "start_sandbox" | "stop_sandbox");
+        if !lifecycle && !self.sandboxes && self.child.kill().is_ok() && self.child.wait().is_ok() {
+            return;
+        }
+        interrupt::doubt(match method {
+            "start_sandbox" => {
+                "mhc stopped waiting for the sandbox, but the desktop daemon cannot cancel its start, so it may still come up."
+            }
+            _ => {
+                "mhc stopped waiting for the desktop daemon, but the daemon cannot cancel an action, so the running one may still finish."
+            }
+        });
+    }
+
+    /// Sends one request and waits for its response, or until the current tool call is aborted.
     pub fn call(
         &mut self,
         method: &str,
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, String> {
+        interrupt::check()?;
         let id = self.next_id;
         self.next_id += 1;
         let line = json!({"id": id, "method": method, "params": params}).to_string();
-        let (lock, changed) = &*self.state;
+        let state = Arc::clone(&self.state);
+        let (lock, changed) = &*state;
         if let Some(exited) = &lock.lock().unwrap_or_else(PoisonError::into_inner).exited {
             return Err(exited.clone());
         }
@@ -451,6 +501,7 @@ impl DesktopDaemon {
             .map_err(|error| format!("desktop daemon stdin is not writable: {error}"))?;
         let timeout = timeout.unwrap_or(self.request_timeout);
         let deadline = Instant::now() + timeout;
+        let _wake = wake_on_abort(&state);
         let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(response) = guard.responses.remove(&id) {
@@ -463,6 +514,11 @@ impl DesktopDaemon {
                 } else {
                     format!("{exited}: {stderr}")
                 });
+            }
+            if let Err(aborted) = interrupt::check() {
+                drop(guard);
+                self.stop_action(method);
+                return Err(aborted);
             }
             let now = Instant::now();
             if now >= deadline {
@@ -497,6 +553,7 @@ impl DesktopDaemon {
 
     /// Starts a sandbox and makes it the target. Returns its name.
     pub fn start_sandbox(&mut self, request: &SandboxRequest) -> Result<String, String> {
+        self.sandboxes = true;
         let result = self.call(
             "start_sandbox",
             json!({
