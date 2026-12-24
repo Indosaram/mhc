@@ -11,8 +11,11 @@ fn headless_auth_error(connection: &ServerConnection, cause: Option<&McpError>) 
     let mut error = McpError::new(
         McpErrorKind::Auth,
         format!(
-            "MCP server {} needs OAuth. Run senpi interactive, then /mcp auth-start {} and /mcp auth-complete {} <redirect-url>.",
-            connection.server_name, connection.server_name, connection.server_name
+            "MCP server {} needs OAuth. Run {} in a terminal, then /mcp auth-start {} and /mcp auth-complete {} <redirect-url>.",
+            connection.server_name,
+            maho_core::config::app_command(),
+            connection.server_name,
+            connection.server_name
         ),
     );
     error.phase = Some("auth".into());
@@ -254,7 +257,7 @@ mod tests {
         assert_eq!(error.server_name.as_deref(), Some("remote"));
         assert_eq!(
             error.message,
-            "MCP server remote needs OAuth. Run senpi interactive, then /mcp auth-start remote and /mcp auth-complete remote <redirect-url>."
+            "MCP server remote needs OAuth. Run mhc in a terminal, then /mcp auth-start remote and /mcp auth-complete remote <redirect-url>."
         );
     }
 }

@@ -226,7 +226,10 @@ async fn secret_prompt_sets_secret_option_when_ui_supports_it() {
         ExtensionMode::Tui,
         "OpenAI".into(),
         None,
-        Arc::new(move |url| opened_cb.lock().unwrap().push(url.into())),
+        Arc::new(move |url| {
+            opened_cb.lock().unwrap().push(url.into());
+            Err("xdg-open was not found".into())
+        }),
     );
     let answer = login
         .prompt(AuthPrompt {
@@ -247,5 +250,9 @@ async fn secret_prompt_sets_secret_option_when_ui_supports_it() {
     });
     assert_eq!(*opened.lock().unwrap(), [raw_url]);
     let msg = ui.notified.lock().unwrap()[0].clone();
-    assert!(!msg.contains("topsecret"));
+    assert_eq!(
+        msg,
+        "Open this URL to authorize OpenAI:\nhttps://auth.example.com/authorize?code=1\n\
+         Could not open the browser: xdg-open was not found. Open the link above yourself."
+    );
 }

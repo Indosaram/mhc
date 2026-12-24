@@ -261,7 +261,8 @@ pub async fn run_auth(deps: &AuthCommandDeps) -> Result<(), OAuthRequestError> {
     if !deps.has_ui {
         (deps.notify)(
             &format!(
-                "MCP server {name} needs interactive OAuth. Run senpi in a terminal, then: /mcp auth-start {name}  and  /mcp auth-complete {name} <redirect-url>"
+                "MCP server {name} needs interactive OAuth. Run {} in a terminal, then: /mcp auth-start {name}  and  /mcp auth-complete {name} <redirect-url>",
+                maho_core::config::app_command()
             ),
             maho_ext_api::NotificationType::Error,
         );
