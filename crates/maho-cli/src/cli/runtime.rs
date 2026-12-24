@@ -89,7 +89,8 @@ pub fn start_usage_polling(agent_dir: &str, report: Arc<dyn Fn(String) + Send + 
     });
 }
 
-pub async fn run(mut parsed: Args) -> Result<(), String> {
+/// Runs a session. `input_end` is what the end of the standard input means to an RPC session.
+pub async fn run(mut parsed: Args, input_end: maho_rpc::rpc_mode::InputEnd) -> Result<(), String> {
     super::setup::register_builtin_apis();
     let stdin_tty = std::io::stdin().is_terminal();
     let mode = startup::resolve_app_mode(&parsed, stdin_tty, std::io::stdout().is_terminal());
@@ -966,15 +967,6 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
         session.set_session_name(name);
     }
     indicator.stop();
-    // senpi main.ts:1230-1236: the obsolete opt-out is reported in every app mode.
-    if super::shared_host::is_truthy_env_flag(
-        maho_core::brand::env_value("DISABLE_SHARED_HOST", &maho_core::config::current_env())
-            .as_deref(),
-    ) {
-        maho_core::output_guard::maho_write_stderr(
-            "DISABLE_SHARED_HOST is obsolete: the shared session host is now off by default. Enable the experimental.sharedHost setting (or set the brand-prefixed ENABLE_SHARED_HOST=1 env flag) to opt in.\n",
-        );
-    }
     if mode == AppMode::Interactive {
         crate::migrations::show_deprecation_warnings(&migrations.deprecation_warnings)
             .map_err(|error| error.to_string())?;
@@ -1066,6 +1058,7 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                     &session,
                     parsed.tool_runtime,
                     tokio::io::stdin(),
+                    input_end,
                     tokio::io::stdout(),
                 )
                 .await

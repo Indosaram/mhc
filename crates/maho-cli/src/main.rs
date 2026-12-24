@@ -915,7 +915,10 @@ fn run() -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    let result = runtime.block_on(maho_cli::cli::runtime::run(parsed));
+    let result = runtime.block_on(maho_cli::cli::runtime::run(
+        parsed,
+        maho_cli::cli::session_gateway::input_end(&startup_env),
+    ));
     // senpi returns as soon as `dispose()` resolves; Rust's `Runtime::drop` waits forever for
     // `spawn_blocking` closures, so a memory settle save that outlived its deadline kept mhc alive
     // after the TUI had already stopped and printed its resume hint. Bound that wait here.

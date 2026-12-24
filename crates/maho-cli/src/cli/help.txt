@@ -86,7 +86,6 @@ Options:
   --listen <address>            RPC listener: stdio://, unix://, unix:///path, or a socket path
   --session-runtime <kind>      Multi-session host runtime: in-process (socket default) or worker
   --tool-runtime <kind>         Where heavy tool work runs: in-process (default) or child
-  --hand                        Start as a hand: run tool calls for a remote loop on <agent dir>/rpc/hand.sock
   --headless                    Start the headless engine: a machine-owned session host on <agent dir>/rpc/headless.sock
   --auto-title-sessions         Auto-generate session titles outside interactive mode (deprecated for hosts; prefer open_session.auto_title)
   --help, -h                     Show this help

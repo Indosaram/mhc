@@ -14,13 +14,15 @@ pub fn is_offline_mode(argv: &[String], env: &HashMap<String, String>) -> bool {
 
 /// senpi `cli.ts`/`cli-main.ts`/`rpc-entry.ts` (`scrubBrandFromEnvironment`, `PI_CODING_AGENT`,
 /// `AI_AGENT`) and `main.ts:913-917` (offline mode): the environment the process continues with.
-/// The brand profile must already be resolved, since the brand variable is removed here.
+/// The brand profile must already be resolved, since the brand variable is removed here. The mark of a
+/// headless gateway session is removed too: the sessions and commands it starts are ordinary ones.
 pub fn startup_process_env(
     argv: &[String],
     env: &HashMap<String, String>,
 ) -> HashMap<String, String> {
     let mut next = env.clone();
     maho_core::brand::scrub_brand_from_environment(&mut next);
+    next.remove(super::session_gateway::HEADLESS_ENV);
     next.insert("PI_CODING_AGENT".to_owned(), "true".to_owned());
     next.insert("AI_AGENT".to_owned(), maho_core::config::app_name());
     if is_offline_mode(argv, env) {
@@ -140,11 +142,12 @@ mod tests {
     }
 
     #[test]
-    fn startup_env_marks_the_agent_and_scrubs_the_brand() {
+    fn startup_env_marks_the_agent_and_scrubs_the_brand_and_the_headless_mark() {
         let next = startup_process_env(
             &[],
             &env(&[
                 (maho_core::brand::BRAND_ENV_VAR, r#"{"name":"qa"}"#),
+                (super::super::session_gateway::HEADLESS_ENV, "1"),
                 ("KEEP", "1"),
             ]),
         );
@@ -154,6 +157,7 @@ mod tests {
         );
         assert_eq!(next.get("AI_AGENT"), Some(&maho_core::config::app_name()));
         assert!(!next.contains_key(maho_core::brand::BRAND_ENV_VAR));
+        assert!(!next.contains_key(super::super::session_gateway::HEADLESS_ENV));
         assert_eq!(next.get("KEEP").map(String::as_str), Some("1"));
         assert!(!next.contains_key("PI_OFFLINE"));
     }
