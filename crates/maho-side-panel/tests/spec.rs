@@ -102,7 +102,7 @@ impl TestHost {
             .lock()
             .expect("calls")
             .iter()
-            .filter(|args| args.first().map(String::as_str) == Some("status"))
+            .filter(|args| subcommand(args) == Some("status"))
             .count()
     }
 }
@@ -172,19 +172,58 @@ fn ok(stdout: &str, code: i32) -> Result<ExecResult, ExecError> {
     })
 }
 
+/// The git command in `args`, after the global options (`-c` takes a value).
+fn subcommand(args: &[String]) -> Option<&str> {
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "-c" => {
+                args.next();
+            }
+            option if option.starts_with('-') => {}
+            command => return Some(command),
+        }
+    }
+    None
+}
+
 /// A git stub for a repository at `/repo` with the given status/diff outputs.
 fn repo_git(status: &'static str, diff: String) -> GitFn {
     Box::new(move |args: &[String]| {
-        let first = args.first().map(String::as_str);
-        match first {
+        let has = |option: &str| args.iter().any(|a| a == option);
+        match subcommand(args) {
             Some("rev-parse") => ok("/repo\n", 0),
             Some("status") => ok(status, 0),
-            Some("diff") if args.iter().any(|a| a == "--numstat") => ok("", 0),
-            Some("--literal-pathspecs") => ok(&diff, 0),
-            Some("--version") => ok("git version 2\n", 0),
+            Some("diff") if has("--numstat") => ok("", 0),
+            Some(_) if has("--literal-pathspecs") => ok(&diff, 0),
+            None if has("--version") => ok("git version 2\n", 0),
             _ => ok("", 0),
         }
     })
+}
+
+/// Runs git in `repo` without the settings and repository variables of this machine.
+fn real_git<S: AsRef<std::ffi::OsStr>>(repo: &Path, args: &[S]) -> String {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            repo.join(".git").join("no-global-config"),
+        )
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OPTIONAL_LOCKS")
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("utf-8")
 }
 
 fn env(agent_dir: &Path) -> PanelEnv {
@@ -558,7 +597,128 @@ fn t17_rename_untracked_and_binary_counts() {
     assert_eq!(find("bin.dat").counts_label(), " +0/-0");
 }
 
+#[test]
+fn panel_git_commands_leave_the_index_and_its_lock_alone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let library = dir.path().join("library");
+    let repo = &dir.path().join("repo");
+    let commit = |repo: &Path| {
+        real_git(repo, &["add", "."]);
+        let author = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+        real_git(repo, &[&author[..], &["commit", "-q", "-m", "x"]].concat());
+    };
+    for path in [&library, repo] {
+        std::fs::create_dir(path).expect("mkdir");
+        real_git(path, &["init", "-q"]);
+        std::fs::write(path.join("same.txt"), "same\n").expect("write");
+    }
+    commit(&library);
+    std::fs::write(repo.join("changed.txt"), "one\n").expect("write");
+    let allow_local = ["-c", "protocol.file.allow=always"];
+    let add_submodule = ["submodule", "--quiet", "add", "../library", "sub"];
+    real_git(repo, &[&allow_local[..], &add_submodule].concat());
+    commit(repo);
+    std::fs::write(repo.join("changed.txt"), "one\ntwo\n").expect("write");
+    // Same content with another time: git wants to store the new time in the index.
+    for file in [repo.join("same.txt"), repo.join("sub").join("same.txt")] {
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .and_then(|file| {
+                file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            })
+            .expect("touch");
+    }
+    let git_dirs = [
+        repo.join(".git"),
+        repo.join(".git").join("modules").join("sub"),
+    ];
+    let indexes = || {
+        git_dirs
+            .each_ref()
+            .map(|dir| std::fs::read(dir.join("index")).expect("index"))
+    };
+    let before = indexes();
+    let assert_untouched = || {
+        let after = indexes();
+        assert!(after[0] == before[0], "the panel rewrote the index");
+        assert!(after[1] == before[1], "the panel rewrote a submodule index");
+    };
+
+    let status = || {
+        let status = real_git(repo, &git::status_args());
+        assert_untouched();
+        status
+    };
+    let numstat = |staged| {
+        let numstat = real_git(repo, &git::numstat_args(staged));
+        assert_untouched();
+        numstat
+    };
+    let refresh = || {
+        let files = git::merge(&status(), &numstat(true), &numstat(false));
+        let labels: Vec<String> = files.iter().map(ChangedFile::label).collect();
+        assert_eq!(labels, [" M changed.txt +1/-0"]);
+        for path in ["changed.txt", "same.txt", "sub"] {
+            let file = ChangedFile {
+                xy: " M".into(),
+                path: path.into(),
+                from: None,
+                counts: None,
+            };
+            let diff = real_git(repo, &git::diff_args(&file));
+            assert_untouched();
+            assert_eq!(diff.contains("+two"), path == "changed.txt", "{diff}");
+        }
+    };
+    refresh();
+
+    // Other git commands hold the locks.
+    let locks = git_dirs.each_ref().map(|dir| dir.join("index.lock"));
+    for lock in &locks {
+        std::fs::write(lock, "held").expect("lock");
+    }
+    refresh();
+    for lock in &locks {
+        assert_eq!(std::fs::read(lock).expect("lock is kept"), b"held");
+        std::fs::remove_file(lock).expect("unlock");
+    }
+
+    // Without the options the same state does rewrite both.
+    real_git(repo, &["diff", "--numstat"]);
+    let after = indexes();
+    assert!(after[0] != before[0], "the touched file was up to date");
+    assert!(after[1] != before[1], "the submodule file was up to date");
+}
+
 // ---- 18-20: refresh lifecycle -----------------------------------------------------------------
+
+#[tokio::test]
+async fn panel_git_calls_carry_the_options_that_avoid_the_index_lock() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let (host, _rx) = TestHost::new(repo_git(" M a.rs\0", "+x\n".into()));
+    let panel = Panel::new(host.clone(), enabled(), env(home.path()));
+    panel.start();
+    panel.refresh_git(true).await;
+    panel.open(Link::File("a.rs".into())).await;
+    let calls: Vec<String> = host
+        .git_calls
+        .lock()
+        .expect("calls")
+        .iter()
+        .filter(|args| matches!(subcommand(args), Some("status" | "diff")))
+        .map(|args| args.join(" "))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            "--no-optional-locks status --porcelain=v1 -z --untracked-files=normal",
+            "--no-optional-locks -c diff.autoRefreshIndex=false diff --numstat -z -M --cached",
+            "--no-optional-locks -c diff.autoRefreshIndex=false diff --numstat -z -M",
+            "--no-optional-locks -c diff.autoRefreshIndex=false --literal-pathspecs diff HEAD -M -- a.rs",
+        ]
+    );
+}
 
 #[tokio::test]
 async fn t18_git_refresh_is_throttled_unless_forced() {

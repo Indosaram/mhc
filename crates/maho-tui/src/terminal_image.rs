@@ -1272,6 +1272,31 @@ pub fn hyperlink(text: &str, url: &str) -> String {
 }
 
 pub fn path_to_file_url(path: &str) -> String {
+    if cfg!(windows) {
+        encode_file_url(&windows_url_path(path))
+    } else {
+        encode_file_url(path)
+    }
+}
+
+/// What follows `file://` for an absolute Windows path: `/C:/dir` for a drive, `server/share` for
+/// a network share. The verbatim prefixes `\\?\` and `\\?\UNC\` have no URL form.
+fn windows_url_path(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    if let Some(share) = path.strip_prefix("//?/UNC/") {
+        return share.to_owned();
+    }
+    let path = path.strip_prefix("//?/").unwrap_or(&path);
+    if let Some(share) = path.strip_prefix("//") {
+        share.to_owned()
+    } else if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    }
+}
+
+fn encode_file_url(path: &str) -> String {
     let mut escaped = String::with_capacity(path.len());
     for character in path.chars() {
         match character {
