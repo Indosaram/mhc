@@ -4,10 +4,14 @@
 #![cfg(unix)]
 
 use maho_browser::browser::{Browser, LaunchOptions};
-use maho_browser::extension::{BrowserExtension, Session, run_browser, run_computer};
+use maho_browser::extension::{
+    BrowserExtension, Session, run_browser, run_computer, tool_definitions,
+};
 use maho_browser::page::{SnapshotOptions, WaitUntil};
+use maho_ext_api::{AbortSignal, ToolCall, ToolContent};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn fixture() -> Option<PathBuf> {
@@ -325,32 +329,66 @@ fn tools_drive_the_browser_and_its_viewport() {
     }
 }
 
+/// Runs one call of the `browser` tool as the agent does; its text or its error.
+fn call_browser(session: &Arc<Mutex<Session>>, params: Value) -> Result<String, String> {
+    let tool = tool_definitions(session)
+        .into_iter()
+        .find(|tool| tool.name == "browser")
+        .expect("browser tool");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("runtime");
+    let result = runtime.block_on((tool.execute)(ToolCall {
+        id: "call",
+        params,
+        signal: AbortSignal::default(),
+        on_update: None,
+        context: None,
+    }));
+    let text: Vec<String> = result
+        .map_err(|error| error.to_string())?
+        .content
+        .into_iter()
+        .filter_map(|content| match content {
+            ToolContent::Text { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    Ok(text.join("\n"))
+}
+
 #[test]
-fn the_tool_result_tells_once_that_root_has_no_sandbox() {
+fn the_launching_call_tells_once_that_root_has_no_sandbox() {
     const NOTICE: &str = "Chrome runs without its sandbox because mhc runs as root.";
     let ran = with_fake(|log, executable| {
-        for is_root in [true, false] {
+        for (is_root, url) in [
+            (true, "https://fake.test/"),
+            (true, "https://unreachable.test/"),
+            (false, "https://fake.test/"),
+            (false, "https://unreachable.test/"),
+        ] {
             let mut settings = BrowserExtension::from_env(log.with_file_name("computer-use"));
             settings.launch.executable = Some(executable.clone());
             settings.launch.is_root = is_root;
             settings.cdp_url = None;
-            let mut session = Session::new(settings, Path::new("/tmp"));
-            let mut text = |params: Value| {
-                run_browser(&mut session, &params)
-                    .unwrap_or_else(|error| panic!("{error}"))
-                    .text
-            };
-            let opened = text(json!({"action": "open", "url": "https://fake.test/"}));
-            assert_eq!(opened.ends_with(NOTICE), is_root, "{opened}");
-            let arguments = std::fs::read_to_string(log.with_file_name("arguments"))
-                .unwrap_or_else(|error| panic!("{error}"));
+            let session = Arc::new(Mutex::new(Session::new(settings, Path::new("/tmp"))));
+            let opened = call_browser(&session, json!({"action": "open", "url": url}));
+            assert_eq!(opened.is_err(), url.contains("unreachable"), "{opened:?}");
+            let text = opened.unwrap_or_else(|error| error);
+            assert_eq!(text.ends_with(NOTICE), is_root, "{text}");
+            assert_eq!(text.matches(NOTICE).count(), usize::from(is_root), "{text}");
+            let arguments =
+                std::fs::read_to_string(log.with_file_name("arguments")).expect("arguments");
             assert_eq!(
                 arguments.lines().any(|argument| argument == "--no-sandbox"),
                 is_root,
                 "{arguments}"
             );
-            let clicked = text(json!({"action": "click", "target": "e1"}));
-            assert!(!clicked.contains(NOTICE), "{clicked}");
+            assert_eq!(
+                call_browser(&session, json!({"action": "close", "all": true})),
+                Ok("Browser closed.".to_owned())
+            );
         }
     });
     if ran.is_none() {

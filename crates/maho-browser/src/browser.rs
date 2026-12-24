@@ -84,8 +84,6 @@ pub struct Browser {
     /// oh-my-pi stealth (`applyStealthPatches`), applied to every tab this browser opens; only a
     /// headless browser this process launched gets it, as in oh-my-pi's tab worker.
     stealth: Option<StealthState>,
-    /// What the user has to know about the launch, until it is taken.
-    notice: Option<&'static str>,
 }
 
 fn env_var(key: &str) -> Option<String> {
@@ -164,7 +162,6 @@ impl Browser {
             tabs: BTreeMap::new(),
             executable: Some(executable),
             stealth: options.headless.then(StealthState::default),
-            notice: options.is_root.then_some(launch::ROOT_NOTICE),
         })
     }
 
@@ -186,13 +183,7 @@ impl Browser {
             tabs: BTreeMap::new(),
             executable: None,
             stealth: None,
-            notice: None,
         }
-    }
-
-    /// The launch notice for the user, once.
-    pub fn take_notice(&mut self) -> Option<&'static str> {
-        self.notice.take()
     }
 
     pub fn client(&self) -> &CdpClient {
