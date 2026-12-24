@@ -1708,10 +1708,11 @@ done
         let warn: Warn = Arc::new(|message: &str| panic!("{message}"));
         let signal = AbortSignal::default();
         let click = json!({"action": "click", "x": 1, "y": 1, "backend": "native"});
+        let notice = LaunchNotice::default();
         let mut call = Box::pin(run_blocking(
             session,
             &calls,
-            &LaunchNotice::default(),
+            &notice,
             click,
             run_computer,
             &signal,
