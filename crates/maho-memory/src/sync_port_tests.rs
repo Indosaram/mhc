@@ -817,7 +817,7 @@ fn a_global_store_refuses_recall_rows_and_still_commits_the_files() {
     assert_eq!(again.refused.len(), 1, "{again:?}");
     assert_eq!(again.refused[0].key, id);
     assert_eq!(again.refused[0].reason, RECALL_OFF_GLOBAL);
-    let state = read_state(&b.store).expect("state");
+    let state = read_state(&b.store).expect("read").expect("state");
     assert!(!state.recall.contains_key(&id), "{state:?}");
     let b_export = b.export(None);
     assert!(
@@ -1739,4 +1739,122 @@ fn a_memory_imported_from_another_store_is_not_exported() {
     assert!(!keys(&exported.rows).contains(&other));
     let skipped: Vec<_> = exported.skipped.iter().map(|row| &row.key).collect();
     assert_eq!(skipped, [&other]);
+}
+
+/// "가" and a line end as Windows Notepad saves them in UTF-16.
+const UTF16: &[u8] = b"\xff\xfe\x00\xac\x0a\x00";
+
+/// `path` without read permission. `false` when that does not stop this user (root).
+#[cfg(unix)]
+fn make_unreadable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    std::fs::read(path).is_err()
+}
+
+#[cfg(unix)]
+fn bytes_of(path: &Path) -> Vec<u8> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    std::fs::read(path).expect("read")
+}
+
+#[test]
+fn an_uncommitted_note_that_is_not_utf8_is_kept_and_the_peers_goes_beside_it() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let b = machine("box-b");
+    let repo = &b.store.paths.repo;
+    write_atomic(&repo.join("notes/x.md"), UTF16).expect("write");
+    let rows = ["notes/x.md", "notes/fine.md"]
+        .map(|key| file_row(key, Some(&note("peer")), None, "mac-a", 1000));
+
+    let applied = b.apply(&Value::Array(rows.to_vec()).to_string());
+
+    assert_eq!(std::fs::read(repo.join("notes/x.md")).expect("note"), UTF16);
+    assert_eq!(applied.conflicts.len(), 1, "{applied:?}");
+    assert_eq!(b.text(&applied.conflicts[0]), Some(note("peer")));
+    assert_eq!(applied.outcomes[0].outcome, "conflict");
+    assert!(!applied.outcomes[0].contains);
+    assert_eq!(b.text("notes/fine.md"), Some(note("peer")));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_note_that_cannot_be_read_is_refused_alone() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let b = machine("box-b");
+    let kept = b.store.paths.repo.join("notes/x.md");
+    write_atomic(&kept, b"mine\n").expect("write");
+    if !make_unreadable(&kept) {
+        return;
+    }
+    let rows = ["notes/x.md", "notes/fine.md"]
+        .map(|key| file_row(key, Some(&note("peer")), None, "mac-a", 1000));
+
+    let applied = b.apply(&Value::Array(rows.to_vec()).to_string());
+
+    assert_eq!(bytes_of(&kept), b"mine\n");
+    assert_eq!(applied.refused.len(), 1, "{applied:?}");
+    assert_eq!(applied.refused[0].key, "notes/x.md");
+    assert!(!applied.refused[0].permanent);
+    assert_eq!(b.text("notes/fine.md"), Some(note("peer")));
+}
+
+#[test]
+fn an_undone_removal_keeps_a_file_written_since_that_is_not_utf8() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let b = machine("box-b");
+    b.commit(&[("notes/x.md", Some(&note("old")))]);
+    let target = b.store.paths.repo.join("notes/x.md");
+    write_atomic(&target, UTF16).expect("write");
+    let journal = Journal {
+        nonce: "n1".into(),
+        files: BTreeMap::from([("notes/x.md".to_owned(), (Some(note("old")), None))]),
+    };
+    write_atomic(
+        &journal_path(&b.store),
+        serde_json::to_string(&journal).expect("json").as_bytes(),
+    )
+    .expect("journal");
+
+    b.export(None);
+
+    assert_eq!(std::fs::read(&target).expect("note"), UTF16);
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_records_that_cannot_be_read_are_not_replaced() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let b = machine("box-b");
+    let row = file_row("notes/x.md", Some(&note("peer")), None, "mac-a", 1000);
+    let input = Value::Array(vec![row]).to_string();
+    for path in [
+        state_path(&b.store),
+        journal_path(&b.store),
+        bank_record_path(&b.store),
+    ] {
+        write_atomic(&path, b"{\"kept\":1}").expect("write");
+        if !make_unreadable(&path) {
+            return;
+        }
+        if path == bank_record_path(&b.store) {
+            record_bank(&b.store, Scoping::Global, b._dir.path()).expect_err("bank record");
+        } else {
+            let (_, rows) = parse_input(&input).expect("parse");
+            apply(&b.ctx, ID, rows).expect_err("apply");
+            export(&b.ctx, ID, None).expect_err("export");
+        }
+        assert_eq!(bytes_of(&path), b"{\"kept\":1}", "{}", path.display());
+        std::fs::remove_file(&path).expect("remove");
+    }
+    assert_eq!(b.text("notes/x.md"), None);
 }

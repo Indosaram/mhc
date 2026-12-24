@@ -565,7 +565,7 @@ fn apply_records(
     let mut writes: BTreeMap<String, String> = BTreeMap::new();
     let mut applied = 0usize;
     for (path, lines) in &months {
-        let existing = std::fs::read_to_string(repo.join(path)).ok();
+        let existing = crate::engine::text_if_there(&repo.join(path))?;
         let rendered = crate::facts_note::render_facts_note(existing.as_deref(), path, lines)
             .map_err(|error| format!("{path}: {error}"))?;
         applied += lines.len();
@@ -624,8 +624,12 @@ fn apply_records(
     if writes.is_empty() {
         return Ok((None, applied, dropped, agreement_changes));
     }
+    // A people or agreements file that could not be read was left out above: do not replace it.
+    for path in writes.keys() {
+        crate::engine::text_if_there(&repo.join(path))?;
+    }
     let paths: BTreeSet<String> = writes.keys().cloned().collect();
-    let snapshot = snapshot_files(repo, &paths);
+    let snapshot = snapshot_files(repo, &paths)?;
     let written = writes.iter().try_for_each(|(path, content)| {
         let target = repo.join(path);
         target
@@ -1238,6 +1242,29 @@ mod tests {
         )
         .await;
         assert!(matches!(again, FactsOutcome::Skipped(_)));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_not_utf8_is_never_replaced() {
+        let utf16 = b"\xff\xfe\x00\xac\x0a\x00";
+        let fact =
+            "{\"scope\":\"project\",\"text\":\"Builds use zig cc\",\"date\":\"2026-11-03\"}\n";
+        for (path, reply) in [
+            ("notes/facts/2026-11.md", fact),
+            (AGREEMENTS_PATH, NEW_AGREEMENT),
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let store = store(dir.path());
+            write_atomic(&store.paths.repo.join(path), utf16).expect("write");
+            let config = EngineConfig::default();
+            let outcome = run(&store, &config, "s-a", &Capture::new(reply)).await;
+            assert!(
+                !matches!(outcome, FactsOutcome::Committed { .. }),
+                "{path}: {outcome:?}"
+            );
+            let kept = std::fs::read(store.paths.repo.join(path)).expect("read");
+            assert_eq!(kept, utf16, "{path}");
+        }
     }
 
     struct ReplyChild(&'static str);

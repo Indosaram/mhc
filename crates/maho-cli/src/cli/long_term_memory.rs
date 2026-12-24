@@ -135,10 +135,12 @@ pub fn data_dir() -> PathBuf {
 
 /// The legacy Markdown store: `$MAHO_MEMORY_HOME`, else `~/.omo/memory`.
 pub fn legacy_root() -> PathBuf {
-    default_root(
-        non_empty_env("MAHO_MEMORY_HOME").as_deref(),
-        &maho_core::config::home_dir_path(),
-    )
+    maho_memory::identity_layout::non_text_memory_root().unwrap_or_else(|| {
+        default_root(
+            non_empty_env("MAHO_MEMORY_HOME").as_deref(),
+            &maho_core::config::home_dir_path(),
+        )
+    })
 }
 
 fn scoping() -> Scoping {

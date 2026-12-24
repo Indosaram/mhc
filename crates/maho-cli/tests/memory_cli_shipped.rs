@@ -157,6 +157,24 @@ fn the_sync_commands_run_with_a_variable_that_is_not_utf8() {
     assert_eq!(listed["identities"], serde_json::json!([]));
 }
 
+/// File systems of macOS take no such name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_memory_home_that_is_not_utf8_is_the_store_that_is_used() {
+    use std::os::unix::ffi::OsStrExt;
+    let home = Home::new();
+    let memory = home.path().join(std::ffi::OsStr::from_bytes(b"mem\xff"));
+    let output = home
+        .command(home.path())
+        .env("MAHO_MEMORY_HOME", &memory)
+        .args(["memory", "sync-identities", "--json"])
+        .output()
+        .expect("mhc");
+    assert!(output.status.success(), "stderr {}", stderr_of(&output));
+    assert!(memory.join("sync-machine.json").is_file());
+    assert!(!home.path().join(".omo/memory").exists());
+}
+
 #[test]
 fn a_remember_without_text_is_refused_rather_than_storing_an_empty_memory() {
     let home = Home::new();

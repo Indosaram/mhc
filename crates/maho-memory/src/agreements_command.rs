@@ -37,13 +37,21 @@ fn unquote(text: &str) -> &str {
     text
 }
 
-fn read(store: &MemoryStore) -> Agreements {
-    std::fs::read_to_string(store.paths.repo.join(AGREEMENTS_PATH))
-        .map(|text| Agreements::parse(&text))
-        .unwrap_or_else(|_| Agreements {
+/// The agreements of `store`; a file that is there and cannot be read is an error, since a write
+/// would replace it.
+fn read(store: &MemoryStore) -> Result<Agreements, Reply> {
+    match crate::engine::text_if_there(&store.paths.repo.join(AGREEMENTS_PATH)) {
+        Ok(Some(text)) => Ok(Agreements::parse(&text)),
+        Ok(None) => Ok(Agreements {
             description: Some(AGREEMENTS_DESCRIPTION.to_owned()),
             ..Agreements::default()
-        })
+        }),
+        Err(error) => Err(failed(&error)),
+    }
+}
+
+fn failed(error: &str) -> Reply {
+    (format!("/agreements: {error}"), NotificationType::Error)
 }
 
 fn listing(agreements: &Agreements) -> String {
@@ -64,7 +72,10 @@ fn commit(
     notes: &[String],
 ) -> Reply {
     let path = AGREEMENTS_PATH.to_owned();
-    let snapshot = snapshot_files(&store.paths.repo, &[path.clone()].into_iter().collect());
+    let snapshot = match snapshot_files(&store.paths.repo, &[path.clone()].into_iter().collect()) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return failed(&error),
+    };
     let mut message = format!("{subject}\n\nMemory-Writer: person");
     if let Some(session) = session.filter(|session| !session.is_empty()) {
         message.push_str(&format!("\nMemory-Session: {session}"));
@@ -120,7 +131,10 @@ pub fn run(
             if !rest.is_empty() {
                 return usage("list takes no arguments");
             }
-            (listing(&read(store)), NotificationType::Info)
+            match read(store) {
+                Ok(agreements) => (listing(&agreements), NotificationType::Info),
+                Err(reply) => reply,
+            }
         }
         "add" | "ack" | "drop" => {
             if let Some(reason) = write_refusal(role, &format!("/agreements {verb}")) {
@@ -155,7 +169,10 @@ pub fn run(
                         return (format!("/agreements: {error}"), NotificationType::Error);
                     }
                 };
-                let mut agreements = read(store);
+                let mut agreements = match read(store) {
+                    Ok(agreements) => agreements,
+                    Err(reply) => return reply,
+                };
                 agreements.add_human(&text, scope, today);
                 return commit(
                     store,
@@ -177,7 +194,10 @@ pub fn run(
                     return (format!("/agreements: {error}"), NotificationType::Error);
                 }
             };
-            let mut agreements = read(store);
+            let mut agreements = match read(store) {
+                Ok(agreements) => agreements,
+                Err(reply) => return reply,
+            };
             let (matched, unmatched) = if verb == "ack" {
                 agreements.ack(&words, today)
             } else {
@@ -221,6 +241,30 @@ mod tests {
             .expect("count")
             .trim()
             .to_owned()
+    }
+
+    #[test]
+    fn agreements_that_are_not_utf8_are_never_replaced() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let path = store.paths.repo.join(AGREEMENTS_PATH);
+        std::fs::write(&path, b"\xff\xfe\x00\xac").expect("write");
+        for command in ["add Keep it simple", "drop abc123abc123", ""] {
+            let (text, level) = run(
+                &store,
+                &EngineConfig::default(),
+                &SessionRole::default(),
+                None,
+                command,
+                "2026-12-10",
+            );
+            assert!(
+                matches!(level, NotificationType::Error),
+                "{command}: {text}"
+            );
+            assert!(text.contains("not UTF-8 text"), "{command}: {text}");
+            assert_eq!(std::fs::read(&path).expect("read"), b"\xff\xfe\x00\xac");
+        }
     }
 
     #[test]

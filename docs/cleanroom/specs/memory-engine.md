@@ -314,7 +314,7 @@ rows under `refused` and apply refuses them.
 Apply holds the writer lock (§3.3) and commits each origin machine's rows as one commit
 `chore(sync): apply N rows from <machine>` (N rows changed the store) with a `Sync-Apply: <nonce>`
 trailer. For a file row, against the committed text (§2.5's rules): an uncommitted local edit is
-never overwritten; a missing file is written; a row whose parent is the local version, or a local
+never overwritten, and a file that is not UTF-8 text counts as one; a missing file is written; a row whose parent is the local version, or a local
 file still as seeded, is replaced; append-style files are unioned; any other difference keeps the
 local file and writes the peer's version to `<path>.sync-conflict-<yyyymmdd>-<machine>.md` with a
 diagnostic notice. A tombstone removes the file only while it still holds the deleted version. A
@@ -332,8 +332,8 @@ is here and says the row replaces it (the owner dropped an uncommitted edit, or 
 A live row's parent and `merged` versions are replaced by it (a transport may add every ancestor it
 knows to `merged`): their `.sync-conflict-` copies are removed, or overwritten when the row itself is
 kept beside the file. A copy the owner has written in stays.
-A row counts as synced only when `HEAD` holds it. A path that cannot be written refuses its own rows
-and the others land. mhc runs git with `core.autocrlf=false` and `core.eol=lf` and pins both in the
+A row counts as synced only when `HEAD` holds it. A path that cannot be read or written refuses its
+own rows and the others land; only a file that does not exist is a missing one. mhc runs git with `core.autocrlf=false` and `core.eol=lf` and pins both in the
 repository; a file that differs from `HEAD` only by line endings is no edit, and taking the
 writer lock (§3.3) gives it its committed bytes back, unless it was edited meanwhile.
 A replay is harmless, since the store then holds the row and not its parent. Other rows whose

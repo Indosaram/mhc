@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{MemoryStore, safe_form, write_atomic};
+use crate::engine::{MemoryStore, OnDisk, read_if_there, safe_form, write_atomic};
 
 pub const LEDGER_FILE: &str = "adoptions.json";
 
@@ -114,7 +114,8 @@ pub fn union_text_from(base: Option<&str>, local: &str, peer: &str) -> String {
     out
 }
 
-/// The `.sync-conflict-` sibling of `path` that does not exist yet or already holds `content`.
+/// The `.sync-conflict-` sibling of `path` that does not exist yet or already holds `content`. One
+/// that exists and cannot be read is somebody's file: the next number is taken.
 pub(crate) fn conflict_path(
     repo: &Path,
     path: &str,
@@ -131,9 +132,9 @@ pub(crate) fn conflict_path(
             format!("{base}-{n}.md")
         };
         match std::fs::read_to_string(repo.join(&candidate)) {
-            Err(_) => return candidate,
             Ok(existing) if existing == content => return candidate,
-            Ok(_) => n += 1,
+            Err(_) if repo.join(&candidate).symlink_metadata().is_err() => return candidate,
+            _ => n += 1,
         }
     }
 }
@@ -220,12 +221,13 @@ fn decide(
     path: &str,
     base: Option<&str>,
     committed: Option<&str>,
-    on_disk: Option<&str>,
+    on_disk: impl Into<OnDisk>,
     peer: Option<&str>,
 ) -> Action {
+    let on_disk = on_disk.into();
     let Some(peer) = peer else {
         // A deletion applies only where the adopting store still holds the version it adopted.
-        return if base.is_some() && on_disk == committed && committed == base {
+        return if base.is_some() && on_disk.is(committed) && committed == base {
             Action::Delete
         } else {
             Action::Skip
@@ -236,8 +238,8 @@ fn decide(
         return Action::Skip;
     }
     // An uncommitted edit in the adopting store belongs to a live session: leave it alone.
-    if on_disk != committed {
-        return if on_disk == Some(peer) {
+    if !on_disk.is(committed) {
+        return if on_disk.is(Some(peer)) {
             Action::Skip
         } else {
             Action::Conflict
@@ -278,14 +280,15 @@ fn decide_without_base(
     path: &str,
     merged_before: bool,
     committed: Option<&str>,
-    on_disk: Option<&str>,
+    on_disk: impl Into<OnDisk>,
     peer: Option<&str>,
 ) -> Action {
+    let on_disk = on_disk.into();
     let Some(peer) = peer else {
         return Action::Skip;
     };
-    if on_disk != committed {
-        return if on_disk == Some(peer) {
+    if !on_disk.is(committed) {
+        return if on_disk.is(Some(peer)) {
             Action::Skip
         } else {
             Action::Conflict
@@ -325,21 +328,29 @@ fn adopt_commit(target: &MemoryStore, source: &str) -> Option<String> {
 }
 
 /// The ledger of `target`; a ledger file that no longer parses is kept aside as
-/// `adoptions.json.unreadable` (never deleted) and an empty ledger is returned.
-fn load_ledger(target: &MemoryStore) -> Vec<LedgerEntry> {
+/// `adoptions.json.unreadable` (never deleted) and an empty ledger is returned. One that cannot be
+/// read or moved aside is an error, since the next write would replace it.
+fn load_ledger(target: &MemoryStore) -> Result<Vec<LedgerEntry>, String> {
     let path = ledger_path(target);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Vec::new();
+    let Some(bytes) = read_if_there(&path)? else {
+        return Ok(Vec::new());
     };
-    match serde_json::from_str(&text) {
-        Ok(ledger) => ledger,
+    match serde_json::from_slice(&bytes) {
+        Ok(ledger) => Ok(ledger),
         Err(error) => {
+            maho_support::rename_over(&path, &path.with_extension("json.unreadable")).map_err(
+                |held| {
+                    format!(
+                        "{} is unreadable ({error}) and could not be moved aside: {held}",
+                        path.display()
+                    )
+                },
+            )?;
             crate::engine::warn(&format!(
                 "memory: the adoption ledger of {} is unreadable ({error}); kept as {LEDGER_FILE}.unreadable",
                 target.identity
             ));
-            let _kept = maho_support::rename_over(&path, &path.with_extension("json.unreadable"));
-            Vec::new()
+            Ok(Vec::new())
         }
     }
 }
@@ -404,7 +415,7 @@ pub fn adopt(
     date: &str,
     machine: &str,
 ) -> Result<Vec<LedgerEntry>, String> {
-    let mut ledger = load_ledger(target);
+    let mut ledger = load_ledger(target)?;
     let pending: Vec<(MemoryStore, String)> = sources
         .iter()
         .filter(|source| **source != target.identity)
@@ -541,9 +552,10 @@ fn adopt_one(
                 ),
                 None => None,
             };
-            Ok((peer, path_base, local))
+            let on_disk = OnDisk::read(&target.paths.repo.join(&path))?;
+            Ok((peer, path_base, local, on_disk))
         });
-        let (peer, path_base, local) = match looked_up {
+        let (peer, path_base, local, on_disk) = match looked_up {
             Ok(found) => found,
             Err(error) => {
                 crate::engine::warn(&format!(
@@ -554,13 +566,12 @@ fn adopt_one(
                 continue;
             }
         };
-        let on_disk = std::fs::read_to_string(target.paths.repo.join(&path)).ok();
         let action = match path_base {
             Some(path_base) => decide(
                 &path,
                 path_base.as_deref(),
                 local.as_deref(),
-                on_disk.as_deref(),
+                on_disk,
                 peer.as_deref(),
             ),
             // No base can be read: never overwrite or delete on a guess.
@@ -568,7 +579,7 @@ fn adopt_one(
                 &path,
                 merged_before.contains(path.as_str()),
                 local.as_deref(),
-                on_disk.as_deref(),
+                on_disk,
                 peer.as_deref(),
             ),
         };
@@ -913,6 +924,99 @@ mod tests {
             entries[0].conflicts,
             vec!["notes/facts/a.md.sync-conflict-20261221-m.md".to_owned()]
         );
+    }
+
+    #[test]
+    fn a_local_note_that_is_not_utf8_is_kept_and_the_source_goes_beside_it() {
+        if !crate::engine::git_available() {
+            return;
+        }
+        let root = tempfile::tempdir().expect("root");
+        let peer = "---\ndescription: a\n---\nold\n";
+        store_with(
+            root.path(),
+            "app-1111aaaa",
+            &[("notes/a.md", peer), ("notes/b.md", peer)],
+        );
+        let target = store_with(root.path(), "app-2222bbbb", &[]);
+        let repo = &target.paths.repo;
+        let utf16 = b"\xff\xfe\x00\xac\x0a\x00";
+        write_atomic(&repo.join("notes/a.md"), utf16).expect("note");
+        // The first name of the copy holds a file that is not text either.
+        let taken = "notes/a.md.sync-conflict-20261221-m.md";
+        write_atomic(&repo.join(taken), utf16).expect("copy");
+
+        let sources = ["app-1111aaaa".to_owned()];
+        let entries = adopt(root.path(), &target, &sources, "20261221", "m").expect("adopt");
+
+        assert_eq!(std::fs::read(repo.join("notes/a.md")).expect("a"), utf16);
+        assert_eq!(std::fs::read(repo.join(taken)).expect("copy"), utf16);
+        let copy = "notes/a.md.sync-conflict-20261221-m-2.md";
+        assert_eq!(entries[0].conflicts, [copy]);
+        assert_eq!(target.committed_text(copy).as_deref(), Some(peer));
+        assert_eq!(target.committed_text("notes/b.md").as_deref(), Some(peer));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_note_that_cannot_be_read_is_skipped_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        if !crate::engine::git_available() {
+            return;
+        }
+        let root = tempfile::tempdir().expect("root");
+        let peer = "---\ndescription: a\n---\nold\n";
+        store_with(
+            root.path(),
+            "app-1111aaaa",
+            &[("notes/a.md", peer), ("notes/b.md", peer)],
+        );
+        let target = store_with(root.path(), "app-2222bbbb", &[]);
+        let kept = target.paths.repo.join("notes/a.md");
+        write_atomic(&kept, b"mine\n").expect("note");
+        let mode = std::fs::Permissions::from_mode;
+        std::fs::set_permissions(&kept, mode(0o000)).expect("chmod");
+        // Permissions do not stop root.
+        if std::fs::read(&kept).is_ok() {
+            return;
+        }
+
+        let sources = ["app-1111aaaa".to_owned()];
+        let entries = adopt(root.path(), &target, &sources, "20261221", "m").expect("adopt");
+
+        std::fs::set_permissions(&kept, mode(0o600)).expect("chmod");
+        assert_eq!(std::fs::read(&kept).expect("a"), b"mine\n");
+        assert_eq!(entries[0].skipped, ["notes/a.md"]);
+        assert_eq!(target.committed_text("notes/b.md").as_deref(), Some(peer));
+    }
+
+    #[test]
+    fn a_ledger_that_cannot_be_moved_aside_is_not_overwritten() {
+        if !crate::engine::git_available() {
+            return;
+        }
+        let root = tempfile::tempdir().expect("root");
+        let note = "---\ndescription: a\n---\nold\n";
+        store_with(root.path(), "app-1111aaaa", &[("notes/a.md", note)]);
+        let target = store_with(root.path(), "app-2222bbbb", &[]);
+        let ledger = ledger_path(&target);
+        let aside = ledger.with_extension("json.unreadable");
+        let not_utf8 = b"[\"\xff\"]";
+        write_atomic(&ledger, not_utf8).expect("ledger");
+        // A folder in the way of the name it is kept under.
+        write_atomic(&aside.join("x"), b"x").expect("folder");
+        let sources = ["app-1111aaaa".to_owned()];
+
+        let error = adopt(root.path(), &target, &sources, "20261221", "m").expect_err("held");
+
+        assert!(error.contains("could not be moved aside"), "{error}");
+        assert_eq!(std::fs::read(&ledger).expect("ledger"), not_utf8);
+        assert_eq!(target.committed_text("notes/a.md"), None);
+
+        std::fs::remove_dir_all(&aside).expect("free the name");
+        let entries = adopt(root.path(), &target, &sources, "20261221", "m").expect("adopt");
+        assert_eq!(std::fs::read(&aside).expect("kept"), not_utf8);
+        assert_eq!(read_ledger(&target), entries);
     }
 
     #[test]
