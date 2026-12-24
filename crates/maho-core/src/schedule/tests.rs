@@ -99,6 +99,7 @@ fn a_job_keeps_its_creator_permission_mode_and_older_records_read_without_one() 
         "permission",
         "excludeTools",
         "noMemory",
+        "noMemoryLanes",
         "noMcp",
     ] {
         assert!(raw.get(key).is_none(), "{key} must be omitted");

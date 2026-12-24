@@ -279,12 +279,15 @@ pub struct ExtensionSwitches {
     pub no_extensions: bool,
     /// `--no-memory`: no long-term memory engine.
     pub no_memory: bool,
+    /// `--no-memory-lanes`: no memory lane reads this run or what it starts.
+    pub no_memory_lanes: bool,
     /// `--no-mcp`: no MCP client and no builtin MCP server.
     pub no_mcp: bool,
 }
 
 /// Puts `--no-memory` and `--no-mcp` on the extension runtime, where every session this one starts
-/// reads the mode it inherits (`ChildPermissions::read`).
+/// reads the mode it inherits (`ChildPermissions::read`), and marks each session that is not saved,
+/// so the sessions it starts, which have files of their own, start no memory lane either.
 struct InheritedSwitches(ExtensionSwitches);
 
 impl Extension for InheritedSwitches {
@@ -297,6 +300,19 @@ impl Extension for InheritedSwitches {
                 api.set_flag(flag, maho_ext_api::FlagValue::Boolean(true));
             }
         }
+        // Decided at every start: `/resume` can replace an unsaved session by a saved one.
+        let (runtime, inherited) = (api.runtime.clone(), self.0.no_memory_lanes);
+        api.on(
+            maho_ext_api::EventKind::SessionStart,
+            Arc::new(move |_event, ctx| {
+                let unsaved = inherited || ctx.session_manager.session_file().is_none();
+                runtime.set_flag(
+                    maho_ext_api::NO_MEMORY_LANES_FLAG,
+                    maho_ext_api::FlagValue::Boolean(unsaved),
+                );
+                Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+            }),
+        );
     }
 }
 
@@ -494,9 +510,6 @@ fn apply_builtin_switches(
     factories: &mut Vec<NativeAsyncExtensionFactory>,
     switches: ExtensionSwitches,
 ) {
-    if !switches.no_memory && !switches.no_mcp {
-        return;
-    }
     factories.retain(|factory| {
         !builtin_id(&factory.path).is_some_and(|id| {
             (switches.no_memory && id == MEMORY_ID) || (switches.no_mcp && MCP_IDS.contains(&id))
@@ -1465,6 +1478,90 @@ mod mit_tests {
             assert_eq!(
                 (inherited.no_memory, inherited.no_mcp),
                 (switches.no_memory, switches.no_mcp)
+            );
+        }
+    }
+
+    struct Saved(std::path::PathBuf);
+    impl maho_ext_api::ToolSessionManager for Saved {
+        fn session_id(&self) -> &str {
+            "saved"
+        }
+        fn session_file(&self) -> Option<&std::path::Path> {
+            Some(&self.0)
+        }
+    }
+    impl maho_ext_api::SessionManager for Saved {
+        fn get_entries(&self) -> Vec<maho_ext_api::SessionEntry> {
+            Vec::new()
+        }
+        fn get_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
+            Vec::new()
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            None
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
+    }
+
+    /// What a session starts gets `--no-memory-lanes` when the session is not saved or was itself
+    /// started with it (a grandchild), and not from a saved session.
+    #[tokio::test]
+    async fn the_children_of_an_unsaved_session_start_no_memory_lane() {
+        use maho_core::project_trust::AppMode::Print;
+        for (saved, inherited, expected) in [
+            (true, false, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            let mut factories = Vec::new();
+            super::apply_builtin_switches(
+                &mut factories,
+                super::ExtensionSwitches {
+                    no_memory_lanes: inherited,
+                    ..Default::default()
+                },
+            );
+            let mut context = crate::cli::project_trust::project_trust_extension_context_with(
+                ".",
+                ".",
+                Print,
+                std::sync::Arc::new(crate::cli::project_trust_headless::HeadlessProjectTrustUi {
+                    mode: Print,
+                }),
+                false,
+            );
+            if saved {
+                context.session_manager = std::sync::Arc::new(Saved("/s/a.jsonl".into()));
+            }
+            let mut runner = maho_ext_host::runner::ExtensionRunner::from_async_factories(
+                factories,
+                context,
+                maho_ext_api::ExtensionSessionProfile::default(),
+            )
+            .await
+            .expect("runner");
+            runner
+                .emit(maho_ext_api::ExtensionEvent::SessionStart(
+                    maho_ext_api::SessionStartEvent {
+                        sizes_only: false,
+                        reason: maho_ext_api::SessionReason::Startup,
+                        initial_model_provenance: None,
+                        previous_session_file: None,
+                        attended: None,
+                    },
+                ))
+                .await
+                .expect("session start");
+            let args = maho_ext_api::ChildPermissions::read(&runner.runtime)
+                .expect("live")
+                .args();
+            assert_eq!(
+                args.iter().any(|arg| arg == "--no-memory-lanes"),
+                expected,
+                "saved {saved}, inherited {inherited}"
             );
         }
     }

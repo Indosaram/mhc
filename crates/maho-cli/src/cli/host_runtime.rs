@@ -163,6 +163,7 @@ impl CliRuntimeConfiguration {
             "autoTitleSessions": self.auto_title_sessions, "help": self.help, "listModels": self.list_models, "listTips": self.list_tips,
             "sessionDir": self.session_dir, "extensions": self.extensions, "noExtensions": self.extension_switches.no_extensions,
             "noMemory": self.extension_switches.no_memory, "noMcp": self.extension_switches.no_mcp,
+            "noMemoryLanes": self.extension_switches.no_memory_lanes,
             "skills": self.skills, "promptTemplates": self.prompt_templates, "themes": self.themes, "hooks": self.hooks,
             "additionalHookPaths": self.additional_hook_paths.iter().map(|path| path.to_string_lossy().into_owned()).collect::<Vec<_>>(),
             "projectTrustOverride": self.project_trust_override,
@@ -225,6 +226,7 @@ impl CliRuntimeConfiguration {
             extension_switches: super::default_extensions::ExtensionSwitches {
                 no_extensions: flag("noExtensions"),
                 no_memory: flag("noMemory"),
+                no_memory_lanes: flag("noMemoryLanes"),
                 no_mcp: flag("noMcp"),
             },
             skills: list("skills"),

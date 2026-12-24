@@ -31,6 +31,9 @@ pub const PERMISSION_PRESET_FLAG: &str = "permission-preset";
 pub const EXCLUDE_TOOLS_OPTION: &str = "--exclude-tools";
 /// Runtime flag of a session started without the memory engine (`--no-memory`).
 pub const NO_MEMORY_FLAG: &str = "no-memory";
+/// Runtime flag of a session whose transcript no memory lane may read (`--no-memory-lanes`): it is
+/// not saved, or a session that is not saved started it.
+pub const NO_MEMORY_LANES_FLAG: &str = "no-memory-lanes";
 /// Runtime flag of a session started without MCP servers (`--no-mcp`).
 pub const NO_MCP_FLAG: &str = "no-mcp";
 
@@ -69,6 +72,12 @@ pub struct ChildPermissions {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub no_memory: bool,
+    #[serde(
+        rename = "noMemoryLanes",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub no_memory_lanes: bool,
     #[serde(rename = "noMcp", default, skip_serializing_if = "std::ops::Not::not")]
     pub no_mcp: bool,
 }
@@ -89,12 +98,13 @@ impl ChildPermissions {
             rules: text(PERMISSION_RULES_FLAG),
             exclude_tools,
             no_memory: flags.get(NO_MEMORY_FLAG) == Some(&FlagValue::Boolean(true)),
+            no_memory_lanes: flags.get(NO_MEMORY_LANES_FLAG) == Some(&FlagValue::Boolean(true)),
             no_mcp: flags.get(NO_MCP_FLAG) == Some(&FlagValue::Boolean(true)),
         })
     }
 
     /// The mhc arguments that apply this mode: `--exclude-tools`, `--permission-preset`,
-    /// `--permission`, `--no-memory`, then `--no-mcp`; none for a value that is not set.
+    /// `--permission`, `--no-memory`, `--no-memory-lanes`, then `--no-mcp`; none for a value that is not set.
     pub fn args(&self) -> Vec<String> {
         let mut args = Vec::new();
         if !self.exclude_tools.is_empty() {
@@ -109,7 +119,11 @@ impl ChildPermissions {
             args.push(format!("--{PERMISSION_RULES_FLAG}"));
             args.push(rules.clone());
         }
-        for (flag, set) in [(NO_MEMORY_FLAG, self.no_memory), (NO_MCP_FLAG, self.no_mcp)] {
+        for (flag, set) in [
+            (NO_MEMORY_FLAG, self.no_memory),
+            (NO_MEMORY_LANES_FLAG, self.no_memory_lanes),
+            (NO_MCP_FLAG, self.no_mcp),
+        ] {
             if set {
                 args.push(format!("--{flag}"));
             }

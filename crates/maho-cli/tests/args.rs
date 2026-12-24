@@ -92,6 +92,7 @@ fn parses_the_memory_and_mcp_switches_apart_from_no_extensions() {
             no_extensions,
             no_memory,
             no_mcp,
+            ..Default::default()
         };
     assert_eq!(switches(&["--no-memory"]), only(false, true, false));
     assert_eq!(switches(&["--no-mcp"]), only(false, false, true));
