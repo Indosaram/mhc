@@ -11,7 +11,7 @@ pub struct NodeRequest {
     pub run_id: String,
     pub node_id: String,
     pub attempt: u32,
-    /// The prompt exactly as stored (skills already prepended).
+    /// The stored prompt (skills already prepended) with the dependencies' outputs handed in.
     pub prompt: String,
     pub category: Option<String>,
     pub subagent_type: Option<String>,

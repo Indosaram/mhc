@@ -1,5 +1,6 @@
 //! The workflow definition (spec §1): `{key, name, nodes[]}`, per-node target checks, graph
 //! validation (§1.1, every error collected) and the canonical fingerprint used for key reuse.
+use crate::handoff::undeclared_references;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -199,6 +200,27 @@ fn find_cycle(nodes: &[WorkflowNode]) -> Option<Vec<String>> {
     None
 }
 
+/// Placeholders in `node`'s prompt that name another node of `nodes` without depending on it.
+pub(crate) fn reference_issues(
+    nodes: &[WorkflowNode],
+    node: &WorkflowNode,
+) -> Vec<ValidationIssue> {
+    let ids: BTreeSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
+    undeclared_references(&node.prompt, &ids, &node.depends_on)
+        .into_iter()
+        .map(|name| {
+            ValidationIssue::new(
+                "undeclared_dependency_reference",
+                format!(
+                    "node \"{}\" uses `{{{{{name}}}}}`, but \"{name}\" is not in its dependsOn; add it to get that node's output, or rename the node if the braces are meant literally",
+                    node.id
+                ),
+                Some(node.id.as_str()),
+            )
+        })
+        .collect()
+}
+
 /// Validates `definition`; an empty result means it is valid. Target errors come first, then the
 /// §1.1 graph rules in table order.
 pub fn validate(definition: &WorkflowDefinition, limits: Limits) -> Vec<ValidationIssue> {
@@ -303,20 +325,8 @@ pub fn validate(definition: &WorkflowDefinition, limits: Limits) -> Vec<Validati
             }
         }
     }
-    let graph_ids: BTreeSet<&str> = counts.keys().copied().collect();
     for node in nodes {
-        for name in
-            crate::handoff::undeclared_references(&node.prompt, &graph_ids, &node.depends_on)
-        {
-            issues.push(ValidationIssue::new(
-                "undeclared_dependency_reference",
-                format!(
-                    "node \"{}\" uses `{{{{{name}}}}}` but does not list \"{name}\" in dependsOn; only a declared dependency's output can be substituted",
-                    node.id
-                ),
-                Some(node.id.as_str()),
-            ));
-        }
+        issues.extend(reference_issues(nodes, node));
     }
     if let Some(path) = find_cycle(nodes) {
         let mut issue = ValidationIssue::new(

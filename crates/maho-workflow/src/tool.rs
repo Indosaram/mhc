@@ -72,8 +72,13 @@ impl ToolOutcome {
     }
 
     pub fn error(error: &WorkflowError) -> Self {
+        // The model reads only the text, so it has to name each problem.
+        let mut text = format!("{}: {}", error.code, error.message);
+        for issue in &error.errors {
+            text.push_str(&format!("\n- {}: {}", issue.code, issue.message));
+        }
         Self {
-            text: format!("{}: {}", error.code, error.message),
+            text,
             details: json!({
                 "kind": "error",
                 "code": error.code,
@@ -177,9 +182,9 @@ pub fn parameters() -> Value {
     })
 }
 
-pub const DESCRIPTION: &str = "Run a dependency graph of delegated tasks. Each node is one subagent task (`category` or `subagent_type`); `dependsOn` orders nodes and hands data: in a node's prompt, `{{nodeId}}` naming one of its direct dependencies is replaced by that node's output (capped at 16 KiB, with the full file path when cut), and every direct dependency's output or result file is appended in a labeled data-only section. `{{id}}` naming a graph node that is not a declared dependency is rejected at start. A node is `completed` when its child finished, not when the task succeeded: check each node's output before reporting success. \
+pub const DESCRIPTION: &str = "Run a dependency graph of delegated tasks. Each node is one subagent task (`category` or `subagent_type`); `dependsOn` orders nodes and gives a node the final outputs of its direct dependencies: `{{nodeId}}` in its prompt is replaced by that node's output, and dependencies the prompt does not reference are added in a section of their own (12 KiB inlined in all; the child also gets each result file's path). A `{{nodeId}}` missing from `dependsOn` is rejected; other `{{...}}` text stays as written. `completed` means the child ended normally, not that it did its task: read each node's output and check the deliverable before reporting success. \
 Nodes whose dependencies completed start in parallel; a failed node skips its dependents but not unrelated branches. \
-Actions: start (definition; same key + same definition reuses the run), attach, snapshot, wait (detach defaults to true: you are notified per settled node and when the run settles; detach=false blocks), cancel, retry (settled run; failed/cancelled/skipped nodes or node_id/node_ids, prompt only with one node), send (message to a node's child), amend (same key; changed nodes and their dependents re-run), guide / cancel_node (runs the user stopped), resume.";
+Actions: start (definition; same key + same definition reuses the run), attach, snapshot, wait (detach defaults to true: you are notified per settled node and when the run settles; detach=false blocks; both end with the nodes' outputs), cancel, retry (settled run; failed/cancelled/skipped nodes or node_id/node_ids, prompt only with one node), send (message to a node's child), amend (same key; changed nodes and their dependents re-run), guide / cancel_node (runs the user stopped), resume.";
 
 /// Runs one tool call.
 pub async fn run(
@@ -284,17 +289,8 @@ async fn dispatch(
                         json!({"kind": "detached", "run_id": snapshot.run_id, "snapshot": snapshot}),
                     ));
                 }
-                let live = scheduler.access(caller, run_id)?;
-                let run = crate::lock(&live.run).clone();
-                if !run.status.is_terminal() {
-                    // No notifier to wake this session later: block instead.
-                    return waited(scheduler, caller, run_id).await;
-                }
-                return Ok(ToolOutcome::ok(
-                    format!("Workflow {}", status_line(&run)),
-                    json!({"kind": "waited", "run_id": run.run_id, "status": run.status.as_str(), "results": scheduler.results_of(&run)}),
-                ));
             }
+            // Blocking, already settled, or no notifier to wake this session later.
             waited(scheduler, caller, run_id).await
         }
         "cancel" => {
@@ -445,16 +441,12 @@ async fn waited(
     run_id: Option<&str>,
 ) -> Result<ToolOutcome, WorkflowError> {
     let (run, results) = scheduler.wait_settled(caller, run_id).await?;
-    let mut lines = vec![format!("Workflow {}", status_line(&run))];
-    for result in &results {
-        let mut line = format!("- {}: {}", result.id, result.state.as_str());
-        if let Some(error) = &result.error {
-            line.push_str(&format!(" ({}: {})", error.code, error.message));
-        }
-        lines.push(line);
-    }
     Ok(ToolOutcome::ok(
-        lines.join("\n"),
+        format!(
+            "Workflow {}\n{}",
+            status_line(&run),
+            scheduler.report_of(&run.run_id, &results)
+        ),
         json!({"kind": "waited", "run_id": run.run_id, "status": run.status.as_str(), "results": results}),
     ))
 }

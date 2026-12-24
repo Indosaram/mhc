@@ -893,28 +893,123 @@ async fn acceptance_17_skills_prepended_once() {
     assert!(!record.nodes["a"].prompt.contains("Changed."));
 }
 
+/// Issue #35: the child gets the output; key reuse still sees the definition as submitted.
 #[tokio::test]
 async fn dependent_child_receives_upstream_output_and_stored_prompt_keeps_placeholder() {
     let mut h = harness();
     let mut b = node("b", &["a"]);
-    b.prompt = "join {{a}}".into();
+    b.prompt = "join {{a}} {{ template }}".into();
+    let definition = def("handoff", vec![node("a", &[]), b]);
     let out = h
         .scheduler
-        .start(&h.caller, def("handoff", vec![node("a", &[]), b]))
+        .start(&h.caller, definition.clone())
         .expect("start");
+    let run = out.run.run_id.clone();
     let a = h.next_start().await;
+    assert_eq!(a.prompt, "do a");
     h.exec.complete(&a.task);
     let b = h.next_start().await;
     assert!(
         b.prompt
-            .starts_with(&format!("join result of {}\n", a.task)),
+            .ends_with(&format!("\njoin result of {} {{{{ template }}}}", a.task)),
         "{}",
         b.prompt
     );
-    assert!(b.prompt.contains(&"a.txt"));
-    let record = h.scheduler.store().load(&out.run.run_id).expect("record");
-    assert_eq!(record.nodes["b"].prompt, "join {{a}}");
-    assert_eq!(record.definition.nodes[1].prompt, "join {{a}}");
+    let path = h.scheduler.store().result_path(&run, "a");
+    assert!(b.prompt.contains(&path.display().to_string()));
+    let record = h.scheduler.store().load(&run).expect("record");
+    assert_eq!(record.nodes["b"].prompt, "join {{a}} {{ template }}");
+    assert_eq!(record.definition, definition);
+    let again = h.scheduler.start(&h.caller, definition).expect("reuse");
+    assert!(again.reused);
+    assert_eq!(again.run.run_id, run);
+}
+
+/// Issue #35: recovery, retry and amend each hand over the upstream output of that moment.
+#[tokio::test]
+async fn recovered_retried_and_amended_dependents_get_the_current_output() {
+    let mut h = harness();
+    let mut b = node("b", &["a"]);
+    b.prompt = "join {{a}}".into();
+    let mut definition = def("again", vec![node("a", &[]), b]);
+    let out = h
+        .scheduler
+        .start(&h.caller, definition.clone())
+        .expect("start");
+    let run = out.run.run_id.clone();
+    let first = h.next_start().await;
+    // The owning process "dies" before `b` is dispatched.
+    h.scheduler.shutdown();
+    h.scheduler = scheduler_at(h.dir.path(), &h.exec, DagSettings::default());
+    h.events = h.scheduler.subscribe();
+    h.scheduler.recover(&h.caller.session_id);
+    h.exec.complete(&first.task);
+    let joined = format!("\njoin result of {}", first.task);
+    let b = h.next_start().await;
+    assert!(b.prompt.ends_with(&joined), "{}", b.prompt);
+    h.exec.finish(
+        &b.task,
+        ChildOutcome::Failed {
+            message: "boom".into(),
+            infrastructure: false,
+        },
+    );
+    assert_eq!(h.settled(&run).await, RunStatus::Failed);
+
+    let retried = h.tool(json!({"action": "retry", "run_id": run})).await;
+    assert!(!retried.is_error, "{}", retried.text);
+    let b = h.next_start().await;
+    assert_eq!((b.node.as_str(), b.attempt), ("b", 2));
+    assert!(b.prompt.ends_with(&joined), "{}", b.prompt);
+    h.exec.complete(&b.task);
+    assert_eq!(h.settled(&run).await, RunStatus::Completed);
+
+    definition.nodes[0].prompt = "do a differently".into();
+    let amended = h
+        .tool(json!({"action": "amend", "run_id": run, "definition": definition}))
+        .await;
+    assert!(!amended.is_error, "{}", amended.text);
+    let second = h.next_start().await;
+    assert_eq!(second.node, "a");
+    h.exec.complete(&second.task);
+    let b = h.next_start().await;
+    assert!(
+        b.prompt
+            .ends_with(&format!("\njoin result of {}", second.task)),
+        "{}",
+        b.prompt
+    );
+}
+
+#[tokio::test]
+async fn dependent_is_not_started_without_a_readable_upstream_result() {
+    let mut h = harness();
+    let out = h
+        .scheduler
+        .start(
+            &h.caller,
+            def("lost", vec![node("a", &[]), node("b", &["a"])]),
+        )
+        .expect("start");
+    let run = out.run.run_id.clone();
+    let a = h.next_start().await;
+    h.exec.complete(&a.task);
+    let b = h.next_start().await;
+    h.exec.finish(
+        &b.task,
+        ChildOutcome::Failed {
+            message: "boom".into(),
+            infrastructure: false,
+        },
+    );
+    h.settled(&run).await;
+    std::fs::remove_file(h.scheduler.store().result_path(&run, "a")).expect("remove");
+    h.tool(json!({"action": "retry", "run_id": run})).await;
+    h.no_pending_start();
+    let record = h.scheduler.store().load(&run).expect("record");
+    assert_eq!(record.status, RunStatus::Failed);
+    let error = record.nodes["b"].error.as_ref().expect("error");
+    assert_eq!(error.code, "start_failed");
 }
 
 #[tokio::test]
@@ -922,14 +1017,77 @@ async fn placeholder_naming_an_undeclared_node_is_rejected_at_start() {
     let h = harness();
     let mut b = node("b", &[]);
     b.prompt = "join {{a}} {{ template }}".into();
+    let definition = def("undeclared", vec![node("a", &[]), b]);
     let error = h
         .scheduler
-        .start(&h.caller, def("undeclared", vec![node("a", &[]), b]))
+        .start(&h.caller, definition.clone())
         .expect_err("rejected");
     assert_eq!(error.code, "invalid_definition");
+    assert_eq!(error.errors.len(), 1);
     assert_eq!(error.errors[0].code, "undeclared_dependency_reference");
     assert_eq!(error.node_ids, ["b"]);
     assert!(h.scheduler.list(&h.caller.session_id).is_empty());
+    // The model sees only the text: it carries the problem, not just a count.
+    let outcome = h
+        .tool(json!({"action": "start", "definition": definition}))
+        .await;
+    assert_eq!(outcome.code(), Some("invalid_definition"));
+    assert!(outcome.text.contains(&error.errors[0].message));
+}
+
+#[tokio::test]
+async fn retry_prompt_naming_an_undeclared_node_changes_nothing() {
+    let mut h = harness();
+    let run = failed_run(&mut h).await;
+    let before = h.scheduler.store().load(&run).expect("record");
+    let outcome = h
+        .tool(json!({"action": "retry", "run_id": run, "node_id": "b", "prompt": "use {{c}}"}))
+        .await;
+    assert_eq!(outcome.code(), Some("invalid_definition"));
+    h.no_pending_start();
+    assert_eq!(h.scheduler.store().load(&run).expect("record"), before);
+}
+
+/// Issue #35: a child that ends by saying it did nothing is still `completed`, so what it said
+/// has to be in the text the parent reads, whichever way the parent waits.
+#[tokio::test]
+async fn settled_run_text_carries_node_outputs() {
+    let mut h = harness();
+    let out = h
+        .scheduler
+        .start(&h.caller, def("said", vec![node("a", &[])]))
+        .expect("start");
+    let run = out.run.run_id.clone();
+    let a = h.next_start().await;
+    let (notifier, mut notices) = collector();
+    let wait = json!({"action": "wait", "run_id": run});
+    let detached = tool::run(&h.scheduler, &h.caller, &wait, Some(notifier)).await;
+    assert_eq!(detached.details["kind"], "detached");
+    let said = "The placeholders were never filled in; nothing was written.";
+    h.exec.finish(
+        &a.task,
+        ChildOutcome::Completed {
+            output: said.into(),
+        },
+    );
+    let notice = tokio::time::timeout(LIMIT, async {
+        loop {
+            let (text, details) = notices.recv().await.expect("open");
+            if details["kind"] == "run_settled" {
+                return text;
+            }
+        }
+    })
+    .await
+    .expect("run notice");
+    assert!(notice.contains(said), "{notice}");
+    let settled = h.tool(wait).await;
+    assert_eq!(settled.details["kind"], "waited");
+    assert!(settled.text.contains(said), "{}", settled.text);
+    let blocking = h
+        .tool(json!({"action": "wait", "run_id": run, "detach": false}))
+        .await;
+    assert!(blocking.text.contains(said), "{}", blocking.text);
 }
 
 #[tokio::test]

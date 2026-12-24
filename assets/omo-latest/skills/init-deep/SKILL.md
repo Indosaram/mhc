@@ -176,7 +176,7 @@ globalThis.initDeepRun = res.details?.run_id;
 print(res.text);                                             // one-line summary only, never the snapshot
 ```
 
-`dependsOn` is ordering only: no upstream output is pasted into a downstream prompt, so every prompt must stand alone and name its input files explicitly.
+`dependsOn` also gives a node its dependencies' final messages, but here those say only "DONE" or list paths: the reports travel through files, so every prompt must stand alone and name its input files explicitly.
 
 Scanners extract facts only. They make no judgments, load no skills, and never write `AGENTS.md`.
 

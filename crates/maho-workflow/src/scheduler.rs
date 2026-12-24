@@ -2,10 +2,12 @@
 //! (independent branches continue, dependents are skipped), settle, automatic infrastructure
 //! retries with exponential backoff, durability (journal + atomic record) and recovery of runs
 //! whose owning process ended. The remaining run operations live in [`crate::scheduler_ops`].
-use crate::definition::{Limits, WorkflowDefinition, fingerprint, validate};
-use crate::executor::{ChildOutcome, ChildProbe, NodeExecutor, NodeRequest};
+use crate::definition::{
+    Limits, ValidationIssue, WorkflowDefinition, WorkflowNode, fingerprint, validate,
+};
+use crate::executor::{ChildOutcome, ChildProbe, NodeExecutor, NodeRequest, StartError};
 use crate::graph::{dependency_map, downstream, wave_numbers};
-use crate::handoff::{Upstream, render};
+use crate::handoff::{NodeOutput, new_fence, render_prompt};
 use crate::settings::DagSettings;
 use crate::skills::{SkillResolver, skill_prefix};
 use crate::state::{
@@ -71,6 +73,17 @@ impl WorkflowError {
             message: message.into(),
             ..Self::default()
         }
+    }
+    /// `invalid_definition` carrying `issues` and the nodes they name.
+    pub(crate) fn invalid_definition(
+        message: impl Into<String>,
+        issues: Vec<ValidationIssue>,
+    ) -> Self {
+        let ids: BTreeSet<String> = issues.iter().filter_map(|i| i.node_id.clone()).collect();
+        let mut error =
+            Self::new("invalid_definition", message).with_nodes(ids.into_iter().collect());
+        error.errors = issues;
+        error
     }
     pub fn with_nodes(mut self, ids: Vec<String>) -> Self {
         self.node_ids = ids;
@@ -339,21 +352,13 @@ impl WorkflowScheduler {
             },
         );
         if !issues.is_empty() {
-            let mut error = WorkflowError::new(
-                "invalid_definition",
+            return Err(WorkflowError::invalid_definition(
                 format!(
                     "the workflow definition has {} problem(s); no run was created",
                     issues.len()
                 ),
-            );
-            error.node_ids = issues
-                .iter()
-                .filter_map(|i| i.node_id.clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            error.errors = issues;
-            return Err(error);
+                issues,
+            ));
         }
         let print = fingerprint(&definition);
         let key_hash = WorkflowStore::key_hash(&caller.session_id, &definition.key);
@@ -584,25 +589,44 @@ impl WorkflowScheduler {
                     error.code, error.message
                 ));
             }
-            text.push_str(
-                ". A node is \"completed\" when its child finished, not when the task succeeded: \
-                 read each node's output below (full text: workflow action=wait detach=false) \
-                 and verify the requested deliverable before reporting success.",
-            );
-            for id in &order {
-                let Some(node) = run.nodes.get(id) else {
-                    continue;
-                };
-                let excerpt = node.output_preview.as_deref().unwrap_or("(no output)");
-                let excerpt: String = excerpt.chars().take(300).collect();
-                text.push_str(&format!("\n- {id} [{}]: {excerpt}", node.state.as_str()));
-            }
+            text.push_str(&format!(
+                ".\n{}",
+                self.report_of(&run.run_id, &self.results_of(run))
+            ));
             notices.push((
                 waker.notifier,
                 text,
                 json!({"run_id": run.run_id, "status": run.status.as_str(), "kind": "run_settled"}),
             ));
         }
+    }
+
+    /// The current outputs of `spec`'s direct dependencies, which have all completed.
+    fn upstream_outputs(
+        &self,
+        run_id: &str,
+        spec: &WorkflowNode,
+    ) -> Result<Vec<NodeOutput>, StartError> {
+        let ids: BTreeSet<&String> = spec.depends_on.iter().collect();
+        ids.into_iter()
+            .map(|id| {
+                let path = self.store.result_path(run_id, id);
+                let Some(text) = self.store.read_result(run_id, id) else {
+                    return Err(StartError {
+                        code: codes::START_FAILED.to_owned(),
+                        message: format!(
+                            "cannot read the result of dependency \"{id}\": {}",
+                            path.display()
+                        ),
+                    });
+                };
+                Ok(NodeOutput {
+                    id: id.clone(),
+                    path,
+                    text,
+                })
+            })
+            .collect()
     }
 
     fn dispatch(
@@ -620,40 +644,33 @@ impl WorkflowScheduler {
         let Some(node) = run.nodes.get_mut(id) else {
             return;
         };
-        let upstream_ids: BTreeSet<&String> =
-            spec.depends_on.iter().filter(|dep| *dep != id).collect();
-        let upstream: Vec<Upstream<'_>> = upstream_ids
-            .into_iter()
-            .map(|dep| Upstream {
-                id: dep,
-                path: self.store.result_path(&run_id, dep).display().to_string(),
-                output: self.store.read_result(&run_id, dep),
+        let started = self.upstream_outputs(&run_id, &spec).and_then(|upstream| {
+            // Skill text may show template code; only the node's own prompt is rendered.
+            let body = node
+                .prompt
+                .strip_prefix(node.skill_prefix.as_str())
+                .unwrap_or(&node.prompt);
+            let prefix = &node.prompt[..node.prompt.len() - body.len()];
+            let mut prompt = format!("{prefix}{}", render_prompt(body, &upstream, &new_fence()));
+            if !node.pending_guidance.is_empty() {
+                prompt.push_str("\n\n# Guidance from the user\n\n");
+                prompt.push_str(&node.pending_guidance.join("\n\n"));
+                node.pending_guidance.clear();
+            }
+            self.executor.start(&NodeRequest {
+                run_id: run_id.clone(),
+                node_id: id.to_owned(),
+                attempt: node.attempt,
+                prompt,
+                category: spec.category.clone(),
+                subagent_type: spec.subagent_type.clone(),
+                model: spec.model.clone(),
+                label: spec.label.clone(),
+                parent_model,
             })
-            .collect();
-        // The stored prompt keeps its placeholders; only the child's copy is rendered.
-        let (prefix, body) = match node.prompt.strip_prefix(node.skill_prefix.as_str()) {
-            Some(body) => (node.skill_prefix.as_str(), body),
-            None => ("", node.prompt.as_str()),
-        };
-        let mut prompt = format!("{prefix}{}", render(body, &upstream));
-        if !node.pending_guidance.is_empty() {
-            prompt.push_str("\n\n# Guidance from the user\n\n");
-            prompt.push_str(&node.pending_guidance.join("\n\n"));
-            node.pending_guidance.clear();
-        }
-        let request = NodeRequest {
-            run_id: run_id.clone(),
-            node_id: id.to_owned(),
-            attempt: node.attempt,
-            prompt,
-            category: spec.category.clone(),
-            subagent_type: spec.subagent_type.clone(),
-            model: spec.model.clone(),
-            label: spec.label.clone(),
-            parent_model,
-        };
+        });
         let now = now_ms();
-        match self.executor.start(&request) {
+        match started {
             Ok(task_id) => {
                 node.state = NodeState::Running;
                 node.task_id = Some(task_id.clone());
