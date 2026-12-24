@@ -1,5 +1,5 @@
 #[cfg(unix)]
-mod process_descendants;
+pub mod process_descendants;
 #[cfg(windows)]
 mod process_tree_windows;
 mod session;

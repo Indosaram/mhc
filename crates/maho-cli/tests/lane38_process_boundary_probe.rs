@@ -27,16 +27,7 @@ fn role_consumption_does_not_leak_to_ordinary_descendants() {
             std::path::Path::new("."),
             Default::default(),
         ));
-        let config = runtime.block_on(maho_core::resolve_config_command::run_config_command(
-            "!printf '%s' \"${__PI_INTERNAL_SPAWN-unset}\"",
-            &[],
-        ));
         assert_eq!(result.code, 0);
-        assert_eq!(
-            config.as_deref(),
-            Some("unset"),
-            "config helpers must not inherit the role"
-        );
         assert_eq!(
             result.stdout, "unset",
             "consumed role must not reach ordinary subprocesses"
@@ -46,10 +37,12 @@ fn role_consumption_does_not_leak_to_ordinary_descendants() {
             Ok("coordinator"),
             "child filtering must not mutate the parent environment"
         );
-        let config_value = runtime.block_on(maho_core::resolve_config_value::run_config_command(
-            "!printf '%s' \"${__PI_INTERNAL_SPAWN-unset}\"",
-            None,
-        ));
+        let config_value = runtime.block_on(
+            maho_core::resolve_config_value::resolve_config_value_uncached(
+                "!printf '%s' \"${__PI_INTERNAL_SPAWN-unset}\"",
+                None,
+            ),
+        );
         assert_eq!(
             config_value.as_deref(),
             Some("unset"),

@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use maho_core::paths::canonicalize_path;
+use maho_core::paths::{canonicalize_path, shorten_path_in};
 use maho_core::session_summary_cache::clear_session_summary_cache;
 use maho_tui::components::input::{Input, InputOptions};
 use maho_tui::components::text::Text;
@@ -108,14 +108,6 @@ pub fn arm_session_load_finished(tx: Sender<()>) {
 
 fn take_load_finished_hook() -> Option<Sender<()>> {
     NEXT_LOAD_FINISHED.with(|slot| slot.borrow_mut().take())
-}
-
-/// senpi's shortenPath.
-pub fn shorten_path(path: &str, home: Option<&str>) -> String {
-    match home.filter(|home| !home.is_empty()) {
-        Some(home) if path.starts_with(home) => format!("~{}", &path[home.len()..]),
-        _ => path.to_owned(),
-    }
 }
 
 /// senpi's formatSessionDate: a compact relative age.
@@ -783,16 +775,17 @@ impl SessionList {
         let age = format_session_date(session.modified_ms, now);
         let msg_count = session.message_count.to_string();
         let mut right_part = format!("{msg_count} {age}");
+        let home = self.home.as_deref().unwrap_or_default();
         if self.show_cwd && !session.cwd.is_empty() {
             right_part = format!(
                 "{} {right_part}",
-                shorten_path(&session.cwd, self.home.as_deref())
+                shorten_path_in(&session.cwd, home, cfg!(windows))
             );
         }
         if self.show_path {
             right_part = format!(
                 "{} {right_part}",
-                shorten_path(&session.path, self.home.as_deref())
+                shorten_path_in(&session.path, home, cfg!(windows))
             );
         }
 
@@ -1719,6 +1712,29 @@ mod tests {
             first_message: "SESSION-LOADED-MARKER".to_owned(),
             all_messages_text: String::new(),
         }
+    }
+
+    #[test]
+    fn only_paths_inside_the_home_are_shortened_in_a_row() {
+        let session = SessionInfo {
+            cwd: "/home/u2/work".to_owned(),
+            path: "/home/u/loaded.jsonl".to_owned(),
+            ..loaded_session()
+        };
+        let mut list = SessionList::new(
+            &theme(),
+            vec![session],
+            true,
+            SortMode::Recent,
+            NameFilter::All,
+            keybindings(),
+            None,
+            Some("/home/u".to_owned()),
+        );
+        list.show_path = true;
+        let rows = list.render(200).join("\n");
+        assert!(rows.contains(" /home/u2/work "), "{rows}");
+        assert!(rows.contains("~/loaded.jsonl "), "{rows}");
     }
 
     /// On a8ac6196 `SessionSelectorComponent::new` calls `load_scope`, which runs the loader inline

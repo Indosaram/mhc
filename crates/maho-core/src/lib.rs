@@ -178,7 +178,7 @@ pub mod queued_input_age;
 pub mod remote_catalog_merge;
 pub mod remote_catalog_provider;
 pub mod repository_identity;
-pub mod resolve_config_command;
+mod resolve_config_command;
 pub mod resolved_paths_memo;
 pub mod resume_target;
 pub mod run_holds;

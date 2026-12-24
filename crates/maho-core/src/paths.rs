@@ -322,8 +322,11 @@ pub fn shorten_path(path: &str) -> String {
     shorten_path_in(path, &crate::config::home_dir(), cfg!(windows))
 }
 
-/// Only a whole folder name counts: `/home/u2` is not in `/home/u`. Windows ignores case and takes both separators.
-fn shorten_path_in(path: &str, home: &str, windows: bool) -> String {
+/// [`shorten_path`] for a given home; an empty one shortens nothing. Only a whole folder name counts: `/home/u2` is not in `/home/u`. Windows ignores case and takes both separators.
+pub fn shorten_path_in(path: &str, home: &str, windows: bool) -> String {
+    if path.is_empty() || home.is_empty() {
+        return path.to_owned();
+    }
     let is_separator = |c: char| c == '/' || (windows && c == '\\');
     let mut rest = path.chars();
     for expected in home.trim_end_matches(is_separator).chars() {
@@ -337,7 +340,7 @@ fn shorten_path_in(path: &str, home: &str, windows: bool) -> String {
         }
     }
     let rest = rest.as_str();
-    if path.is_empty() || !(rest.is_empty() || rest.starts_with(is_separator)) {
+    if !(rest.is_empty() || rest.starts_with(is_separator)) {
         return path.to_owned();
     }
     format!("~{rest}")
@@ -517,6 +520,7 @@ mod tests {
             ("/home/u/x", "/home/u/", false, "~/x"),
             ("/etc/x", "/", false, "~/etc/x"),
             ("", "/", false, ""),
+            ("/etc/x", "", false, "/etc/x"),
             (r"C:\Users\u\x", r"C:\Users\u", true, r"~\x"),
             (r"c:/users/U/x", r"C:\Users\u", true, "~/x"),
             (r"C:\Users\Größe\x", r"c:\users\GRÖßE", true, r"~\x"),
