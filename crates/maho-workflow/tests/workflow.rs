@@ -324,7 +324,7 @@ async fn acceptance_01_chain_runs_in_order() {
         .expect("snapshot");
     assert_eq!(snapshot.graph.waves.len(), 3);
     assert_eq!(
-        h.scheduler.store().read_result(&run, "c").as_deref(),
+        h.scheduler.store().read_result(&run, "c").ok().as_deref(),
         Some(format!("result of {}", c.task).as_str())
     );
 }
@@ -1010,6 +1010,90 @@ async fn dependent_is_not_started_without_a_readable_upstream_result() {
     assert_eq!(record.status, RunStatus::Failed);
     let error = record.nodes["b"].error.as_ref().expect("error");
     assert_eq!(error.code, "start_failed");
+    let cause = h
+        .scheduler
+        .store()
+        .read_result(&run, "a")
+        .expect_err("gone");
+    assert!(error.message.contains(&cause.to_string()));
+}
+
+/// Issue #35: a large skill and many dependencies reach the child whole, with bounded framing.
+#[tokio::test]
+async fn large_skill_and_63_dependencies_keep_the_prompt_bounded() {
+    let mut h = harness();
+    let skill_dir = h.dir.path().join("skills").join("big");
+    std::fs::create_dir_all(&skill_dir).expect("mkdir");
+    let skill = "s".repeat(26_000);
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        format!("---\nname: big\n---\n{skill}"),
+    )
+    .expect("write");
+    let ids: Vec<String> = (0..63).map(|i| format!("n{i}")).collect();
+    let deps: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut nodes: Vec<WorkflowNode> = deps.iter().map(|id| node(id, &[])).collect();
+    let mut join = node("join", &deps);
+    join.load_skills = vec!["big".into()];
+    nodes.push(join);
+    let out = h
+        .scheduler
+        .start(&h.caller, def("wide", nodes))
+        .expect("start");
+    for _ in 0..63 {
+        let started = h.next_start().await;
+        h.exec.finish(
+            &started.task,
+            ChildOutcome::Completed {
+                output: "o".repeat(20_000),
+            },
+        );
+    }
+    let join = h.next_start().await;
+    assert_eq!(join.node, "join");
+    assert!(join.prompt.contains(&skill));
+    assert!(join.prompt.ends_with("do join"));
+    let store = h.scheduler.store();
+    let path = store.result_path(&out.run.run_id, "n62");
+    // The skill, the output bound, and per dependency its path twice and some framing.
+    let bound =
+        27_000 + maho_workflow::handoff::INLINE_BYTES + 63 * (2 * path.as_os_str().len() + 300);
+    assert!(join.prompt.len() <= bound, "{}", join.prompt.len());
+}
+
+/// A run stored before undeclared placeholders were rejected is still found by its definition;
+/// any other definition with one is refused.
+#[tokio::test]
+async fn identical_definition_stored_under_earlier_rules_is_reused() {
+    let mut h = harness();
+    let mut definition = def("old", vec![node("a", &[]), node("b", &[])]);
+    let out = h
+        .scheduler
+        .start(&h.caller, definition.clone())
+        .expect("start");
+    h.next_start().await;
+    h.next_start().await;
+    h.scheduler.shutdown();
+    definition.nodes[1].prompt = "use {{a}}".into();
+    let mut record = h.scheduler.store().load(&out.run.run_id).expect("record");
+    record.fingerprint = maho_workflow::definition::fingerprint(&definition);
+    record.definition = definition.clone();
+    h.scheduler.store().save(&record).expect("seed");
+    let successor = scheduler_at(h.dir.path(), &h.exec, DagSettings::default());
+    let again = successor
+        .start(&h.caller, definition.clone())
+        .expect("reused");
+    assert!(again.reused);
+    assert_eq!(again.run.run_id, out.run.run_id);
+    h.no_pending_start();
+    definition.nodes[1].prompt = "now use {{a}}".into();
+    let changed = successor
+        .start(&h.caller, definition.clone())
+        .expect_err("changed");
+    assert_eq!(changed.code, "invalid_definition");
+    definition.key = "new".into();
+    let new = successor.start(&h.caller, definition).expect_err("new");
+    assert_eq!(new.code, "invalid_definition");
 }
 
 #[tokio::test]

@@ -243,11 +243,15 @@ impl WorkflowStore {
         )
     }
 
-    pub fn read_result(&self, run_id: &str, node_id: &str) -> Option<String> {
+    /// A node's stored final answer.
+    ///
+    /// # Errors
+    /// Filesystem errors or an invalid run or node id.
+    pub fn read_result(&self, run_id: &str, node_id: &str) -> std::io::Result<String> {
         if !valid_component(run_id) || !valid_component(node_id) {
-            return None;
+            return Err(std::io::Error::other("invalid run or node id"));
         }
-        std::fs::read_to_string(self.result_path(run_id, node_id)).ok()
+        std::fs::read_to_string(self.result_path(run_id, node_id))
     }
 
     /// Kernel-managed ownership lock. Keep the inode in place so every contender locks

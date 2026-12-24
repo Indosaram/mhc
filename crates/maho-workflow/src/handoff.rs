@@ -11,9 +11,9 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::PathBuf;
 
-/// Most bytes of output placed in one child prompt or one report, shared by all nodes in it. A
-/// child gets its prompt as a command-line argument, and Windows takes 32,767 UTF-16 units for the
-/// whole line (`maho_task::runner`).
+/// Most bytes of output placed in one child prompt or one report, shared by all nodes in it, to
+/// spare the reader's context. Launching does not depend on it: `maho_task::runner` passes a
+/// prompt the command line cannot hold through stdin.
 pub const INLINE_BYTES: usize = 12 * 1024;
 
 /// One node's final output and the file that holds all of it.
@@ -257,6 +257,27 @@ mod tests {
         assert!(inlined > INLINE_BYTES * 9 / 10, "{inlined}");
         assert!(prompt.contains("full output: /r/n19.txt"));
         assert!(prompt.ends_with(" whole"));
+    }
+
+    #[test]
+    fn the_whole_added_text_is_bounded_for_64_dependencies() {
+        let long = "x".repeat(INLINE_BYTES);
+        let dir = "d".repeat(150);
+        let upstream: Vec<NodeOutput> = (0..64)
+            .map(|i| NodeOutput {
+                path: PathBuf::from(format!("/{dir}/node-{i}.txt")),
+                ..up(&format!("node-{i}"), &long)
+            })
+            .collect();
+        let prompt = render_prompt("go", &upstream, &new_fence());
+        assert!(
+            upstream
+                .iter()
+                .all(|up| { prompt.contains(&format!("result file: {}\n", up.path.display())) })
+        );
+        // Per dependency: its path twice and under 300 bytes of heading, fences and cut notice.
+        let framing = 64 * (2 * upstream[63].path.as_os_str().len() + 300) + 1024;
+        assert!(prompt.len() <= INLINE_BYTES + framing, "{}", prompt.len());
     }
 
     #[test]

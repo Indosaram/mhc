@@ -7,6 +7,7 @@ use maho_config::allowed_providers::ALLOWED_PROVIDERS_SETTING;
 use maho_ext_api::ChildPermissions;
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
@@ -149,15 +150,11 @@ impl ProcessRunner {
         std::env::current_exe().map(Self::new)
     }
 
-    /// Refuses a run of a scoped child whose command line is longer than this system takes. The
-    /// scope is part of the line and an unscoped child would use every model, so nothing is cut or
-    /// dropped to make it fit.
-    fn check_command_line(&self, spec: &RunSpec, args: &[OsString]) -> Result<(), String> {
-        let Some(scope) = &spec.scoped_models else {
-            return Ok(());
-        };
+    /// How much of [`MAX_COMMAND_LINE`] a launch with `args` uses: what is measured, its size and
+    /// the unit.
+    fn command_line_use(&self, args: &[OsString]) -> (&'static str, usize, &'static str) {
         let line = self.leading_args.iter().chain(args);
-        let (what, used, unit) = if cfg!(windows) {
+        if cfg!(windows) {
             (
                 "command line",
                 windows_command_line_units(&self.exe, line),
@@ -169,7 +166,17 @@ impl ProcessRunner {
                 line.map(|arg| arg.len()).max().unwrap_or_default(),
                 "bytes",
             )
+        }
+    }
+
+    /// Refuses a run of a scoped child whose command line is longer than this system takes. The
+    /// scope is part of the line and an unscoped child would use every model, so nothing is cut or
+    /// dropped to make it fit.
+    fn check_command_line(&self, spec: &RunSpec, args: &[OsString]) -> Result<(), String> {
+        let Some(scope) = &spec.scoped_models else {
+            return Ok(());
         };
+        let (what, used, unit) = self.command_line_use(args);
         if used <= MAX_COMMAND_LINE {
             return Ok(());
         }
@@ -179,7 +186,8 @@ impl ProcessRunner {
         ))
     }
 
-    /// The child's command-line arguments (after `leading_args`).
+    /// The child's command-line arguments (after `leading_args`); the last two are `--` and the
+    /// prompt, which a run replaces with `-` (stdin) when the line would be too long.
     pub fn args(spec: &RunSpec) -> Vec<OsString> {
         let mut args: Vec<OsString> = vec![
             "-p".into(),
@@ -271,6 +279,15 @@ fn open(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     std::fs::File::create(path)
 }
 
+/// `prompt` in an unnamed temporary file, ready to be read. Unlike a pipe it is complete before the
+/// child starts, so a parent that exits cannot cut it short.
+fn prompt_file(prompt: &str) -> std::io::Result<std::fs::File> {
+    let mut file = tempfile::tempfile()?;
+    file.write_all(prompt.as_bytes())?;
+    file.rewind()?;
+    Ok(file)
+}
+
 impl TaskRunner for ProcessRunner {
     fn run<'a>(
         &'a self,
@@ -283,7 +300,13 @@ impl TaskRunner for ProcessRunner {
                 error: Some(error),
                 ..RunOutcome::default()
             };
-            let args = Self::args(spec);
+            let mut args = Self::args(spec);
+            let long_prompt = self.command_line_use(&args).1 > MAX_COMMAND_LINE;
+            if long_prompt {
+                // `-` makes the child read its prompt from stdin, which has no size limit.
+                args.truncate(args.len() - 2);
+                args.push("-".into());
+            }
             if let Err(error) = self.check_command_line(spec, &args) {
                 return failed(error);
             }
@@ -296,13 +319,23 @@ impl TaskRunner for ProcessRunner {
             if let Err(error) = std::fs::create_dir_all(&spec.sessions_dir) {
                 return failed(format!("cannot create the task session directory: {error}"));
             }
+            let stdin = if long_prompt {
+                match prompt_file(&spec.prompt) {
+                    Ok(file) => Stdio::from(file),
+                    Err(error) => {
+                        return failed(format!("cannot hand the prompt to the child: {error}"));
+                    }
+                }
+            } else {
+                Stdio::null()
+            };
             let mut command = tokio::process::Command::new(&self.exe);
             command
                 .args(&self.leading_args)
                 .args(&args)
                 .current_dir(&spec.cwd)
                 .envs(spec.child_env())
-                .stdin(Stdio::null())
+                .stdin(stdin)
                 .stdout(Stdio::from(stdout))
                 .stderr(Stdio::from(stderr))
                 // A background child outlives a parent that exits; its output stays on disk.
@@ -469,6 +502,36 @@ mod tests {
                 .is_some_and(|error| error.contains("cannot start")),
             "a scope past half the cap goes on to the spawn"
         );
+    }
+
+    /// Issue #35: a prompt the command line cannot hold reaches the child whole, through stdin.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_prompt_too_long_for_the_command_line_goes_through_stdin() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut runner = ProcessRunner::new("/bin/sh");
+        runner.leading_args = ["-c", "for last; do :; done; echo \"$last\"; cat", "sh"]
+            .map(OsString::from)
+            .to_vec();
+        let mut run = spec(dir.path());
+        for (len, by_stdin) in [
+            (MAX_COMMAND_LINE, false),
+            (MAX_COMMAND_LINE + 1, true),
+            (3 * MAX_COMMAND_LINE, true),
+        ] {
+            run.prompt = "p".repeat(len);
+            let outcome = runner
+                .run(&run, CancelToken::default(), Box::new(|_| {}))
+                .await;
+            assert!(outcome.succeeded(), "{len}: {outcome:?}");
+            let output = std::fs::read_to_string(&run.output_path).expect("output");
+            let expected = if by_stdin {
+                format!("-\n{}", run.prompt)
+            } else {
+                format!("{}\n", run.prompt)
+            };
+            assert!(output == expected, "{len}: got {} bytes", output.len());
+        }
     }
 
     /// The Windows line is counted as `std::process::Command` builds it, so a launch is refused

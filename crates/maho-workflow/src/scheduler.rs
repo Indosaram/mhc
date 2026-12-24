@@ -329,7 +329,7 @@ impl WorkflowScheduler {
         runs
     }
 
-    /// Spec §3.1: validate, reuse or reject by key, then create and start a run.
+    /// Spec §3.1: reuse by key, validate, reject a conflicting key, then create and start a run.
     ///
     /// # Errors
     /// `invalid_definition`, `invalid_arguments`, `definition_conflict`, `run_limit_exceeded`.
@@ -343,6 +343,34 @@ impl WorkflowScheduler {
                 "invalid_arguments",
                 "definition.key is required",
             ));
+        }
+        let print = fingerprint(&definition);
+        let key_hash = WorkflowStore::key_hash(&caller.session_id, &definition.key);
+        let _guard = self
+            .store
+            .try_lock(&key_hash, Duration::from_secs(60))
+            .ok_or_else(|| {
+                WorkflowError::new(
+                    "definition_conflict",
+                    "another start with this key is in progress",
+                )
+            })?;
+        let existing = self
+            .store
+            .lookup_key(&caller.session_id, &definition.key)
+            .and_then(|entry| {
+                self.live_run(&entry.run_id)
+                    .map(|live| lock(&live.run).clone())
+                    .or_else(|| self.store.load(&entry.run_id))
+            });
+        // Before validation: a run accepted under earlier rules stays reusable.
+        if let Some(existing) = existing.as_ref().filter(|run| run.fingerprint == print) {
+            return Ok(StartOutcome {
+                warnings: existing.warnings.clone(),
+                diagnostics: existing.diagnostics.clone(),
+                run: existing.clone(),
+                reused: true,
+            });
         }
         let issues = validate(
             &definition,
@@ -360,39 +388,14 @@ impl WorkflowScheduler {
                 issues,
             ));
         }
-        let print = fingerprint(&definition);
-        let key_hash = WorkflowStore::key_hash(&caller.session_id, &definition.key);
-        let _guard = self
-            .store
-            .try_lock(&key_hash, Duration::from_secs(60))
-            .ok_or_else(|| {
-                WorkflowError::new(
-                    "definition_conflict",
-                    "another start with this key is in progress",
-                )
-            })?;
-        if let Some(entry) = self.store.lookup_key(&caller.session_id, &definition.key) {
-            let existing = self
-                .live_run(&entry.run_id)
-                .map(|live| lock(&live.run).clone())
-                .or_else(|| self.store.load(&entry.run_id));
-            if let Some(existing) = existing {
-                if existing.fingerprint == print {
-                    return Ok(StartOutcome {
-                        warnings: existing.warnings.clone(),
-                        diagnostics: existing.diagnostics.clone(),
-                        run: existing,
-                        reused: true,
-                    });
-                }
-                return Err(WorkflowError::new(
-                    "definition_conflict",
-                    format!(
-                        "key \"{}\" already belongs to run {} with a different definition; use amend or a new key",
-                        definition.key, existing.run_id
-                    ),
-                ));
-            }
+        if let Some(existing) = existing {
+            return Err(WorkflowError::new(
+                "definition_conflict",
+                format!(
+                    "key \"{}\" already belongs to run {} with a different definition; use amend or a new key",
+                    definition.key, existing.run_id
+                ),
+            ));
         }
         let count = self.runs_of(&caller.session_id).len();
         if count >= self.settings.max_runs_per_session {
@@ -611,15 +614,16 @@ impl WorkflowScheduler {
         ids.into_iter()
             .map(|id| {
                 let path = self.store.result_path(run_id, id);
-                let Some(text) = self.store.read_result(run_id, id) else {
-                    return Err(StartError {
+                let text = self
+                    .store
+                    .read_result(run_id, id)
+                    .map_err(|error| StartError {
                         code: codes::START_FAILED.to_owned(),
                         message: format!(
-                            "cannot read the result of dependency \"{id}\": {}",
+                            "cannot read the result of dependency \"{id}\": {}: {error}",
                             path.display()
                         ),
-                    });
-                };
+                    })?;
                 Ok(NodeOutput {
                     id: id.clone(),
                     path,

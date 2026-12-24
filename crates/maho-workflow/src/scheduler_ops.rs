@@ -345,7 +345,7 @@ impl WorkflowScheduler {
                 attempt: node.attempt,
                 error: node.error.clone(),
                 output: (node.state == NodeState::Completed)
-                    .then(|| self.store.read_result(&run.run_id, &node.id))
+                    .then(|| self.store.read_result(&run.run_id, &node.id).ok())
                     .flatten(),
                 output_bytes: node.output_bytes,
             })
