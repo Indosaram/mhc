@@ -1,32 +1,34 @@
 use super::context::{TerminalToolResult, error_result, resolve_terminal_id, text_result};
 use crate::manager::TerminalManager;
+use crate::runtime_session::Leftover;
 pub fn kill_bash_schema() -> serde_json::Value {
     serde_json::json!({"type":"object","properties":{"bash_id":{"type":"string","description":"Session id to tree-kill."},"all":{"type":"boolean","description":"Tree-kill every live background session."}},"required":[]})
 }
-/// What a kill reports for a session that ended. A detached process whose parent is gone cannot be
-/// told from a daemon the user wants, so it is named instead of killed.
-fn killed_text(id: &str, terminal_held: bool) -> String {
-    if terminal_held {
-        format!(
+/// What a kill reports for a session that ended.
+fn killed_text(id: &str, leftover: Option<Leftover>) -> String {
+    match leftover {
+        Some(Leftover::HoldsTerminal) => format!(
             "Session {id} ended, but a detached process still holds its terminal and was not killed."
-        )
-    } else {
-        format!("Killed {id}.")
+        ),
+        Some(Leftover::Unknown) => format!(
+            "Killed the command of {id}, but Windows gave it no job object: processes it left in the background were not found and may still run."
+        ),
+        None => format!("Killed {id}."),
     }
 }
-fn killed_all_text(count: usize, held: &[String]) -> String {
+fn killed_all_text(count: usize, left: &[(String, Leftover)]) -> String {
     let mut text = format!("Killed {count} session(s).");
-    for id in held {
+    for (id, leftover) in left {
         text.push('\n');
-        text.push_str(&killed_text(id, true));
+        text.push_str(&killed_text(id, Some(*leftover)));
     }
     text
 }
-fn terminal_held(manager: &std::sync::Mutex<TerminalManager>, id: &str) -> bool {
+fn leftover(manager: &std::sync::Mutex<TerminalManager>, id: &str) -> Option<Leftover> {
     manager
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .terminal_held(id)
+        .leftover(id)
 }
 pub fn execute_kill_bash(
     manager: &mut TerminalManager,
@@ -36,7 +38,7 @@ pub fn execute_kill_bash(
     if all {
         let count = manager.size();
         return match manager.stop_all() {
-            Ok(held) => text_result(killed_all_text(count, &held)),
+            Ok(left) => text_result(killed_all_text(count, &left)),
             Err(error) => error_result(error.to_string()),
         };
     }
@@ -45,7 +47,7 @@ pub fn execute_kill_bash(
     };
     let resolved = resolve_terminal_id(manager, id);
     match manager.stop(&resolved) {
-        Ok(true) => text_result(killed_text(id, manager.terminal_held(&resolved))),
+        Ok(true) => text_result(killed_text(id, manager.leftover(&resolved))),
         Ok(false) => error_result(format!("No terminal session found with id: {id}")),
         Err(error) => error_result(error.to_string()),
     }
@@ -63,7 +65,7 @@ pub async fn execute_kill_bash_shared(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .size();
         return match crate::manager::stop_all_shared(manager).await {
-            Ok(held) => text_result(killed_all_text(count, &held)),
+            Ok(left) => text_result(killed_all_text(count, &left)),
             Err(error) => error_result(error.to_string()),
         };
     }
@@ -77,7 +79,7 @@ pub async fn execute_kill_bash_shared(
         id,
     );
     match crate::manager::stop_shared(manager, &resolved).await {
-        Ok(true) => text_result(killed_text(id, terminal_held(manager, &resolved))),
+        Ok(true) => text_result(killed_text(id, leftover(manager, &resolved))),
         Ok(false) => error_result(format!("No terminal session found with id: {id}")),
         Err(error) => error_result(error.to_string()),
     }
@@ -127,8 +129,8 @@ pub async fn execute_kill_bash_with_monitors(
             monitors.stop_all_commands();
             (monitor_ids, file_count, rpc_count)
         };
-        let held = match crate::manager::stop_all_shared(manager).await {
-            Ok(held) => held,
+        let left = match crate::manager::stop_all_shared(manager).await {
+            Ok(left) => left,
             Err(error) => return error_result(error.to_string()),
         };
         for monitor_id in &monitor_ids {
@@ -138,7 +140,7 @@ pub async fn execute_kill_bash_with_monitors(
         // terminal sessions already counted above, never a second session of its own.
         return text_result(killed_all_text(
             terminal_count + file_count + rpc_count,
-            &held,
+            &left,
         ));
     }
     let Some(id) = id.filter(|id| !id.is_empty()) else {
@@ -171,7 +173,7 @@ pub async fn execute_kill_bash_with_monitors(
     match crate::manager::stop_shared(manager, &resolved).await {
         Ok(true) => {
             drop_state_dir(monitor_id.as_deref());
-            text_result(killed_text(id, terminal_held(manager, &resolved)))
+            text_result(killed_text(id, leftover(manager, &resolved)))
         }
         Ok(false) => {
             // No live runtime: only a command watch whose process is already dead or evicted still
@@ -263,6 +265,16 @@ mod tests {
         let all = execute_kill_bash_with_monitors(&manager, &monitors, None, None, true).await;
         assert_eq!(all.content[0].text, format!("Killed 1 session(s).\n{held}"));
         crate::shared::kill_recorded_pid(&pid_file).expect("the holder was left running");
+    }
+    #[test]
+    fn only_a_kill_that_left_nothing_is_reported_as_killed() {
+        assert_eq!(killed_text("bash_1", None), "Killed bash_1.");
+        for leftover in [Leftover::HoldsTerminal, Leftover::Unknown] {
+            let one = killed_text("bash_1", Some(leftover));
+            assert!(!one.contains("Killed bash_1."), "{one}");
+            let all = killed_all_text(2, &[("bash_1".to_owned(), leftover)]);
+            assert_eq!(all, format!("Killed 2 session(s).\n{one}"));
+        }
     }
     #[tokio::test]
     async fn explicit_kill_drops_the_watch_state_dir_by_monitor_or_runtime_id() {

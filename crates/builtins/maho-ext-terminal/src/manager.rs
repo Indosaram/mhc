@@ -1,4 +1,4 @@
-use crate::runtime_session::{RuntimeError, TerminalRuntimeSession};
+use crate::runtime_session::{Leftover, RuntimeError, TerminalRuntimeSession};
 use crate::shared::DEFAULT_MAX_SESSIONS;
 use maho_pty::PtySessionOptions;
 use std::collections::BTreeMap;
@@ -705,11 +705,9 @@ impl TerminalManager {
             .map(|(id, entry)| (id.as_str(), &entry.runtime))
             .collect()
     }
-    /// See `TerminalRuntimeSession::terminal_held`; `false` for an unknown id.
-    pub fn terminal_held(&self, id: &str) -> bool {
-        self.entries
-            .get(id)
-            .is_some_and(|entry| entry.runtime.terminal_held())
+    /// See `TerminalRuntimeSession::leftover`; `None` for an unknown id.
+    pub fn leftover(&self, id: &str) -> Option<Leftover> {
+        self.entries.get(id)?.runtime.leftover()
     }
     /// Tree-stop one session: SIGTERM, a bounded wait, then SIGKILL (registry.ts `stopEntry`). A
     /// session that outlives the forced signal stays registered as stopping; that is not an error.
@@ -725,23 +723,23 @@ impl TerminalManager {
     pub fn teardown(&mut self) -> Result<(), RuntimeError> {
         self.stop_all().map(drop)
     }
-    /// `teardown` that returns the ids of the sessions whose terminal a detached process still holds.
-    pub fn stop_all(&mut self) -> Result<Vec<String>, RuntimeError> {
+    /// `teardown` that returns the sessions that left something running, or may have.
+    pub fn stop_all(&mut self) -> Result<Vec<(String, Leftover)>, RuntimeError> {
         let ids = self.entries.keys().cloned().collect::<Vec<_>>();
         let mut first_error = self.stop_entries(&ids).err();
         if let Err(error) = self.force_kill_entries(&ids) {
             first_error.get_or_insert(error);
         }
-        let (held, error) = self.dispose_all();
-        first_error.or(error).map_or(Ok(held), Err)
+        let (left, error) = self.dispose_all();
+        first_error.or(error).map_or(Ok(left), Err)
     }
-    /// Forget every session; returns those whose terminal is still held and the first failure.
-    fn dispose_all(&mut self) -> (Vec<String>, Option<RuntimeError>) {
-        let mut held = Vec::new();
+    /// Forget every session; returns those with a leftover and the first failure.
+    fn dispose_all(&mut self) -> (Vec<(String, Leftover)>, Option<RuntimeError>) {
+        let mut left = Vec::new();
         let mut first_error = None;
         for (id, entry) in std::mem::take(&mut self.entries) {
-            if entry.runtime.terminal_held() {
-                held.push(id);
+            if let Some(leftover) = entry.runtime.leftover() {
+                left.push((id, leftover));
             }
             if let Err(error) = entry.runtime.dispose() {
                 first_error.get_or_insert(error);
@@ -749,7 +747,7 @@ impl TerminalManager {
         }
         self.monitor_ids.clear();
         self.id_counters.clear();
-        (held, first_error)
+        (left, first_error)
     }
     /// SIGTERM every live, not-yet-stopping entry and hand back its exit watch.
     fn signal_stop_entries(
@@ -989,7 +987,7 @@ pub async fn teardown_shared(manager: &Arc<Mutex<TerminalManager>>) -> Result<()
 /// `TerminalManager::stop_all` for a shared manager.
 pub async fn stop_all_shared(
     manager: &Arc<Mutex<TerminalManager>>,
-) -> Result<Vec<String>, RuntimeError> {
+) -> Result<Vec<(String, Leftover)>, RuntimeError> {
     let ids = lock_manager(manager)
         .entries
         .keys()
@@ -1006,8 +1004,8 @@ pub async fn stop_all_shared(
     }
     let forced = lock_manager(manager).graces.forced;
     wait_exit_watches(pending, forced).await;
-    let (held, error) = lock_manager(manager).dispose_all();
-    first_error.or(error).map_or(Ok(held), Err)
+    let (left, error) = lock_manager(manager).dispose_all();
+    first_error.or(error).map_or(Ok(left), Err)
 }
 /// Upstream `isCapacityError`: whether a create failed because every registry slot is live.
 pub fn is_capacity_error(error: &ManagerError) -> bool {
@@ -1745,7 +1743,7 @@ mod tests {
         assert!(manager.stop(&escaped)?);
         assert!(manager.get(&escaped).expect("stopped entry").exited()?);
         // The terminal ended by itself: the process that left the session is gone too.
-        assert!(!manager.terminal_held(&escaped));
+        assert_eq!(manager.leftover(&escaped), None);
         manager.teardown()?;
         assert_eq!(manager.size(), 0);
         tokio::time::timeout(Duration::from_secs(5), async {

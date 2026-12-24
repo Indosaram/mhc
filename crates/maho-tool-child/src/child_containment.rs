@@ -108,14 +108,19 @@ pub fn contain_child(
     };
     let job = Arc::new(WindowsJob::create(kernel).map_err(job_error)?);
     if let Err(error) = job.assign(pid) {
-        job.terminate(1);
+        // A refusal changes nothing: closing the job ends its members too.
+        let _ = job.terminate(1);
         job.close();
         return Err(job_error(error));
     }
     let (kill_job, close_job, member_job) = (job.clone(), job.clone(), job);
     Ok(ChildContainment {
         kind: ChildContainmentKind::Job,
-        kill: Box::new(move || kill_job.terminate(1)),
+        kill: Box::new(move || {
+            if let Err(error) = kill_job.terminate(1) {
+                maho_support::log(&format!("tool child {pid} was not killed: {error}"), None);
+            }
+        }),
         close: Box::new(move || close_job.close()),
         is_member: Some(Box::new(move |pid| member_job.member_pids().contains(&pid))),
     })

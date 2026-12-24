@@ -20,6 +20,16 @@ pub enum RuntimeError {
     RegistryDisposed,
 }
 
+/// Why a session that ended cannot be reported as killed whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leftover {
+    /// A detached process still holds the terminal. It cannot be told from a daemon the user wants,
+    /// so it is named instead of killed.
+    HoldsTerminal,
+    /// Windows gave the command no job object, so what it left in the background was not found.
+    Unknown,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct DeltaRead {
     pub text: String,
@@ -860,6 +870,18 @@ impl TerminalRuntimeSession {
         match &self.session {
             TerminalSessionBackend::Native(session) => session.terminal_held(),
             TerminalSessionBackend::PipeFallback(_) => false,
+        }
+    }
+    /// What a kill of this session left, or may have left, running.
+    pub fn leftover(&self) -> Option<Leftover> {
+        let may_have_missed = match &self.session {
+            TerminalSessionBackend::Native(session) => session.kill_may_have_missed(),
+            TerminalSessionBackend::PipeFallback(session) => session.kill_may_have_missed(),
+        };
+        if may_have_missed {
+            Some(Leftover::Unknown)
+        } else {
+            self.terminal_held().then_some(Leftover::HoldsTerminal)
         }
     }
     /// session.ts `stop()`: the default SIGTERM (registry-session.ts `DEFAULT_SIGNAL`), letting the
