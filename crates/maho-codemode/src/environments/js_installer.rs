@@ -113,10 +113,13 @@ pub fn js_install_argv(
     let mut argv = vec![verb.into(), "--ignore-scripts".into()];
     if installer == "bun" {
         argv.push("--cwd".into());
+        argv.push(root.to_string_lossy().into_owned());
     } else {
         argv.extend(["--no-audit".into(), "--no-fund".into(), "--prefix".into()]);
+        // npm looks for the parents of a verbatim path (`\\?\C:\...`) until its stack is full.
+        let root = maho_core::paths::strip_verbatim_prefix(root.to_path_buf());
+        argv.push(root.to_string_lossy().into_owned());
     }
-    argv.push(root.to_string_lossy().into_owned());
     match remove {
         Some(name) => argv.push(name.into()),
         None => argv.extend_from_slice(packages),

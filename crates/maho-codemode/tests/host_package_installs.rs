@@ -486,6 +486,19 @@ fn absolute_links_that_leave_a_revision_are_refused() {
     assert!(outside.path().join("index.js").is_file());
 }
 
+/// npm fails on a verbatim path; bun takes it as it is.
+#[cfg(windows)]
+#[test]
+fn npm_gets_its_folder_without_the_verbatim_prefix() {
+    let folder = |installer, flag: &str| {
+        let argv = js_install_argv(installer, Path::new(r"\\?\C:\a b\rev"), &[], None);
+        let at = argv.iter().position(|arg| arg == flag).expect("flag");
+        argv[at + 1].clone()
+    };
+    assert_eq!(folder("npm", "--prefix"), r"C:\a b\rev");
+    assert_eq!(folder("bun", "--cwd"), r"\\?\C:\a b\rev");
+}
+
 /// Cancelling must also end what the installer's `.cmd` started.
 #[cfg(windows)]
 #[tokio::test]
