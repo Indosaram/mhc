@@ -46,6 +46,17 @@ pub fn settle_parent(store: &MemoryStore, now: SystemTime) -> Result<ParentState
     if entries.is_empty() {
         return Ok(ParentState::Clean);
     }
+    // A checkout with other line endings is no change of anybody.
+    let entries = if store.line_ending_changes()?.is_empty() {
+        entries
+    } else {
+        // Taking the lock undoes them.
+        drop(store.writer_lock("memory-line-endings")?);
+        store.status_in(repo, &[])?
+    };
+    if entries.is_empty() {
+        return Ok(ParentState::Clean);
+    }
     if !all_recoverable(store, repo, &entries, now) {
         return Ok(ParentState::Dirty {
             paths: paths_of(&entries),
@@ -164,6 +175,26 @@ mod tests {
             settle_parent(&store, SystemTime::now()),
             Ok(ParentState::Clean)
         );
+    }
+
+    #[test]
+    fn a_checkout_with_other_line_endings_is_restored_and_not_committed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let before = head(&store);
+        let seed = "system/human.md";
+        let committed = store.committed_text(seed).expect("seed");
+        write(&store, seed, &committed.replace('\n', "\r\n"));
+        assert!(dirty(&store));
+
+        assert_eq!(
+            settle_parent(&store, SystemTime::now()),
+            Ok(ParentState::Clean)
+        );
+
+        assert_eq!(head(&store), before);
+        let on_disk = std::fs::read_to_string(store.paths.repo.join(seed)).expect("read");
+        assert_eq!(on_disk, committed);
     }
 
     #[test]

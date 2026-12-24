@@ -460,7 +460,11 @@ fn memory_fields(with_defaults: bool) -> Vec<Field> {
     vec![
         dd("enabled", Rule::Bool, json!(true)),
         dd("agent", s1(), json!("auto")),
-        dd("auto_identity", e(&["path", "git"]), json!("path")),
+        dd(
+            "auto_identity",
+            e(&["path", "git", "remote"]),
+            json!("remote"),
+        ),
         dd(
             "projection",
             obj(vec![

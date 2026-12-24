@@ -320,6 +320,7 @@ Owner: Phase 2 memory
 - `memory` : object
 - `memory.enabled` : boolean default=true
 - `memory.agent` : string (minLength=1) default="auto"
+- `memory.auto_identity` : one of path|git|remote default="remote"
 - `memory.projection` : object default={"max_entries_per_directory": 40, "max_bytes": 24576}
 - `memory.projection.max_entries_per_directory` : integer (minimum=0) default=40
 - `memory.projection.max_bytes` : integer (minimum=0) default=24576

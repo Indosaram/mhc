@@ -83,9 +83,19 @@ pub struct MemoryContext {
 
 impl MemoryContext {
     pub fn new(data_dir: &Path, scoping: Scoping, cwd: &Path) -> Self {
+        let banks = Banks::new(data_dir);
+        let mut scope = bank_scope(scoping, cwd);
+        // A project bank written before banks were keyed by the remote stays readable for recall.
+        let legacy = crate::banks::path_bank(cwd);
+        if scoping != Scoping::Global
+            && !scope.recall_banks.contains(&legacy)
+            && banks.db_path(&legacy).is_ok_and(|path| path.is_file())
+        {
+            scope.recall_banks.insert(1, legacy);
+        }
         Self {
-            banks: Banks::new(data_dir),
-            scope: bank_scope(scoping, cwd),
+            banks,
+            scope,
             cwd: cwd.to_path_buf(),
         }
     }

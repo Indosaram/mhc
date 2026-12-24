@@ -25,6 +25,14 @@ pub enum Scoping {
 }
 
 impl Scoping {
+    /// `$MAHO_MEMORY_SCOPING`, else `PerProjectTagged`: the scoping every session of this process uses.
+    pub fn from_env() -> Self {
+        std::env::var("MAHO_MEMORY_SCOPING")
+            .ok()
+            .and_then(|value| Self::parse(&value))
+            .unwrap_or(Self::PerProjectTagged)
+    }
+
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim() {
             "global" => Some(Self::Global),
@@ -170,8 +178,22 @@ pub fn sanitize_name(value: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| limit_name(trimmed))
 }
 
-/// `<sanitized basename>-<hash of the absolute path>`, derived from `cwd` alone.
+/// The project bank of `cwd`: the remote-keyed memory identity of its repository
+/// (`memory-engine.md` §2.1) when it has a usable `origin`, else [`path_bank`].
 pub fn project_bank(cwd: &Path) -> String {
+    crate::engine::derive_remote_identity(cwd, &crate::engine::FsLayoutProbe)
+        .and_then(|identity| identity_bank(&identity))
+        .unwrap_or_else(|| path_bank(cwd))
+}
+
+/// The recall bank of the memory identity `identity`: the project bank of a remote-keyed identity.
+pub fn identity_bank(identity: &str) -> Option<String> {
+    sanitize_name(identity).map(|name| limit_name(&name))
+}
+
+/// `<sanitized basename>-<hash of the absolute path>`, derived from `cwd` alone: the project bank
+/// before banks were keyed by the remote, still read for recall (`MemoryContext::new`).
+pub fn path_bank(cwd: &Path) -> String {
     let root = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let base = root
         .file_name()

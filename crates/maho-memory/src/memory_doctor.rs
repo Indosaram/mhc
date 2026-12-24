@@ -591,6 +591,12 @@ fn with_name(slug: &str, text: &str) -> Option<String> {
 pub fn repair_skill_names(store: &MemoryStore, dry_run: bool) -> Result<SkillRepair, String> {
     let mut report = SkillRepair::default();
     let mut rewrites: Vec<(String, String)> = Vec::new();
+    // Before the read: a write between the two would be lost.
+    let _guard = if dry_run {
+        None
+    } else {
+        Some(store.writer_lock("memory-repair-skill-names")?)
+    };
     for (path, text) in store.working_files() {
         let Some(slug) = path
             .strip_prefix("skills/")
@@ -609,7 +615,6 @@ pub fn repair_skill_names(store: &MemoryStore, dry_run: bool) -> Result<SkillRep
     if dry_run || rewrites.is_empty() {
         return Ok(report);
     }
-    let _guard = store.writer_lock("memory-repair-skill-names")?;
     for (path, text) in &rewrites {
         std::fs::write(store.paths.repo.join(path), text)
             .map_err(|error| format!("{path}: {error}"))?;

@@ -57,10 +57,39 @@ commit) is reported and that part is skipped for the turn; it never fails the us
      canonicalization beyond what the process gives);
    - id = `<slug>-<hash>`.
 
-   `memory.auto_identity` changes step 2 only when a config layer sets the key explicitly: `path`
-   derives the id from the working directory itself (a linked worktree gets its own identity),
-   `git` resolves a linked worktree first. An unset key behaves as `git`, so existing users keep
-   their identity (owner decision recorded in `omo-regressions-decisions.md`).
+   `memory.auto_identity` selects how step 2 keys the store:
+   - `remote` (the default, and what an unset key means): the id is keyed by the repository's
+     `origin`, so every checkout path, every linked worktree and every machine get one store for
+     one project. Walk up from the working directory to the nearest `.git`; a `.git` file is a
+     linked worktree pointer, verified as in `memory-linked-worktrees.md`, and resolves to the main
+     checkout's common git directory. Read the first `url` of `[remote "origin"]` from that
+     directory's `config` and canonicalize it (`remote_identity::canonical_remote`): accept URL
+     syntax (`scheme://[user[:password]@]host[:port]/path`) and scp syntax (`[user@]host:path`);
+     drop the scheme, the user and any credentials (everything up to the last `@` of the
+     authority, so no credential reaches the hash), a default port (ssh 22, https 443, http 80,
+     git 9418), a query or fragment, empty, `.` and `~` path segments, trailing `/` and every
+     trailing `.git`; lowercase host and path. The result is `host[:port]/path`. `slug` = safe
+     form of its final path segment, `hash` = the first 8 lowercase hex digits of SHA-256 over the
+     canonical string, id = `<slug>-<hash>`. A subdirectory of the checkout uses the same id.
+     Only the repository's own config file is read: `include.path`, `includeIf` and
+     `url.<base>.insteadOf` / `pushInsteadOf` rewrites (from any config) are not applied, so the
+     key is the URL as written in `[remote "origin"]`.
+     Example: `git@github.com:Indosaram/ferryx.git` and
+     `https://token@github.com/indosaram/ferryx` both canonicalize to
+     `github.com/indosaram/ferryx`.
+     With no `.git`, no `origin`, or an origin that is a local path, a `file://` URL or has no
+     host or path, the id falls back to the path identity above (a linked worktree hashing its
+     main checkout path with the trailing separator, as stores created before the key existed).
+   - `path`: the id is derived from the working directory itself (a linked worktree gets its own
+     identity).
+   - `git`: the path identity above, with a linked worktree resolved to its main checkout without
+     the trailing separator.
+
+   A session already bound to a path-keyed identity keeps it (§2.4); a new session in the same
+   checkout opens the remote-keyed store and adopts the path-keyed ones (§2.5). The mnemopi project
+   bank of a directory is the same remote-keyed id (made a valid bank name); without an origin it
+   stays `<basename>-<hash of the absolute path>`. A project bank written under the path-keyed name
+   that still exists is added to the recall banks, right after the project bank.
 
    Interface fact (must match existing stores): `/home/projects/mhc` → `mhc-e1e16759`,
    `/home/indo/piratetalk` → `piratetalk-900010b4`, `/tmp` → `tmp-e9671acd`, `/` → `agent-8a5edab2`.
@@ -90,6 +119,75 @@ A session keeps the identity it started with, even if it is later resumed from a
   `memory-binding` with data `{"identity": <id>, "repoPathHash": <hex SHA-256 of the absolute
   repo path>, "boundAt": <epoch ms>}`.
 - The binding is cached per session id for the process lifetime.
+
+### 2.5 Adopting path-keyed stores
+
+Each engine runs this once for its working directory, on the first open of the directory's own
+store by a session that is not recall-only (an unbound session, or a tool call's store):
+
+- When the directory has a canonical origin (§2.1), it is recorded as `{"canonical": <key>}` in
+  `runtime/origin.json` of each existing path-keyed store of the directory (the `path`, `git` and
+  unset-key fallback ids) and of the opened store, whatever `memory.auto_identity` says. A store
+  keeps the marker after its checkout is deleted.
+- When the opened store is the directory's remote-keyed id, it adopts every same-origin source:
+  the path-keyed ids of the directory; the path-keyed ids of every checkout git registers for the
+  repository (the main working tree, and each `worktrees/*/gitdir` entry of the common git
+  directory, so an unpruned removed worktree counts); and every store under `agents/` whose
+  `runtime/origin.json` names the same canonical origin (another checkout path, or a deleted
+  checkout). A legacy store that has no `runtime/origin.json` and whose checkout was deleted (or
+  whose linked worktree entry was pruned) before a marker-writing build opened it is not adopted:
+  stores record no working directory, so its origin cannot be recovered.
+- Each adoption fetches the source's `HEAD` into the adopting store
+  (`refs/mhc-adopted/<16 hex of SHA-256 of the source id>-incoming`, removed afterwards), so every
+  version is read from the adopting store's own objects. When every candidate path merged, the
+  ref `refs/mhc-adopted/<16 hex>` is moved to that commit: it is the base of the next adoption and
+  keeps its objects reachable, so a reset or recreated source and a lost ledger do not lose it.
+- A source is skipped when that ref already names its `HEAD`, or, without the ref, when the
+  newest ledger entry of the source has that `HEAD` and no skipped paths. A source that cannot be
+  fetched is reported and retried on the next run, with no ledger entry.
+- Candidates and base: with the ref, the content paths that differ between the ref and the
+  fetched `HEAD` (`git diff --name-only --no-renames`), each with its version at the ref as the
+  base. A first adoption (no ref, no ledger entry and no `chore(adopt): merge <source id>` commit)
+  takes every committed content file with no base. Otherwise (the source was adopted by a build
+  that kept no ref, or the ref was removed) every committed content file is a candidate and its
+  base is the blob the newest fully merged ledger entry recorded for that path (`blobs`), when that
+  object still exists; a path with no readable base follows the no-base rules below.
+- A path whose source, base or local version git cannot read is skipped with a diagnostic and
+  listed under `skipped`; only a path absent from the commit's tree counts as deleted. A run with
+  a skipped path leaves the ref where it was, so the next run retries those paths from the same
+  base even when the source has no new commit.
+- Under the adopting store's writer lock, each candidate path is merged; `local` is the adopting
+  store's committed version, `peer` the source's version at its `HEAD` (absent when deleted):
+  - `peer` equals the base: nothing (only the adopting store changed it, if anyone did);
+  - the path has uncommitted changes in the adopting store: kept as is; a present `peer` that
+    differs from the working file goes to a conflict copy;
+  - `peer` absent: the file is deleted (and the path listed under `deleted`) only when `local`
+    equals the base; otherwise nothing happens;
+  - `local` equals `peer`: nothing;
+  - `local` equals the base (both absent included): `peer` is written;
+  - `local` absent while the base is present (deleted here, changed there): conflict copy;
+  - `local` is still exactly its seed (§3.2): `peer` is written;
+  - append-style files (`notes/facts/*.md`, `reference/self/observations.md`,
+    `people/<slug>/*.md`) are unioned: `local`, then every non-blank body line of `peer` that
+    neither `local` nor the base carries, in `peer`'s order (a line the base had and `local`
+    lacks was removed here on purpose); `local`'s frontmatter stays;
+  - otherwise: conflict copy.
+  With no readable base: a source deletion is not applied; a path this store never had is
+  copied; a path a ledger entry lists under `merged` that is absent here stays absent; an equal
+  file is left; a differing file still exactly as seeded takes the source's version; a differing
+  append-style file is unioned (it only gains lines); any other differing file, and a dirty one,
+  gets a conflict copy. Nothing is overwritten or deleted on a guess.
+  A conflict copy keeps the local file in place and writes `peer` to
+  `<path>.sync-conflict-<yyyymmdd>-<machine>.md` (`machine` = safe form of the host name; a name
+  already taken by different content gets `-2`, `-3`, ...); a diagnostic names the number of
+  conflict files.
+- The written and deleted paths are committed as `chore(adopt): merge <source id> at <12-hex
+  HEAD>` and an entry `{source, source_repo, head, adopted_at, merged, conflicts, deleted}` is
+  appended to the ledger, with `skipped` and, for a fully merged run, `blobs` (path to blob id at
+  `head`).
+- Source stores are only read: nothing in them is changed, moved or deleted (only their
+  `runtime/origin.json` marker is written).
+- A failed adoption is reported as a diagnostic and never fails the turn or the tool call.
 
 ## 3. The store
 
@@ -162,6 +260,109 @@ After a successful engine commit, if `memory.sync.enabled` is not `false` and a 
 configured (`memory.sync.remote`, else the repo's `origin`), the engine pushes the current branch in
 the background. A failure is recorded as the push-failed condition for the reminder (§4.4) with the
 first line of git's stderr as the reason; a later successful push clears it. No remote → nothing.
+
+### 3.6 Local sync port
+
+Memory moves between the owner's own machines through a transport outside mhc (the Ferryx
+supervisor exchange). mhc only offers a local port, so that transport never touches the store, its
+locks or the recall banks (`crates/maho-memory/src/sync_port.rs`):
+
+- `mhc memory sync-identities --json` lists `{machine, sync_contract, identities: [{identity_key,
+  repo, head, banks, bank_paths}], skipped: [{identity_key, reason}]}`: every store under the memory
+  root with a repository whose `memory.sync.enabled` (per-identity overrides included) is not
+  `false`. One that cannot be read is under `skipped`; a repository that never had a commit holds no
+  memory and is only counted in `empty`. `sync_contract` is `2`; an mhc without the
+  field answers apply without `holds_sha256` and `contains`, and a caller must not sync with it.
+- `mhc memory sync-export --identity-key <k> --since <cursor> --json` prints `{identity_key, machine,
+  since, cursor, full, rows, refused, skipped}`. A row is `{kind: file|recall, key, content,
+  content_sha256, parent_sha256, deleted, origin_machine, hlc}`: `key` is the repo path of a file or the
+  id of a memory in the identity's recall bank (the bank named by the identity key, which is the
+  project bank of a remote-keyed identity). `parent_sha256` is the version this machine last synced,
+  a tombstone (`deleted: true`) has empty content and the sha of the version it deletes, and `hlc` is
+  `<unix ms, 13 digits>.<counter, 6 digits>.<machine>`. The cursor is `v1.<machine>.<generation>`;
+  any `--since` other than the store's current cursor (absent, older, malformed or another
+  machine's) returns every row with `full: true`. An export with no changed row keeps the cursor. A
+  file this store still has exactly as seeded and never exported is left out. Two optional fields:
+  `merged: [{content_sha256, hlc}]` names the versions that were kept beside the file as
+  `.sync-conflict-` copies the owner has removed, so this version replaces them (removing a copy
+  exports the file again with a new `hlc` even when the file did not change); `shared_with: [identity]` names the other
+  identities of this machine the memory came from (an adopted store, §2.5, read from the adoption
+  commits, directly or through another adopted store) or whose recall bank it lives in. A memory
+  `mhc memory import` made from another identity's file is not exported and is listed in `skipped`: the
+  file syncs with its own identity.
+- `mhc memory sync-apply [--identity-key <k>] --json` reads a sync-export document or a bare row array
+  on stdin (at most 64 MiB) and prints `{identity_key, machine, status, rows, applied, conflicts,
+  commits, outcomes, refused, recovered}`, `status` being `applied`, `partial` (some rows refused) or
+  `noop`. A malformed row (unknown kind, missing field, bad sha or hlc, content over 256 KiB, content
+  that does not match its sha) is refused on its own; input that is not JSON or has no rows array
+  fails the whole call with a non-zero exit. An outcome is `{kind, key, origin_machine, outcome,
+  conflict_path?, holds_sha256, contains}`: `holds_sha256` is the sha of what the store holds for the
+  key after the row (`null`: nothing), and `contains` says whether that takes the row's version into
+  account (it is that version, was merged with it or came after it). `contains: false` means the
+  version was left out or only kept beside the local one, so an edit made here does not replace it.
+  A refusal is `{index?, kind?, key, reason, permanent?}`; `permanent: true` means the same row is
+  refused again until the store's settings or the row change, so it need not be sent every round.
+
+Never synced, in either direction: anything outside the content homes (§4.1), a path with a
+`runtime`, `locks`, `reflection-slots`, `transient-runs` or `recall-wake` segment, `.sync-conflict-`
+copies, files over 256 KiB, and content that looks like a credential. The credential rule is Ferryx
+`ferryx-hub` `looks_like_secret`: a PEM block, a secret/token/password/API-key name followed by `=`
+or `:`, a bearer credential, or a token starting with a known key prefix (`sk-`, `ghp_`,
+`github_pat_`, `xox`, `AKIA`, `xapp-`, `sk_live_`, `glpat-`, `AIza`, `eyJ`). Export reports such
+rows under `refused` and apply refuses them.
+
+Apply holds the writer lock (§3.3) and commits each origin machine's rows as one commit
+`chore(sync): apply N rows from <machine>` (N rows changed the store) with a `Sync-Apply: <nonce>`
+trailer. For a file row, against the committed text (§2.5's rules): an uncommitted local edit is
+never overwritten; a missing file is written; a row whose parent is the local version, or a local
+file still as seeded, is replaced; append-style files are unioned; any other difference keeps the
+local file and writes the peer's version to `<path>.sync-conflict-<yyyymmdd>-<machine>.md` with a
+diagnostic notice. A tombstone removes the file only while it still holds the deleted version. A
+recall row inserts a memory it does not have and replaces one whose version is the row's parent,
+keeping the scope it had where it was written. When both sides changed a memory, both versions are
+kept: the one with the larger sha keeps the id and the other is stored as `<id>-<sha8>`, so every
+machine ends with the same memories. A recall tombstone deletes the memory only while it still holds
+the deleted version. An edit wins over a delete: a live row is dropped only when it carries the very
+version a tombstone deleted and is no newer than that tombstone, so the rows converge in any arrival
+order. The seed of a file this store has written in changes nothing. A version is applied once per
+`(kind, key, content_sha256, deleted)` and again only when it returns with a newer hlc (a revert, a
+file deleted and created again), when it was kept beside a file that was deleted since, or when its
+parent is the last synced version and the store still holds that unchanged: the sender then knows what
+is here and says the row replaces it (the owner dropped an uncommitted edit, or settled a conflict).
+A live row's parent and `merged` versions are replaced by it (a transport may add every ancestor it
+knows to `merged`): their `.sync-conflict-` copies are removed, or overwritten when the row itself is
+kept beside the file. A copy the owner has written in stays.
+A row counts as synced only when `HEAD` holds it. A path that cannot be written refuses its own rows
+and the others land. mhc runs git with `core.autocrlf=false` and `core.eol=lf` and pins both in the
+repository; a file that differs from `HEAD` only by line endings is no edit, and taking the
+writer lock (§3.3) gives it its committed bytes back, unless it was edited meanwhile.
+A replay is harmless, since the store then holds the row and not its parent. Other rows whose
+`origin_machine` is this machine are skipped. When a row's text is written, a copy of the same text
+kept beside the file is removed. A peer hlc more than 5 minutes ahead of this machine's
+clock does not advance it, and a counter at 999999 moves the clock on by one millisecond.
+
+The recall banks of an identity are the ones its sessions write: each session adds its write bank
+(`bank_scope(scoping, cwd).bank`) to the set in `runtime/sync/bank.json`, and export reads the union.
+Without a record the bank is the one named by the identity; an identity that names no bank is
+refused rather than mapped to the shared default bank. Sessions under global scoping write the
+shared default bank, which is never synced: recall sync is then off, apply refuses incoming recall
+rows one by one (the file rows still commit), and the status says so. Refused recall rows are not
+recorded as applied, so a later apply writes them once the identity switches to project scoping. A
+recall bank that cannot be read is skipped by export with a notice, and its memories are neither
+exported nor tombstoned. A memory missing from export is a tombstone only while the bank that held
+it is still recorded and on disk.
+
+Machine state lives outside the repo: the machine id `<host>-<8 hex>` in
+`<memory root>/sync-machine.json`, and per identity `runtime/sync/state.json` (cursor generation,
+clock, the last synced sha per key, the applied ledger, last export, last apply, last conflict and the
+conflict copies written). Before it writes, apply records the files' old and new bytes in
+`runtime/sync/apply-journal.json`; the next export or apply finds a journal whose commit (a message with exactly its
+`Sync-Apply:` line) is nowhere in the history, puts back every file that still holds the new bytes (unless those bytes are committed)
+and unstages them, so an apply killed midway
+leaves the store as it was.
+
+`mhc memory status` and `/memfs status` show the last apply, the last export, the last conflict and
+the conflict copies still in the repository.
 
 ## 4. Projection into the system prompt
 

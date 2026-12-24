@@ -16,6 +16,7 @@
 //! Banks: the global bank is `<data>/mnemopi.db`, other banks `<data>/banks/<name>/mnemopi.db`;
 //! sessions write to a per-project bank and also recall the global bank by default
 //! ([`banks::Scoping`]). There are no embeddings and no LLM consolidation step in this port.
+pub mod adoption;
 pub mod agreements;
 pub mod agreements_command;
 pub mod audit;
@@ -110,6 +111,7 @@ pub mod reflection_lane;
 pub mod reflection_machine;
 pub mod reflection_reservation;
 pub mod reminders;
+pub mod remote_identity;
 pub mod retention;
 pub mod run_scope;
 pub mod sandbox;
@@ -122,6 +124,7 @@ pub mod session_provider;
 pub mod soul_paths;
 pub mod stale_holder;
 pub mod store;
+pub mod sync_port;
 pub mod text;
 pub mod time_format;
 pub mod transcript_search;

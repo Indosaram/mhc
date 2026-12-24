@@ -164,6 +164,56 @@ pub fn derive_path_identity(cwd: &Path) -> String {
     format!("{}-{hash}", safe_form(&name))
 }
 
+/// The identity for `memory.auto_identity: "remote"` (§2.1): `<slug>-<hash>` over the repository's
+/// canonical `origin` URL, the same for every checkout and linked worktree of the repository on every
+/// machine. `None` when the repository has no usable origin.
+pub fn derive_remote_identity(cwd: &Path, probe: &dyn GitLayoutProbe) -> Option<String> {
+    let key = crate::remote_identity::remote_key(cwd, probe)?;
+    Some(format!("{}-{}", safe_form(&key.slug), key.hash8()))
+}
+
+/// The remote-keyed identity `cwd` uses under `view`, when the view selects remote keying (the
+/// default) and the repository has a usable origin; `None` for an explicit `memory.agent`, an
+/// explicit `path` or `git` mode, or a repository without an origin.
+pub fn remote_identity_with(
+    view: &Value,
+    cwd: &Path,
+    probe: &dyn GitLayoutProbe,
+) -> Option<String> {
+    if explicit_agent(view).is_some() {
+        return None;
+    }
+    match view
+        .pointer("/memory/auto_identity")
+        .and_then(Value::as_str)
+    {
+        None | Some("remote") => derive_remote_identity(cwd, probe),
+        Some(_) => None,
+    }
+}
+
+fn explicit_agent(view: &Value) -> Option<&str> {
+    view.pointer("/memory/agent")
+        .and_then(Value::as_str)
+        .filter(|agent| agent.trim() != "auto" && !agent.trim().is_empty())
+}
+
+/// The path-keyed identities `cwd` has had under every earlier mode: the ones a remote-keyed
+/// store adopts (§2.5). The remote identity itself is never among them.
+pub fn path_keyed_identities(cwd: &Path, probe: &dyn GitLayoutProbe) -> Vec<String> {
+    let mut out = Vec::new();
+    for identity in [
+        derive_identity(cwd, probe),
+        derive_git_identity(cwd, probe),
+        derive_path_identity(cwd),
+    ] {
+        if !out.contains(&identity) {
+            out.push(identity);
+        }
+    }
+    out
+}
+
 /// The identity a session in `cwd` uses when it has no binding (§2.1).
 pub fn identity_for(view: &Value, cwd: &Path) -> String {
     identity_with(view, cwd, &FsLayoutProbe)
@@ -173,19 +223,20 @@ pub fn identity_for(view: &Value, cwd: &Path) -> String {
 ///
 /// `memory.auto_identity` is honoured only when the view carries it, which [`engine_view`] keeps
 /// only for an explicitly configured key: `path` derives from `cwd` itself, `git` resolves a
-/// linked worktree to its main checkout's identity, and an unset key keeps the identity linked
-/// worktrees had before the key existed ([`derive_identity`]).
+/// linked worktree to its main checkout's identity, and `remote` (also what an unset key means)
+/// keys the store by the repository's canonical origin, falling back to the identity linked
+/// worktrees had before the key existed ([`derive_identity`]) when there is no origin.
 pub fn identity_with(view: &Value, cwd: &Path, probe: &dyn GitLayoutProbe) -> String {
-    match view.pointer("/memory/agent").and_then(Value::as_str) {
-        Some(agent) if agent.trim() != "auto" && !agent.trim().is_empty() => safe_form(agent),
-        _ => match view
-            .pointer("/memory/auto_identity")
-            .and_then(Value::as_str)
-        {
-            Some("path") => derive_path_identity(cwd),
-            Some("git") => derive_git_identity(cwd, probe),
-            _ => derive_identity(cwd, probe),
-        },
+    if let Some(agent) = explicit_agent(view) {
+        return safe_form(agent);
+    }
+    match view
+        .pointer("/memory/auto_identity")
+        .and_then(Value::as_str)
+    {
+        Some("path") => derive_path_identity(cwd),
+        Some("git") => derive_git_identity(cwd, probe),
+        _ => derive_remote_identity(cwd, probe).unwrap_or_else(|| derive_identity(cwd, probe)),
     }
 }
 
@@ -370,8 +421,23 @@ pub fn run_git(
     stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<GitOutput, String> {
+    run_git_on(dir, hooks, None, args, stdin, timeout)
+}
+
+/// [`run_git`] on the index file `index` instead of the repository's own.
+fn run_git_on(
+    dir: &Path,
+    hooks: &Path,
+    index: Option<&Path>,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<GitOutput, String> {
     let mut command = git_command(dir, hooks, args);
     maho_support::clear_repository_env(&mut command);
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
     run_to_exit(command, git_label(args), stdin, timeout)
 }
 
@@ -396,6 +462,12 @@ fn git_label<'a>(args: &[&'a str]) -> &'a str {
 }
 
 fn git_command(dir: &Path, hooks: &Path, args: &[&str]) -> Command {
+    #[cfg(test)]
+    assert!(
+        args.iter().map(|arg| arg.len() + 3).sum::<usize>() < 32_000,
+        "a git {} command line Windows cannot start",
+        args[0]
+    );
     let mut command = Command::new("git");
     command
         .arg("--no-pager")
@@ -403,6 +475,11 @@ fn git_command(dir: &Path, hooks: &Path, args: &[&str]) -> Command {
         .arg(format!("core.hooksPath={}", hooks.display()))
         .arg("-c")
         .arg("core.quotePath=true")
+        // Files are read as they are on disk, so git must not write other bytes than it stored.
+        .arg("-c")
+        .arg("core.autocrlf=false")
+        .arg("-c")
+        .arg("core.eol=lf")
         .args(args)
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -547,6 +624,24 @@ fn prepared_repos() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Vec<u8>>
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// A file on disk that differs from `HEAD` only by line endings.
+pub(crate) struct LineEndingChange {
+    target: PathBuf,
+    found: String,
+    committed: String,
+}
+
+impl LineEndingChange {
+    /// Write the committed text back, unless the file was edited since it was found.
+    fn undo(&self) {
+        if std::fs::read_to_string(&self.target).is_ok_and(|text| text == self.found)
+            && let Err(error) = write_atomic(&self.target, self.committed.as_bytes())
+        {
+            warn(&format!("memory line endings: {error}"));
+        }
+    }
+}
+
 /// One identity's store: `repo/` plus its `runtime/` directories.
 #[derive(Clone, Debug)]
 pub struct MemoryStore {
@@ -577,7 +672,18 @@ impl MemoryStore {
 
     /// Run git and require success.
     pub fn git_ok(&self, dir: &Path, args: &[&str]) -> Result<String, String> {
-        let output = self.git_in(dir, args)?;
+        self.git_fed(dir, None, args, None)
+    }
+
+    /// [`MemoryStore::git_ok`] with `stdin`, on the index file `index` when one is named.
+    fn git_fed(
+        &self,
+        dir: &Path,
+        index: Option<&Path>,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+    ) -> Result<String, String> {
+        let output = run_git_on(dir, &self.hooks_dir(), index, args, stdin, GIT_TIMEOUT)?;
         if output.success {
             Ok(output.text())
         } else {
@@ -652,7 +758,22 @@ impl MemoryStore {
                 self.git_ok(&self.paths.repo, &["config", "--local", key, value])?;
             }
         }
-        if let Ok(bytes) = std::fs::read(&config) {
+        // For a git the owner or an agent runs here by hand; mhc's own git carries both settings, so
+        // a store that cannot be pinned now opens all the same and the next open tries again.
+        let mut pinned = true;
+        for (key, value) in [("core.autocrlf", "false"), ("core.eol", "lf")] {
+            let set = self
+                .git_in(&self.paths.repo, &["config", "--local", "--get", key])
+                .is_ok_and(|output| output.success && output.text().trim() == value);
+            if !set
+                && let Err(error) =
+                    self.git_ok(&self.paths.repo, &["config", "--local", key, value])
+            {
+                warn(&format!("memory: {key} is not pinned: {error}"));
+                pinned = false;
+            }
+        }
+        if pinned && let Ok(bytes) = std::fs::read(&config) {
             prepared_repos().insert(self.paths.repo.clone(), bytes);
         }
         Ok(())
@@ -700,6 +821,9 @@ impl MemoryStore {
         self.commit_paths_in(&self.paths.repo, paths, message)
     }
 
+    /// Paths go to git on stdin and mean themselves: a command line holds 32,767 characters on
+    /// Windows, and a pathspec would read `[a].md` as a pattern. `update-index` does both in every
+    /// git version, unlike `--pathspec-from-file` (git 2.26).
     pub fn commit_paths_in(
         &self,
         dir: &Path,
@@ -709,20 +833,146 @@ impl MemoryStore {
         if paths.is_empty() {
             return Ok(None);
         }
-        let mut add = vec!["add", "-A", "--"];
-        add.extend(paths.iter().map(String::as_str));
-        self.git_ok(dir, &add)?;
-        let mut staged = vec!["diff", "--cached", "--quiet", "--"];
-        staged.extend(paths.iter().map(String::as_str));
-        if self.git_in(dir, &staged)?.success {
+        let mut listed = paths.join("\0").into_bytes();
+        listed.push(0);
+        let stage = [
+            "update-index",
+            "-z",
+            "--add",
+            "--remove",
+            "--replace",
+            "--stdin",
+        ];
+        self.git_fed(dir, None, &stage, Some(&listed))?;
+        let staged = self.git_ok(
+            dir,
+            &["diff", "--cached", "--name-only", "--no-renames", "-z"],
+        )?;
+        let wanted: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
+        let (ours, others): (Vec<&str>, Vec<&str>) = staged
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .partition(|path| wanted.contains(path));
+        if ours.is_empty() {
             return Ok(None);
         }
-        let mut commit = vec!["commit", "-q", "--no-verify", "-m", message, "--"];
-        commit.extend(paths.iter().map(String::as_str));
-        self.git_ok(dir, &commit)?;
+        if self
+            .git_in(dir, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])?
+            .success
+        {
+            return Err("git commit: a merge is in progress".to_owned());
+        }
+        let commit = ["commit", "-q", "--no-verify", "-m", message];
+        if others.is_empty() {
+            self.git_ok(dir, &commit)?;
+        } else {
+            // Something else is staged and stays so: commit from an index that has only `paths`.
+            let index = self
+                .paths
+                .runtime
+                .join(format!("commit-index-{}", crate::random_ids::random_id()));
+            let index = std::path::absolute(&index).map_err(|error| error.to_string())?;
+            let head = self.git_in(dir, &["rev-parse", "-q", "--verify", "HEAD"])?;
+            let committed = if head.success {
+                self.git_fed(dir, Some(&index), &["read-tree", "HEAD"], None)
+            } else {
+                Ok(String::new())
+            }
+            .and_then(|_| self.git_fed(dir, Some(&index), &stage, Some(&listed)))
+            .and_then(|_| self.git_fed(dir, Some(&index), &commit, None));
+            let _missing = std::fs::remove_file(&index);
+            committed?;
+        }
         Ok(Some(
             self.git_ok(dir, &["rev-parse", "HEAD"])?.trim().to_owned(),
         ))
+    }
+
+    /// The files that differ from `HEAD` only by line endings.
+    pub(crate) fn line_ending_changes(&self) -> Result<Vec<LineEndingChange>, String> {
+        let mut changes = Vec::new();
+        for file in self.committed_files()? {
+            let Some(committed) = file.content else {
+                continue;
+            };
+            let target = self.paths.repo.join(&file.path);
+            let Ok(text) = std::fs::read_to_string(&target) else {
+                continue;
+            };
+            if text != committed && text.replace("\r\n", "\n") == committed.replace("\r\n", "\n") {
+                changes.push(LineEndingChange {
+                    target,
+                    found: text,
+                    committed,
+                });
+            }
+        }
+        Ok(changes)
+    }
+
+    /// Give files that differ from `HEAD` only by line endings their committed text back: a git
+    /// with `core.autocrlf=true` checked them out, nobody edited them. A file that cannot be
+    /// restored stays as it is and holds nothing else back.
+    fn restore_line_endings(&self) {
+        match self.line_ending_changes() {
+            Ok(changes) => {
+                for change in changes {
+                    change.undo();
+                }
+            }
+            Err(error) => warn(&format!("memory line endings: {error}")),
+        }
+    }
+
+    /// Put `paths` back in the index as `HEAD` has them. The caller holds the writer lock.
+    pub(crate) fn unstage_paths(&self, paths: &BTreeSet<&str>) -> Result<(), String> {
+        let repo = &self.paths.repo;
+        let tree = self.git_ok(repo, &["ls-tree", "-r", "-z", "HEAD"])?;
+        let mut absent = paths.clone();
+        let mut entries = String::new();
+        let mut oid_length = 40;
+        for record in tree.split('\0') {
+            let Some((entry, path)) = record.split_once('\t') else {
+                continue;
+            };
+            oid_length = entry.rsplit(' ').next().map_or(oid_length, str::len);
+            if absent.remove(path) {
+                entries.push_str(record);
+                entries.push('\0');
+            }
+        }
+        for path in absent {
+            entries.push_str(&format!("0 {}\t{path}\0", "0".repeat(oid_length)));
+        }
+        self.git_fed(
+            repo,
+            None,
+            &["update-index", "-z", "--index-info"],
+            Some(entries.as_bytes()),
+        )
+        .map(|_| ())
+    }
+
+    /// Whether this repository never had a commit, so it holds no memory. `false` for one whose
+    /// `HEAD` should name a commit and cannot be read. Reads files only: most stores of a machine
+    /// may be like this.
+    pub fn never_committed(&self) -> bool {
+        let git = self.paths.repo.join(".git");
+        let Ok(head) = std::fs::read_to_string(git.join("HEAD")) else {
+            return false;
+        };
+        let Some(branch) = head.trim().strip_prefix("ref: ") else {
+            return false;
+        };
+        let packed = match std::fs::read_to_string(git.join("packed-refs")) {
+            Ok(refs) => refs
+                .lines()
+                .any(|line| line.split_once(' ').is_some_and(|(_, name)| name == branch)),
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        };
+        let logged =
+            std::fs::metadata(git.join("logs").join("HEAD")).is_ok_and(|log| log.len() > 0);
+        !packed && !logged && !git.join(branch).exists() && !git.join("reftable").exists()
     }
 
     /// Every committed content file at `HEAD`, read with `ls-tree` and `cat-file --batch` (§4.1).
@@ -810,13 +1060,17 @@ impl MemoryStore {
         out
     }
 
-    /// Take the writer lock, waiting up to 5 s for a live holder (§3.3).
+    /// Take the writer lock, waiting up to 5 s for a live holder (§3.3), and undo converted line
+    /// endings: every writer then reads and commits the committed text, so its commit holds its
+    /// own change only.
     pub fn writer_lock(&self, purpose: &str) -> Result<WriterGuard, String> {
-        acquire_lock(
+        let guard = acquire_lock(
             &crate::locks::memory_writer_lock_path(&self.paths.locks),
             purpose,
             WRITER_LOCK_WAIT,
-        )
+        )?;
+        self.restore_line_endings();
+        Ok(guard)
     }
 
     fn push_state_path(&self) -> PathBuf {
@@ -1264,14 +1518,27 @@ mod tests {
 
     #[test]
     fn a_configured_agent_name_is_made_safe() {
+        // The path may exist on the machine that runs this, as a checkout with an origin.
+        struct NoCheckout;
+        impl GitLayoutProbe for NoCheckout {
+            fn entry_kind(&self, _: &Path) -> Option<GitEntryKind> {
+                None
+            }
+            fn read_text(&self, _: &Path) -> Option<String> {
+                None
+            }
+            fn real_path(&self, _: &Path) -> Option<PathBuf> {
+                None
+            }
+        }
         let view = serde_json::json!({"memory": {"agent": "My Agent"}});
         assert_eq!(
-            identity_for(&view, Path::new("/home/projects/mhc")),
+            identity_with(&view, Path::new("/home/projects/mhc"), &NoCheckout),
             "my-agent"
         );
         let auto = serde_json::json!({"memory": {"agent": "auto"}});
         assert_eq!(
-            identity_for(&auto, Path::new("/home/projects/mhc")),
+            identity_with(&auto, Path::new("/home/projects/mhc"), &NoCheckout),
             "mhc-e1e16759"
         );
     }
@@ -1346,6 +1613,123 @@ mod tests {
         );
         assert_ne!(on_feat_unset, on_feat_git);
         assert_eq!(identity_for(&unset, &main), identity_for(&git_view, &main));
+    }
+
+    /// Ferryx derives the same identity for other harnesses and pins the same pair
+    /// (`agent_memory_project.rs`). A change here splits their memory from mhc's.
+    #[test]
+    fn a_remote_identity_is_the_one_other_programs_expect() {
+        let dir = tempfile::tempdir().expect("dir");
+        git(dir.path(), &["init", "-q"]);
+        let origin = "git@github.com:Indosaram/ferryx.git";
+        git(dir.path(), &["remote", "add", "origin", origin]);
+        assert_eq!(
+            derive_remote_identity(dir.path(), &FsLayoutProbe).as_deref(),
+            Some("ferryx-787dc34f")
+        );
+    }
+
+    #[test]
+    fn remote_identity_joins_every_checkout_of_one_origin() {
+        let dir = tempfile::tempdir().expect("dir");
+        let first = dir.path().join("one").join("app");
+        let second = dir.path().join("two").join("renamed-clone");
+        let plain = dir.path().join("plain");
+        for (checkout, origin) in [
+            (&first, Some("git@GitHub.com:Me/App.git")),
+            (&second, Some("https://me:ghp_token@github.com/me/app/")),
+            (&plain, None),
+        ] {
+            std::fs::create_dir_all(checkout.join("src")).expect("checkout");
+            git(checkout, &["init", "-q"]);
+            if let Some(origin) = origin {
+                git(checkout, &["remote", "add", "origin", origin]);
+            }
+        }
+        git(
+            &first,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        let worktree = dir.path().join("wt-feature");
+        git(
+            &first,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                &worktree.to_string_lossy(),
+            ],
+        );
+        // An untracked file in the worktree does not change its identity.
+        std::fs::write(worktree.join("scratch.txt"), "wip").expect("dirty");
+
+        let hash: String = sha256_hex("github.com/me/app").chars().take(8).collect();
+        let expected = format!("app-{hash}");
+        let unset = serde_json::json!({"memory": {}});
+        let remote = serde_json::json!({"memory": {"auto_identity": "remote"}});
+        for view in [&unset, &remote] {
+            for cwd in [&first, &first.join("src"), &second, &worktree] {
+                assert_eq!(identity_for(view, cwd), expected, "{}", cwd.display());
+            }
+        }
+        assert_eq!(
+            remote_identity_with(&unset, &worktree, &FsLayoutProbe).as_deref(),
+            Some(expected.as_str())
+        );
+
+        // A repository without an origin keeps its path identity.
+        assert_eq!(
+            identity_for(&unset, &plain),
+            derive_identity(&plain, &FsLayoutProbe)
+        );
+        assert_eq!(identity_for(&unset, &plain), derive_path_identity(&plain));
+        assert_eq!(remote_identity_with(&unset, &plain, &FsLayoutProbe), None);
+
+        // Explicit modes and an explicit agent name are unchanged.
+        let path_view = serde_json::json!({"memory": {"auto_identity": "path"}});
+        assert_eq!(
+            identity_for(&path_view, &first),
+            derive_path_identity(&first)
+        );
+        assert_ne!(
+            identity_for(&path_view, &first),
+            identity_for(&path_view, &second)
+        );
+        assert_eq!(
+            remote_identity_with(&path_view, &first, &FsLayoutProbe),
+            None
+        );
+        let agent = serde_json::json!({"memory": {"agent": "My Agent"}});
+        assert_eq!(identity_for(&agent, &first), "my-agent");
+        assert_eq!(remote_identity_with(&agent, &first, &FsLayoutProbe), None);
+
+        // The mnemopi project bank comes from the same key.
+        let bank = crate::banks::project_bank(&first);
+        assert_eq!(bank, expected);
+        assert_eq!(crate::banks::project_bank(&second), bank);
+        assert_eq!(crate::banks::project_bank(&worktree), bank);
+        assert_eq!(
+            crate::banks::project_bank(&plain),
+            crate::banks::path_bank(&plain)
+        );
+
+        // The path-keyed identities adoption reads never include the remote one.
+        let sources = path_keyed_identities(&worktree, &FsLayoutProbe);
+        assert!(sources.contains(&derive_path_identity(&worktree)));
+        assert!(sources.contains(&derive_identity(&worktree, &FsLayoutProbe)));
+        assert!(!sources.contains(&expected));
     }
 
     #[test]
@@ -1638,6 +2022,88 @@ mod tests {
             )
             .expect("user.name");
         assert_eq!(name.trim(), "mhc memory");
+    }
+
+    const HUMAN: &str = "system/human.md";
+
+    /// A store whose files on disk, [`HUMAN`] and `note`, got CRLF from another git, and the
+    /// committed text of [`HUMAN`].
+    fn converted_store(dir: &Path, note: &str) -> (MemoryStore, String) {
+        let store = MemoryStore::new(dir, "proj-12345678");
+        store.open().expect("open");
+        std::fs::create_dir_all(store.paths.repo.join("notes")).expect("notes");
+        std::fs::write(
+            store.paths.repo.join(note),
+            "---\ndescription: a\n---\nbody\n",
+        )
+        .expect("note");
+        store.commit_paths(&[note.to_owned()], "a").expect("commit");
+        for path in [note, HUMAN] {
+            let committed = store.committed_text(path).expect("committed");
+            std::fs::write(store.paths.repo.join(path), committed.replace('\n', "\r\n"))
+                .expect("write");
+        }
+        let committed = store.committed_text(HUMAN).expect("committed");
+        (store, committed)
+    }
+
+    fn on_disk(store: &MemoryStore, path: &str) -> String {
+        std::fs::read_to_string(store.paths.repo.join(path)).expect("read")
+    }
+
+    #[test]
+    fn an_edit_saved_while_line_endings_are_restored_stays() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (store, committed) = converted_store(dir.path(), "notes/a.md");
+        let changes = store.line_ending_changes().expect("changes");
+        assert_eq!(changes.len(), 2);
+        std::fs::write(store.paths.repo.join("notes/a.md"), "edited\r\n").expect("edit");
+
+        changes.iter().for_each(LineEndingChange::undo);
+
+        assert_eq!(on_disk(&store, "notes/a.md"), "edited\r\n");
+        assert_eq!(on_disk(&store, HUMAN), committed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_whose_line_endings_cannot_be_restored_holds_nothing_back() {
+        let dir = tempfile::tempdir().expect("dir");
+        // The longest name a file can have leaves no room for the longer one of the temporary file
+        // next to it, whoever runs this. Permissions would not stop root.
+        let note = format!("notes/{}.md", "a".repeat(255 - ".md".len()));
+        let (store, committed) = converted_store(dir.path(), &note);
+
+        let locked = store.writer_lock("test");
+
+        assert!(locked.is_ok());
+        assert!(on_disk(&store, &note).contains("\r\n"));
+        assert_eq!(on_disk(&store, HUMAN), committed);
+    }
+
+    #[test]
+    fn a_store_whose_config_is_locked_opens_and_is_pinned_later() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        store.open().expect("open");
+        git(
+            &store.paths.repo,
+            &["config", "--local", "core.autocrlf", "true"],
+        );
+        let lock = store.paths.repo.join(".git/config.lock");
+        std::fs::write(&lock, "").expect("lock");
+        assert_eq!(store.open(), Ok(false));
+
+        std::fs::remove_file(&lock).expect("unlock");
+        store.open().expect("reopen");
+
+        let set = store
+            .git_ok(
+                &store.paths.repo,
+                &["config", "--local", "--get", "core.autocrlf"],
+            )
+            .expect("core.autocrlf");
+        assert_eq!(set.trim(), "false");
     }
 
     #[test]
