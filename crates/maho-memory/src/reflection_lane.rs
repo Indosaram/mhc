@@ -2181,8 +2181,8 @@ mod tests {
         );
         child.permissions = ChildPermissions {
             preset: Some("read-only".to_owned()),
-            rules: None,
             exclude_tools: vec!["computer".to_owned()],
+            ..ChildPermissions::default()
         };
         assert_eq!(
             command_line(&child, &launch),
@@ -2269,6 +2269,7 @@ mod tests {
                 preset: Some("read-only".to_owned()),
                 rules: Some("bash:git status=allow".to_owned()),
                 exclude_tools: vec!["computer".to_owned()],
+                ..ChildPermissions::default()
             },
         };
         let value = format!("bash:git status=allow,{rules}");

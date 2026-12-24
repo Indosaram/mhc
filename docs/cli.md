@@ -59,7 +59,8 @@ untrusted until a decision is saved, `--approve` is passed or `defaultProjectTru
 | Mode | `--print` / `-p` (one shot), `--mode text\|json\|rpc`, `--tui-mode regular\|fullscreen`, `--offline` |
 | Sessions | `--continue` / `-c`, `--resume` / `-r`, `--session <path\|id>`, `--session-id <id>`, `--fork <path\|id>`, `--session-dir <dir>`, `--no-session`, `--name` / `-n <name>`, `--export <file> [out.html]` |
 | Tools | `--tools` / `-t <list>` (allowlist), `--exclude-tools` / `-xt <list>`, `--no-tools` / `-nt`, `--no-builtin-tools` / `-nbt` |
-| MCP | `--mcp-config <file>` (MCP servers for this session only, from one JSON file; see [Session MCP servers](#session-mcp-servers)) |
+| MCP | `--mcp-config <file>` (MCP servers for this session only, from one JSON file; see [Session MCP servers](#session-mcp-servers)), `--no-mcp` (no MCP server at all for this run: configured, plugin, skill and built-in ones (`ast_grep`, `context7`, `grep_app`, `git_bash`) are neither started nor contacted; `--mcp-config` is unknown beside it) |
+| Memory | `--no-memory` (run without the long-term memory engine: no tools, no recall in the prompt, no background lanes) |
 | Prompt | `--system-prompt <text>`, `--append-system-prompt <text\|file>` (repeatable), `--no-context-files` / `-nc` (skip `AGENTS.md` / `CLAUDE.md`) |
 | Resources | `--extension` / `-e <path>`, `--no-extensions` / `-ne`, `--skill <path>`, `--no-skills` / `-ns`, `--prompt-template <path>`, `--no-prompt-templates` / `-np`, `--theme <path>`, `--use-theme <name>`, `--no-themes` |
 | RPC host | `--multi-session`, `--listen <stdio://\|unix://path>`, `--session-runtime in-process\|worker` |
@@ -68,7 +69,13 @@ untrusted until a decision is saved, `--approve` is passed or `defaultProjectTru
 
 Extensions can register more flags; they are listed at the end of `mhc --help`. The delegation
 tools can also be removed in settings with `"disabledBuiltinExtensions": ["task"]` (and
-`"workpool"` for the worker side).
+`"workpool"` for the worker side), and the memory engine with `"disabledBuiltinExtensions": ["memory"]`.
+An `enabledBuiltinExtensions` list that does not name `memory` keeps it on.
+
+`--no-extensions` only turns off extension discovery, so memory and MCP servers stay; use
+`--no-memory` and `--no-mcp` for those. Delegated tasks, threads, memory lanes and scheduled jobs a
+session starts inherit both flags. A `--no-session` run never starts facts extraction, reflection or
+dreaming, `/reflect` and `/dream` included.
 
 ### Git Bash on Windows
 

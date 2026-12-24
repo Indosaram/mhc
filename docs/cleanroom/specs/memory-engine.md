@@ -559,6 +559,9 @@ snapshot_max_bytes: 2 MiB}`:
   conversation back (`cursor::backing_off`, `memory-cursor.md`);
 - `/reflect [focus]` reserves a `Manual` run for the current session.
 
+A session that has no session file (`--no-session`) triggers nothing: no facts extraction or hand-off
+(§7.1), no journal update, no manual, idle or shutdown run.
+
 The journal snapshot state (completed steps, reflected steps, pending compaction, unreflected
 bytes) is kept per session in `runtime/reflection-sessions/<session>.json` and survives restarts.
 

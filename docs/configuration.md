@@ -232,6 +232,10 @@ proxy that re-signs TLS traffic.
 
 Memory commits ignore inherited `GIT_*` repository and author variables.
 
+To run without the engine, set `memory.enabled` to `false`, list `"memory"` in
+`disabledBuiltinExtensions` in `settings.json`, or pass `--no-memory` for one run. A `--no-session`
+run keeps the memory tools but starts none of the lanes below (facts, reflection, dreams).
+
 With `memory.enabled` on (the default) and `git` on `PATH`, `<builtin:memory>` runs a git-backed
 memory engine next to the `retain`/`recall` tools:
 

@@ -200,6 +200,8 @@ fn is_binding_entry(data: &Value) -> bool {
 pub(crate) struct ResidentHistory {
     history: Vec<Value>,
     pub(crate) materialized: std::sync::atomic::AtomicUsize,
+    /// The file the session is saved in; `None` for a `--no-session` run.
+    file: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -208,6 +210,7 @@ impl ResidentHistory {
         Self {
             history,
             materialized: std::sync::atomic::AtomicUsize::new(0),
+            file: None,
         }
     }
 
@@ -251,7 +254,7 @@ impl maho_ext_api::ToolSessionManager for ResidentHistory {
         "s1"
     }
     fn session_file(&self) -> Option<&Path> {
-        None
+        self.file.as_deref()
     }
 }
 
@@ -727,6 +730,12 @@ impl Engine {
         !self.memory_denied()
     }
 
+    /// Whether a lane may run for `session`: its transcript is open to the lanes and is kept on
+    /// disk. A `--no-session` run leaves nothing behind, so no lane reads it or outlives it.
+    fn lanes_run_for(&self, session: &dyn maho_ext_api::SessionManager) -> bool {
+        self.lanes_allowed() && session.session_file().is_some()
+    }
+
     fn warn_off_once(&self, ctx: &ExtensionContext) {
         if let Some(reason) = self
             .off_reason
@@ -1073,8 +1082,8 @@ impl Engine {
         conversation: impl FnOnce() -> crate::facts_lane::Conversation,
     ) -> Option<tokio::task::JoinHandle<FactsOutcome>> {
         // An extraction writes facts and agreements, so a recall-only session never starts one
-        // (`memory-surface.md` §0.4, `session-policy.md` §4.6).
-        if !self.lanes_allowed()
+        // (`memory-surface.md` §0.4, `session-policy.md` §4.6), nor does a `--no-session` run.
+        if !self.lanes_run_for(ctx.session_manager.as_ref())
             || !state.config.flag("/facts/enabled", true)
             || ctx.session_manager.is_child_session()
         {
@@ -1184,7 +1193,7 @@ impl Engine {
 
     /// `agent_settled`: the facts debounce, the reflection step, and the idle-dream timer (§7.1, §8.1);
     /// then the run cards and the footer status (`memory-surface.md` §1, §11). A recall-only session
-    /// runs none of it (`session-policy.md` §4.6).
+    /// runs none of it (`session-policy.md` §4.6); a `--no-session` run only the cards and the status.
     ///
     /// The three steps share one read of the session history, and the reflection step's journal
     /// and scheduler-lock work runs on tokio's blocking pool while the settle awaits it.
@@ -1195,6 +1204,11 @@ impl Engine {
         let Some(state) = self.cached(ctx.session_manager.session_id()) else {
             return;
         };
+        if !self.lanes_run_for(ctx.session_manager.as_ref()) {
+            self.notice_runs(ctx, sender, &state);
+            publish_status(ctx, &state.store);
+            return;
+        }
         // Taken before the reflection await, so a turn started while it runs still cancels the
         // idle dream this settle schedules.
         let generation = state.turn_generation.load(Ordering::Relaxed);
@@ -1272,7 +1286,7 @@ impl Engine {
         else {
             return;
         };
-        if !self.lanes_allowed() {
+        if !self.lanes_run_for(ctx.session_manager.as_ref()) {
             return;
         }
         if let Some(state) = self.cached(ctx.session_manager.session_id()) {
@@ -1290,7 +1304,7 @@ impl Engine {
         if quit {
             join_pending_handoff();
         }
-        if !self.lanes_allowed() {
+        if !self.lanes_run_for(ctx.session_manager.as_ref()) {
             return;
         }
         let Some(state) = self.cached(ctx.session_manager.session_id()) else {
@@ -1494,6 +1508,9 @@ impl Engine {
         raw: &str,
     ) -> Result<String, String> {
         let mut selection = crate::run_scope::parse(raw, dream)?;
+        if ctx.session_manager.session_file().is_none() {
+            return Err("Memory: a session that is not saved starts no memory run.".to_owned());
+        }
         let entries = conversation_of(ctx).entries;
         let state = self
             .session(ctx, Some(sender))
@@ -2233,6 +2250,20 @@ mod tests {
         assert!(open.lanes_allowed());
     }
 
+    /// Issue #36: a `--no-session` run has no session file and starts no lane.
+    #[test]
+    fn only_a_saved_session_runs_the_lanes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let view = serde_json::json!({});
+        let engine = Engine::new(dir.path(), &view);
+        let mut session = ResidentHistory::new(Vec::new());
+        assert!(!engine.lanes_run_for(&session));
+        session.file = Some(dir.path().join("s1.jsonl"));
+        assert!(engine.lanes_run_for(&session));
+        let denied = Engine::new(dir.path(), &view).with_role(denied_role());
+        assert!(!denied.lanes_run_for(&session));
+    }
+
     #[test]
     fn resetting_notices_lets_the_next_projection_warn_again() {
         let dir = tempfile::tempdir().expect("dir");
@@ -2339,6 +2370,7 @@ mod tests {
                 preset: Some("read-only".to_owned()),
                 rules: Some("bash=deny".to_owned()),
                 exclude_tools: vec!["computer".to_owned(), "computer_*".to_owned()],
+                ..ChildPermissions::default()
             },
         };
         let args: Vec<String> = launch

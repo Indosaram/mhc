@@ -701,7 +701,7 @@ fn run() -> Result<(), String> {
                 &agent_dir,
                 settings,
                 &config.resolved_extension_paths(),
-                parsed.no_extensions,
+                parsed.extension_switches(),
             )
             .await
         })?;
@@ -799,7 +799,7 @@ fn run() -> Result<(), String> {
                     &cwd_text,
                     &agent_dir,
                     &config.resolved_extension_paths(),
-                    parsed.no_extensions,
+                    parsed.extension_switches(),
                 )
                 .await?;
             // senpi main.ts:129-136 `collectExtensionLoadDiagnostics`: a failed load warns and listing continues.

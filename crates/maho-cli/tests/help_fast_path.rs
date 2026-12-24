@@ -253,6 +253,9 @@ fn help_trust_reads_only_a_recorded_decision_and_the_scope_mirrors_the_launch() 
         scope.cli_extension_paths,
         vec![std::path::PathBuf::from("./ext.js")]
     );
-    assert!(!scope.no_extensions && scope.project_trusted);
+    assert!(
+        scope.switches == maho_cli::cli::default_extensions::ExtensionSwitches::default()
+            && scope.project_trusted
+    );
     assert_eq!((scope.cwd, scope.agent_dir), (cwd.clone(), agent.clone()));
 }

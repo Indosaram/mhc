@@ -33,7 +33,7 @@ pub async fn resolve_help_extension_flags(
     agent_dir: &str,
     mut settings_manager: maho_core::settings_manager::SettingsManager,
     additional_extension_paths: &[String],
-    no_extensions: bool,
+    switches: super::default_extensions::ExtensionSwitches,
 ) -> Result<HelpExtensionFlagsResult, String> {
     let (widget_sender, _widget_requests) = tokio::sync::mpsc::unbounded_channel();
     let factories = super::default_extensions::assembled_factories(
@@ -51,7 +51,7 @@ pub async fn resolve_help_extension_flags(
         &cwd_text,
         agent_dir,
         additional_extension_paths,
-        no_extensions,
+        switches,
     )
     .await?;
     let loaded =

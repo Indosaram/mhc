@@ -342,7 +342,7 @@ async fn command_settings(
                 &cwd,
                 &agent_dir,
                 &[],
-                false,
+                Default::default(),
                 mode,
                 ui,
             )
