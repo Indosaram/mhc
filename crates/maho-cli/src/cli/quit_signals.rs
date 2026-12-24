@@ -172,15 +172,21 @@ impl Quit {
     /// Runs one step before the session cleanup. With a deadline a slow step is given up, so that
     /// the session is still saved.
     pub async fn step(&self, name: &str, work: impl Future<Output = ()>) {
-        if self.deadline.is_none() {
-            return work.await;
-        }
-        let limit = self.at_most(CONSOLE_CLOSE_STEP_LIMIT);
-        if tokio::time::timeout(limit, work).await.is_err() {
+        if !self.finishes(work).await {
             maho_core::hidden_stdout_log::append_debug_note(&format!(
-                "{name} did not end within {limit:?} of the console closing; went on without it"
+                "{name} took too long while the console closed; went on without it"
             ));
         }
+    }
+
+    /// Whether `work` ended within the time of one step.
+    async fn finishes(&self, work: impl Future<Output = ()>) -> bool {
+        if self.deadline.is_none() {
+            work.await;
+            return true;
+        }
+        let limit = self.at_most(CONSOLE_CLOSE_STEP_LIMIT);
+        tokio::time::timeout(limit, work).await.is_ok()
     }
 
     /// Ends the commands that would outlive mhc. They go first: saving can wait, and what still runs
@@ -236,8 +242,8 @@ mod tests {
     async fn a_stuck_step_leaves_time_to_save_the_session_when_the_console_closes() {
         let closing = Quit::on(QuitSignal::Terminate, true);
         // Two steps come before the session cleanup, and neither ends.
-        closing.step("test", std::future::pending()).await;
-        closing.step("test", std::future::pending()).await;
+        assert!(!closing.finishes(std::future::pending()).await);
+        assert!(!closing.finishes(std::future::pending()).await);
         let left = closing.at_most(Duration::MAX);
         assert!(left >= Duration::from_millis(1900), "{left:?}");
     }

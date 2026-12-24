@@ -1194,23 +1194,24 @@ pub async fn run(mut parsed: Args, input_end: maho_rpc::rpc_mode::InputEnd) -> R
     // Windows the console events do.
     // RPC mode owns its SIGTERM/SIGHUP handling inside `run_rpc_mode` (connection release first) and
     // returns 143/129 as its exit code.
-    let (result, signal) = if matches!(mode, AppMode::Interactive | AppMode::Rpc) {
+    let (result, signalled) = if matches!(mode, AppMode::Interactive | AppMode::Rpc) {
         (run.await, None)
     } else {
         let mut signals = QuitSignals::listen()?;
+        let mut run = std::pin::pin!(run);
         tokio::select! {
-            result = run => (result, None),
-            signal = signals.recv() => (Ok(signal.exit_code()), Some(signal)),
+            result = &mut run => (result, None),
+            signal = signals.recv() => {
+                // Before `run` is dropped: that kills a running command on this thread, where a slow
+                // kill would stop the timers that limit the cleanup.
+                let quit = Quit::new(signal);
+                quit.end_tracked_children().await;
+                (Ok(signal.exit_code()), Some((signal, quit)))
+            }
         }
     };
-    let quit = match signal {
-        Some(signal) => {
-            let quit = Quit::new(signal);
-            quit.end_tracked_children().await;
-            Some(quit)
-        }
-        None => interactive_quit,
-    };
+    let signal = signalled.map(|(signal, _)| signal);
+    let quit = signalled.map(|(_, quit)| quit).or(interactive_quit);
     // senpi `runtime.dispose({ processExit: true })`: the process exits right after, so quit-time handlers
     // share the total quit budget. That budget bounds the handlers, not the teardown waits around
     // them, so the cleanup as a whole is bounded too: the terminal is already restored and the
