@@ -48,13 +48,17 @@ async fn auto_update_at(
             Ok(AutoUpdate::Installed(installed))
         }
         Ok(None) => Ok(AutoUpdate::Busy),
-        Err(error) => Err(remember(failures, &release.tag, error, now)),
+        Err(error) => Err(remember(failures, &release.tag, error, now).await),
     }
 }
 
 /// Records `error` and returns it, with the reason when it could not be recorded.
-fn remember(failures: &release::FailureLog, tag: &str, error: String, now: u64) -> String {
-    match failures.record(tag, &error, now) {
+async fn remember(failures: &release::FailureLog, tag: &str, error: String, now: u64) -> String {
+    let recorded = {
+        let (failures, tag, error) = (failures.clone(), tag.to_owned(), error.clone());
+        install::blocking(move || failures.record(&tag, &error, now)).await
+    };
+    match recorded {
         Ok(()) => error,
         Err(unrecorded) => format!("{error}; {unrecorded}"),
     }
@@ -74,7 +78,7 @@ pub async fn auto_refresh_launcher() -> Result<(), String> {
     match install::refresh_launcher(&layout.root).await {
         Ok(true) => failures.clear(),
         Ok(false) => Ok(()),
-        Err(error) => Err(remember(&failures, &layout.version, error, now)),
+        Err(error) => Err(remember(&failures, &layout.version, error, now).await),
     }
 }
 

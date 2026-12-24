@@ -529,6 +529,13 @@ fn write_cache_atomic(path: &Path, record: &impl Serialize) -> Result<(), String
         .map_err(|e| format!("failed to replace {}: {e}", path.display()))
 }
 
+/// Caches the answer of a lookup. Sessions share the file, so replacing it can wait for another one; a
+/// failure only means that the next lookup asks again.
+async fn store_answer(path: &Path, record: CacheRecord) {
+    let path = path.to_path_buf();
+    let _ = super::install::blocking(move || write_cache_atomic(&path, &record)).await;
+}
+
 pub(super) fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -546,6 +553,7 @@ struct FailureRecord {
 
 /// The last failure of an unattended step, kept beside the release cache, so that starting mhc again does
 /// not repeat the step at once.
+#[derive(Clone)]
 pub(super) struct FailureLog {
     path: PathBuf,
 }
@@ -696,7 +704,7 @@ pub async fn available_cached_with(
                 release: Some(rel.clone()),
                 failure_reason: None,
             };
-            let _ = write_cache_atomic(cache_path, &record);
+            store_answer(cache_path, record).await;
             if installed_version().and_then(|current| compare_versions(&rel.version, &current))
                 == Ok(Ordering::Greater)
             {
@@ -715,7 +723,7 @@ pub async fn available_cached_with(
                 release: None,
                 failure_reason: Some(err),
             };
-            let _ = write_cache_atomic(cache_path, &record);
+            store_answer(cache_path, record).await;
             None
         }
         Err(_) => {
@@ -728,7 +736,7 @@ pub async fn available_cached_with(
                 release: None,
                 failure_reason: Some("release check timed out after 5s".to_string()),
             };
-            let _ = write_cache_atomic(cache_path, &record);
+            store_answer(cache_path, record).await;
             None
         }
     }

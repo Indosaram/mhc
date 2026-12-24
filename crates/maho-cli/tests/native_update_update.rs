@@ -270,6 +270,39 @@ async fn an_update_with_a_broken_launcher_keeps_the_old_install() {
     assert!(leftovers(&fx).is_empty(), "{:?}", leftovers(&fx));
 }
 
+/// The new launcher works until it has the name of the root launcher, so only the check after the swap fails.
+#[tokio::test]
+async fn a_launcher_that_fails_once_installed_is_swapped_back() {
+    let fx = fixture();
+    let (_, driver) = install_probe(&fx);
+    let before = launcher_bytes(&fx);
+    let package = probe_package(&fx, false);
+    let probe = std::fs::read(env!("CARGO_BIN_EXE_mhc-update-probe")).expect("read the probe");
+    set_launcher(&fx, &package, &probe);
+    // The probe reads the manifest beside itself.
+    std::fs::write(
+        fx.root.join("manifest.json"),
+        serde_json::json!({"probeVersion": NEW_VERSION, "probeFailNamed": "mhc"}).to_string(),
+    )
+    .expect("write the probe manifest");
+    let output = update_with(&fx, &driver, NEW_VERSION, &package, &[]).await;
+    assert_status(&output, false);
+    let reported = output_text(&output);
+    assert!(
+        !reported.contains("the new launcher does not work"),
+        "it failed before the swap: {reported}"
+    );
+    assert!(
+        reported.contains("candidate version check failed"),
+        "{reported}"
+    );
+    assert!(reported.contains("previous version restored"), "{reported}");
+    assert!(launcher_bytes(&fx) == before, "the launcher changed");
+    assert_eq!(pointer(&fx), (real_version(), None));
+    assert_eq!(printed_version(&fx).await, real_version());
+    assert!(leftovers(&fx).is_empty(), "{:?}", leftovers(&fx));
+}
+
 /// The updater of an older mhc switched to this version without its launcher.
 #[tokio::test]
 async fn an_up_to_date_install_still_gets_its_launcher() {

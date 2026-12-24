@@ -74,20 +74,22 @@ pub fn relative_path(value: &str) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
-pub fn sha256(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+fn digest(path: &Path) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 65536];
     loop {
-        let count = file
-            .read(&mut buffer)
-            .map_err(|e| format!("hash {}: {e}", path.display()))?;
+        let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
         }
         hash.update(&buffer[..count]);
     }
     Ok(format!("{:x}", hash.finalize()))
+}
+
+pub fn sha256(path: &Path) -> Result<String, String> {
+    digest(path).map_err(|e| format!("hash {}: {e}", path.display()))
 }
 
 fn regular_files(
@@ -127,15 +129,14 @@ pub fn files(root: &Path) -> Result<BTreeSet<PathBuf>, String> {
     Ok(files)
 }
 
-/// Whether `right` is a regular file with the content and, on Unix, the permissions of `left`.
-pub fn same_file(left: &Path, right: &Path) -> Result<bool, String> {
-    let failed =
-        |path: &Path, error: std::io::Error| format!("inspect {}: {error}", path.display());
-    let expected = fs::symlink_metadata(left).map_err(|error| failed(left, error))?;
+/// Whether `right` is a regular file with the content and, on Unix, the permissions of `left`. The error is
+/// the one of the system, so that a caller can wait for a file another program has open.
+pub fn same_file(left: &Path, right: &Path) -> std::io::Result<bool> {
+    let expected = fs::symlink_metadata(left)?;
     let actual = match fs::symlink_metadata(right) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(failed(right, error)),
+        Err(error) => return Err(error),
     };
     #[cfg(unix)]
     {
@@ -147,7 +148,7 @@ pub fn same_file(left: &Path, right: &Path) -> Result<bool, String> {
     if !actual.is_file() || actual.len() != expected.len() {
         return Ok(false);
     }
-    Ok(sha256(left)? == sha256(right)?)
+    Ok(digest(left)? == digest(right)?)
 }
 
 /// Checks a downloaded package: every listed file matches, and there are no others.

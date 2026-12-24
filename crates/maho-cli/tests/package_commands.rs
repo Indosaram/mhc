@@ -137,6 +137,20 @@ fn update_target_precedence_preserves_positional_source() {
     );
 }
 #[test]
+fn update_help_lists_the_flags_of_the_native_updater() {
+    let help = package_command_help(PackageCommand::Update);
+    let listed: Vec<_> = help
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    let parsed = parse_package_command(&args(&["update", "--force", "--allow-unsigned"])).unwrap();
+    assert!(parsed.force && parsed.allow_unsigned);
+    assert!(parsed.invalid_option.is_none());
+    for flag in ["--force", "--allow-unsigned"] {
+        assert!(listed.contains(&flag), "{flag} is missing:\n{help}");
+    }
+}
+#[test]
 fn update_conflicts_keep_first_error_and_models_target() {
     let parsed =
         parse_package_command(&args(&["update", "--all", "--models", "--self", "--force"]))
