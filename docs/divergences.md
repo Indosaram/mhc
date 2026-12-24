@@ -127,6 +127,7 @@ with the real paths it touched.
 | MINTTY-REFUSE | `crates/maho-cli/src/cli/startup.rs` | There is no such check | On Windows the terminal UI is refused with advice when stdin or stdout is a mintty pipe and not a console; `mhc config`, `mhc setup` without `--provider` and the `--resume` picker too. `install` and `remove` treat the project as untrusted instead of asking. Print, JSON and RPC modes work | `winpty mhc`, `MSYS=enable_pcon`, or another terminal |
 | WIN-STDIO-PRIVATE | `crates/maho-process-env/src/std_handles.rs`, `crates/maho-cli/src/main.rs`, `crates/maho-cli/src/bin/mhc_launcher.rs` | Child processes can inherit the standard handles | mhc and its launcher make their standard handles non-inheritable at startup, so a background process does not hold the caller's pipe open | N/A |
 | TOOL-PIN | `crates/maho-cli/src/utils/tools_manager.rs` | A missing `fd` or `rg` is downloaded from the latest GitHub release and installed without a checksum | One pinned release of each is downloaded, and an archive whose SHA-256 is not the recorded one is not installed | Install `fd` or `rg` yourself; one on `PATH` is used as it is |
+| TERM-NOTICE-ORDER | `crates/builtins/maho-ext-terminal/src/{session_bundle,extension_state,extension}.rs` | When a background job exits, its wake-source state is published first and its completion notice is sent after it | The notice is sent first, because a `-p` run ends once no awaited job is left and the session is idle | N/A |
 
 ## Further reading
 - [docs/parity.md](parity.md) — Upstream parity tracking and verification
