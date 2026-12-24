@@ -16,7 +16,17 @@ pub struct KnownProcess {
 }
 
 impl KnownProcess {
-    pub(crate) fn is_running(&self) -> bool {
+    /// The process that has `pid` now; `None` when there is none or the system does not tell its start.
+    pub fn find(pid: u32) -> Option<Self> {
+        start_token(pid).map(|start| Self { pid, start })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Whether the pid still names this process. An exited one counts until its parent waited for it.
+    pub fn is_running(&self) -> bool {
         start_token(self.pid).as_ref() == Some(&self.start)
     }
 }
@@ -225,6 +235,7 @@ mod tests {
     #[test]
     fn the_parent_is_read_after_any_program_name() {
         assert_eq!(parent_in_stat("41 (a) b (c) S 7 41 41"), Some(7));
+        assert_eq!(parent_in_stat("41 (\u{fffd}) R 9) S 7 41 41"), Some(7));
         assert_eq!(parent_in_stat("41 (cut) S"), None);
     }
 }

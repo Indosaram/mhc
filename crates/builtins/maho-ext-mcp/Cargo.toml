@@ -42,6 +42,8 @@ maho-interactive = { path = "../../maho-interactive" }
 maho-ext-hooks = { path = "../maho-ext-hooks", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
+# The descendants of a server, told apart from later processes with their pids.
+maho-pty = { path = "../../vendor/maho-pty" }
 rustix = { version = "=1.1.6", features = ["process", "fs"] }
 
 [dev-dependencies]
