@@ -733,6 +733,7 @@ pub async fn run(
             let (show_hardware_cursor, clear_on_shrink, _) = mode.terminal_settings();
             screen.base_mut().set_show_hardware_cursor(show_hardware_cursor);
             screen.base_mut().set_clear_on_shrink(clear_on_shrink);
+            mode.flush_terminal_writes(&mut terminal);
             let progress = mode.terminal_progress_active();
             if progress != *progress_active { terminal.set_progress(progress); *progress_active = progress; }
             let title = mode.terminal_window_title();
@@ -892,6 +893,8 @@ pub async fn run(
     }
     // Settings and session-rename writes still queued for the serial writer commit before exit.
     mode.finish_queued_writes();
+    // A copy made just before the exit still has to reach the terminal.
+    mode.flush_terminal_writes(&mut terminal);
     // senpi `shutdown`: drain in-flight Kitty key release events before stopping, so escape
     // sequences cannot leak to the parent shell over slow SSH (signal and interactive quit alike).
     terminal.drain_input(1000, 50);
