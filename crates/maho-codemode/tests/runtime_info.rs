@@ -88,3 +88,21 @@ mod fake_runtime {
         assert_eq!(runs(dir.path()), 2);
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn a_bun_that_is_only_a_cmd_file_is_probed() {
+    let dir = tempfile::tempdir().unwrap();
+    let shim = dir.path().join("bun.cmd");
+    std::fs::write(&shim, "@echo v1.4.0\r\n").unwrap();
+    let runtime = probe_js_runtime_info(&std::collections::HashMap::from([(
+        "Path".to_owned(),
+        dir.path().to_string_lossy().into_owned(),
+    )]));
+    assert_eq!(runtime.name, "bun");
+    assert_eq!(runtime.version, "1.4.0");
+    assert_eq!(
+        runtime.path.as_deref().map(std::path::Path::new),
+        Some(shim.as_path())
+    );
+}

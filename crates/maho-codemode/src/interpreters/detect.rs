@@ -96,16 +96,15 @@ pub(crate) fn remember_output(program: &str, args: &[String], output: ProbeOutpu
         .insert((program.to_owned(), args.to_vec()), output);
 }
 
-/// The path a bare command resolves to on this process's PATH (Unix: the same `execvp` lookup the
-/// spawn does); other commands, and every command on Windows, are kept as given, because
-/// Windows' own `bun.exe` lookup differs from `resolve_command_path`'s PATHEXT walk.
+/// The path a bare command resolves to on this process's PATH, by the lookup the kernel spawn and
+/// the runtime-info probe use; other commands are kept as given.
 fn resolved_program(command: String) -> String {
-    if cfg!(windows) || command.contains(['/', '\\']) {
+    if command.contains(['/', '\\']) {
         return command;
     }
     let environment = maho_support::utf8_env();
     let cwd = std::env::current_dir().unwrap_or_default();
-    super::resolve_command::resolve_command_path(&command, &environment, &cwd, cfg!(windows))
+    super::resolve_command::resolve_runtime_path(&command, &environment, &cwd, cfg!(windows))
         .map_or(command, |path| path.to_string_lossy().into_owned())
 }
 
