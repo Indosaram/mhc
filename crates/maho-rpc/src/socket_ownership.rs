@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::{fs, io, path::Path};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 pub const PUBLIC_SOCKET_IDENTITY_FILE: &str = "public-socket.owner";
 pub const SOCKET_IDENTITY_WAIT_MS: u64 = 30000;
 pub const MAX_SOCKET_PATH_BYTES: usize = 103;
@@ -98,11 +101,26 @@ pub async fn lsof_socket_holders(socket_path: String) -> Option<Vec<u32>> {
     by_path
 }
 
+/// The `lsof` to start: from `PATH`, else macOS's own one, whose folder a `PATH` can leave out.
+pub(crate) fn lsof_program() -> PathBuf {
+    lsof_program_with(
+        maho_support::which_safe("lsof"),
+        Path::new("/usr/sbin/lsof"),
+    )
+}
+
+fn lsof_program_with(on_path: Option<PathBuf>, system: &Path) -> PathBuf {
+    on_path
+        .or_else(|| system.is_file().then(|| system.to_owned()))
+        .unwrap_or_else(|| "lsof".into())
+}
+
 async fn lsof_holders_by_path(socket_path: &str) -> Option<Vec<u32>> {
-    let run = tokio::process::Command::new("lsof")
+    let run = tokio::process::Command::new(lsof_program())
         .args(["-t", "--", socket_path])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
         .output();
     let output = tokio::time::timeout(
         std::time::Duration::from_millis(HOLDER_PROBE_TIMEOUT_MS),
@@ -437,6 +455,32 @@ mod tests {
 #[cfg(all(test, unix))]
 mod listener_tests {
     use super::*;
+    #[test]
+    fn lsof_comes_from_the_search_path_then_from_the_system_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let [on_path, system] = ["bin", "sbin"].map(|folder| {
+            let folder = temp.path().join(folder);
+            fs::create_dir(&folder).expect("folder");
+            let program = folder.join("lsof");
+            fs::write(&program, "#!/bin/sh\n").expect("program");
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("mode");
+            program
+        });
+        let empty = temp.path().join("empty");
+        let lookup = |folder: &Path| {
+            maho_support::which_safe_in("lsof", folder.to_str().expect("utf-8 temp path"))
+        };
+        assert_eq!(
+            lsof_program_with(lookup(&temp.path().join("bin")), &system),
+            on_path
+        );
+        assert_eq!(lsof_program_with(lookup(&empty), &system), system);
+        assert_eq!(
+            lsof_program_with(lookup(&empty), &empty.join("lsof")),
+            Path::new("lsof")
+        );
+    }
     #[test]
     fn connect_errors_classify_by_platform() {
         assert_eq!(

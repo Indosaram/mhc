@@ -53,6 +53,17 @@ pub enum ResolvedProjectFile {
     Refused,
 }
 
+/// Whether `requested` reached `.git` or `node_modules` under another spelling (another case, or a
+/// Windows short name), which the check of the requested text cannot see.
+fn reaches_excluded_folder(requested: &str, real: &Path) -> bool {
+    real.file_name().is_some_and(|name| {
+        name != requested
+            && EXCLUDED_SEGMENTS
+                .iter()
+                .any(|excluded| name.eq_ignore_ascii_case(excluded))
+    })
+}
+
 fn is_missing_error(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ENOTDIR)
 }
@@ -67,6 +78,11 @@ async fn lstat_or_missing(path: &Path) -> std::io::Result<Option<std::fs::Metada
 
 /// Resolves `file` inside the real workspace root; `missing_folders` are the parent folders a write
 /// must create.
+///
+/// Existing folders are returned in the spelling they have on disk, so a volume that ignores case
+/// accepts either spelling. Links are refused, and so is a folder that resolves to anywhere but its
+/// own parent.
+// DIVERGENCE(packages/coding-agent/src/modes/rpc/project-file-path.ts): upstream keeps the requested spelling, and the store then refuses the write because the folder does not resolve to that text.
 pub async fn resolve_project_file(
     cwd: &Path,
     file: &ProjectFilePath,
@@ -75,18 +91,26 @@ pub async fn resolve_project_file(
     let mut missing_folders = Vec::new();
     let folder_count = file.segments.len().saturating_sub(1);
     for folder in &file.segments[..folder_count] {
-        current = current.join(folder);
+        let requested = current.join(folder);
         if !missing_folders.is_empty() {
-            missing_folders.push(current.clone());
+            missing_folders.push(requested.clone());
+            current = requested;
             continue;
         }
-        let Some(stat) = lstat_or_missing(&current).await? else {
-            missing_folders.push(current.clone());
+        let Some(stat) = lstat_or_missing(&requested).await? else {
+            missing_folders.push(requested.clone());
+            current = requested;
             continue;
         };
         if stat.file_type().is_symlink() || !stat.is_dir() {
             return Ok(ResolvedProjectFile::Refused);
         }
+        let real =
+            maho_core::paths::strip_verbatim_prefix(tokio::fs::canonicalize(&requested).await?);
+        if real.parent() != Some(current.as_path()) || reaches_excluded_folder(folder, &real) {
+            return Ok(ResolvedProjectFile::Refused);
+        }
+        current = real;
     }
     let file_name = file.segments.last().map(String::as_str).unwrap_or("");
     let absolute = current.join(file_name);
@@ -155,13 +179,69 @@ mod tests {
         assert!(parse_project_file_path("a\\AGENTS.md").is_none());
     }
 
-    #[cfg(unix)]
+    async fn write_through(cwd: &Path, path: &str, content: &str) {
+        let file = parse_project_file_path(path).expect("listed path");
+        let ResolvedProjectFile::Ok { absolute, .. } =
+            resolve_project_file(cwd, &file).await.expect("resolve")
+        else {
+            panic!("{path} was refused");
+        };
+        crate::project_file_store::replace_atomically(&absolute, content, None)
+            .await
+            .expect("write");
+    }
+
+    #[tokio::test]
+    async fn a_folder_is_addressed_in_the_spelling_the_volume_accepts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lower = dir.path().join("src");
+        let upper = dir.path().join("Src");
+        std::fs::create_dir(&lower).expect("lower");
+        let ignores_case = upper.exists();
+        if !ignores_case {
+            std::fs::create_dir(&upper).expect("upper");
+        }
+        write_through(dir.path(), "src/AGENTS.md", "first").await;
+        write_through(dir.path(), "Src/AGENTS.md", "second").await;
+        let read = |folder: &Path| {
+            std::fs::read_to_string(folder.join("AGENTS.md")).expect("written file")
+        };
+        assert_eq!(read(&upper), "second");
+        assert_eq!(read(&lower), if ignores_case { "second" } else { "first" });
+
+        // Another spelling of an excluded folder opens nothing where it is that folder.
+        std::fs::create_dir(dir.path().join(".git")).expect("git folder");
+        let file = parse_project_file_path(".GIT/AGENTS.md").expect("listed path");
+        let resolved = resolve_project_file(dir.path(), &file)
+            .await
+            .expect("resolve");
+        assert_eq!(resolved == ResolvedProjectFile::Refused, ignores_case);
+    }
+
+    #[test]
+    fn an_excluded_folder_is_recognised_behind_another_spelling() {
+        for (requested, real, excluded) in [
+            (".GIT", "/w/.git", true),
+            ("GIT~1", "/w/.git", true),
+            ("Node_Modules", "/w/node_modules", true),
+            ("Src", "/w/src", false),
+            // A separate folder on a volume that tells case apart.
+            (".GIT", "/w/.GIT", false),
+        ] {
+            assert_eq!(
+                reaches_excluded_folder(requested, Path::new(real)),
+                excluded,
+                "{requested} -> {real}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn resolve_project_file_refuses_symlinks_and_tracks_missing_folders() {
         let dir = tempfile::tempdir().expect("tempdir");
         let outside = tempfile::tempdir().expect("outside");
         let link = dir.path().join(".omo");
-        std::os::unix::fs::symlink(outside.path(), &link).expect("symlink");
+        maho_support::create_dir_link(outside.path(), &link).expect("directory link");
         let rule = parse_project_file_path(".omo/rules/r.md").expect("rule");
         assert_eq!(
             resolve_project_file(dir.path(), &rule)

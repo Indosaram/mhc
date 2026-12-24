@@ -90,8 +90,8 @@ async fn stat_socket_dev_ino(_path: String) -> Option<SocketIdentity> {
 }
 
 pub async fn socket_holders_by_identity(identity: SocketIdentity) -> Option<Vec<u32>> {
-    let mut cmd = tokio::process::Command::new("lsof");
-    cmd.args(["-U", "-w", "-F", "pn"]);
+    let mut cmd = tokio::process::Command::new(crate::socket_ownership::lsof_program());
+    cmd.args(["-U", "-w", "-F", "pn"]).kill_on_drop(true);
     let output = tokio::time::timeout(SCAN_TIMEOUT, cmd.output())
         .await
         .ok()?
