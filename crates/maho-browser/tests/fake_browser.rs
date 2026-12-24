@@ -55,7 +55,8 @@ fn with_fake<T>(run: impl FnOnce(&Path, PathBuf) -> T) -> Option<T> {
     std::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nFAKE_BROWSER_LOG='{}' exec '{}' \"$@\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >'{}'\nFAKE_BROWSER_LOG='{}' exec '{}' \"$@\"\n",
+            log.with_file_name("arguments").display(),
             log.display(),
             executable.display()
         ),
@@ -325,25 +326,68 @@ fn tools_drive_the_browser_and_its_viewport() {
 }
 
 #[test]
-fn a_browser_that_never_answers_reports_its_stderr() {
-    let Ok(dir) = tempfile::tempdir() else { return };
-    let script = dir.path().join("broken.sh");
-    if std::fs::write(
-        &script,
-        "#!/bin/sh\necho 'cannot open display' >&2\nexit 3\n",
-    )
-    .is_err()
-    {
-        return;
+fn the_tool_result_tells_once_that_root_has_no_sandbox() {
+    const NOTICE: &str = "Chrome runs without its sandbox because mhc runs as root.";
+    let ran = with_fake(|log, executable| {
+        for is_root in [true, false] {
+            let mut settings = BrowserExtension::from_env(log.with_file_name("computer-use"));
+            settings.launch.executable = Some(executable.clone());
+            settings.launch.is_root = is_root;
+            settings.cdp_url = None;
+            let mut session = Session::new(settings, Path::new("/tmp"));
+            let mut text = |params: Value| {
+                run_browser(&mut session, &params)
+                    .unwrap_or_else(|error| panic!("{error}"))
+                    .text
+            };
+            let opened = text(json!({"action": "open", "url": "https://fake.test/"}));
+            assert_eq!(opened.ends_with(NOTICE), is_root, "{opened}");
+            let arguments = std::fs::read_to_string(log.with_file_name("arguments"))
+                .unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(
+                arguments.lines().any(|argument| argument == "--no-sandbox"),
+                is_root,
+                "{arguments}"
+            );
+            let clicked = text(json!({"action": "click", "target": "e1"}));
+            assert!(!clicked.contains(NOTICE), "{clicked}");
+        }
+    });
+    if ran.is_none() {
+        eprintln!("skipped: python3 unavailable");
     }
+}
+
+/// The error of launching a stand-in browser that prints `message` and exits.
+fn failed_launch(message: &str) -> String {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("broken.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\necho '{message}' >&2\nexit 3\n"),
+    )
+    .expect("script");
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755));
-    let error = Browser::launch(&LaunchOptions {
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    Browser::launch(&LaunchOptions {
         executable: Some(script),
         ..LaunchOptions::default()
     })
     .err()
-    .unwrap_or_default();
+    .unwrap_or_default()
+}
+
+#[test]
+fn a_browser_without_a_usable_sandbox_reports_what_to_do() {
+    let error = failed_launch("No usable sandbox! If you are running on Ubuntu 23.10+");
+    assert!(error.contains("No usable sandbox!"), "{error}");
+    assert!(error.contains("mhc keeps the sandbox on"), "{error}");
+}
+
+#[test]
+fn a_browser_that_never_answers_reports_its_stderr() {
+    let error = failed_launch("cannot open display");
     assert!(error.contains("did not become ready"), "{error}");
     assert!(error.contains("cannot open display"), "{error}");
+    assert!(!error.contains("sandbox"), "{error}");
 }

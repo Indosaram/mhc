@@ -334,8 +334,17 @@ fn settle_note(settled: bool) -> &'static str {
     if settled { "" } else { " (still loading)" }
 }
 
-/// Runs one `browser` action.
+/// Runs one `browser` action. The first one that succeeds after a launch also tells its notice.
 pub fn run_browser(session: &mut Session, params: &Value) -> Result<Output, String> {
+    let mut output = browser_action(session, params)?;
+    if let Some(notice) = session.browser.as_mut().and_then(Browser::take_notice) {
+        output.text.push('\n');
+        output.text.push_str(notice);
+    }
+    Ok(output)
+}
+
+fn browser_action(session: &mut Session, params: &Value) -> Result<Output, String> {
     let action = required(params, "action", "browser")?;
     let name = str_param(params, "name").unwrap_or_else(|| DEFAULT_TAB.to_owned());
     let wait = match str_param(params, "wait_until") {

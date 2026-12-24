@@ -9,11 +9,10 @@ use crate::interrupt;
 use crate::launch::stealth::StealthState;
 use crate::launch::{self, LaunchFeatures};
 use crate::page::{NAVIGATION_TIMEOUT, Page, WaitUntil};
-use crate::transport::{self, READINESS_TIMEOUT, StdioTail};
+use crate::transport::{self, BrowserProcess, READINESS_TIMEOUT, StdioTail};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::Child;
 
 /// Tab name used when none is given (oh-my-pi `DEFAULT_TAB_NAME`).
 pub const DEFAULT_TAB: &str = "main";
@@ -43,6 +42,8 @@ pub struct LaunchOptions {
     /// Profile directory; a temporary one (removed on close) when `None`.
     pub user_data_dir: Option<PathBuf>,
     pub features: LaunchFeatures,
+    /// Turns Chrome's sandbox off ([`launch::runs_as_root`]).
+    pub is_root: bool,
     pub transport: TransportKind,
 }
 
@@ -55,6 +56,7 @@ impl Default for LaunchOptions {
             args: Vec::new(),
             user_data_dir: None,
             features: LaunchFeatures::default(),
+            is_root: launch::runs_as_root(),
             transport: TransportKind::default(),
         }
     }
@@ -73,7 +75,7 @@ pub struct TargetInfo {
 /// A connected browser.
 pub struct Browser {
     client: CdpClient,
-    child: Option<Child>,
+    process: Option<BrowserProcess>,
     owned_profile: Option<PathBuf>,
     tail: StdioTail,
     viewport: Option<(u32, u32)>,
@@ -82,6 +84,8 @@ pub struct Browser {
     /// oh-my-pi stealth (`applyStealthPatches`), applied to every tab this browser opens; only a
     /// headless browser this process launched gets it, as in oh-my-pi's tab worker.
     stealth: Option<StealthState>,
+    /// What the user has to know about the launch, until it is taken.
+    notice: Option<&'static str>,
 }
 
 fn env_var(key: &str) -> Option<String> {
@@ -125,6 +129,7 @@ impl Browser {
             options.headless,
             &profile,
             &options.features,
+            options.is_root,
             &env_var,
         );
         // Extra switches go before the start URL.
@@ -144,18 +149,22 @@ impl Browser {
                 if let Some(dir) = &owned_profile {
                     let _ = std::fs::remove_dir_all(dir);
                 }
-                return Err(error);
+                return Err(match launch::sandbox_hint(&error) {
+                    Some(hint) => format!("{error}\n{hint}"),
+                    None => error,
+                });
             }
         };
         Ok(Self {
             client: launched.client,
-            child: Some(launched.child),
+            process: Some(launched.process),
             owned_profile,
             tail: launched.tail,
             viewport: Some(options.viewport),
             tabs: BTreeMap::new(),
             executable: Some(executable),
             stealth: options.headless.then(StealthState::default),
+            notice: options.is_root.then_some(launch::ROOT_NOTICE),
         })
     }
 
@@ -170,14 +179,20 @@ impl Browser {
     pub fn from_client(client: CdpClient) -> Self {
         Self {
             client,
-            child: None,
+            process: None,
             owned_profile: None,
             tail: StdioTail::default(),
             viewport: None,
             tabs: BTreeMap::new(),
             executable: None,
             stealth: None,
+            notice: None,
         }
+    }
+
+    /// The launch notice for the user, once.
+    pub fn take_notice(&mut self) -> Option<&'static str> {
+        self.notice.take()
     }
 
     pub fn client(&self) -> &CdpClient {
@@ -186,7 +201,7 @@ impl Browser {
 
     /// Whether this process launched the browser.
     pub fn is_owned(&self) -> bool {
-        self.child.is_some()
+        self.process.is_some()
     }
 
     pub fn is_connected(&self) -> bool {
@@ -299,7 +314,7 @@ impl Browser {
         let Some(page) = self.tabs.remove(name) else {
             return Ok(false);
         };
-        if self.child.is_some() {
+        if self.process.is_some() {
             self.client.send(
                 "Target.closeTarget",
                 json!({"targetId": page.target_id}),
@@ -324,7 +339,7 @@ impl Browser {
 
     fn close_now(&mut self) {
         let names = self.tab_names();
-        if self.child.is_none() {
+        if self.process.is_none() {
             for name in names {
                 let _ = self.close_tab(&name);
             }
@@ -332,8 +347,8 @@ impl Browser {
         self.tabs.clear();
         // Stops the stealth target listener while the browser can still answer it.
         self.stealth = None;
-        if let Some(mut child) = self.child.take() {
-            transport::shutdown(&self.client, &mut child);
+        if let Some(process) = self.process.take() {
+            transport::shutdown(&self.client, process);
         }
         if let Some(dir) = self.owned_profile.take() {
             let _ = std::fs::remove_dir_all(dir);

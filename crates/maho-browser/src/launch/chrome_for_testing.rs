@@ -15,8 +15,15 @@
 //! `~/.cache/maho/puppeteer` (oh-my-pi: `~/.omp/puppeteer` via `getPuppeteerDir`). macOS prefers
 //! the managed browser over a system Chrome because a daemon launched from the user's
 //! `Google Chrome.app` shares its LaunchServices identity and can swallow link clicks (#8673).
+//!
+//! PORT-DIVERGENCE: `@puppeteer/browsers` unpacks in place, reuses an archive it finds and refuses a
+//! folder without the executable. An install that is killed must not need manual repair, so here
+//! each install works under names of its own and moves the complete folder into place, and a folder
+//! without the executable is replaced.
 use super::{EXECUTABLE_ENV, find_system_executable, stealth::is_microsoft_edge_executable};
 use crate::interrupt;
+use maho_support::process_probe::{ProcessProbe, probe};
+use maho_support::{rename_over, unique_temp_path};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -267,41 +274,92 @@ impl Installer<'_> {
     /// `install`: returns the executable, downloading and unpacking it when it is missing.
     pub fn install(&self) -> Result<PathBuf, String> {
         let executable = self.executable_path();
-        let output = installation_dir(&self.cache_dir, self.platform, &self.build_id);
-        if output.exists() {
-            if !executable.exists() {
-                return Err(format!(
-                    "The browser folder ({}) exists but the executable ({}) is missing",
-                    output.display(),
-                    executable.display()
-                ));
-            }
+        if executable.is_file() {
             return Ok(executable);
         }
         let url = download_url(self.platform, &self.build_id);
         let browser_root = self.cache_dir.join("chrome");
         std::fs::create_dir_all(&browser_root)
             .map_err(|error| format!("{}: {error}", browser_root.display()))?;
-        let archive = browser_root.join(url.rsplit('/').next().unwrap_or("chrome.zip"));
-        let outcome = (|| -> Result<PathBuf, String> {
-            if !archive.exists() {
-                (self.fetch)(&url, &archive)?;
-            }
-            if let Err(error) = (self.unpack)(&archive, &output) {
-                let _ = std::fs::remove_dir_all(&output);
-                return Err(error);
-            }
-            if !executable.exists() {
-                return Err(format!(
-                    "Chrome for Testing archive did not contain {}",
-                    executable.display()
-                ));
-            }
-            Ok(executable.clone())
-        })();
-        let _ = std::fs::remove_file(&archive);
-        outcome
+        remove_abandoned(&browser_root);
+        let fixed_archive = browser_root.join(url.rsplit('/').next().unwrap_or("chrome.zip"));
+        let archive = unique_temp_path(&fixed_archive);
+        let staging = unique_temp_path(&self.output());
+        let outcome = (self.fetch)(&url, &archive)
+            .and_then(|()| (self.unpack)(&archive, &staging))
+            .and_then(|()| self.publish(&staging));
+        discard(&archive);
+        discard(&staging);
+        outcome?;
+        // Earlier versions downloaded to this name; what is left there may be cut off.
+        discard(&fixed_archive);
+        Ok(executable)
     }
+
+    fn output(&self) -> PathBuf {
+        installation_dir(&self.cache_dir, self.platform, &self.build_id)
+    }
+
+    /// Moves the unpacked `staging` folder to its place, unless another process was faster.
+    fn publish(&self, staging: &Path) -> Result<(), String> {
+        let relative = relative_executable_path(self.platform);
+        let is_complete = |dir: &Path| dir.join(&relative).is_file();
+        if !is_complete(staging) {
+            return Err(format!(
+                "Chrome for Testing archive did not contain {}",
+                relative.display()
+            ));
+        }
+        let output = self.output();
+        if is_complete(&output) {
+            return Ok(());
+        }
+        if output.symlink_metadata().is_ok() {
+            // Looked at again after the move and before anything is deleted: until then another
+            // process may have put its complete folder there.
+            let aside = unique_temp_path(&output);
+            if rename_over(&output, &aside).is_ok() {
+                if is_complete(&aside) {
+                    let _ = rename_over(&aside, &output);
+                } else {
+                    discard(&aside);
+                }
+            }
+        }
+        match rename_over(staging, &output) {
+            Err(error) if !is_complete(&output) => Err(format!(
+                "cannot move Chrome for Testing to {}: {error}",
+                output.display()
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Deletes a file or folder of the cache. What cannot be deleted stays for [`remove_abandoned`].
+fn discard(path: &Path) {
+    if std::fs::remove_file(path).is_err() {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+/// Deletes the archives and folders of installs whose process is gone.
+fn remove_abandoned(browser_root: &Path) {
+    for entry in std::fs::read_dir(browser_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let owner = entry.file_name().to_str().and_then(temp_owner);
+        if owner.is_some_and(|pid| probe(pid) == ProcessProbe::Dead) {
+            discard(&entry.path());
+        }
+    }
+}
+
+/// The process id in a name made by [`unique_temp_path`]: `<name>.<pid>.<counter>.<random>.tmp`.
+fn temp_owner(name: &str) -> Option<u32> {
+    name.strip_suffix(".tmp")?.rsplit('.').nth(2)?.parse().ok()
 }
 
 /// Which window the executable is for.
@@ -517,34 +575,60 @@ mod tests {
         assert_eq!(ran, Ok(Err("stopped".to_owned())));
     }
 
+    /// Accepts only a whole archive (`zip`), as unzip does, and unpacks `text` as the executable.
+    fn unpack_whole(archive: &Path, out: &Path, text: &str) -> Result<(), String> {
+        let executable = out.join(relative_executable_path(BrowserPlatform::Linux));
+        std::fs::create_dir_all(executable.parent().unwrap_or(out)).map_err(|e| e.to_string())?;
+        if std::fs::read(archive).map_err(|e| e.to_string())? != b"zip" {
+            return Err("unzip failed".into());
+        }
+        std::fs::write(&executable, text).map_err(|e| e.to_string())
+    }
+
+    fn unpack(archive: &Path, out: &Path) -> Result<(), String> {
+        unpack_whole(archive, out, "new")
+    }
+
+    fn fetch_whole(_: &str, archive: &Path) -> Result<(), String> {
+        std::fs::write(archive, b"zip").map_err(|error| error.to_string())
+    }
+
+    fn installer<'a>(cache_dir: &Path, fetch: Fetch<'a>, unpack: Unpack<'a>) -> Installer<'a> {
+        Installer {
+            cache_dir: cache_dir.to_path_buf(),
+            platform: BrowserPlatform::Linux,
+            build_id: "1.0".into(),
+            fetch,
+            unpack,
+        }
+    }
+
+    /// The names in `<cache>/chrome`, sorted.
+    fn cached(cache_dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(cache_dir.join("chrome"))
+            .expect("browser root")
+            .map(|entry| {
+                let name = entry.expect("entry").file_name();
+                name.to_string_lossy().into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
     fn install_downloads_unpacks_and_removes_the_archive_once() {
-        let Ok(dir) = tempfile::tempdir() else {
-            panic!("no tempdir")
-        };
+        let dir = tempfile::tempdir().expect("tempdir");
         let fetched = Cell::new(0);
         let fetch = |url: &str, archive: &Path| -> Result<(), String> {
             fetched.set(fetched.get() + 1);
             assert!(url.ends_with("/linux64/chrome-linux64.zip"), "{url}");
-            std::fs::write(archive, b"zip").map_err(|error| error.to_string())
+            fetch_whole(url, archive)
         };
-        let unpack = |archive: &Path, out: &Path| -> Result<(), String> {
-            assert!(archive.exists());
-            let exe = out.join("chrome-linux64").join("chrome");
-            std::fs::create_dir_all(exe.parent().unwrap_or(out)).map_err(|e| e.to_string())?;
-            std::fs::write(&exe, b"#!/bin/sh\n").map_err(|e| e.to_string())
-        };
-        let installer = Installer {
-            cache_dir: dir.path().to_path_buf(),
-            platform: BrowserPlatform::Linux,
-            build_id: "1.0".into(),
-            fetch: &fetch,
-            unpack: &unpack,
-        };
-        let installed = installer.install();
-        assert_eq!(installed.as_ref().ok(), Some(&installer.executable_path()));
-        assert!(!dir.path().join("chrome/chrome-linux64.zip").exists());
-        assert_eq!(installer.install().ok(), installed.ok());
+        let installer = installer(dir.path(), &fetch, &unpack);
+        assert_eq!(installer.install(), Ok(installer.executable_path()));
+        assert_eq!(cached(dir.path()), ["linux-1.0"]);
+        assert_eq!(installer.install(), Ok(installer.executable_path()));
         assert_eq!(
             fetched.get(),
             1,
@@ -553,34 +637,102 @@ mod tests {
     }
 
     #[test]
-    fn install_reports_a_folder_without_its_executable_and_cleans_failed_unpacks() {
-        let Ok(dir) = tempfile::tempdir() else {
-            panic!("no tempdir")
-        };
-        let fetch = |_: &str, archive: &Path| -> Result<(), String> {
-            std::fs::write(archive, b"zip").map_err(|error| error.to_string())
-        };
-        let broken = |_: &Path, out: &Path| -> Result<(), String> {
-            let _ = std::fs::create_dir_all(out);
-            Err("unzip failed".into())
-        };
-        let installer = Installer {
-            cache_dir: dir.path().to_path_buf(),
-            platform: BrowserPlatform::Linux,
-            build_id: "2.0".into(),
-            fetch: &fetch,
-            unpack: &broken,
-        };
-        assert_eq!(installer.install().err().as_deref(), Some("unzip failed"));
-        assert!(!installation_dir(dir.path(), BrowserPlatform::Linux, "2.0").exists());
-        let _ =
-            std::fs::create_dir_all(installation_dir(dir.path(), BrowserPlatform::Linux, "2.0"));
-        assert!(
-            installer
-                .install()
-                .err()
-                .is_some_and(|error| error.contains("exists but the executable"))
+    fn install_repairs_a_folder_without_its_executable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = installation_dir(dir.path(), BrowserPlatform::Linux, "1.0");
+        std::fs::create_dir_all(output.join("chrome-linux64/locales")).expect("broken install");
+        std::fs::write(output.join("chrome-linux64/icudtl.dat"), b"cut").expect("broken install");
+        let offline = |_: &str, _: &Path| -> Result<(), String> { Err("offline".into()) };
+        assert_eq!(
+            installer(dir.path(), &offline, &unpack).install(),
+            Err("offline".to_owned())
         );
+        let installer = installer(dir.path(), &fetch_whole, &unpack);
+        assert_eq!(installer.install(), Ok(installer.executable_path()));
+        assert!(!output.join("chrome-linux64/icudtl.dat").exists());
+        assert_eq!(cached(dir.path()), ["linux-1.0"]);
+    }
+
+    #[test]
+    fn a_truncated_archive_is_never_used_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("chrome")).expect("browser root");
+        // What a killed download of an earlier version left.
+        std::fs::write(dir.path().join("chrome/chrome-linux64.zip"), b"z").expect("old archive");
+        let truncated = |_: &str, archive: &Path| -> Result<(), String> {
+            std::fs::write(archive, b"zi").map_err(|error| error.to_string())
+        };
+        assert_eq!(
+            installer(dir.path(), &truncated, &unpack).install(),
+            Err("unzip failed".to_owned())
+        );
+        assert_eq!(cached(dir.path()), ["chrome-linux64.zip"]);
+        let installer = installer(dir.path(), &fetch_whole, &unpack);
+        assert_eq!(installer.install(), Ok(installer.executable_path()));
+        assert_eq!(cached(dir.path()), ["linux-1.0"]);
+    }
+
+    #[test]
+    fn an_archive_without_the_executable_is_not_installed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let empty = |_: &Path, out: &Path| -> Result<(), String> {
+            std::fs::create_dir_all(out).map_err(|error| error.to_string())
+        };
+        let error = installer(dir.path(), &fetch_whole, &empty)
+            .install()
+            .expect_err("nothing to run");
+        assert!(error.contains("did not contain"), "{error}");
+        assert!(cached(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn the_install_of_a_faster_process_is_used_and_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = installation_dir(dir.path(), BrowserPlatform::Linux, "1.0");
+        let raced = |archive: &Path, out: &Path| -> Result<(), String> {
+            unpack_whole(archive, &output, "faster")?;
+            unpack(archive, out)
+        };
+        let installer = installer(dir.path(), &fetch_whole, &raced);
+        let executable = installer.install().expect("installed");
+        assert_eq!(
+            std::fs::read_to_string(executable).expect("executable"),
+            "faster"
+        );
+        assert_eq!(cached(dir.path()), ["linux-1.0"]);
+    }
+
+    #[test]
+    fn install_removes_what_killed_installs_left_but_not_what_a_live_one_uses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("chrome");
+        let mut ended = Command::new(std::env::current_exe().expect("test executable"))
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("start a process");
+        ended.wait().expect("the process ends");
+        let dead = ended.id();
+        let live = format!("linux-1.0.{}.0.0123456789abcdef.tmp", std::process::id());
+        std::fs::create_dir_all(root.join(format!("linux-1.0.{dead}.0.0123456789abcdef.tmp/part")))
+            .expect("dead folder");
+        std::fs::write(
+            root.join(format!("chrome-linux64.zip.{dead}.1.0123456789abcdef.tmp")),
+            b"zi",
+        )
+        .expect("dead archive");
+        std::fs::create_dir_all(root.join(&live)).expect("live folder");
+        let installer = installer(dir.path(), &fetch_whole, &unpack);
+        assert_eq!(installer.install(), Ok(installer.executable_path()));
+        assert_eq!(cached(dir.path()), ["linux-1.0".to_owned(), live]);
+        assert_eq!(
+            unique_temp_path(&root.join("linux-150.0.7871.24"))
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(temp_owner),
+            Some(std::process::id())
+        );
+        assert_eq!(temp_owner("linux-150.0.7871.24"), None);
     }
 
     fn resolve_with(
