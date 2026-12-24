@@ -1,3 +1,4 @@
+use maho_tools::env_scrub::SESSION_ENV;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::LazyLock;
 
@@ -11,15 +12,8 @@ static PROVIDER_CREDENTIAL_ENV_NAMES: LazyLock<HashSet<String>> = LazyLock::new(
         .collect()
 });
 
-const TRANSIENT_DAEMON_ENV_NAMES: &[&str] = &[
-    "PI_SESSION_ID",
-    "PI_SESSION_FILE",
-    "PI_SESSION_CWD",
-    "PI_GOAL_STORE_FILE",
-    "PI_PROVIDER",
-    "PI_MODEL",
-    "PI_REASONING_LEVEL",
-    "OMO_BROWSER_ENGINE",
+/// What one host generation owns. [`is_transient_daemon_env_name`] adds what one session owns.
+const HOST_ENV_NAMES: &[&str] = &[
     "PI_PROMPT_CACHE_SAFE_WAIT_SECONDS",
     "SENPI_PY_KERNEL_PARENT_PID",
     "SENPI_RPC_HOST_WATCH_FD",
@@ -44,13 +38,14 @@ const TRANSIENT_DAEMON_ENV_NAMES: &[&str] = &[
 
 /// A name one session or one host generation owns; a caller may never pass it to a child either (senpi#4381).
 pub fn is_transient_daemon_env_name(name: &str) -> bool {
-    TRANSIENT_DAEMON_ENV_NAMES.contains(&name)
+    let transient_names = || SESSION_ENV.iter().chain(HOST_ENV_NAMES);
+    transient_names().any(|transient| *transient == name)
         || name
             .strip_prefix("MAHO_")
             .or_else(|| name.strip_prefix("SENPI_"))
             .is_some_and(|suffix| {
                 suffix.starts_with("RPC_INTERNAL_KEY")
-                    || TRANSIENT_DAEMON_ENV_NAMES.iter().any(|transient| {
+                    || transient_names().any(|transient| {
                         transient
                             .split_once('_')
                             .is_some_and(|(_, rest)| rest == suffix)
@@ -344,16 +339,10 @@ mod tests {
     }
     #[test]
     fn transient_session_and_host_variables_override_allowed_prefixes() {
-        for name in [
-            "PI_SESSION_ID",
-            "PI_SESSION_FILE",
-            "PI_SESSION_CWD",
-            "PI_PROVIDER",
-            "PI_MODEL",
-            "OMO_BROWSER_ENGINE",
-            "SENPI_RPC_HOST_WATCH_FD",
-            "SENPI_RPC_HOST_DAEMON_DIR",
-        ] {
+        for name in SESSION_ENV
+            .into_iter()
+            .chain(["SENPI_RPC_HOST_WATCH_FD", "SENPI_RPC_HOST_DAEMON_DIR"])
+        {
             assert!(!daemon_env_is_allowed(name, "linux"), "{name}");
             assert!(
                 !daemon_env_is_allowed(&name.to_ascii_lowercase(), "win32"),
