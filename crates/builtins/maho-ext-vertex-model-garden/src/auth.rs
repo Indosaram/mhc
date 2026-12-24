@@ -4,13 +4,10 @@ use maho_ai::utils::abort::AbortController;
 use maho_ai::{
     auth::types::{ApiKeyAuth, ApiKeyCredential, AuthContext, AuthResult},
     types::ProviderEnv,
-    utils::abort::AbortSignal,
+    utils::{abort::AbortSignal, gcloud::adc_path_in},
 };
 use std::{future::Future, pin::Pin, sync::Arc};
 
-/// The ADC file `gcloud auth application-default login` writes, same as the builtin google-vertex provider.
-pub const VERTEX_MODEL_GARDEN_ADC_PATH: &str =
-    "~/.config/gcloud/application_default_credentials.json";
 pub const VERTEX_MODEL_GARDEN_ADC_SOURCE: &str = "gcloud application default credentials";
 
 /// Read-only env of another provider's stored credential; routing metadata only, never keys.
@@ -40,11 +37,16 @@ pub async fn resolve_vertex_model_garden_ambient(
     stored_provider_env: Option<&StoredProviderEnvReader>,
 ) -> Result<Option<AuthResult>> {
     check_aborted(signal)?;
-    let path = ctx
-        .env("GOOGLE_APPLICATION_CREDENTIALS")
-        .await
-        .unwrap_or_else(|| VERTEX_MODEL_GARDEN_ADC_PATH.into());
+    let path = match ctx.env("GOOGLE_APPLICATION_CREDENTIALS").await {
+        Some(path) => Some(path),
+        None => adc_path_in(ctx, None)
+            .await
+            .map(|path| path.to_string_lossy().into_owned()),
+    };
     check_aborted(signal)?;
+    let Some(path) = path else {
+        return Ok(None);
+    };
     if !ctx.file_exists(&path).await {
         return Ok(None);
     }
@@ -196,6 +198,43 @@ mod tests {
             result.ambient
                 && result.env.is_none()
                 && result.source.as_deref() == Some(VERTEX_MODEL_GARDEN_ADC_SOURCE)
+        );
+    }
+
+    struct GcloudUser;
+    #[async_trait::async_trait]
+    impl AuthContext for GcloudUser {
+        async fn env(&self, name: &str) -> Option<String> {
+            match name {
+                "HOME" => Some("/home/u".into()),
+                "APPDATA" => Some("/home/u/AppData/Roaming".into()),
+                _ => None,
+            }
+        }
+        async fn file_exists(&self, path: &str) -> bool {
+            let dir = if cfg!(windows) {
+                "/home/u/AppData/Roaming"
+            } else {
+                "/home/u/.config"
+            };
+            std::path::Path::new(path)
+                == std::path::Path::new(dir)
+                    .join("gcloud")
+                    .join("application_default_credentials.json")
+        }
+    }
+
+    #[tokio::test]
+    async fn the_file_gcloud_writes_on_this_system_makes_the_lane_available() {
+        assert!(
+            resolve_vertex_model_garden_ambient(
+                &GcloudUser,
+                &AbortController::new().signal(),
+                None
+            )
+            .await
+            .unwrap()
+            .is_some()
         );
     }
 
