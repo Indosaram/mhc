@@ -25,7 +25,6 @@ pub fn recreate_link(source: &Path, target: &Path, link: &Path) -> Result<(), st
     #[cfg(windows)]
     {
         use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
-        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
         if std::fs::symlink_metadata(source)?
             .file_type()
             .is_symlink_dir()
@@ -35,7 +34,7 @@ pub fn recreate_link(source: &Path, target: &Path, link: &Path) -> Result<(), st
                 .or_else(|_| symlink_dir(target, link));
         }
         match symlink_file(target, link) {
-            Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
+            Err(error) if maho_support::is_missing_symlink_right(&error) => {
                 std::fs::copy(source, link).map(|_| ())
             }
             result => result,

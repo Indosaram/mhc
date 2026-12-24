@@ -31,6 +31,14 @@ pub fn remove_dir_link(link: &Path) -> io::Result<()> {
     }
 }
 
+/// Whether `error` says that this user may not create symlinks: Windows allows it only in Developer
+/// Mode or with administrator rights. [`create_dir_link`] needs neither.
+pub fn is_missing_symlink_right(error: &io::Error) -> bool {
+    /// winerror.h: "A required privilege is not held by the client."
+    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+    error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD)
+}
+
 #[cfg(windows)]
 fn create_junction(target: &Path, link: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
