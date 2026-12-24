@@ -112,6 +112,22 @@ pub struct Session {
     native: NativeDesktop,
     /// The running tool calls, which can be aborted while one of them holds this session.
     calls: Calls,
+    launch_notice: LaunchNotice,
+}
+
+/// What the user has to know about a browser launch, until a call has told it. It does not belong to
+/// the browser, which may be closed before.
+#[derive(Clone, Default)]
+struct LaunchNotice(Arc<Mutex<Option<&'static str>>>);
+
+impl LaunchNotice {
+    fn set(&self, notice: &'static str) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(notice);
+    }
+
+    fn take(&self) -> Option<&'static str> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
 }
 
 impl Session {
@@ -123,6 +139,7 @@ impl Session {
             browser: None,
             desktop: None,
             calls: Calls::default(),
+            launch_notice: LaunchNotice::default(),
         }
     }
 
@@ -179,7 +196,11 @@ impl Session {
                         ignore_https_errors: bool_param(params, "ignore_https_errors"),
                         allow_file_access: bool_param(params, "allow_file_access"),
                     };
-                    Browser::launch(&options)?
+                    let browser = Browser::launch(&options)?;
+                    if options.is_root {
+                        self.launch_notice.set(launch::ROOT_NOTICE);
+                    }
+                    browser
                 }
             };
             self.browser = Some(browser);
@@ -1028,25 +1049,51 @@ fn computer_schema() -> Value {
 type Runner = fn(&mut Session, &Value) -> Result<Output, String>;
 
 /// Runs one action on a blocking thread. It ends when `signal` is aborted; `warn` hears when it may
-/// go on all the same.
+/// go on all the same. A launch notice joins the result or the error; `warn` tells it when nobody
+/// reads them because the call was aborted.
 async fn run_blocking(
     session: Arc<Mutex<Session>>,
     calls: &Calls,
+    notice: &LaunchNotice,
     params: Value,
     runner: Runner,
     signal: &AbortSignal,
     warn: &Warn,
 ) -> Result<ToolResult, ToolError> {
     let call = calls.begin();
+    let (launched, warn_aborted) = (notice.clone(), Arc::clone(warn));
     let job = move || {
         let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
         // The call may have been aborted while it waited for the session.
         interrupt::check()?;
-        runner(&mut session, &params).map(Output::into_result)
+        let outcome = runner(&mut session, &params).map(Output::into_result);
+        drop(session);
+        if interrupt::is_aborted()
+            && let Some(notice) = launched.take()
+        {
+            warn_aborted(notice);
+        }
+        outcome
     };
-    call.run(signal, warn, job)
-        .await?
-        .map_err(ToolError::Message)
+    let outcome = call
+        .run(signal, warn, job)
+        .await
+        .and_then(|outcome| outcome.map_err(ToolError::Message));
+    // Taken only now: a call that was dropped before leaves the notice to the next one.
+    let Some(notice) = notice.take() else {
+        return outcome;
+    };
+    match outcome {
+        Ok(mut result) => {
+            result.content.push(ToolContent::text(notice));
+            Ok(result)
+        }
+        Err(ToolError::Message(message)) => Err(ToolError::Message(format!("{message}\n{notice}"))),
+        Err(error) => {
+            warn(notice);
+            Err(error)
+        }
+    }
 }
 
 /// Warns the user of the call with this `context`, also after the call.
@@ -1071,6 +1118,14 @@ fn calls_of(session: &Mutex<Session>) -> Calls {
         .clone()
 }
 
+fn launch_notice_of(session: &Mutex<Session>) -> LaunchNotice {
+    session
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .launch_notice
+        .clone()
+}
+
 fn define(
     session: &Arc<Mutex<Session>>,
     name: &str,
@@ -1080,6 +1135,7 @@ fn define(
     runner: Runner,
 ) -> ToolDefinition {
     let calls = calls_of(session);
+    let notice = launch_notice_of(session);
     let session = Arc::clone(session);
     let mut definition = ToolDefinition::new(
         name,
@@ -1088,9 +1144,19 @@ fn define(
         Arc::new(move |call: ToolCall<'_>| {
             let session = Arc::clone(&session);
             let calls = calls.clone();
+            let notice = notice.clone();
             Box::pin(async move {
                 let warn = user_warning(call.context);
-                run_blocking(session, &calls, call.params, runner, &call.signal, &warn).await
+                run_blocking(
+                    session,
+                    &calls,
+                    &notice,
+                    call.params,
+                    runner,
+                    &call.signal,
+                    &warn,
+                )
+                .await
             })
         }),
     );
@@ -1543,8 +1609,9 @@ done
                     .push(message.to_owned());
             });
             let calls = calls_of(&session);
+            let notice = launch_notice_of(&session);
             let outcome = runtime.block_on(run_blocking(
-                session, &calls, params, runner, &signal, &warn,
+                session, &calls, &notice, params, runner, &signal, &warn,
             ));
             let warnings =
                 std::mem::take(&mut *warnings.lock().unwrap_or_else(PoisonError::into_inner));
@@ -1577,6 +1644,53 @@ done
     }
 
     #[test]
+    fn an_aborted_launch_warns_of_its_notice_once() {
+        static LAUNCHED: Mutex<Option<std::sync::mpsc::Sender<()>>> = Mutex::new(None);
+        fn launch_and_wait(session: &mut Session, _: &Value) -> Result<Output, String> {
+            session.launch_notice.set(launch::ROOT_NOTICE);
+            if let Some(launched) = LAUNCHED.lock().expect("sender").take() {
+                launched.send(()).expect("the test waits");
+            }
+            interrupt::sleep(WAIT)?;
+            Ok(Output::text("not aborted"))
+        }
+        // Given a call that started a browser as root and still works
+        let (sender, launched) = std::sync::mpsc::channel();
+        *LAUNCHED.lock().expect("sender") = Some(sender);
+        let session = Arc::new(Mutex::new(session()));
+        let signal = AbortSignal::default();
+        let ended = start(&session, launch_and_wait, json!({}), &signal);
+        launched.recv_timeout(WAIT).expect("the launch");
+        // When the user presses Esc
+        signal.abort();
+        // Then the user hears of it, because nobody reads the result
+        let (outcome, warnings) = ended.recv_timeout(WAIT).expect("the action ends");
+        assert!(matches!(outcome, Err(ToolError::Aborted)), "{outcome:?}");
+        assert_eq!(warnings, [launch::ROOT_NOTICE]);
+        let tabs = json!({"action": "tabs"});
+        let ended = start(&session, run_browser, tabs, &AbortSignal::default());
+        let (outcome, warnings) = ended.recv_timeout(WAIT).expect("the action ends");
+        assert_eq!(outcome.expect("tabs").content.len(), 1);
+        assert_eq!(warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_notice_nobody_told_joins_the_next_call_of_either_tool() {
+        for runner in [run_browser as Runner, run_computer] {
+            let session = Arc::new(Mutex::new(session()));
+            launch_notice_of(&session).set(launch::ROOT_NOTICE);
+            for told in [true, false] {
+                let click = json!({"action": "click", "x": 1, "y": 1, "backend": "browser"});
+                let ended = start(&session, runner, click, &AbortSignal::default());
+                let (outcome, warnings) = ended.recv_timeout(WAIT).expect("the action ends");
+                let error = outcome.expect_err("no tab is open").to_string();
+                assert_eq!(error.ends_with(launch::ROOT_NOTICE), told, "{error}");
+                assert_eq!(warnings, Vec::<String>::new());
+            }
+        }
+    }
+
+    #[test]
     fn an_action_is_stopped_although_the_agent_drops_the_call() {
         // Given a click that the engine runs until it is told to give it up
         let mut native = native_desktop::tests::fixture(json!({}), &["hold-click"]);
@@ -1597,6 +1711,7 @@ done
         let mut call = Box::pin(run_blocking(
             session,
             &calls,
+            &LaunchNotice::default(),
             click,
             run_computer,
             &signal,

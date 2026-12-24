@@ -4,10 +4,14 @@
 #![cfg(unix)]
 
 use maho_browser::browser::{Browser, LaunchOptions};
-use maho_browser::extension::{BrowserExtension, Session, run_browser, run_computer};
+use maho_browser::extension::{
+    BrowserExtension, Session, run_browser, run_computer, tool_definitions,
+};
 use maho_browser::page::{SnapshotOptions, WaitUntil};
+use maho_ext_api::{AbortSignal, ToolCall, ToolContent};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn fixture() -> Option<PathBuf> {
@@ -55,7 +59,8 @@ fn with_fake<T>(run: impl FnOnce(&Path, PathBuf) -> T) -> Option<T> {
     std::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nFAKE_BROWSER_LOG='{}' exec '{}' \"$@\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >'{}'\nFAKE_BROWSER_LOG='{}' exec '{}' \"$@\"\n",
+            log.with_file_name("arguments").display(),
             log.display(),
             executable.display()
         ),
@@ -324,26 +329,103 @@ fn tools_drive_the_browser_and_its_viewport() {
     }
 }
 
+/// Runs one call of the `browser` tool as the agent does; its text or its error.
+fn call_browser(session: &Arc<Mutex<Session>>, params: Value) -> Result<String, String> {
+    let tool = tool_definitions(session)
+        .into_iter()
+        .find(|tool| tool.name == "browser")
+        .expect("browser tool");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("runtime");
+    let result = runtime.block_on((tool.execute)(ToolCall {
+        id: "call",
+        params,
+        signal: AbortSignal::default(),
+        on_update: None,
+        context: None,
+    }));
+    let text: Vec<String> = result
+        .map_err(|error| error.to_string())?
+        .content
+        .into_iter()
+        .filter_map(|content| match content {
+            ToolContent::Text { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    Ok(text.join("\n"))
+}
+
 #[test]
-fn a_browser_that_never_answers_reports_its_stderr() {
-    let Ok(dir) = tempfile::tempdir() else { return };
-    let script = dir.path().join("broken.sh");
-    if std::fs::write(
-        &script,
-        "#!/bin/sh\necho 'cannot open display' >&2\nexit 3\n",
-    )
-    .is_err()
-    {
-        return;
+fn the_launching_call_tells_once_that_root_has_no_sandbox() {
+    const NOTICE: &str = "Chrome runs without its sandbox because mhc runs as root.";
+    let ran = with_fake(|log, executable| {
+        for (is_root, url) in [
+            (true, "https://fake.test/"),
+            (true, "https://unreachable.test/"),
+            (false, "https://fake.test/"),
+            (false, "https://unreachable.test/"),
+        ] {
+            let mut settings = BrowserExtension::from_env(log.with_file_name("computer-use"));
+            settings.launch.executable = Some(executable.clone());
+            settings.launch.is_root = is_root;
+            settings.cdp_url = None;
+            let session = Arc::new(Mutex::new(Session::new(settings, Path::new("/tmp"))));
+            let opened = call_browser(&session, json!({"action": "open", "url": url}));
+            assert_eq!(opened.is_err(), url.contains("unreachable"), "{opened:?}");
+            let text = opened.unwrap_or_else(|error| error);
+            assert_eq!(text.ends_with(NOTICE), is_root, "{text}");
+            assert_eq!(text.matches(NOTICE).count(), usize::from(is_root), "{text}");
+            let arguments =
+                std::fs::read_to_string(log.with_file_name("arguments")).expect("arguments");
+            assert_eq!(
+                arguments.lines().any(|argument| argument == "--no-sandbox"),
+                is_root,
+                "{arguments}"
+            );
+            assert_eq!(
+                call_browser(&session, json!({"action": "close", "all": true})),
+                Ok("Browser closed.".to_owned())
+            );
+        }
+    });
+    if ran.is_none() {
+        eprintln!("skipped: python3 unavailable");
     }
+}
+
+/// The error of launching a stand-in browser that prints `message` and exits.
+fn failed_launch(message: &str) -> String {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("broken.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\necho '{message}' >&2\nexit 3\n"),
+    )
+    .expect("script");
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755));
-    let error = Browser::launch(&LaunchOptions {
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    Browser::launch(&LaunchOptions {
         executable: Some(script),
         ..LaunchOptions::default()
     })
     .err()
-    .unwrap_or_default();
+    .unwrap_or_default()
+}
+
+#[test]
+fn a_browser_without_a_usable_sandbox_reports_what_to_do() {
+    let error = failed_launch("No usable sandbox! If you are running on Ubuntu 23.10+");
+    assert!(error.contains("No usable sandbox!"), "{error}");
+    assert!(error.contains("mhc keeps the sandbox on"), "{error}");
+}
+
+#[test]
+fn a_browser_that_never_answers_reports_its_stderr() {
+    let error = failed_launch("cannot open display");
     assert!(error.contains("did not become ready"), "{error}");
     assert!(error.contains("cannot open display"), "{error}");
+    assert!(!error.contains("sandbox"), "{error}");
 }

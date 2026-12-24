@@ -180,13 +180,39 @@ pub struct LaunchFeatures {
     pub allow_file_access: bool,
 }
 
+/// Told to the user when [`launch_args`] turned the sandbox off.
+pub const ROOT_NOTICE: &str = "Chrome runs without its sandbox because mhc runs as root.";
+
+/// Whether this process is root on Linux, where Chrome exits at once unless its sandbox is off.
+pub fn runs_as_root() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        nix::unistd::geteuid().is_root()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Advice for a launch that failed with `output` because the system refuses Chrome its sandbox.
+pub fn sandbox_hint(output: &str) -> Option<&'static str> {
+    ["No usable sandbox", "The SUID sandbox helper binary"]
+        .iter()
+        .any(|message| output.contains(message))
+        .then_some("This system does not let Chrome create its sandbox: unprivileged user namespaces are blocked. mhc keeps the sandbox on. Allow user namespaces for this browser (on Ubuntu 23.10 and later with an AppArmor profile), or install Google Chrome from its package and use that.")
+}
+
 /// Base Chromium argv (oh-my-pi `buildHeadlessLaunchArgs` without the WebMCP feature flag) plus
 /// the profile, headless and first-run switches the puppeteer launcher adds on its own.
+///
+/// The sandbox is turned off only for `is_root` ([`runs_as_root`]): Chrome has no other way to run then.
 pub fn launch_args(
     viewport: (u32, u32),
     headless: bool,
     user_data_dir: &Path,
     features: &LaunchFeatures,
+    is_root: bool,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<String> {
     let mut args = vec![
@@ -202,6 +228,9 @@ pub fn launch_args(
     ];
     if headless {
         args.push("--headless=new".to_owned());
+    }
+    if is_root {
+        args.push("--no-sandbox".to_owned());
     }
     if features.ignore_https_errors {
         args.push("--ignore-certificate-errors".to_owned());
@@ -301,6 +330,7 @@ mod tests {
                 ignore_https_errors: true,
                 allow_file_access: true,
             },
+            false,
             &env,
         );
         assert!(
@@ -326,8 +356,39 @@ mod tests {
             false,
             Path::new("/p"),
             &LaunchFeatures::default(),
+            false,
             &no_env,
         );
         assert!(!headed.iter().any(|arg| arg.starts_with("--headless")));
+    }
+
+    #[test]
+    fn only_root_runs_chrome_without_its_sandbox() {
+        let sandbox_off = |is_root: bool| {
+            launch_args(
+                DEFAULT_VIEWPORT,
+                true,
+                Path::new("/p"),
+                &LaunchFeatures::default(),
+                is_root,
+                &no_env,
+            )
+            .iter()
+            .filter(|arg| *arg == "--no-sandbox")
+            .count()
+        };
+        assert_eq!(sandbox_off(true), 1);
+        assert_eq!(sandbox_off(false), 0);
+    }
+
+    #[test]
+    fn only_a_refused_sandbox_gets_the_hint() {
+        for output in [
+            "[1:1:FATAL:zygote_host_impl_linux.cc(128)] No usable sandbox! If you are running on Ubuntu 23.10+",
+            "The SUID sandbox helper binary was found, but is not configured correctly.",
+        ] {
+            assert!(sandbox_hint(output).is_some(), "{output}");
+        }
+        assert_eq!(sandbox_hint("cannot open display"), None);
     }
 }
