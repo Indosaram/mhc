@@ -1026,6 +1026,26 @@ fn fullscreen_scrollbar(
     }
 }
 
+/// Opens a clicked link; when nothing can open it, the reason and the link are shown as a warning.
+fn link_opener<E: std::fmt::Display>(
+    ui_requests: tokio::sync::mpsc::UnboundedSender<
+        maho_interactive::interactive_extension_ui::UiRequest,
+    >,
+    open: impl Fn(&str) -> Result<(), E> + 'static,
+) -> maho_tui::tui_alt_screen::OpenUrlFn {
+    Rc::new(move |url| {
+        if let Err(error) = open(url) {
+            // The channel closes with the interactive mode, when nobody can read the warning.
+            let _ = ui_requests.send(
+                maho_interactive::interactive_extension_ui::UiRequest::Notify(
+                    format!("Could not open the link: {error}. {url}"),
+                    maho_ext_api::NotificationType::Warning,
+                ),
+            );
+        }
+    })
+}
+
 /// senpi `createInteractiveTui` + `mountInteractiveTui` for this entry: build the renderer for
 /// `tui_mode` and mount the line buffers the loop fills each frame.
 #[allow(clippy::too_many_arguments)]
@@ -1058,9 +1078,10 @@ fn mount_screen(
     // senpi tui-renderer.ts: fullscreen opens OSC 8 links in the browser, copies selections
     // through the platform clipboard (flashing the real outcome) and honors fullscreenCopyOnSelect.
     if let maho_interactive::tui_renderer::InteractiveTui::Fullscreen(alt) = &mut screen {
-        alt.set_open_url(Some(Rc::new(|url: &str| {
-            crate::utils::open_browser::open_browser(url)
-        })));
+        alt.set_open_url(Some(link_opener(
+            ui_requests.clone(),
+            crate::utils::open_browser::open_browser,
+        )));
         let paste = right_click_paste.clone();
         alt.set_on_right_click_paste(Some(Rc::new(move || paste.set(true))));
         let ui_requests = ui_requests.clone();
@@ -1540,6 +1561,27 @@ mod tests {
             .await
             .expect("forward task");
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_link_that_cannot_be_opened_is_shown_with_the_reason() {
+        use maho_interactive::interactive_extension_ui::UiRequest;
+        let (sender, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        link_opener(sender.clone(), |_| Ok::<(), String>(()))("https://example.com/a");
+        assert!(requests.try_recv().is_err(), "an opened link shows nothing");
+
+        link_opener(sender, |_| Err("xdg-open was not found"))("https://example.com/a");
+        match requests.try_recv() {
+            Ok(UiRequest::Notify(message, kind)) => {
+                assert_eq!(
+                    message,
+                    "Could not open the link: xdg-open was not found. https://example.com/a"
+                );
+                assert_eq!(kind, maho_ext_api::NotificationType::Warning);
+            }
+            _ => panic!("expected a warning"),
+        }
+        assert!(requests.try_recv().is_err(), "one click, one warning");
     }
 
     /// A read that holds only Kitty key releases carries no key content: it must still reach the

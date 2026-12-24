@@ -5,6 +5,8 @@
 //! errors like the rejected promise. `openBrowser` and `tui.requestRender` arrive as host callbacks
 //! (the utils and TUI modules are plan todos 35).
 
+use std::rc::Rc;
+
 use maho_ai::auth::types::AuthInfoLink;
 use maho_tui::components::input::{Input, InputOptions};
 use maho_tui::components::text::Text;
@@ -33,7 +35,8 @@ enum Slot {
 /// senpi's `onComplete(success, message?)`.
 pub type LoginCompleteHandler = Box<dyn FnMut(bool, Option<&str>)>;
 pub type RenderRequest = Box<dyn FnMut()>;
-pub type OpenBrowser = Box<dyn FnMut(&str)>;
+/// senpi `openBrowser`; the error says why nothing opened.
+pub type OpenBrowser = Rc<dyn Fn(&str) -> Result<(), String>>;
 
 pub struct LoginDialogComponent {
     theme: Theme,
@@ -173,8 +176,18 @@ impl LoginDialogComponent {
             )));
         }
 
-        if let Some(open_browser) = &mut self.open_browser {
-            open_browser(url);
+        if let Some(open_browser) = &self.open_browser
+            && let Err(reason) = open_browser(url)
+        {
+            self.content.push(Slot::Blank);
+            self.content.push(Slot::Text(Text::with_padding(
+                self.theme.fg(
+                    ThemeColor::Warning,
+                    &format!("Could not open the browser: {reason}. Open the link above yourself."),
+                ),
+                1,
+                0,
+            )));
         }
         self.request_render();
     }

@@ -1358,6 +1358,8 @@ pub struct InteractiveMode {
     keybindings_editor_override: Option<String>,
     /// The clipboard and terminal that copies and pastes go through.
     clipboard: Arc<dyn maho_core::utils::clipboard_command::ClipboardIo>,
+    /// Opens the page of a browser login.
+    open_browser: crate::components::login_dialog::OpenBrowser,
     /// Right-click paste text, set when the parked clipboard read settles. `None` until then.
     parked_clipboard_text: Option<Option<String>>,
     /// Tree-copy clipboard work is parked; do not start the next editor submission until it settles.
@@ -3405,6 +3407,9 @@ impl InteractiveMode {
             pending_keybindings_edit: None,
             keybindings_editor_override: None,
             clipboard: Arc::new(maho_core::utils::clipboard_command::ProcessClipboardIo),
+            open_browser: Rc::new(|url| {
+                maho_core::utils::open_browser::open_browser(url).map_err(|error| error.to_string())
+            }),
             parked_clipboard_text: None,
             clipboard_blocks_submission: false,
             parked_submit_error: None,
@@ -6794,6 +6799,15 @@ impl InteractiveMode {
         clipboard: Arc<dyn maho_core::utils::clipboard_command::ClipboardIo>,
     ) {
         self.clipboard = clipboard;
+    }
+
+    /// Test seam: browser logins open their page with `open_browser` instead of the machine's browser.
+    #[doc(hidden)]
+    pub fn set_open_browser_for_test(
+        &mut self,
+        open_browser: crate::components::login_dialog::OpenBrowser,
+    ) {
+        self.open_browser = open_browser;
     }
 
     /// Test seam: queue a tree-copy the way the selector's copy key does.
@@ -12215,6 +12229,7 @@ impl InteractiveMode {
             Some(&provider.name),
             None,
         );
+        dialog.set_open_browser(self.open_browser.clone());
         if provider.id == "amazon-bedrock" && provider.auth_type == AuthSelectorAuthType::ApiKey {
             dialog.show_details(&[
                 self.theme.fg(
