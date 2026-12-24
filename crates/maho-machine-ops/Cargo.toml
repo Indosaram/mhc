@@ -12,6 +12,8 @@ getrandom = "=0.3.4"
 # The one probe for "is this the same file" (device and inode, `same_file` handles on Windows), shared with the search engines.
 maho-grep = { path = "../vendor/maho-grep" }
 maho-pty = { path = "../vendor/maho-pty" }
+# process_probe: whether the leader of a scope runs and when it started.
+maho-support = { path = "../maho-support" }
 regex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

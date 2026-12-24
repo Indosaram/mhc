@@ -4,6 +4,7 @@ use crate::errors::MachineOpError;
 use crate::process::exec::KillTreeFn;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use maho_support::process_probe::{ProcessProbe, probe};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -57,77 +58,47 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn alive(target: i32) -> bool {
+/// Whether a process has this pid. No answer from the system counts as alive: it is no proof of an exit.
+fn process_alive(pid: u32) -> bool {
+    probe(pid) != ProcessProbe::Dead
+}
+
+/// Whether any member of the group that `leader` started is left. Windows has no process groups: there it is the
+/// leader alone, so what a leader started before it exited is not found.
+fn group_alive(leader: u32) -> bool {
     #[cfg(unix)]
     {
         use nix::errno::Errno;
         use nix::sys::signal::kill;
         use nix::unistd::Pid;
-        match kill(Pid::from_raw(target), None) {
-            Ok(()) => true,
-            Err(Errno::ESRCH) => false,
-            Err(_) => true,
-        }
+        !matches!(
+            kill(Pid::from_raw(group_target(leader)), None),
+            Err(Errno::ESRCH)
+        )
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = target;
-        false
+        process_alive(leader)
     }
 }
 
-fn read_start_time_sync(pid: u32) -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let close_paren = stat.rfind(')')?;
-        let after = stat.get(close_paren + 2..)?;
-        after.split(' ').nth(22 - 3).map(str::to_owned)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        None
-    }
-}
-
+/// The start token of the process that has `pid` now. It is read when this is called, not when the future is polled.
 fn default_start_time_of(pid: u32) -> Pin<Box<dyn Future<Output = Option<String>> + Send>> {
-    if cfg!(target_os = "linux") {
-        let val = read_start_time_sync(pid);
-        return Box::pin(async move { val });
-    }
-    if cfg!(windows) {
-        return Box::pin(async { None });
-    }
-    Box::pin(async move {
-        let output = tokio::process::Command::new("ps")
-            .args(["-o", "lstart=", "-p", &pid.to_string()])
-            .output()
-            .await
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if text.is_empty() { None } else { Some(text) }
-    })
+    let start = match probe(pid) {
+        ProcessProbe::Alive { start, .. } => start,
+        ProcessProbe::Dead | ProcessProbe::Unknown => None,
+    };
+    Box::pin(std::future::ready(start))
 }
 
+#[cfg(unix)]
 fn send_signal(target: i32, sig_name: &str) {
-    #[cfg(unix)]
-    {
-        use nix::sys::signal::{Signal, kill};
-        use nix::unistd::Pid;
-        let Ok(sig) = parse_signal(sig_name) else {
-            return;
-        };
-        let _ = kill(Pid::from_raw(target), sig);
-        let _ = Signal::SIGKILL;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (target, sig_name);
-    }
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+    let Ok(sig) = parse_signal(sig_name) else {
+        return;
+    };
+    let _ = kill(Pid::from_raw(target), sig);
 }
 
 #[cfg(unix)]
@@ -194,9 +165,9 @@ async fn scan_environments(tokens: &HashSet<String>) -> Vec<u32> {
     }
 }
 
+#[cfg(unix)]
 fn group_target(pid: u32) -> i32 {
-    let raw = i32::try_from(pid).unwrap_or(i32::MAX);
-    if cfg!(windows) { raw } else { -raw }
+    -i32::try_from(pid).unwrap_or(i32::MAX)
 }
 
 type RecordedStart = tokio::sync::watch::Receiver<Option<Option<String>>>;
@@ -253,11 +224,11 @@ impl ScopeRegistry {
     }
 
     pub fn attach(&self, token: &str, pid: u32) {
-        let lookup = Arc::clone(&self.start_time_of);
+        // Asked for now, not when the task runs: the child has just started, and later its pid could be another process.
+        let started = (self.start_time_of)(pid);
         let (tx, rx) = tokio::sync::watch::channel(None);
         tokio::spawn(async move {
-            let started = lookup(pid).await;
-            let _ = tx.send(Some(started));
+            let _ = tx.send(Some(started.await));
         });
         let mut groups = self
             .groups
@@ -273,7 +244,7 @@ impl ScopeRegistry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(leaders) = groups.get_mut(token) {
-            leaders.retain(|&pid, _| alive(group_target(pid)));
+            leaders.retain(|&pid, _| group_alive(pid));
             if leaders.is_empty() {
                 groups.remove(token);
             }
@@ -291,9 +262,11 @@ impl ScopeRegistry {
         }
     }
 
+    /// Whether the live group `pid` is still the one this registry started. A live process with the leader's pid must
+    /// have the start time recorded at attach. A gone leader of a live group is ours on Unix, which does not reuse a
+    /// process group id while the group exists; Windows may hand the pid of a gone leader to any new process.
     async fn same_group(&self, pid: u32, mut recorded: RecordedStart) -> bool {
-        let raw_pid = i32::try_from(pid).unwrap_or(i32::MAX);
-        if !alive(raw_pid) {
+        if cfg!(unix) && !process_alive(pid) {
             return true;
         }
         let Some(then) = Self::read_recorded(&mut recorded).await else {
@@ -323,7 +296,7 @@ impl ScopeRegistry {
         let mut group_pids = Vec::new();
         let mut stale: Vec<(String, u32)> = Vec::new();
         for (token, pid, rx) in snapshot {
-            if !alive(group_target(pid)) {
+            if !group_alive(pid) {
                 continue;
             }
             if self.same_group(pid, rx).await {
@@ -347,7 +320,7 @@ impl ScopeRegistry {
         let pids: Vec<u32> = scan_environments(tokens)
             .await
             .into_iter()
-            .filter(|&pid| alive(i32::try_from(pid).unwrap_or(i32::MAX)))
+            .filter(|&pid| process_alive(pid))
             .collect();
         (group_pids, pids)
     }
@@ -355,19 +328,23 @@ impl ScopeRegistry {
     pub async fn sweep(&self, token_list: &[String]) {
         let tokens: HashSet<String> = token_list.iter().cloned().collect();
         for step in SWEEP_LADDER {
+            // Windows has no signals: only the last step ends anything, so there is nothing to wait for before it.
+            if cfg!(windows) && step.signal != "SIGKILL" {
+                continue;
+            }
             let (groups, pids) = self.targets(&tokens).await;
             if groups.is_empty() && pids.is_empty() {
                 break;
             }
             if cfg!(windows) {
-                if step.signal == "SIGKILL" {
-                    for pid in groups.iter().chain(pids.iter()) {
-                        (self.kill_tree)(*pid);
-                    }
+                for &pid in groups.iter().chain(&pids) {
+                    (self.kill_tree)(pid);
                 }
-            } else {
+            }
+            #[cfg(unix)]
+            {
                 for &pgid in &groups {
-                    send_signal(-(i32::try_from(pgid).unwrap_or(i32::MAX)), step.signal);
+                    send_signal(group_target(pgid), step.signal);
                 }
                 for &pid in &pids {
                     send_signal(i32::try_from(pid).unwrap_or(i32::MAX), step.signal);
@@ -375,10 +352,8 @@ impl ScopeRegistry {
             }
             let deadline = Instant::now() + Duration::from_millis(step.wait_ms);
             loop {
-                let any_live = groups.iter().any(|&p| alive(group_target(p)))
-                    || pids
-                        .iter()
-                        .any(|&p| alive(i32::try_from(p).unwrap_or(i32::MAX)));
+                let any_live = groups.iter().any(|&pid| group_alive(pid))
+                    || pids.iter().any(|&pid| process_alive(pid));
                 if !any_live || Instant::now() >= deadline {
                     break;
                 }
