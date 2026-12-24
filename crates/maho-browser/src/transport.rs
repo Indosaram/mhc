@@ -8,6 +8,7 @@
 //! (`/json/version` → `webSocketDebuggerUrl`). The pipe file descriptors are wired by `/bin/sh`
 //! (`3<&0 4>&1`) because this workspace forbids the `unsafe` a `pre_exec` `dup2` would need.
 use crate::cdp::{CdpClient, Reader, Writer};
+use crate::interrupt;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -74,6 +75,7 @@ fn await_ready(client: &CdpClient, timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     let mut last_error = String::from("no response");
     while Instant::now() < deadline {
+        interrupt::check()?;
         match client.send_with_timeout(
             "Browser.getVersion",
             json!({}),
@@ -86,7 +88,7 @@ fn await_ready(client: &CdpClient, timeout: Duration) -> Result<(), String> {
         if !client.is_connected() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        interrupt::sleep(Duration::from_millis(100))?;
     }
     Err(last_error)
 }
@@ -184,7 +186,8 @@ fn devtools_endpoint(
     tail: &StdioTail,
     timeout: Duration,
 ) -> Result<String, String> {
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+    let aborted = tx.clone();
     let background = tail.clone();
     std::thread::Builder::new()
         .name("browser-stderr".into())
@@ -195,14 +198,19 @@ fn devtools_endpoint(
             while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
                 background.push(&line);
                 if !sent && let Some(rest) = line.trim().strip_prefix("DevTools listening on ") {
-                    let _ = tx.send(rest.trim().to_owned());
+                    let _ = tx.send(Some(rest.trim().to_owned()));
                     sent = true;
                 }
                 line.clear();
             }
         })
         .map_err(|error| format!("cannot read the browser's stderr: {error}"))?;
-    rx.recv_timeout(timeout).map_err(|_| {
+    let _wake = interrupt::on_abort(move || {
+        let _ = aborted.send(None);
+    });
+    let endpoint = rx.recv_timeout(timeout).ok().flatten();
+    interrupt::check()?;
+    endpoint.ok_or_else(|| {
         format!(
             "the browser did not print its DevTools endpoint within {}s\nBrowser stdio tail:\n{}",
             timeout.as_secs(),
@@ -342,6 +350,12 @@ fn is_timeout(error: &tungstenite::Error) -> bool {
 
 /// Connects to an existing DevTools endpoint (`http://host:port` or a `ws://` browser URL).
 pub fn connect(endpoint: &str) -> Result<CdpClient, String> {
+    let endpoint = endpoint.to_owned();
+    // An endpoint that does not answer can take minutes to fail.
+    interrupt::abandonable(move || connect_blocking(&endpoint))
+}
+
+fn connect_blocking(endpoint: &str) -> Result<CdpClient, String> {
     let endpoint = endpoint.trim().trim_end_matches('/');
     let ws_url = if endpoint.starts_with("ws://") {
         endpoint.to_owned()

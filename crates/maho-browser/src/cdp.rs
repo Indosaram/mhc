@@ -10,6 +10,7 @@
 //!
 //! Writes run on a dedicated thread, so a transport that stops accepting bytes delays its own
 //! command only; the last client owner shuts that reader down without closing the browser.
+use crate::interrupt;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -289,7 +290,20 @@ impl CdpClient {
         self.send_with_timeout(method, params, session, self.timeout)
     }
 
-    /// Sends `method` and waits at most `timeout` for its result.
+    /// Wakes this client's waits when the current tool call is aborted.
+    fn wake_on_abort(&self) -> interrupt::OnAbort {
+        let shared = Arc::downgrade(&self.shared);
+        interrupt::on_abort(move || {
+            if let Some(shared) = shared.upgrade() {
+                // Under the lock, so that no wait starts between its check and this wake-up.
+                let _state = shared.lock();
+                shared.changed.notify_all();
+            }
+        })
+    }
+
+    /// Sends `method` and waits at most `timeout` for its result, or until the current tool call is
+    /// aborted.
     pub fn send_with_timeout(
         &self,
         method: &str,
@@ -297,6 +311,7 @@ impl CdpClient {
         session: Option<&str>,
         timeout: Duration,
     ) -> Result<Value, String> {
+        interrupt::check()?;
         if let Some(reason) = self.closed_reason() {
             return Err(reason);
         }
@@ -329,6 +344,7 @@ impl CdpClient {
                 return Err(format!("CDP write failed ({method}): the writer stopped"));
             }
         }
+        let _wake = self.wake_on_abort();
         let mut state = self.shared.lock();
         loop {
             if let Some(Some(_)) = state.pending.get(&id) {
@@ -342,6 +358,10 @@ impl CdpClient {
                 let reason = reason.clone();
                 state.pending.remove(&id);
                 return Err(format!("{method}: {reason}"));
+            }
+            if let Err(aborted) = interrupt::check() {
+                state.pending.remove(&id);
+                return Err(aborted);
             }
             let now = Instant::now();
             if now >= deadline {
@@ -393,8 +413,8 @@ impl CdpClient {
         }
     }
 
-    /// Waits for the first event at or after `cursor` matching `accept`; `None` on timeout or
-    /// disconnect.
+    /// Waits for the first event at or after `cursor` matching `accept`; `None` on timeout,
+    /// disconnect or when the current tool call is aborted.
     pub fn wait_event(
         &self,
         cursor: u64,
@@ -402,6 +422,7 @@ impl CdpClient {
         accept: impl Fn(&Event) -> bool,
     ) -> Option<Event> {
         let deadline = Instant::now() + timeout;
+        let _wake = self.wake_on_abort();
         let mut state = self.shared.lock();
         let mut scanned = cursor;
         loop {
@@ -414,7 +435,7 @@ impl CdpClient {
                 return Some(event.clone());
             }
             scanned = scanned.max(state.next_event_seq);
-            if state.closed.is_some() {
+            if state.closed.is_some() || interrupt::is_aborted() {
                 return None;
             }
             let now = Instant::now();

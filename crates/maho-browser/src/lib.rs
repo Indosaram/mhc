@@ -9,6 +9,7 @@
 //! - [`computer`]: coordinate-level screen control ([`computer::ComputerBackend`]) over a browser
 //!   viewport or a desktop/sandbox daemon.
 //! - [`extension`]: the `browser` and `computer` agent tools.
+//! - [`interrupt`]: ends a blocking action when its tool call is cancelled.
 //! - [`native_desktop`]: native computer use on the bundled desktop engine (`/computer`,
 //!   the `computer` tool's `native` backend, `computer_actions`).
 //! - [`skill_bridge`]: `omo_browser_bridge` for the browser skill's guard.
@@ -20,6 +21,7 @@ pub mod browser;
 pub mod cdp;
 pub mod computer;
 pub mod extension;
+pub mod interrupt;
 pub mod keys;
 pub mod launch;
 pub mod native_desktop;

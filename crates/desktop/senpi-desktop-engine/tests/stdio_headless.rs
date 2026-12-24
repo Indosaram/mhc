@@ -10,7 +10,7 @@ mod error_codes;
 #[path = "headless/input_calls.rs"]
 mod input_calls;
 
-use common::scenario::{capture, headless, make_stop_path_live, snapshot_ref, Scenario};
+use common::scenario::{capture, headless, make_stop_path_live, snapshot_ref, Scenario, CHORD};
 use common::{error_code, fake_backend, Engine, TWO_DISPLAYS};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -184,6 +184,57 @@ fn cancel_answers_a_pending_input_cancelled() {
     let reply = engine.next();
     assert_eq!(reply["id"], json!(10), "{reply}");
     assert_eq!(error_code(&reply), &json!("Cancelled"));
+}
+
+/// Starts typing a text that takes several seconds, ends the engine with `end`
+/// and returns the last record of the audit file: how the typing ended.
+fn typing_ended_by(end: impl FnOnce(Engine) -> std::process::ExitStatus) -> Value {
+    let scenario = Scenario::two_displays_with(&json!({"delay_ms": {"type_text": 10}}));
+    let audit = std::env::temp_dir().join(format!(
+        "senpi-desktop-engine-audit-{}-{}.jsonl",
+        std::process::id(),
+        ulid::Ulid::generate()
+    ));
+    let mut engine = headless(scenario.backend(), &[]);
+    engine.invoke(
+        "session.open",
+        json!({"allowHostRelayOnlyStop": true, "auditPath": audit}),
+    );
+    engine.invoke("stopPath.start", json!({"chord": CHORD}));
+    engine.invoke("stopPath.heartbeat", json!({}));
+    engine.request(
+        10,
+        "typeText",
+        json!({"target": WINDOW, "text": "x".repeat(8_000)}),
+    );
+    // Answered after the request above was read: the typing is under way.
+    engine.invoke("stopPath.status", json!({}));
+
+    let status = end(engine);
+
+    assert!(status.success(), "{status}");
+    let records = std::fs::read_to_string(&audit).expect("the typing was audited");
+    std::fs::remove_file(&audit).expect("audit file is removed");
+    let last = records.lines().last().expect("one record");
+    serde_json::from_str(last).expect("audit records are JSON")
+}
+
+#[test]
+fn the_end_of_the_input_stops_the_typing() {
+    // The host is gone, killed or not: nobody could stop this text any more.
+    let audit = typing_ended_by(Engine::finish);
+
+    assert_eq!(audit["code"], json!("Cancelled"), "{audit}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_termination_signal_stops_the_typing_and_closes_the_session() {
+    for signal in ["HUP", "TERM", "INT"] {
+        let audit = typing_ended_by(|engine| engine.finish_on(signal));
+
+        assert_eq!(audit["code"], json!("Cancelled"), "{signal}: {audit}");
+    }
 }
 
 #[test]

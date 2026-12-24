@@ -14,13 +14,15 @@ use crate::computer::{
     ComputerBackend, DAEMON_STARTUP_TIMEOUT, DesktopDaemon, DesktopTarget, PageComputer, Point,
     SandboxRequest, default_python, install_daemon_script,
 };
+use crate::interrupt::{self, Calls, DesktopUse, Warn};
 use crate::launch::{self, LaunchFeatures};
 use crate::native_desktop::{self, CommandReply, ComputerConfig, NativeDesktop, StopHandle};
 use crate::page::{SnapshotOptions, WaitUntil};
 use base64::Engine as _;
 use maho_ext_api::{
-    AutocompleteItem, EventKind, EventResult, Extension, ExtensionApi, NotificationType, ToolCall,
-    ToolContent, ToolDefinition, ToolError, ToolExecutionMode, ToolResult,
+    AbortSignal, AutocompleteItem, EventKind, EventResult, Extension, ExtensionApi,
+    ExtensionContext, NotificationType, ToolCall, ToolContent, ToolContext, ToolDefinition,
+    ToolError, ToolExecutionMode, ToolResult,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -31,6 +33,8 @@ use std::time::Duration;
 /// Tools this extension registers.
 pub const TOOL_NAMES: &[&str] = &["browser", "computer"];
 
+/// Reason of an action ended by the end of the session.
+const SESSION_ENDED: &str = "The session ended while this action was running.";
 /// Snapshot text above this size is cut (the tree stays usable through `selector`/`ref`).
 const SNAPSHOT_LIMIT: usize = 60_000;
 /// `evaluate` results above this size are cut.
@@ -106,6 +110,8 @@ pub struct Session {
     browser: Option<Browser>,
     desktop: Option<DesktopDaemon>,
     native: NativeDesktop,
+    /// The running tool calls, which can be aborted while one of them holds this session.
+    calls: Calls,
 }
 
 impl Session {
@@ -116,6 +122,7 @@ impl Session {
             cwd: cwd.to_path_buf(),
             browser: None,
             desktop: None,
+            calls: Calls::default(),
         }
     }
 
@@ -212,6 +219,8 @@ impl Session {
     }
 
     fn desktop_or_start(&mut self) -> Result<&mut DesktopDaemon, String> {
+        // Such as the one that was ended to stop an action.
+        self.desktop.take_if(DesktopDaemon::has_exited);
         if self.desktop.is_none() {
             let script = install_daemon_script(&self.settings.daemon_dir)?;
             self.desktop = Some(DesktopDaemon::start(
@@ -603,7 +612,11 @@ fn page_action(
                 .or_else(|| params.get("code"))
                 .and_then(Value::as_str)
                 .ok_or("`evaluate` needs `expression`")?;
-            let value = page.evaluate(expression)?;
+            let evaluated = page.evaluate(expression);
+            if evaluated.is_err() && interrupt::is_aborted() {
+                page.stop_script();
+            }
+            let value = evaluated?;
             let rendered = match &value {
                 Value::String(text) => text.clone(),
                 other => serde_json::to_string_pretty(other).unwrap_or_default(),
@@ -1014,23 +1027,48 @@ fn computer_schema() -> Value {
 
 type Runner = fn(&mut Session, &Value) -> Result<Output, String>;
 
+/// Runs one action on a blocking thread. It ends when `signal` is aborted; `warn` hears when it may
+/// go on all the same.
 async fn run_blocking(
     session: Arc<Mutex<Session>>,
+    calls: &Calls,
     params: Value,
     runner: Runner,
+    signal: &AbortSignal,
+    warn: &Warn,
 ) -> Result<ToolResult, ToolError> {
+    let call = calls.begin();
     let job = move || {
         let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
+        // The call may have been aborted while it waited for the session.
+        interrupt::check()?;
         runner(&mut session, &params).map(Output::into_result)
     };
-    let outcome = match tokio::runtime::Handle::try_current() {
-        Ok(handle) => handle
-            .spawn_blocking(job)
-            .await
-            .unwrap_or_else(|error| Err(format!("browser task failed: {error}"))),
-        Err(_) => job(),
-    };
-    outcome.map_err(ToolError::Message)
+    call.run(signal, warn, job)
+        .await?
+        .map_err(ToolError::Message)
+}
+
+/// Warns the user of the call with this `context`, also after the call.
+fn user_warning(context: Option<&dyn ToolContext>) -> Warn {
+    let context = context
+        .and_then(ToolContext::as_any)
+        .and_then(|any| any.downcast_ref::<ExtensionContext>());
+    let ui = context
+        .filter(|context| context.has_ui)
+        .map(|context| Arc::clone(&context.ui));
+    Arc::new(move |message: &str| match &ui {
+        Some(ui) => ui.notify(message, NotificationType::Warning),
+        None => maho_ext_api::diagnostic(message),
+    })
+}
+
+fn calls_of(session: &Mutex<Session>) -> Calls {
+    session
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .calls
+        .clone()
 }
 
 fn define(
@@ -1041,6 +1079,7 @@ fn define(
     parameters: Value,
     runner: Runner,
 ) -> ToolDefinition {
+    let calls = calls_of(session);
     let session = Arc::clone(session);
     let mut definition = ToolDefinition::new(
         name,
@@ -1048,8 +1087,11 @@ fn define(
         parameters,
         Arc::new(move |call: ToolCall<'_>| {
             let session = Arc::clone(&session);
-            let params = call.params.clone();
-            Box::pin(run_blocking(session, params, runner))
+            let calls = calls.clone();
+            Box::pin(async move {
+                let warn = user_warning(call.context);
+                run_blocking(session, &calls, call.params, runner, &call.signal, &warn).await
+            })
         }),
     );
     label.clone_into(&mut definition.label);
@@ -1115,17 +1157,25 @@ pub fn tool_definitions(session: &Arc<Mutex<Session>>) -> Vec<ToolDefinition> {
     ];
     if cua_adapter {
         let shared = Arc::clone(session);
+        let calls = calls_of(session);
         let mut actions = ToolDefinition::new(
             "computer_actions",
             COMPUTER_ACTIONS_DESCRIPTION,
             computer_actions_schema(),
             Arc::new(move |call: ToolCall<'_>| {
-                Box::pin(native_desktop::run_cua(
-                    Arc::clone(&shared),
-                    native_of,
-                    call.params.clone(),
-                    call.signal.clone(),
-                ))
+                let (shared, calls) = (Arc::clone(&shared), calls.clone());
+                Box::pin(async move {
+                    let warn = user_warning(call.context);
+                    native_desktop::run_cua(
+                        shared,
+                        native_of,
+                        call.params,
+                        call.signal,
+                        &calls,
+                        &warn,
+                    )
+                    .await
+                })
             }),
         );
         "Computer actions".clone_into(&mut actions.label);
@@ -1152,16 +1202,27 @@ fn computer_completions(prefix: &str) -> Vec<AutocompleteItem> {
 }
 
 /// Runs one `/computer` command given when `stops_seen` stops had been made. `stop` does not wait
-/// for the session, which a running action holds.
+/// for the session, which a running action holds, and `off` ends that action first.
 fn run_computer_command(
     session: &Mutex<Session>,
     stop: &StopHandle,
+    calls: &Calls,
     stops_seen: u64,
     args: &str,
     session_dir: Option<&Path>,
 ) -> CommandReply {
-    if args.trim() == "stop" {
-        return stop.stop();
+    match args.trim() {
+        "stop" => {
+            let reply = stop.stop();
+            // The engine stops its own action; the daemon does not hear of the stop.
+            calls.abort_desktop(&[DesktopUse::Daemon], native_desktop::USER_STOPPED);
+            return reply;
+        }
+        "off" => calls.abort_desktop(
+            &[DesktopUse::Engine, DesktopUse::Daemon],
+            native_desktop::TURNED_OFF,
+        ),
+        _ => {}
     }
     session
         .lock()
@@ -1179,6 +1240,7 @@ fn register_computer_command(api: &mut ExtensionApi, session: &Arc<Mutex<Session
         }
         session.native.stop_handle()
     };
+    let calls = calls_of(session);
     let session = Arc::clone(session);
     api.register_command_with_completions(
         "computer",
@@ -1187,12 +1249,20 @@ fn register_computer_command(api: &mut ExtensionApi, session: &Arc<Mutex<Session
         Arc::new(move |args, ctx| {
             let session = Arc::clone(&session);
             let stop = stop.clone();
+            let calls = calls.clone();
             let stops_seen = stop.stops();
             let args = args.to_owned();
             let session_dir = ctx.session_manager.get_session_dir();
             Box::pin(async move {
                 let job = move || {
-                    run_computer_command(&session, &stop, stops_seen, &args, session_dir.as_deref())
+                    run_computer_command(
+                        &session,
+                        &stop,
+                        &calls,
+                        stops_seen,
+                        &args,
+                        session_dir.as_deref(),
+                    )
                 };
                 let reply = match tokio::runtime::Handle::try_current() {
                     Ok(handle) => handle.spawn_blocking(job).await.unwrap_or_else(|error| {
@@ -1218,6 +1288,16 @@ fn register_computer_command(api: &mut ExtensionApi, session: &Arc<Mutex<Session
     );
 }
 
+/// Closes the browser and the desktop connections. A running action holds the session until it ends,
+/// so it is ended first.
+fn end_session(session: &Mutex<Session>, calls: &Calls) {
+    calls.abort_all(SESSION_ENDED);
+    session
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .close_all();
+}
+
 impl Extension for BrowserExtension {
     fn register(&self, api: &mut ExtensionApi) {
         let session = Arc::new(Mutex::new(Session::new(self.clone(), &api.cwd)));
@@ -1228,17 +1308,14 @@ impl Extension for BrowserExtension {
         }
         register_computer_command(api, &session);
         crate::skill_bridge::register(api);
+        let calls = calls_of(&session);
         api.on(
             EventKind::SessionShutdown,
             Arc::new(move |_event, _ctx| {
                 let session = Arc::clone(&session);
+                let calls = calls.clone();
                 Box::pin(async move {
-                    let close = move || {
-                        session
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .close_all()
-                    };
+                    let close = move || end_session(&session, &calls);
                     match tokio::runtime::Handle::try_current() {
                         Ok(handle) => {
                             let _ = handle.spawn_blocking(close).await;
@@ -1439,6 +1516,200 @@ done
         assert_eq!(clicks().len(), 2);
     }
 
+    /// What an action on its own thread did: its outcome and the warnings to the user.
+    type Ended = (Result<ToolResult, ToolError>, Vec<String>);
+
+    const WAIT: Duration = Duration::from_secs(30);
+
+    fn start(
+        session: &Arc<Mutex<Session>>,
+        runner: Runner,
+        params: Value,
+        signal: &AbortSignal,
+    ) -> std::sync::mpsc::Receiver<Ended> {
+        let (sender, ended) = std::sync::mpsc::channel();
+        let (session, signal) = (Arc::clone(session), signal.clone());
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("runtime");
+            let warnings = Arc::new(Mutex::new(Vec::new()));
+            let warned = Arc::clone(&warnings);
+            let warn: Warn = Arc::new(move |message: &str| {
+                warned
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(message.to_owned());
+            });
+            let calls = calls_of(&session);
+            let outcome = runtime.block_on(run_blocking(
+                session, &calls, params, runner, &signal, &warn,
+            ));
+            let warnings =
+                std::mem::take(&mut *warnings.lock().unwrap_or_else(PoisonError::into_inner));
+            let _ = sender.send((outcome, warnings));
+        });
+        ended
+    }
+
+    #[test]
+    fn a_cancelled_native_action_is_stopped_in_the_engine() {
+        // Given an engine that runs a click until it is told to give it up
+        let mut native = native_desktop::tests::fixture(json!({}), &["hold-click"]);
+        native_desktop::tests::turn_on(&mut native);
+        let (desktop, engine) = native.split();
+        let mut session = session();
+        session.native = desktop;
+        let session = Arc::new(Mutex::new(session));
+        let signal = AbortSignal::default();
+        let click = json!({"action": "click", "x": 1, "y": 1, "backend": "native"});
+        let ended = start(&session, run_computer, click, &signal);
+        engine.wait_for("click");
+        // When the user presses Esc
+        signal.abort();
+        // Then the engine is told, and the call ends once the engine answers again
+        let (outcome, warnings) = ended.recv_timeout(WAIT).expect("the action ends");
+        assert!(matches!(outcome, Err(ToolError::Aborted)), "{outcome:?}");
+        assert_eq!(warnings, Vec::<String>::new());
+        engine.wait_for("$/cancel");
+        engine.wait_for("displays");
+    }
+
+    #[test]
+    fn an_action_is_stopped_although_the_agent_drops_the_call() {
+        // Given a click that the engine runs until it is told to give it up
+        let mut native = native_desktop::tests::fixture(json!({}), &["hold-click"]);
+        native_desktop::tests::turn_on(&mut native);
+        let (desktop, engine) = native.split();
+        let mut session = session();
+        session.native = desktop;
+        let calls = session.calls.clone();
+        let session = Arc::new(Mutex::new(session));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let warn: Warn = Arc::new(|message: &str| panic!("{message}"));
+        let signal = AbortSignal::default();
+        let click = json!({"action": "click", "x": 1, "y": 1, "backend": "native"});
+        let mut call = Box::pin(run_blocking(
+            session,
+            &calls,
+            click,
+            run_computer,
+            &signal,
+            &warn,
+        ));
+        runtime.block_on(std::future::poll_fn(|context| {
+            assert!(call.as_mut().poll(context).is_pending());
+            std::task::Poll::Ready(())
+        }));
+        engine.wait_for("click");
+        // When the agent drops the call, as it does at once when its signal is aborted
+        drop(call);
+        // Then the engine is told all the same
+        engine.wait_for("$/cancel");
+        engine.wait_for("displays");
+    }
+
+    #[test]
+    fn computer_off_and_the_end_of_the_session_end_the_running_action() {
+        for ends_session in [false, true] {
+            // Given an action that the engine runs until it is told to give it up
+            let mut native = native_desktop::tests::fixture(json!({}), &["hold-click"]);
+            native_desktop::tests::turn_on(&mut native);
+            let (desktop, engine) = native.split();
+            let mut session = session();
+            session.native = desktop;
+            let stop = session.native.stop_handle();
+            let calls = session.calls.clone();
+            let session = Arc::new(Mutex::new(session));
+            let click = json!({"action": "click", "x": 1, "y": 1, "backend": "native"});
+            let ended = start(&session, run_computer, click, &AbortSignal::default());
+            engine.wait_for("click");
+            // When computer use is turned off, or the session ends
+            let shared = Arc::clone(&session);
+            let (closed, closes) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                if ends_session {
+                    end_session(&shared, &calls);
+                } else {
+                    run_computer_command(&shared, &stop, &calls, stop.stops(), "off", None);
+                }
+                let _ = closed.send(());
+            });
+            // Then the action is cancelled before the engine session is closed
+            closes.recv_timeout(WAIT).expect("the engine is closed");
+            let (outcome, _) = ended.recv_timeout(WAIT).expect("the action ends");
+            let reason = if ends_session {
+                SESSION_ENDED
+            } else {
+                native_desktop::TURNED_OFF
+            };
+            assert!(
+                matches!(&outcome, Err(ToolError::Message(message)) if message == reason),
+                "{outcome:?}"
+            );
+            engine.wait_for("$/cancel");
+            engine.wait_for("session.close");
+        }
+    }
+
+    /// Says through the FIFO `$0.fifo` that a request arrived, and never answers it.
+    #[cfg(unix)]
+    const SILENT_DAEMON: &str = r#"
+printf '%s\n' '{"type":"ready","version":"fake","cuaAvailable":true}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" > "$0.fifo"
+done
+"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_daemon_action_ends_the_daemon_or_admits_that_it_may_go_on() {
+        for (params, stops) in [
+            (json!({"action": "type", "text": "a"}), true),
+            (json!({"action": "sandbox_start"}), false),
+        ] {
+            // Given a daemon that does not answer, and an action it received
+            let dir = tempfile::tempdir().expect("tempdir");
+            let script = dir.path().join("daemon.sh");
+            std::fs::write(&script, SILENT_DAEMON).expect("fake daemon");
+            let fifo = dir.path().join("daemon.sh.fifo");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            assert!(made.expect("mkfifo runs").success());
+            let mut native = native_desktop::tests::fixture(json!({}), &[]);
+            native_desktop::tests::turn_on(&mut native);
+            let (desktop, _engine) = native.split();
+            let mut session = session();
+            session.native = desktop;
+            let daemon = DesktopDaemon::start("sh", &script, DAEMON_STARTUP_TIMEOUT)
+                .unwrap_or_else(|error| panic!("{error}"));
+            session.desktop = Some(daemon);
+            let session = Arc::new(Mutex::new(session));
+            let signal = AbortSignal::default();
+            let mut params = params;
+            params["backend"] = json!("desktop");
+            let ended = start(&session, run_computer, params.clone(), &signal);
+            std::fs::read_to_string(&fifo).expect("the daemon got the request");
+            // When the call is cancelled
+            signal.abort();
+            // Then the action is stopped, or the user is told that it may not be
+            let (outcome, warnings) = ended.recv_timeout(WAIT).expect("the action ends");
+            assert_eq!(
+                matches!(outcome, Err(ToolError::Aborted)),
+                stops,
+                "{params}: {outcome:?}"
+            );
+            assert_eq!(warnings.is_empty(), stops, "{params}: {warnings:?}");
+            let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
+            let exited = session.desktop.as_mut().map(DesktopDaemon::has_exited);
+            assert_eq!(exited, Some(stops), "{params}");
+        }
+    }
+
     #[test]
     fn clip_marks_truncation() {
         assert_eq!(clip("short", 10), "short");
@@ -1548,7 +1819,9 @@ done
         let shared = Arc::clone(&session);
         let handle = stop.clone();
         std::thread::spawn(move || {
-            let reply = run_computer_command(&shared, &handle, handle.stops(), " stop ", None);
+            let calls = Calls::default();
+            let reply =
+                run_computer_command(&shared, &handle, &calls, handle.stops(), " stop ", None);
             let _ = sender.send(reply);
         });
         // Then it answers although the action has not ended
@@ -1558,9 +1831,10 @@ done
         assert!(matches!(reply, CommandReply::Info(_)), "{reply:?}");
         // And the older resume, which had to wait for the action, does not lift the newer stop
         drop(running);
-        let resume = run_computer_command(&session, &stop, stops_seen, "resume", None);
+        let calls = Calls::default();
+        let resume = run_computer_command(&session, &stop, &calls, stops_seen, "resume", None);
         assert!(matches!(resume, CommandReply::Warning(_)), "{resume:?}");
-        let resume = run_computer_command(&session, &stop, stop.stops(), "resume", None);
+        let resume = run_computer_command(&session, &stop, &calls, stop.stops(), "resume", None);
         assert!(matches!(resume, CommandReply::Info(_)), "{resume:?}");
     }
 

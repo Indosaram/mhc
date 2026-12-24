@@ -92,15 +92,29 @@ fn serve(
         if failing.contains(&"heartbeat-id") && method == "stopPath.heartbeat" {
             let _ = requests.send(("heartbeat-wire".to_owned(), message.clone()));
         }
+        let engine_error = |id: &Value, code: &str, message: &str| json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32_000, "message": message, "data": {"code": code}}});
+        if method == "$/cancel" {
+            // Only a request that is running is given up, like the real engine does.
+            if let Some(click) = held_click.take_if(|held| *held == message["params"]["id"]) {
+                let cancelled = engine_error(&click, "Cancelled", "cancelled");
+                if writeln!(output, "{cancelled}").is_err() {
+                    break;
+                }
+            }
+            continue;
+        }
         let Some(id) = message.get("id").cloned() else {
             continue;
         };
         if failing.contains(&"hold-click") && method == "click" {
-            // Like a long action: it runs until the stop interrupts it.
+            // Like a long action: it runs until the stop or a cancel interrupts it.
             held_click = Some(id);
             continue;
         }
-        let engine_error = |id: &Value, code: &str, message: &str| json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32_000, "message": message, "data": {"code": code}}});
+        if failing.contains(&"busy") && method == "displays" {
+            // Like an action that goes on although its request was given up.
+            continue;
+        }
         if method == "stopPath.stop"
             && let Some(click) = held_click.take()
         {
@@ -237,6 +251,29 @@ pub(crate) fn fixture(section: Value, failing: &'static [&'static str]) -> Fixtu
     }
 }
 
+/// A fixture's engine, and the folders it uses, apart from its desktop.
+pub(crate) struct EngineProbe {
+    engine: FakeEngine,
+    _dirs: [tempfile::TempDir; 2],
+}
+
+impl EngineProbe {
+    /// Waits until the engine receives `method`.
+    pub(crate) fn wait_for(&self, method: &str) {
+        wait_for(&self.engine, method);
+    }
+}
+
+impl Fixture {
+    pub(crate) fn split(self) -> (NativeDesktop, EngineProbe) {
+        let probe = EngineProbe {
+            engine: self.engine,
+            _dirs: [self.session_dir, self._engine_file],
+        };
+        (self.desktop, probe)
+    }
+}
+
 pub(crate) fn turn_on(fixture: &mut Fixture) {
     let reply = fixture
         .desktop
@@ -269,6 +306,16 @@ type CuaOutcome = Result<ToolResult, ToolError>;
 
 /// Starts a `computer_actions` call on its own thread; the receiver yields its outcome.
 fn spawn_cua(shared: &Shared, params: Value, signal: &AbortSignal) -> mpsc::Receiver<CuaOutcome> {
+    spawn_cua_warning(shared, params, signal, mpsc::channel().0)
+}
+
+/// [`spawn_cua`] that sends what the user is warned of to `warnings`.
+fn spawn_cua_warning(
+    shared: &Shared,
+    params: Value,
+    signal: &AbortSignal,
+    warnings: mpsc::Sender<String>,
+) -> mpsc::Receiver<CuaOutcome> {
     let (sender, outcome) = mpsc::channel();
     let desktop = Arc::clone(&shared.desktop);
     let signal = signal.clone();
@@ -277,7 +324,13 @@ fn spawn_cua(shared: &Shared, params: Value, signal: &AbortSignal) -> mpsc::Rece
             .enable_time()
             .build()
             .expect("runtime");
-        let _ = sender.send(runtime.block_on(run_cua(desktop, same, params, signal)));
+        let warnings = Mutex::new(warnings);
+        let warn: Warn = Arc::new(move |message: &str| {
+            let _ = lock(&warnings).send(message.to_owned());
+        });
+        let calls = Calls::default();
+        let call = run_cua(desktop, same, params, signal, &calls, &warn);
+        let _ = sender.send(runtime.block_on(call));
     });
     outcome
 }
@@ -648,6 +701,53 @@ fn an_aborted_batch_sends_no_more_input() {
     let outcome = outcome.recv_timeout(WAIT).expect("the batch ends");
     assert!(matches!(outcome, Err(ToolError::Aborted)), "{outcome:?}");
     assert!(!shared.engine.methods().contains(&"moveMouse".to_owned()));
+}
+
+#[test]
+fn an_abort_ends_the_step_that_is_running() {
+    // Given a batch whose click runs until the engine is told to give it up
+    for (failing, confirmed) in [
+        (&["hold-click"] as &'static [&'static str], true),
+        (&["hold-click", "busy"], false),
+    ] {
+        let mut fixture = fixture(json!({"cua_adapter": true}), failing);
+        turn_on(&mut fixture);
+        if !confirmed {
+            // The engine never confirms, so there is nothing to wait for.
+            fixture.desktop.stop_timeout = Duration::ZERO;
+        }
+        let shared = fixture.share();
+        let signal = AbortSignal::default();
+        let (warnings, warned) = mpsc::channel();
+        let outcome = spawn_cua_warning(
+            &shared,
+            json!({"action": "batch", "actions": [
+                {"action": "click", "x": 1, "y": 1},
+                {"action": "move", "x": 2, "y": 2},
+            ]}),
+            &signal,
+            warnings,
+        );
+        wait_for(&shared.engine, "click");
+        // When the call is aborted
+        signal.abort();
+        // Then the engine gives the click up, and nothing follows it
+        let outcome = outcome.recv_timeout(WAIT).expect("the batch ends");
+        wait_for(&shared.engine, "$/cancel");
+        assert!(!shared.engine.methods().contains(&"moveMouse".to_owned()));
+        // And the user hears of it only when the engine did not confirm that the click ended
+        let warned: Vec<String> = warned.iter().collect();
+        if confirmed {
+            assert!(matches!(outcome, Err(ToolError::Aborted)), "{outcome:?}");
+            assert_eq!(warned, Vec::<String>::new());
+        } else {
+            assert!(
+                matches!(&outcome, Err(ToolError::Message(text)) if text == STOP_UNCONFIRMED),
+                "{outcome:?}"
+            );
+            assert_eq!(warned, [STOP_UNCONFIRMED]);
+        }
+    }
 }
 
 #[test]

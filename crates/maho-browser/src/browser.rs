@@ -5,6 +5,7 @@
 //! tab bookkeeping of oh-my-pi's browser tool (`tools/browser.ts`: named tabs with `main` as the
 //! default, owned temporary profile removed after the browser exits, `close` of one tab or all).
 use crate::cdp::CdpClient;
+use crate::interrupt;
 use crate::launch::stealth::StealthState;
 use crate::launch::{self, LaunchFeatures};
 use crate::page::{NAVIGATION_TIMEOUT, Page, WaitUntil};
@@ -315,8 +316,13 @@ impl Browser {
         Ok(true)
     }
 
-    /// Closes every tab and, when this process launched it, the browser.
+    /// Closes every tab and, when this process launched it, the browser; an abort of the current
+    /// tool call does not leave it half closed.
     pub fn close(&mut self) {
+        interrupt::cleanup(|| self.close_now());
+    }
+
+    fn close_now(&mut self) {
         let names = self.tab_names();
         if self.child.is_none() {
             for name in names {
