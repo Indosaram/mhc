@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Tests for the ultimate-browsing cookie scripts, on synthetic browser databases.
 
-Run: uv run --python 3.12 --with cryptography python -B tools/ulw-bench/cookie_scripts_test.py
+Run: uv run --no-project --python 3.12 --with cryptography python -B tools/ulw-bench/cookie_scripts_test.py
 """
 from __future__ import annotations
 
