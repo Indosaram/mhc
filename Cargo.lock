@@ -2988,6 +2988,7 @@ dependencies = [
  "fancy-regex",
  "flate2",
  "futures",
+ "gethostname",
  "h2",
  "hex",
  "http",
@@ -3074,6 +3075,9 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "maho-ext-api",
+ "maho-support",
+ "maho-tool-child",
+ "nix 0.28.0",
  "reqwest 0.12.28",
  "serde_json",
  "tempfile",
@@ -3107,7 +3111,6 @@ dependencies = [
  "futures",
  "icu_collator",
  "libc",
- "libproc",
  "maho-agent",
  "maho-agent-home",
  "maho-ai",
@@ -3272,6 +3275,7 @@ dependencies = [
  "tree-sitter-typescript",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3810,6 +3814,7 @@ dependencies = [
  "maho-core",
  "maho-ext-api",
  "maho-test-support",
+ "maho-tools",
  "nix 0.28.0",
  "serde_json",
  "tempfile",
@@ -4552,6 +4557,7 @@ name = "maho-git"
 version = "0.0.0"
 dependencies = [
  "maho-ext-api",
+ "maho-support",
  "serde",
  "serde_json",
  "tempfile",
@@ -4670,6 +4676,7 @@ dependencies = [
  "getrandom 0.3.4",
  "maho-grep",
  "maho-pty",
+ "maho-support",
  "nix 0.28.0",
  "regex",
  "serde",
@@ -4701,6 +4708,7 @@ dependencies = [
  "maho-ai",
  "maho-apply-patch",
  "maho-config",
+ "maho-core",
  "maho-ext-api",
  "maho-ext-host",
  "maho-ext-permission-system",
@@ -4719,7 +4727,6 @@ dependencies = [
  "unicode-general-category",
  "unicode-normalization",
  "wait-timeout",
- "winsafe",
 ]
 
 [[package]]
@@ -5177,6 +5184,7 @@ dependencies = [
  "maho-grep",
  "maho-machine-ops",
  "maho-process-env",
+ "maho-pty",
  "maho-support",
  "nix 0.28.0",
  "percent-encoding",

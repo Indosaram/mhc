@@ -87,6 +87,9 @@ reach an artifact:
 - The omowright pin is read from the commit itself
   (`git show <commit>:assets/omo-latest/manifest.json`), not from the working tree,
   so the manifest that ships is the manifest that was committed.
+- Packaging refuses a skill file whose size or sha256 differs from that manifest. Every change to a
+  shipped skill file needs its new values there; `bun tools/package-native.mjs --self-test` names the
+  files that are out of date, so run it before tagging.
 - `CARGO_TARGET_DIR` is pinned to the shared cache (`MHC_RELEASE_TARGET_DIR`, default
   under `MHC_RELEASE_CACHE`, relative paths taken from the repository root) before the
   Linux checkout builds. It survives the removal of the run directory.

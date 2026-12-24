@@ -299,7 +299,11 @@ memory engine next to the `retain`/`recall` tools:
   `memory.reflection.merge: "integration"` keeps each run on a `memory-run/<id>` branch for a manual
   `git merge`, `memory.reflection.max_concurrent_runs` caps the runs of all identities at once, and
   `memory.reflection.sandbox` (`auto`, `required`, `off`) runs the child under `bwrap` or
-  `sandbox-exec` where one exists.
+  `sandbox-exec` where one exists. On Linux `required` refuses to run the child, and names the link,
+  when a symbolic link in a directory the child may write (such as `~/.omo`) leads to something it
+  must not change: `extensions`, `skills` or `bin` in the agent directory, `~/.omo/omo.jsonc`,
+  `~/.omo/omo.json` or the memory root. `bwrap` cannot protect the link itself. Relative links used
+  to start in earlier versions. `auto` runs the child and protects only what the link leads to.
 - **Sync.** After an engine commit the branch is pushed to `memory.sync.remote` (else `origin`)
   when one exists and `memory.sync.enabled` is on.
 - **Recall-only sessions.** A session opened with `context.memory_write = "deny"` keeps
