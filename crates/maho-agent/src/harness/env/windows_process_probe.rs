@@ -4,6 +4,7 @@
 //! called from 25 ms polling loops; `OpenProcess` and a ToolHelp snapshot answer the same questions
 //! in microseconds. Non-Windows targets get inert fallbacks.
 
+#[cfg(not(target_arch = "wasm32"))]
 use maho_support::process_probe::{KnownProcess, windows_start_token};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,6 +18,7 @@ pub struct ProcessRow {
     pub name: String,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ProcessRow {
     /// This process, told apart from a later one with its pid; `None` when its creation time was not
     /// readable.
