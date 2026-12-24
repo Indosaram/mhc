@@ -11,6 +11,7 @@ anyhow = "=1.0.104"
 async-trait = "=0.1.92"
 maho-ai = { path = "../maho-ai" }
 maho-agent = { path = "../maho-agent" }
+maho-support = { path = "../maho-support" }
 maho-tools = { path = "../maho-tools" }
 maho-tui = { path = "../maho-tui" }
 serde = "=1.0.228"

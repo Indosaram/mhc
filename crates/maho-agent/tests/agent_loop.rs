@@ -190,7 +190,7 @@ async fn preserves_provider_partials_through_terminal_delivery() {
             .collect();
         eprintln!(
             "RP2_OWNER {}",
-            serde_json::json!({"tag": "partials", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"provider": updates, "received": received, "terminal": ended}})
+            serde_json::json!({"tag": "partials", "argv": maho_support::args_lossy().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"provider": updates, "received": received, "terminal": ended}})
         );
         for expected in &updates {
             assert!(

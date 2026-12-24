@@ -86,7 +86,7 @@ pub struct Engine {
 }
 
 fn process_env() -> BTreeMap<String, String> {
-    std::env::vars().collect()
+    maho_support::utf8_env().into_iter().collect()
 }
 
 /// The session's entries as JSON values with their `type` and `id`.

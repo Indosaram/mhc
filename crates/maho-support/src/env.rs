@@ -1,16 +1,69 @@
-//! The process environment as text.
+//! The process environment and command line as text. `std::env::vars` and `std::env::args` panic on
+//! what is not UTF-8, so clippy.toml forbids them and everything reads through this module.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 
-/// The process environment without the pairs that are not UTF-8 (`std::env::vars` panics on them).
+/// The process environment without the pairs that are not UTF-8, as [`utf8_vars`] keeps them.
 pub fn utf8_env() -> HashMap<String, String> {
     utf8_vars(std::env::vars_os())
 }
 
-/// The pairs of `vars` whose name and value are both UTF-8.
+/// The pairs of `vars` whose name and value are both UTF-8. Of a `PATH` that is not, the folders that
+/// are UTF-8 stay: without them no program would be found, and children would get no `PATH` at all.
 pub fn utf8_vars(vars: impl IntoIterator<Item = (OsString, OsString)>) -> HashMap<String, String> {
     vars.into_iter()
-        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .filter_map(|(key, value)| {
+            let key = key.into_string().ok()?;
+            let value = match value.into_string() {
+                Ok(value) => value,
+                Err(value) if key.eq_ignore_ascii_case("PATH") => utf8_folders(&value)?,
+                Err(_) => return None,
+            };
+            Some((key, value))
+        })
         .collect()
+}
+
+/// The UTF-8 folders of a search path. `None` when there are none: an empty `PATH` would mean the
+/// current folder.
+fn utf8_folders(path: &OsStr) -> Option<String> {
+    let folders = std::env::split_paths(path).filter(|folder| folder.to_str().is_some());
+    let kept = std::env::join_paths(folders).ok()?.into_string().ok()?;
+    (!kept.is_empty()).then_some(kept)
+}
+
+/// The pairs of the process environment that are not UTF-8, which a map from [`utf8_env`] cannot
+/// hold. A child that gets this process's environment through such a map after `env_clear()` needs
+/// them too; add them before the map, which wins where both name a variable (`PATH`).
+pub fn non_utf8_env() -> Vec<(OsString, OsString)> {
+    std::env::vars_os()
+        .filter(|(key, value)| key.to_str().is_none() || value.to_str().is_none())
+        .collect()
+}
+
+/// The arguments after the program name, or a message that names the first one that is not UTF-8.
+pub fn utf8_args() -> Result<Vec<String>, String> {
+    utf8_args_from(std::env::args_os().skip(1))
+}
+
+/// [`utf8_args`] of the given arguments, counted from 1.
+pub fn utf8_args_from(args: impl IntoIterator<Item = OsString>) -> Result<Vec<String>, String> {
+    (1..)
+        .zip(args)
+        .map(|(position, arg): (usize, OsString)| {
+            arg.into_string().map_err(|arg| {
+                format!(
+                    "Argument {position} is not valid UTF-8: {}",
+                    arg.to_string_lossy()
+                )
+            })
+        })
+        .collect()
+}
+
+/// The whole command line, program name first, for callers that only compare or show it: what is not
+/// UTF-8 is replaced. Use [`utf8_args`] where an argument is acted on.
+pub fn args_lossy() -> impl Iterator<Item = String> {
+    std::env::args_os().map(|arg| arg.to_string_lossy().into_owned())
 }

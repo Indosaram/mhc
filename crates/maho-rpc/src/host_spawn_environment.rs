@@ -87,7 +87,7 @@ fn identity(paths: &HostDaemonPaths, instance_id: &str, generation: u64) -> Host
 }
 
 fn process_env() -> BTreeMap<String, String> {
-    std::env::vars().collect()
+    maho_support::utf8_env().into_iter().collect()
 }
 
 pub fn initial_host_environment(

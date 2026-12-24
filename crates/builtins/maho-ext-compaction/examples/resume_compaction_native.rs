@@ -2,7 +2,7 @@ include!("../tests/registration.rs");
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    match std::env::args().nth(1).as_deref() {
+    match maho_support::args_lossy().nth(1).as_deref() {
         Some("policy") => {
             run_policy_scenario().await;
             println!(

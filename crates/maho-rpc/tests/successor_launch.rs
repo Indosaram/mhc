@@ -42,7 +42,7 @@ async fn failed_successor_preserves_predecessor_registration_and_socket() {
                 command: "/usr/bin/false".into(),
                 args: vec![],
             },
-            env: std::env::vars().collect(),
+            env: maho_support::utf8_env(),
             instance_id: "new".into(),
             generation: 1,
             launch_profile_id: "profile".into(),

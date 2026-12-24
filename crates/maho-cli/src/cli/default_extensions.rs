@@ -902,9 +902,9 @@ impl Extension for Codemode {
                     Box::pin(super::codemode_services::complete(request, context))
                 }),
                 home_dir: maho_core::config::home_dir().into(),
-                environment: std::env::vars().collect(),
+                environment: maho_support::utf8_env(),
                 js_runtime: maho_codemode::extension::runtime_info::probe_js_runtime_info(
-                    &std::env::vars().collect(),
+                    &maho_support::utf8_env(),
                 ),
                 env_passthrough,
             },

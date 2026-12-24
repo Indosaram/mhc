@@ -42,7 +42,7 @@ pub async fn ensure_prepared_host(
     use crate::host_decision::{HostDecision, RefuseReason};
     let socket = normalize_socket_path(socket);
     // senpi `stopDeadline`: one budget for every stopping generation this ensure waits out.
-    let budget_ms = crate::host_ensure_stop::stop_wait_budget_ms(&std::env::vars().collect());
+    let budget_ms = crate::host_ensure_stop::stop_wait_budget_ms(&maho_support::utf8_env());
     let stop_deadline = tokio::time::Instant::now()
         + std::time::Duration::from_millis(
             prepared
@@ -164,7 +164,7 @@ pub async fn ensure_prepared_host(
                 pid: owner.pid,
                 process_start_time: owner.process_start_time.clone(),
             },
-            crate::host_ensure_stop::default_stop_timeout_ms(&std::env::vars().collect()),
+            crate::host_ensure_stop::default_stop_timeout_ms(&maho_support::utf8_env()),
             &crate::host_ensure_stop::StopTarget {
                 daemon_dir: prepared.paths.dir.clone(),
                 generation: crate::host_daemon_paths::generation_paths(
@@ -375,6 +375,7 @@ pub fn start_host(
         let configure = |command: &mut tokio::process::Command| {
             command
                 .env_clear()
+                .envs(maho_support::non_utf8_env())
                 .envs(env)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -885,7 +886,7 @@ async fn ensure_host_in_key_root(
         instance_id: instance_id.clone(),
     };
     let env = host_env(
-        std::env::vars().collect(),
+        maho_support::utf8_env(),
         &options.env,
         &agent_dir.to_string_lossy(),
         &daemon_dir.to_string_lossy(),

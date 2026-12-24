@@ -453,7 +453,8 @@ async fn exec_local(
 }
 #[tokio::test]
 async fn local_bash_uses_pipes_and_exactly_the_given_env() {
-    let env = std::env::vars()
+    let env = maho_support::utf8_env()
+        .into_iter()
         .filter(|(key, _)| key == "PATH")
         .chain([("ONLY_VAR".to_owned(), "set".to_owned())])
         .collect();
@@ -470,7 +471,11 @@ async fn local_bash_uses_pipes_and_exactly_the_given_env() {
 #[cfg(unix)]
 #[tokio::test]
 async fn local_bash_tracks_backgrounded_process_group_until_killed() {
-    let (result, _) = exec_local("sleep 30 >/dev/null 2>&1 &", std::env::vars().collect()).await;
+    let (result, _) = exec_local(
+        "sleep 30 >/dev/null 2>&1 &",
+        maho_support::utf8_env().into_iter().collect(),
+    )
+    .await;
     assert_eq!(result.unwrap().exit_code, Some(0));
     let tracked = maho_tools::shell::list_tracked_detached_children();
     assert_eq!(tracked.len(), 1);

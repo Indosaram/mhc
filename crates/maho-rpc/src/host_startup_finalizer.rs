@@ -129,7 +129,7 @@ pub async fn finalize_failed_start(
     outcome: StartupFailure,
     cleanup: impl FnOnce() -> BoxFuture<'static, Result<(), String>> + Send + 'static,
 ) -> StartupFinalReport {
-    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let env: std::collections::HashMap<String, String> = maho_support::utf8_env();
     let budget_ms = startup_envelope(Some(child_stalled_stop_max_ms(&env))).cleanup;
     let finalizer = StartupFinalizer::new(monotonic_startup_clock(), budget_ms, cleanup);
     finalizer.finalize(outcome).await

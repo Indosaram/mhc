@@ -38,7 +38,8 @@ fn terminate_waits_for_a_spawned_internal_child_to_be_killed() {
         .build()
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let mut env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let mut env: std::collections::BTreeMap<String, String> =
+        maho_support::utf8_env().into_iter().collect();
     env.insert(PROBE.into(), "1".into());
     let args = [
         "--exact".to_owned(),
@@ -85,5 +86,58 @@ fn process_role_consumption_removes_a_valid_role_and_keeps_an_invalid_one() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+}
+/// The environment map cannot hold a variable that is not UTF-8, and the child starts from an empty
+/// environment: it still gets that variable. The middle process stands for mhc, so the environment
+/// of the test process is never changed.
+#[cfg(unix)]
+#[test]
+fn an_internal_child_gets_a_variable_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    const PROBE: &str = "MAHO_NOT_UTF8_PROBE";
+    const VARIABLE: &str = "MAHO_NOT_UTF8_VALUE";
+    let value = std::ffi::OsStr::from_bytes(b"\xff");
+    let args = [
+        "--exact".to_owned(),
+        "internal_process::an_internal_child_gets_a_variable_that_is_not_utf8".to_owned(),
+    ];
+    match std::env::var(PROBE).as_deref() {
+        Ok("child") => assert_eq!(std::env::var_os(VARIABLE).as_deref(), Some(value)),
+        Ok(_) => {
+            let dir = tempfile::tempdir().unwrap();
+            let mut env: std::collections::BTreeMap<String, String> =
+                maho_support::utf8_env().into_iter().collect();
+            assert!(!env.contains_key(VARIABLE));
+            env.insert(PROBE.into(), "child".into());
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let status = runtime.block_on(async {
+                let mut child =
+                    spawn_internal_process(InternalProcessRole::Server, &args, dir.path(), &env)
+                        .unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(60), child.wait())
+                    .await
+                    .expect("the child ended")
+                    .unwrap()
+            });
+            assert!(status.success(), "the child did not get the variable");
+        }
+        Err(_) => {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(&args)
+                .arg("--nocapture")
+                .env(PROBE, "mhc")
+                .env(VARIABLE, value)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }

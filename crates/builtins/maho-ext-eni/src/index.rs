@@ -66,7 +66,10 @@ pub struct EniExtension {
 impl EniExtension {
     /// Reads the gate from this process's command line and the spell paths from the environment.
     pub fn new() -> Self {
-        Self::with_state(flag_requested(std::env::args()), EniPaths::from_env())
+        Self::with_state(
+            flag_requested(std::env::args_os().map(|arg| arg.to_string_lossy().into_owned())),
+            EniPaths::from_env(),
+        )
     }
 
     pub fn with_state(flag_on: bool, paths: EniPaths) -> Self {

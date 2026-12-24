@@ -98,7 +98,7 @@ impl HostEndpointLock {
 
 /// How long an ensure, a handoff and a bound stop wait for the endpoint.
 pub fn host_lock_wait_ms() -> u64 {
-    let env = std::env::vars().collect();
+    let env = maho_support::utf8_env();
     crate::host_startup_policy::startup_envelope(Some(
         crate::host_stalled_evidence::child_stalled_stop_max_ms(&env),
     ))

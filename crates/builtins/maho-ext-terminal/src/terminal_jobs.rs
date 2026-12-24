@@ -717,7 +717,7 @@ mod tests {
                 "params": { "command": command },
                 "toolCallId": "t1",
                 "cwd": dir.path(),
-                "env": std::env::vars().collect::<HashMap<_, _>>(),
+                "env": maho_support::utf8_env(),
                 "defaultCols": 80,
                 "defaultRows": 24,
             })),

@@ -23,7 +23,7 @@ fn parse_args() -> Result<HandConfig, String> {
     let mut timeout_ms: Option<u64> = None;
     let mut passthrough: Vec<String> = Vec::new();
 
-    let mut args = std::env::args().skip(1);
+    let mut args = maho_support::utf8_args()?.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--root" => {

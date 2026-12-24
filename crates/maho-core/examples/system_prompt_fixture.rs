@@ -34,7 +34,7 @@ fn tool_snippets(tools: &[String]) -> HashMap<String, String> {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
+    let mut args = maho_support::args_lossy().skip(1);
     let cwd = args.next().unwrap_or_else(|| ".".to_string());
     let agent_dir = args.next().unwrap_or_else(|| ".".to_string());
     let tools: Vec<String> = args

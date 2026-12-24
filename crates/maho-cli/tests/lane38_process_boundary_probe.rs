@@ -3,7 +3,7 @@
 fn role_consumption_does_not_leak_to_ordinary_descendants() {
     const PROBE: &str = "MAHO_PARENT_ROLE_PROBE";
     if std::env::var_os(PROBE).is_some() {
-        let mut env = std::env::vars().collect();
+        let mut env = maho_support::utf8_env().into_iter().collect();
         assert!(
             maho_cli::internal_process::consume_internal_process_role(&mut env)
                 .expect("valid role")
@@ -107,7 +107,8 @@ fn intentional_internal_spawns_keep_only_the_requested_role() {
         (InternalProcessRole::Server, "server"),
         (InternalProcessRole::SessionWorker, "session-worker"),
     ] {
-        let mut env: std::collections::BTreeMap<_, _> = std::env::vars().collect();
+        let mut env: std::collections::BTreeMap<_, _> =
+            maho_support::utf8_env().into_iter().collect();
         env.insert(PROBE.into(), expected.into());
         env.insert(
             "__PI_INTERNAL_SPAWN".into(),

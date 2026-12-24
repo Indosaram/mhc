@@ -674,3 +674,82 @@ fn startup_theme_registry_loads_custom_resources_and_reports_fallbacks() {
     assert_eq!(collision.name, "packaged");
     assert_eq!(collision.loser_path, duplicate_path.to_string_lossy());
 }
+
+#[cfg(unix)]
+mod not_utf8 {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::process::{Output, Stdio};
+
+    /// Runs mhc with a variable whose value, one whose name and a `PATH` with a folder that is not
+    /// UTF-8.
+    async fn mhc(args: &[&OsStr]) -> Output {
+        let home = tempfile::tempdir().expect("home");
+        let agent = home.path().join("agent");
+        std::fs::create_dir_all(agent.join("omo-senpi/omo-native")).expect("agent folder");
+        std::fs::create_dir(home.path().join(".omo")).expect("state folder");
+        for done in [
+            home.path().join(".omo/onboarding-completed"),
+            agent.join("omo-senpi/omo-native/onboarding-completed"),
+        ] {
+            std::fs::write(done, "{}\n").expect("onboarding");
+        }
+        let models = serde_json::json!({"providers": {"offline": {
+            "api": "openai-completions", "baseUrl": "http://127.0.0.1:9/v1", "apiKey": "fixture",
+            "models": [{"id": "offline", "reasoning": false, "input": ["text"],
+                "contextWindow": 128_000, "maxTokens": 4096}]
+        }}});
+        std::fs::write(agent.join("models.json"), models.to_string()).expect("models");
+        let mut path = std::env::var_os("PATH").unwrap_or_default().into_vec();
+        path.extend_from_slice(b":/opt/\xff/bin");
+        let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+            .args(args)
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("MAHO_CODING_AGENT_DIR", &agent)
+            .env("PATH", OsString::from_vec(path))
+            .env("BAD_VALUE", OsStr::from_bytes(b"\xff"))
+            .env(OsStr::from_bytes(b"BAD_NAME_\xff"), "x")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start mhc");
+        tokio::time::timeout(std::time::Duration::from_secs(60), child.wait_with_output())
+            .await
+            .expect("mhc ended")
+            .expect("output")
+    }
+
+    #[tokio::test]
+    async fn variables_that_are_not_utf8_do_not_stop_mhc() {
+        let print = [
+            "-p",
+            "--offline",
+            "--no-session",
+            "--model",
+            "offline/offline",
+            // Answered without a model.
+            "/todo help",
+        ];
+        for args in [&["--version"][..], &print] {
+            let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+            let output = mhc(&args).await;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+            assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_argument_that_is_not_utf8_is_named() {
+        let output = mhc(&[OsStr::new("-p"), OsStr::from_bytes(b"a\xffb")]).await;
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "Argument 2 is not valid UTF-8: a\u{FFFD}b\n"
+        );
+    }
+}

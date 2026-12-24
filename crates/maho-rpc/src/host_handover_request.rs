@@ -82,7 +82,7 @@ fn begin_handover_command_with(
         std::env::consts::OS
     };
     let env = crate::host_spawn_environment::daemon_environment(
-        &std::env::vars().collect(),
+        &maho_support::utf8_env().into_iter().collect(),
         &options.env.clone().into_iter().collect(),
         &std::collections::BTreeMap::new(),
         platform,
@@ -273,7 +273,7 @@ pub async fn idle_handover_outcome_with(
     {
         return Ok(refuse("handover_unsupported", Vec::new()));
     }
-    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let env: std::collections::HashMap<String, String> = maho_support::utf8_env();
     let timeout_ms = crate::host_startup_policy::startup_envelope(Some(
         crate::host_stalled_evidence::child_stalled_stop_max_ms(&env),
     ))

@@ -6342,7 +6342,7 @@ mod tests {
             let transitions = manager.drain_transcript();
             eprintln!(
                 "RP2_OWNER {}",
-                serde_json::json!({"tag": "append", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"disk":line,"id":id,"parent":seed["id"],"journaled":journaled,"transitions":transitions}})
+                serde_json::json!({"tag": "append", "argv": maho_support::args_lossy().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"disk":line,"id":id,"parent":seed["id"],"journaled":journaled,"transitions":transitions}})
             );
             if journaled {
                 let [
@@ -7742,7 +7742,7 @@ mod tests {
             };
             eprintln!(
                 "RP2_OWNER {}",
-                serde_json::json!({"tag": "spill", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"id":id,"resident":manager.resident_store_stats().blob_count,"blob":spilled_hash,"backingBytes":spill_bytes,"original":hash_bytes(original.as_bytes()),"marked":hash_bytes(&marked),"rewritten":hash_bytes(&std::fs::read(&file).expect("rewrite")),"diskRow":hash_bytes(line.as_bytes()),"append":hash_bytes(append.as_bytes()),"snapshot":hash_bytes(journal_row.as_bytes()),"rowBytes":line.len()}})
+                serde_json::json!({"tag": "spill", "argv": maho_support::args_lossy().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"id":id,"resident":manager.resident_store_stats().blob_count,"blob":spilled_hash,"backingBytes":spill_bytes,"original":hash_bytes(original.as_bytes()),"marked":hash_bytes(&marked),"rewritten":hash_bytes(&std::fs::read(&file).expect("rewrite")),"diskRow":hash_bytes(line.as_bytes()),"append":hash_bytes(append.as_bytes()),"snapshot":hash_bytes(journal_row.as_bytes()),"rowBytes":line.len()}})
             );
             assert_eq!(journal_row, line);
             assert_eq!(rows.next(), None);

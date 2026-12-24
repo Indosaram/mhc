@@ -62,6 +62,7 @@ pub fn spawn_tool_child(options: SpawnToolChildOptions) -> std::io::Result<Child
         .args(&options.command.args)
         .current_dir(&options.cwd)
         .env_clear()
+        .envs(maho_support::non_utf8_env())
         .envs(&env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

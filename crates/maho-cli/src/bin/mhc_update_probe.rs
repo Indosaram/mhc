@@ -49,7 +49,7 @@ fn run() -> Result<i32, String> {
     if fail_named || (fail_installed && in_versions) {
         return Ok(73);
     }
-    let mut args = std::env::args().skip(1);
+    let mut args = maho_support::args_lossy().skip(1);
     if args.next().as_deref() == Some("--version") && args.next().is_none() {
         println!("{version}");
     }

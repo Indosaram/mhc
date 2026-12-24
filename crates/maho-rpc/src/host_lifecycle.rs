@@ -264,7 +264,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         .agent_dir
         .clone()
         .unwrap_or_else(maho_core::config::get_agent_dir);
-    let env: HashMap<String, String> = std::env::vars().collect();
+    let env: HashMap<String, String> = maho_support::utf8_env();
     let paths = crate::host_daemon_paths::told_host_daemon_paths(
         &launch.socket,
         std::path::Path::new(&agent_dir),
@@ -405,6 +405,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         };
         command
             .env_clear()
+            .envs(maho_support::non_utf8_env())
             .envs(child_env)
             // POSIX stdin is the key pipe: one write, and its write end stays alive until this supervisor exits.
             // The presenter `/bin/sh` wrapper execs the target in place, so stdin reaches it unchanged.
@@ -475,6 +476,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         };
         command
             .env_clear()
+            .envs(maho_support::non_utf8_env())
             .envs(child_env)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

@@ -451,7 +451,8 @@ impl LegacyServer {
 /// `mhc --omo-memory-mcp [--identity <id>]` in `cwd`, serving stdin to stdout until EOF.
 pub fn run_stdio(args: &[String], cwd: &Path) -> Result<(), String> {
     let identity = parse_args(args)?;
-    let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let env: std::collections::BTreeMap<String, String> =
+        maho_support::utf8_env().into_iter().collect();
     let root = crate::identity_layout::resolve_memory_root(&env, cwd);
     let view = crate::engine::load_engine_view(cwd, &maho_config::process_env());
     let resolved = resolve_store(&root, &view, cwd, identity.as_deref());

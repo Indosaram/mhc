@@ -884,7 +884,7 @@ mod tests {
             );
             eprintln!(
                 "RP2_OWNER {}",
-                serde_json::json!({"tag": "seek", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"size":size,"hits":hits.len(),"integers":integer_keys,"sqlite":rusqlite::version(),"plan":plan,"controlPlan":cast_plan,"statements":statements,"controlScans":cast_scans,"controlVm":cast_vm,"ids":ids,"controlIds":old_ids}})
+                serde_json::json!({"tag": "seek", "argv": maho_support::args_lossy().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"size":size,"hits":hits.len(),"integers":integer_keys,"sqlite":rusqlite::version(),"plan":plan,"controlPlan":cast_plan,"statements":statements,"controlScans":cast_scans,"controlVm":cast_vm,"ids":ids,"controlIds":old_ids}})
             );
             assert!(*native_vm > 0 && *native_vm < cast_vm);
             assert!(
@@ -935,7 +935,7 @@ mod tests {
             let total = i64::try_from(limit).expect("k");
             eprintln!(
                 "RP2_OWNER {}",
-                serde_json::json!({"tag": "tie", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"limit":limit,"ranked":ranked,"counts":counts}})
+                serde_json::json!({"tag": "tie", "argv": maho_support::args_lossy().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"limit":limit,"ranked":ranked,"counts":counts}})
             );
             assert_eq!(counts, (total, 1, i64::from(limit >= 2)));
         }

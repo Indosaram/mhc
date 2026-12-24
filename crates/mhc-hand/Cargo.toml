@@ -14,6 +14,7 @@ workspace = true
 
 [dependencies]
 maho-process-env = { path = "../maho-process-env" }
+maho-support = { path = "../maho-support" }
 maho-rpc-proto = { path = "../maho-rpc-proto" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

@@ -230,7 +230,7 @@ impl ReattachContext {
         &self,
         service: &mut McpService,
     ) -> Result<(), crate::service::McpServiceError> {
-        let env = std::env::vars().collect();
+        let env = maho_support::utf8_env().into_iter().collect();
         service
             .attach_session(
                 &self.cwd,

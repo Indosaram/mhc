@@ -1024,7 +1024,7 @@ pub fn read_session_file(path: &Path) -> Option<(String, Vec<Value>)> {
 
 /// The identity line `/memory status` and `mhc memory status` print first.
 pub fn status_line(root: &Path, view: &Value, cwd: &Path) -> String {
-    if lane_child(&std::env::vars().collect()) {
+    if lane_child(&maho_support::utf8_env().into_iter().collect()) {
         return "Memory engine: off in a memory lane child".to_owned();
     }
     if !git_available() {

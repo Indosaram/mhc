@@ -190,7 +190,8 @@ fn body(entries: Vec<(&'static str, Value)>) -> Map<String, Value> {
 }
 
 fn process_env() -> BTreeMap<String, Option<String>> {
-    std::env::vars()
+    maho_support::utf8_env()
+        .into_iter()
         .map(|(name, value)| (name, Some(value)))
         .collect()
 }

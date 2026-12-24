@@ -59,7 +59,7 @@ pub fn apply(env: &mut BTreeMap<String, String>) {
 
 /// The whole `process.env` after the recorded writes.
 pub fn vars() -> BTreeMap<String, String> {
-    let mut env = std::env::vars().collect();
+    let mut env = maho_support::utf8_env().into_iter().collect();
     apply(&mut env);
     env
 }
@@ -70,9 +70,9 @@ mod tests {
 
     #[test]
     fn writes_and_deletes_reach_child_environments() {
-        let inherited = std::env::vars()
-            .map(|(key, _)| key)
-            .next()
+        let inherited = maho_support::utf8_env()
+            .into_keys()
+            .min()
             .expect("an inherited variable");
         set("MAHO_PROCESS_ENV_OVERLAY_TEST", "1");
         delete(&inherited);

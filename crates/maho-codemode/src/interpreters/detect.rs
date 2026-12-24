@@ -103,7 +103,7 @@ fn resolved_program(command: String) -> String {
     if cfg!(windows) || command.contains(['/', '\\']) {
         return command;
     }
-    let environment = std::env::vars().collect();
+    let environment = maho_support::utf8_env();
     let cwd = std::env::current_dir().unwrap_or_default();
     super::resolve_command::resolve_command_path(&command, &environment, &cwd, cfg!(windows))
         .map_or(command, |path| path.to_string_lossy().into_owned())

@@ -32,7 +32,7 @@ pub fn is_wsl_session(
 
 /// [`is_wsl_session`] for the current process environment, platform and `/proc/version`.
 pub fn is_current_wsl_session() -> bool {
-    let env: HashMap<String, String> = std::env::vars().collect();
+    let env = crate::process_env::inherited();
     let platform = if cfg!(target_os = "linux") {
         "linux"
     } else if cfg!(windows) {

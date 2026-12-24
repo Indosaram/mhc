@@ -454,7 +454,7 @@ fn get_shell_env(
 ) -> std::collections::BTreeMap<String, String> {
     let mut result = std::collections::BTreeMap::new();
     if inherit_env {
-        for (key, value) in std::env::vars() {
+        for (key, value) in maho_support::utf8_env() {
             result.insert(key, value);
         }
         if let Some(base_env) = base_env {
@@ -478,7 +478,7 @@ fn kill_process_tree(pid: u32) {
     #[cfg(windows)]
     kill_windows_process_tree(
         pid,
-        &windows_taskkill_candidates(&std::env::vars().collect()),
+        &windows_taskkill_candidates(&maho_support::utf8_env().into_iter().collect()),
     );
     #[cfg(not(windows))]
     {
@@ -1336,16 +1336,19 @@ impl NodeExecutionEnv {
                 process.arg(arg);
             }
         }
+        let inherit_env = options
+            .as_ref()
+            .and_then(|options| options.inherit_env)
+            .unwrap_or(true);
+        process.current_dir(&cwd).env_clear();
+        if inherit_env {
+            process.envs(maho_support::non_utf8_env());
+        }
         process
-            .current_dir(&cwd)
-            .env_clear()
             .envs(get_shell_env(
                 self.shell_env.as_ref(),
                 options.as_ref().and_then(|options| options.env.as_ref()),
-                options
-                    .as_ref()
-                    .and_then(|options| options.inherit_env)
-                    .unwrap_or(true),
+                inherit_env,
             ))
             .stdin(if command_from_stdin {
                 Stdio::piped()

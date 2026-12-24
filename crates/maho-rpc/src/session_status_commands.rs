@@ -97,7 +97,7 @@ pub fn answer_subscribe_sessions(
     let subscribed = stream.subscribe(source, delivery, connection_id, options);
     // The response must reach the connection's FIFO before the subscription goes live: a delta published meanwhile
     // queues behind it, and `seq 0` (the snapshot) is always the first record the client reads for this id.
-    let env = std::env::vars().collect();
+    let env = maho_support::utf8_env();
     SubscribeAnswer {
         answer: with_id(
             json!({

@@ -121,10 +121,7 @@ pub(crate) async fn run(
     env_overlay: &BTreeMap<String, String>,
     passthrough: &[String],
 ) -> OpOutcome {
-    // A variable that is not valid unicode is never inherited, instead of panicking the op.
-    let host_env = std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)));
-    let env = command_env(host_env, env_overlay, passthrough);
+    let env = command_env(maho_support::utf8_env(), env_overlay, passthrough);
 
     let mut cmd = Command::new("bash");
     cmd.process_group(0)

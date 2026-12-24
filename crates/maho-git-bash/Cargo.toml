@@ -9,6 +9,7 @@ license = "MIT"
 [dependencies]
 maho-agent = { path = "../maho-agent" }
 maho-ext-api = { path = "../maho-ext-api" }
+maho-support = { path = "../maho-support" }
 serde_json = { workspace = true, features = ["preserve_order"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "io-util", "io-std", "process", "time"] }
