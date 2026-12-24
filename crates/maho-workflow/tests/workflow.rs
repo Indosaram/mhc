@@ -773,6 +773,145 @@ async fn acceptance_13_wait_detached_and_blocking() {
     );
 }
 
+/// Starts `definition` through the tool as a session `notifier` can wake; returns the run id.
+async fn start_notified(
+    h: &Harness,
+    definition: WorkflowDefinition,
+    notifier: maho_task::Notifier,
+) -> String {
+    let params = json!({"action": "start", "definition": definition});
+    let started = tool::run(&h.scheduler, &h.caller, &params, Some(notifier)).await;
+    assert!(!started.is_error, "{}", started.text);
+    started.details["run_id"]
+        .as_str()
+        .expect("run id")
+        .to_owned()
+}
+
+/// Resolves at the listener call after which no run of the session is awaited.
+async fn drained(h: &Harness, changes: &mut mpsc::UnboundedReceiver<()>) {
+    tokio::time::timeout(LIMIT, async {
+        while !h.scheduler.awaited_runs(&h.caller.session_id).is_empty() {
+            changes.recv().await.expect("listener");
+        }
+    })
+    .await
+    .expect("nothing awaited any more");
+}
+
+fn changes(h: &Harness) -> mpsc::UnboundedReceiver<()> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    h.scheduler.add_save_listener(Arc::new(move || {
+        let _ = tx.send(());
+    }));
+    rx
+}
+
+/// Issue #1: a run started in a session that can be woken is awaited until its one settle notice
+/// was sent, also when the session refuses that notice.
+#[tokio::test]
+async fn started_run_is_awaited_until_its_notice_was_sent() {
+    for answer in [Ok(()), Err("refused".to_owned())] {
+        let mut h = harness();
+        let mut changed = changes(&h);
+        let (tx, mut notices) = mpsc::unbounded_channel();
+        let scheduler = Arc::downgrade(&h.scheduler);
+        let session = h.caller.session_id.clone();
+        let notifier: maho_task::Notifier = Arc::new(move |_: &str, _: &str, details: Value| {
+            let scheduler = scheduler.upgrade().expect("scheduler");
+            let _ = tx.send((details, scheduler.awaited_runs(&session)));
+            answer.clone()
+        });
+        let definition = def("p", vec![node("a", &[]), node("b", &["a"])]);
+        let run = start_notified(&h, definition, notifier).await;
+        let awaited = |h: &Harness| h.scheduler.awaited_runs(&h.caller.session_id);
+        assert_eq!(awaited(&h), [(run.clone(), 0)]);
+        assert!(h.scheduler.awaited_runs("another").is_empty());
+        let a = h.next_start().await;
+        h.exec.complete(&a.task);
+        let b = h.next_start().await;
+        // A settled node is progress a reader of the state can see.
+        assert_eq!(awaited(&h), [(run.clone(), 1)]);
+        h.exec.complete(&b.task);
+        drained(&h, &mut changed).await;
+        let (details, during) = notices.try_recv().expect("sent before the count dropped");
+        assert_eq!(details["kind"], "run_settled");
+        assert_eq!(during, [(run, 2)]);
+        assert!(notices.try_recv().is_err(), "one notice");
+    }
+}
+
+#[tokio::test]
+async fn a_run_that_cannot_wake_the_session_is_not_awaited() {
+    let h = harness();
+    let session = h.caller.session_id.clone();
+    let awaited = || h.scheduler.awaited_runs(&session).len();
+    let (notifier, mut notices) = collector();
+    // No notifier: nothing would wake the session.
+    let silent = h
+        .scheduler
+        .start(&h.caller, def("silent", vec![node("a", &[])]))
+        .expect("start")
+        .run
+        .run_id;
+    assert_eq!(awaited(), 0);
+    let mut changed = changes(&h);
+    h.scheduler
+        .wait_detached(&h.caller, Some(&silent), Arc::clone(&notifier))
+        .expect("wait");
+    assert_eq!(awaited(), 1);
+    changed.try_recv().expect("a new waker is reported");
+    h.scheduler
+        .attach(&h.caller, Some(&silent), Some(Arc::clone(&notifier)))
+        .expect("attach");
+    changed.try_recv().expect("a new waker is reported");
+
+    h.scheduler
+        .user_pause(&h.caller, Some(&silent))
+        .expect("pause");
+    assert_eq!(awaited(), 0);
+    h.scheduler
+        .user_resume(&h.caller, Some(&silent))
+        .expect("resume");
+    assert_eq!(awaited(), 1);
+    h.scheduler.hold_pause(&h.caller);
+    assert_eq!(awaited(), 0);
+    h.scheduler.hold_release(&h.caller);
+    assert_eq!(awaited(), 1);
+    // The session that cancels has the result; no notice follows it.
+    let cancelled = h.tool(json!({"action": "cancel", "run_id": silent})).await;
+    assert!(!cancelled.is_error, "{}", cancelled.text);
+    assert_eq!(awaited(), 0);
+    assert!(notices.try_recv().is_err());
+
+    start_notified(&h, def("dies", vec![node("a", &[])]), notifier).await;
+    assert_eq!(awaited(), 1);
+    while changed.try_recv().is_ok() {}
+    h.scheduler.shutdown();
+    assert_eq!(awaited(), 0);
+    changed.try_recv().expect("the end is reported");
+}
+
+/// A blocking wait returns the outputs, so the settle notice would only repeat them.
+#[tokio::test]
+async fn blocking_wait_replaces_the_settle_notice() {
+    let mut h = harness();
+    let mut changed = changes(&h);
+    let (notifier, mut notices) = collector();
+    let run = start_notified(&h, def("block", vec![node("a", &[])]), notifier).await;
+    let a = h.next_start().await;
+    let wait = json!({"action": "wait", "run_id": run, "detach": false});
+    // `join!` polls the wait first, so it is registered before the child ends.
+    let (waited, ()) = tokio::time::timeout(LIMIT, async {
+        tokio::join!(h.tool(wait), async { h.exec.complete(&a.task) })
+    })
+    .await
+    .expect("settles");
+    assert_eq!(waited.details["status"], "completed");
+    drained(&h, &mut changed).await;
+    assert!(notices.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn acceptance_14_send() {
     let mut h = harness();

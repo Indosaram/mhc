@@ -60,6 +60,10 @@ pub struct ActivitySnapshot {
     pub units: Vec<ActivityUnit>,
     /// Children that keep the parent waiting, in a stable order.
     pub waiting: Vec<WakeItem>,
+    /// One mark per child a print run stays up for (`awaitedCount`), because its notice will wake
+    /// this session. A mark changes with the child's progress, so progress is published too.
+    /// `None`: the source never holds a print run and publishes no count.
+    pub awaited: Option<Vec<String>>,
 }
 
 /// What a producer counts, for one session at a time.
@@ -72,13 +76,14 @@ pub trait ActivitySource: Send + Sync {
     fn snapshot(&self) -> ActivitySnapshot;
 }
 
-/// The `wake_source_state` payload of `source` waiting on `items`.
-pub fn wake_payload(source: &str, items: &[WakeItem]) -> Value {
-    json!({
+/// The `wake_source_state` payload of `source` in the state `snapshot`.
+pub fn wake_payload(source: &str, snapshot: &ActivitySnapshot) -> Value {
+    let mut payload = json!({
         "source": source,
         "kind": "children",
-        "activeCount": items.len(),
-        "items": items
+        "activeCount": snapshot.waiting.len(),
+        "items": snapshot
+            .waiting
             .iter()
             .map(|item| json!({
                 "id": item.id,
@@ -86,7 +91,11 @@ pub fn wake_payload(source: &str, items: &[WakeItem]) -> Value {
                 "startedAtMs": item.started_at_ms,
             }))
             .collect::<Vec<_>>(),
-    })
+    });
+    if let Some(awaited) = &snapshot.awaited {
+        payload["awaitedCount"] = json!(awaited.len());
+    }
+    payload
 }
 
 fn add_counts(sum: &mut BackgroundTaskStatus, counts: &BackgroundTaskStatus) {
@@ -162,6 +171,7 @@ struct ReporterState {
     window: StatusWindow,
     published: Option<BackgroundTaskStatus>,
     waiting: Option<Vec<String>>,
+    awaited: Option<Vec<String>>,
 }
 
 /// Publishes one source's footer value and wake source state for the current session.
@@ -268,19 +278,25 @@ impl ActivityReporter {
             sink(self.status_key, None);
         }
         if announce {
-            (self.wake)(&wake_payload(self.wake_source, &[]));
+            (self.wake)(&wake_payload(
+                self.wake_source,
+                &ActivitySnapshot::default(),
+            ));
         }
     }
 
     /// Re-reads the source and publishes what changed. `force_wake` publishes the wake source
-    /// state even when its set of children is unchanged (a `wake_source_state_request`).
+    /// state even when its children are unchanged (a `wake_source_state_request`).
     pub fn refresh(&self, force_wake: bool) {
         let (status, wake) = {
             let mut state = lock(&self.state);
             if !state.bound {
                 drop(state);
                 if force_wake {
-                    (self.wake)(&wake_payload(self.wake_source, &[]));
+                    (self.wake)(&wake_payload(
+                        self.wake_source,
+                        &ActivitySnapshot::default(),
+                    ));
                 }
                 return;
             }
@@ -297,9 +313,12 @@ impl ActivityReporter {
                 .iter()
                 .map(|item| item.id.clone())
                 .collect();
-            let wake = if force_wake || state.waiting.as_ref() != Some(&ids) {
+            let changed = state.waiting.as_ref() != Some(&ids) || state.awaited != snapshot.awaited;
+            let wake = if force_wake || changed {
+                let payload = wake_payload(self.wake_source, &snapshot);
                 state.waiting = Some(ids);
-                Some(wake_payload(self.wake_source, &snapshot.waiting))
+                state.awaited = snapshot.awaited;
+                Some(payload)
             } else {
                 None
             };
