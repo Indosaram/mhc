@@ -136,6 +136,29 @@ fn background_input_to_a_filtering_toolkit_is_refused_naming_it_and_sends_nothin
 }
 
 #[test]
+fn a_gtk_window_with_its_own_class_name_is_recognised_by_its_properties() {
+    for name in [
+        "_GTK_APPLICATION_ID",
+        "_GTK_FRAME_EXTENTS",
+        "_GTK_THEME_VARIANT",
+    ] {
+        let mut input = X11Input::with_server(
+            FakeInputServer::new(Some(EDITOR))
+                .window(GTK_APP, (0, 0), b"gedit\0Gedit\0")
+                .property(GTK_APP, name),
+        );
+
+        let error = input
+            .type_text(&window(GTK_APP), "a", DeliveryMode::Background)
+            .unwrap_err();
+
+        assert_eq!(error.code, ErrorCode::BackgroundUnavailable, "{name}");
+        assert!(error.message.contains("GTK"), "{}", error.message);
+        assert!(input.server.calls().is_empty(), "no input may be delivered");
+    }
+}
+
+#[test]
 fn foreground_delivery_activates_the_target_then_restores_the_previous_window() {
     let mut input = input();
     let before = input.active_window();
