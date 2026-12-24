@@ -130,7 +130,9 @@ fn eq_ignore_ascii(value: &str, expected: &str) -> bool {
 }
 
 fn starts_with_ignore_ascii(value: &str, prefix: &str) -> bool {
-    value.len() >= prefix.len() && value[..prefix.len()].eq_ignore_ascii_case(prefix)
+    value
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 fn is_value_delimiter(ch: char) -> bool {
@@ -507,6 +509,14 @@ mod tests {
                 !contains_secret_like_material(text),
                 "should not match: {text}"
             );
+        }
+    }
+
+    #[test]
+    fn a_multi_byte_value_shorter_or_longer_than_a_placeholder_prefix_is_scanned() {
+        // Each value puts a prefix length (4, 10 or 12 bytes) inside a three-byte character.
+        for value in ["비밀번호·메일·토큰처럼", "비밀번호입니다", "호호"] {
+            assert_eq!(redacted(&format!("token: {value}")), MASK, "{value}");
         }
     }
 
