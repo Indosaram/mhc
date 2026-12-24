@@ -2,6 +2,7 @@
 
 use crate::auth::types::AuthContext;
 use crate::types::ProviderEnv;
+use crate::utils::agent_dir::home_dir;
 use std::path::PathBuf;
 
 const CONFIG_DIR: &str = "CLOUDSDK_CONFIG";
@@ -22,21 +23,7 @@ pub fn config_dir(windows: bool, lookup: impl Fn(&str) -> Option<String>) -> Opt
     if windows && let Some(appdata) = set(APPDATA) {
         return Some(PathBuf::from(appdata).join("gcloud"));
     }
-    home(set).map(|home| home.join(".config").join("gcloud"))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn home(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    maho_support::home_dir_from(
-        |name| lookup(name).map(Into::into),
-        maho_support::account_home,
-    )
-}
-
-/// A browser has no home folder.
-#[cfg(target_arch = "wasm32")]
-fn home(_lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    None
+    home_dir(set).map(|home| home.join(".config").join("gcloud"))
 }
 
 /// The file `gcloud auth application-default login` writes.

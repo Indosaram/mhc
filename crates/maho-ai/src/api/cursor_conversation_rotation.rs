@@ -1,6 +1,7 @@
 //! Port of senpi packages/ai/src/api/cursor-conversation-rotation.ts.
 // ported by todo 12
 
+use crate::utils::agent_dir::agent_dir;
 use fancy_regex::Regex;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -48,13 +49,14 @@ pub fn is_zero_token_resource_exhausted(error_message: &str, saw_token_delta: bo
 }
 
 pub struct ConversationRotationStoreOptions<F: Fn() -> String> {
-    pub persist_path: PathBuf,
+    /// `None` keeps the records in memory only.
+    pub persist_path: Option<PathBuf>,
     pub random_id: F,
     pub max_records: Option<usize>,
 }
 
 pub struct ConversationRotationStore<F: Fn() -> String> {
-    persist_path: PathBuf,
+    persist_path: Option<PathBuf>,
     random_id: F,
     max_records: usize,
     records: Mutex<IndexMap<String, MutableRecord>>,
@@ -65,7 +67,7 @@ fn default_random_id() -> String {
 }
 
 impl ConversationRotationStore<fn() -> String> {
-    pub fn new(persist_path: PathBuf) -> Self {
+    pub fn new(persist_path: Option<PathBuf>) -> Self {
         Self::with_options(ConversationRotationStoreOptions {
             persist_path,
             random_id: default_random_id,
@@ -86,7 +88,11 @@ impl<F: Fn() -> String> ConversationRotationStore<F> {
                 )
             })
             .unwrap_or(MAX_CURSOR_CONVERSATION_ROTATION_RECORDS);
-        let records = load_records(&options.persist_path);
+        let records = options
+            .persist_path
+            .as_deref()
+            .map(load_records)
+            .unwrap_or_default();
         Self {
             persist_path: options.persist_path,
             random_id: options.random_id,
@@ -107,7 +113,9 @@ impl<F: Fn() -> String> ConversationRotationStore<F> {
         while records.len() > self.max_records {
             records.shift_remove_index(0);
         }
-        persist_records(&self.persist_path, records);
+        if let Some(persist_path) = &self.persist_path {
+            persist_records(persist_path, records);
+        }
     }
 
     pub fn get_wire_id(&self, base_id: &str) -> String {
@@ -188,24 +196,17 @@ impl<F: Fn() -> String> ConversationRotationStore<F> {
     }
 }
 
+/// The file that keeps the rotated ids, or `None` when there is no folder for it.
 pub fn resolve_conversation_rotation_persist_path(
     env: &std::collections::HashMap<String, String>,
-) -> String {
-    if let Some(store) = env.get("CURSOR_CONVERSATION_ID_STORE") {
-        return store.clone();
+) -> Option<PathBuf> {
+    if let Some(store) = env
+        .get("CURSOR_CONVERSATION_ID_STORE")
+        .filter(|store| !store.is_empty())
+    {
+        return Some(PathBuf::from(store));
     }
-    let agent_dir = env
-        .get("SENPI_CODING_AGENT_DIR")
-        .or_else(|| env.get("CODING_AGENT_DIR"))
-        .cloned()
-        .unwrap_or_else(|| {
-            let home = env.get("HOME").map(String::as_str).unwrap_or(".");
-            format!("{}/.senpi/agent", home.trim_end_matches('/'))
-        });
-    format!(
-        "{}/cursor-conversation-ids.json",
-        agent_dir.trim_end_matches('/')
-    )
+    agent_dir(|name| env.get(name).cloned()).map(|dir| dir.join("cursor-conversation-ids.json"))
 }
 
 fn read_rotation_record_limit(raw: Option<&str>) -> Option<usize> {
@@ -265,7 +266,7 @@ fn persist_records(persist_path: &Path, records: &IndexMap<String, MutableRecord
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string_pretty(records) {
-        let _ = std::fs::write(persist_path, format!("{json}\n"));
+        let _ = maho_support::replace_file(persist_path, format!("{json}\n").as_bytes(), None);
     }
 }
 
@@ -297,7 +298,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let persist_path = store_path(&dir);
         let store = ConversationRotationStore::with_options(ConversationRotationStoreOptions {
-            persist_path,
+            persist_path: Some(persist_path),
             random_id: queue_random_id(vec!["rot-1", "rot-2", "rot-3"]),
             max_records: None,
         });
@@ -317,13 +318,13 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let persist_path = store_path(&dir);
         let first = ConversationRotationStore::with_options(ConversationRotationStoreOptions {
-            persist_path: persist_path.clone(),
+            persist_path: Some(persist_path.clone()),
             random_id: queue_random_id(vec!["persisted-wire"]),
             max_records: None,
         });
         first.record_zero_token_poison("session-b", "session-b");
         let reloaded = ConversationRotationStore::with_options(ConversationRotationStoreOptions {
-            persist_path: persist_path.clone(),
+            persist_path: Some(persist_path.clone()),
             random_id: queue_random_id(vec!["unused"]),
             max_records: None,
         });
@@ -345,7 +346,7 @@ mod tests {
             format!("rot-{count}")
         };
         let store = ConversationRotationStore::with_options(ConversationRotationStoreOptions {
-            persist_path,
+            persist_path: Some(persist_path),
             random_id,
             max_records: None,
         });
@@ -391,16 +392,41 @@ mod tests {
         env.insert("HOME".to_string(), "/home/u".to_string());
         assert_eq!(
             resolve_conversation_rotation_persist_path(&env),
-            "/home/u/.senpi/agent/cursor-conversation-ids.json"
+            Some(PathBuf::from(
+                "/home/u/.omo/agent/cursor-conversation-ids.json"
+            ))
+        );
+        // An empty value names no file.
+        env.insert("CURSOR_CONVERSATION_ID_STORE".to_string(), String::new());
+        assert_eq!(
+            resolve_conversation_rotation_persist_path(&env),
+            Some(PathBuf::from(
+                "/home/u/.omo/agent/cursor-conversation-ids.json"
+            ))
+        );
+        assert_eq!(
+            resolve_conversation_rotation_persist_path(&HashMap::from([(
+                "USERPROFILE".to_string(),
+                "/profiles/u".to_string()
+            )])),
+            Some(PathBuf::from(
+                "/profiles/u/.omo/agent/cursor-conversation-ids.json"
+            ))
+        );
+
+        env.insert("CODING_AGENT_DIR".to_string(), "/plain/agent".to_string());
+        assert_eq!(
+            resolve_conversation_rotation_persist_path(&env),
+            Some(PathBuf::from("/plain/agent/cursor-conversation-ids.json"))
         );
 
         env.insert(
-            "CODING_AGENT_DIR".to_string(),
-            "/home/u/.omo/agent".to_string(),
+            "MAHO_CODING_AGENT_DIR".to_string(),
+            "/maho/agent".to_string(),
         );
         assert_eq!(
             resolve_conversation_rotation_persist_path(&env),
-            "/home/u/.omo/agent/cursor-conversation-ids.json"
+            Some(PathBuf::from("/maho/agent/cursor-conversation-ids.json"))
         );
 
         env.insert(
@@ -409,8 +435,19 @@ mod tests {
         );
         assert_eq!(
             resolve_conversation_rotation_persist_path(&env),
-            "/tmp/store.json"
+            Some(PathBuf::from("/tmp/store.json"))
         );
+    }
+
+    #[test]
+    fn given_no_folder_when_recorded_then_the_rotation_is_kept_in_memory() {
+        let store = ConversationRotationStore::with_options(ConversationRotationStoreOptions {
+            persist_path: None,
+            random_id: queue_random_id(vec!["rot-1"]),
+            max_records: None,
+        });
+        store.record_zero_token_poison("session-d", "session-d");
+        assert_eq!(store.get_wire_id("session-d"), "rot-1");
     }
 
     #[test]
@@ -424,7 +461,7 @@ mod tests {
             format!("wire-{count}")
         };
         let store = ConversationRotationStore::with_options(ConversationRotationStoreOptions {
-            persist_path: persist_path.clone(),
+            persist_path: Some(persist_path.clone()),
             random_id,
             max_records: Some(3),
         });

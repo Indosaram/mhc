@@ -26,6 +26,7 @@ pub mod types;
 pub mod value_pb;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
@@ -634,7 +635,7 @@ pub fn get_cursor_conversation_cache_stats() -> CursorConversationCacheStats {
 /// conversation.
 struct RotationStoreHolder {
     store: ConversationRotationStore<fn() -> String>,
-    persist_path: String,
+    persist_path: Option<PathBuf>,
 }
 
 static ROTATION: LazyLock<Mutex<RotationStoreHolder>> = LazyLock::new(|| {
@@ -643,7 +644,7 @@ static ROTATION: LazyLock<Mutex<RotationStoreHolder>> = LazyLock::new(|| {
             &maho_support::utf8_env(),
         );
     Mutex::new(RotationStoreHolder {
-        store: ConversationRotationStore::new(persist_path.clone().into()),
+        store: ConversationRotationStore::new(persist_path.clone()),
         persist_path,
     })
 });
@@ -658,7 +659,7 @@ fn rotation_store() -> MutexGuard<'static, RotationStoreHolder> {
         );
     if persist_path != holder.persist_path {
         holder.persist_path = persist_path.clone();
-        holder.store = ConversationRotationStore::new(persist_path.into());
+        holder.store = ConversationRotationStore::new(persist_path);
     }
     holder
 }

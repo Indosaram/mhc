@@ -42,7 +42,7 @@ pub use misc::{
 };
 pub use paths::{
     canonicalize_lenient, contains_path, is_markdown_file, is_symlink, is_within,
-    normalize_lexically, resolve_symlink,
+    normalize_lexically, normalize_windows_shell_path, resolve_symlink,
 };
 pub use program::{ProgramSearch, find_program, spawn_program};
 pub use text::{NotText, decode_text};

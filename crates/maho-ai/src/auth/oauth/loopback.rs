@@ -116,6 +116,13 @@ pub fn bind_failure_code(error: &std::io::Error) -> Option<&'static str> {
     }
 }
 
+/// Whether `error` means that this port cannot be had while another one may: a program holds it, or
+/// the system keeps it back. Windows reserves port ranges (Hyper-V, WSL, Docker) and answers with
+/// WSAEACCES.
+pub fn port_unavailable(error: &std::io::Error) -> bool {
+    matches!(bind_failure_code(error), Some("EADDRINUSE" | "EACCES"))
+}
+
 pub async fn bind_loopback(
     port: u16,
     host: &str,
@@ -257,5 +264,19 @@ mod tests {
             .await
             .expect_err("port already bound");
         assert_eq!(bind_failure_code(&error), Some("EADDRINUSE"));
+        assert!(port_unavailable(&error));
+    }
+
+    #[test]
+    fn a_reserved_port_is_unavailable_and_other_failures_are_not() {
+        let (reserved, bad_address) = if cfg!(windows) {
+            (10013, 10049)
+        } else {
+            (13, 99)
+        };
+        let error = std::io::Error::from_raw_os_error;
+        assert!(port_unavailable(&error(reserved)));
+        assert!(!port_unavailable(&error(bad_address)));
+        assert!(!port_unavailable(&std::io::Error::other("no code")));
     }
 }

@@ -19,9 +19,10 @@ fn node_arch() -> &'static str {
     }
 }
 
-// PERF-DIVERGENCE(senpi pi-user-agent): upstream reads `os.release()`, a syscall; this port spawned `uname -r` on the async runtime thread when the first provider request built its user agent, and the Codex user agent spawned it a second time. Linux now reads the same string from procfs and both user agents share one lookup per process.
-/// The kernel release (`uname -r`), looked up once per process.
-pub(crate) fn os_release() -> &'static str {
+// PERF-DIVERGENCE(senpi pi-user-agent): upstream reads `os.release()`, a syscall; this port spawned `uname -r` on the async runtime thread when the first provider request built its user agent, and the Codex user agent spawned it a second time. Linux now reads the same string from procfs and all callers share one lookup per process.
+/// `os.release()`: the kernel release on Unix and `<major>.<minor>.<build>` on Windows, looked up
+/// once per process. Empty when the system does not tell.
+pub fn os_release() -> &'static str {
     static RELEASE: std::sync::LazyLock<String> =
         std::sync::LazyLock::new(|| sysinfo_release().unwrap_or_default());
     RELEASE.as_str()
@@ -44,7 +45,36 @@ fn sysinfo_release() -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn sysinfo_release() -> Option<String> {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // `/d` keeps the output of a user's AutoRun command out.
+    let output = std::process::Command::new("cmd")
+        .args(["/d", "/c", "ver"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    parse_windows_ver(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// `10.0.22631` from `Microsoft Windows [Version 10.0.22631.4317]`. The word before the number is
+/// translated on some systems, and may be in a legacy code page.
+#[cfg(any(windows, test))]
+fn parse_windows_ver(text: &str) -> Option<String> {
+    let (_, bracket) = text.split_once('[')?;
+    let (inside, _) = bracket.rsplit_once(']')?;
+    inside.split_whitespace().find_map(|word| {
+        let parts: Vec<&str> = word.split('.').take(3).collect();
+        (parts.len() == 3
+            && parts
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())))
+        .then(|| parts.join("."))
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
 fn sysinfo_release() -> Option<String> {
     None
 }
@@ -74,6 +104,38 @@ mod tests {
             .output()
             .expect("uname");
         assert_eq!(os_release(), String::from_utf8_lossy(&output.stdout).trim());
+    }
+
+    #[test]
+    fn the_release_of_this_system_is_known() {
+        let release = os_release();
+        assert!(
+            release.starts_with(|first: char| first.is_ascii_digit()),
+            "{release:?}"
+        );
+    }
+
+    #[test]
+    fn the_windows_release_is_read_in_every_language() {
+        let korean_cp949 = String::from_utf8_lossy(
+            b"\r\nMicrosoft Windows [\xb9\xf6\xc0\xfc 10.0.26100.4317]\r\n",
+        );
+        for (text, expected) in [
+            (
+                "\r\nMicrosoft Windows [Version 10.0.22631.4317]\r\n",
+                Some("10.0.22631"),
+            ),
+            (
+                "\r\nMicrosoft Windows [버전 10.0.26100.4317]\r\n",
+                Some("10.0.26100"),
+            ),
+            (&*korean_cp949, Some("10.0.26100")),
+            ("Microsoft Windows [Version 10.0]", None),
+            ("no version here", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_windows_ver(text).as_deref(), expected, "{text:?}");
+        }
     }
 
     #[test]

@@ -1,10 +1,13 @@
 //! Port of senpi packages/ai/src/auth/oauth/kimi-identity.ts.
 //!
 //! The agent dir and its env override carry the maho brand (D-M7): `MAHO_CODING_AGENT_DIR` and
-//! `~/.omo/agent`, matching `utils/cursor_context_limit.rs`.
+//! `~/.omo/agent`, resolved by `utils/agent_dir.rs`.
 
+use crate::utils::agent_dir::agent_dir;
+use crate::utils::pi_user_agent::os_release;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 const KIMI_CLIENT_PLATFORM: &str = "kimi_cli";
@@ -60,15 +63,6 @@ fn sanitize_header_value(value: &str, fallback: &str) -> String {
     }
 }
 
-fn agent_dir() -> String {
-    let configured = env_value("MAHO_CODING_AGENT_DIR").or_else(|| env_value("CODING_AGENT_DIR"));
-    if let Some(configured) = configured {
-        return configured.trim_end_matches('/').to_string();
-    }
-    let home = env_value("HOME").unwrap_or_else(|| ".".to_string());
-    format!("{}/.omo/agent", home.trim_end_matches('/'))
-}
-
 fn platform() -> String {
     match std::env::consts::OS {
         "macos" => "macOS".to_string(),
@@ -76,15 +70,6 @@ fn platform() -> String {
         "linux" => "Linux".to_string(),
         other => other.to_string(),
     }
-}
-
-fn release() -> &'static str {
-    static RELEASE: OnceLock<String> = OnceLock::new();
-    RELEASE.get_or_init(|| {
-        std::fs::read_to_string("/proc/sys/kernel/osrelease")
-            .map(|value| value.trim().to_string())
-            .unwrap_or_default()
-    })
 }
 
 fn arch() -> String {
@@ -102,14 +87,10 @@ fn hostname() -> String {
     {
         return name;
     }
-    // PERF-DIVERGENCE(senpi kimi identity): upstream calls os.hostname() per header build; this port memoizes the /proc hostname fallback (like release()) to avoid a blocking file read per call. The env override is still read each call.
-    static PROC_HOSTNAME: OnceLock<String> = OnceLock::new();
-    PROC_HOSTNAME
-        .get_or_init(|| {
-            std::fs::read_to_string("/proc/sys/kernel/hostname")
-                .map(|value| value.trim().to_string())
-                .unwrap_or_default()
-        })
+    // PERF-DIVERGENCE(senpi kimi identity): upstream calls os.hostname() per header build; this port asks the system once per process. The env override is still read each call.
+    static HOSTNAME: OnceLock<String> = OnceLock::new();
+    HOSTNAME
+        .get_or_init(|| gethostname::gethostname().to_string_lossy().into_owned())
         .clone()
 }
 
@@ -117,7 +98,7 @@ fn device_model() -> &'static str {
     static DEVICE_MODEL: OnceLock<String> = OnceLock::new();
     DEVICE_MODEL.get_or_init(|| {
         let current = platform();
-        [current, release().to_string(), arch()]
+        [current, os_release().to_string(), arch()]
             .into_iter()
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
@@ -127,9 +108,12 @@ fn device_model() -> &'static str {
     })
 }
 
-fn read_or_mint_device_id() -> String {
-    let directory = agent_dir();
-    let path = std::path::Path::new(&directory).join(DEVICE_ID_FILENAME);
+fn mint_device_id() -> String {
+    uuid::Uuid::new_v4().to_string().replace('-', "")
+}
+
+fn read_or_mint_device_id(directory: &Path) -> String {
+    let path = directory.join(DEVICE_ID_FILENAME);
     if let Ok(existing) = std::fs::read_to_string(&path) {
         let existing = existing.trim();
         if !existing.is_empty() {
@@ -137,8 +121,8 @@ fn read_or_mint_device_id() -> String {
         }
     }
 
-    let minted = uuid::Uuid::new_v4().to_string().replace('-', "");
-    if std::fs::create_dir_all(&directory).is_ok()
+    let minted = mint_device_id();
+    if std::fs::create_dir_all(directory).is_ok()
         && let Ok(mut file) = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -158,19 +142,24 @@ use std::os::unix::fs::PermissionsExt as _;
 
 /// Device ids memoized per agent directory. The cache is keyed by directory because each agent
 /// dir holds its own `kimi-device-id` file: keying by process alone would hand one directory's
-/// id to another.
-static CACHED_DEVICE_ID: LazyLock<Mutex<HashMap<String, String>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// id to another. Without an agent directory the id lives here only.
+type DeviceIds = HashMap<Option<PathBuf>, String>;
+
+static CACHED_DEVICE_ID: LazyLock<Mutex<DeviceIds>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn device_id() -> String {
-    let directory = agent_dir();
     let mut cached = CACHED_DEVICE_ID.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(existing) = cached.get(&directory) {
-        return existing.clone();
-    }
-    let minted = read_or_mint_device_id();
-    cached.insert(directory, minted.clone());
-    minted
+    device_id_in(&mut cached, agent_dir(env_value))
+}
+
+fn device_id_in(cached: &mut DeviceIds, directory: Option<PathBuf>) -> String {
+    cached
+        .entry(directory)
+        .or_insert_with_key(|directory| match directory {
+            Some(directory) => read_or_mint_device_id(directory),
+            None => mint_device_id(),
+        })
+        .clone()
 }
 
 pub fn reset_kimi_device_id_for_tests() {
@@ -198,7 +187,7 @@ pub fn kimi_code_identity_headers() -> Vec<(String, String)> {
         ),
         (
             "X-Msh-Os-Version".into(),
-            sanitize_header_value(release(), "unknown"),
+            sanitize_header_value(os_release(), "unknown"),
         ),
         (
             "X-Msh-Device-Id".into(),
@@ -209,4 +198,50 @@ pub fn kimi_code_identity_headers() -> Vec<(String, String)> {
 
 pub fn kimi_code_identity_header_map() -> HashMap<String, String> {
     kimi_code_identity_headers().into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::agent_dir::VARIABLES;
+
+    fn header(name: &str) -> String {
+        kimi_code_identity_header_map()
+            .remove(name)
+            .expect("identity header")
+    }
+
+    #[test]
+    fn a_home_named_only_by_userprofile_holds_the_device_id() {
+        let home = tempfile::tempdir().expect("temp dir");
+        let mut vars: Vec<(&str, Option<&str>)> =
+            VARIABLES.into_iter().map(|name| (name, None)).collect();
+        vars.push(("HOME", None));
+        vars.push(("USERPROFILE", home.path().to_str()));
+
+        let sent = with_env_overrides(&vars, || header("X-Msh-Device-Id"));
+
+        let stored =
+            std::fs::read_to_string(home.path().join(".omo/agent").join(DEVICE_ID_FILENAME))
+                .expect("the device id is stored under the home folder");
+        assert_eq!(stored.trim(), sent);
+    }
+
+    #[test]
+    fn without_a_home_one_device_id_is_kept_in_memory() {
+        let mut cached = DeviceIds::new();
+        let first = device_id_in(&mut cached, None);
+        assert!(!first.is_empty());
+        assert_eq!(device_id_in(&mut cached, None), first);
+    }
+
+    #[test]
+    fn the_system_version_and_name_are_known() {
+        let (version, name) = with_env_overrides(&[("HOSTNAME", None)], || {
+            (header("X-Msh-Os-Version"), header("X-Msh-Device-Name"))
+        });
+        assert_eq!(version, os_release());
+        assert_ne!(version, "unknown");
+        assert_ne!(name, "unknown");
+    }
 }
