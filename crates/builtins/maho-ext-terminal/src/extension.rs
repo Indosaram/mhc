@@ -48,7 +48,6 @@ fn bind_completion(
             .lock()
             .expect("terminal backgrounds")
             .shift_remove(&id);
-        publish_backgrounds(&backgrounds, &sender, &delivery);
         // Upstream `onBackgroundExit`: the manifest forgets the exited background session.
         if let Some(lifecycle) = lifecycle.lock().await.as_mut() {
             lifecycle
@@ -58,6 +57,8 @@ fn bind_completion(
         }
         let view = handle.exit_view();
         send_completion_notice(&id, &view, &sender, &delivery, &notifier);
+        // After the notice: a print run ends once nothing is awaited and the session is idle.
+        publish_backgrounds(&backgrounds, &sender, &delivery);
     }))
 }
 fn tool_result(result: TerminalToolResult) -> Result<ToolResult, ToolError> {

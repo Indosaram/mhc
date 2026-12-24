@@ -778,8 +778,8 @@ pub fn build_tool_context(state: &TerminalExtensionState) -> TerminalToolContext
                 backgrounds.shift_remove(id);
                 backgrounds.values().cloned().collect::<Vec<_>>()
             };
-            (sinks.on_background_state)(snapshot.as_slice());
             (sinks.on_background_exit)(id, &view);
+            (sinks.on_background_state)(snapshot.as_slice());
         }
     }));
     let reap_fail_state = state.clone();

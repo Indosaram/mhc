@@ -299,7 +299,7 @@ fn settle(
             queue.retry_attempts = 0;
             apply_commit(commit, &pending.pause_ids);
             report(&format!(
-                "monitor wake for {} unconfirmed after {}s: kept as delivered and not retried, since it may still land",
+                "monitor wake for {} not yet read by the model after {}s: the session still holds it for the running turn's next request; later wakes stop waiting for it and it is not resent",
                 pending.monitor_ids.join(", "),
                 crate::notify::RECEIPT_ABANDON_AFTER.as_secs()
             ));
