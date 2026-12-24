@@ -231,6 +231,30 @@ fn memory_help_lists_its_subcommands() {
 }
 
 #[test]
+fn permission_flags_that_cannot_be_combined_exit_two() {
+    let sandbox = Sandbox::new();
+    for args in [
+        ["--permission", "bash=deny", "--permission", "bash=allow"],
+        [
+            "--permission-preset",
+            "read-only",
+            "--permission-preset",
+            "full-access",
+        ],
+    ] {
+        // Given two values of which the second would undo the first.
+        let mut args = args.to_vec();
+        args.extend(["-p", "hello"]);
+        // When it runs.
+        let output = sandbox.run(&args);
+        // Then it exits 2, names the flag and starts nothing.
+        let stderr = stderr_of(&output);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(&format!("Error: {} ", args[0])), "{stderr}");
+    }
+}
+
+#[test]
 fn senpi_install_needs_a_known_action() {
     let sandbox = Sandbox::new();
     for args in [vec!["senpi-install"], vec!["senpi-install", "frob"]] {

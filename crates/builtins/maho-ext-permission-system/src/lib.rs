@@ -228,7 +228,7 @@ impl Extension for PermissionSystem {
         api.register_flag(
             maho_ext_api::PERMISSION_RULES_FLAG,
             FlagType::String { default: None },
-            Some("Set permission rules (format: tool=action or tool:pattern=action)".into()),
+            Some("Set permission rules (format: tool=action or tool:pattern=action; can be used multiple times)".into()),
         );
         api.register_flag(maho_ext_api::PERMISSION_PRESET_FLAG,FlagType::String{default:None},Some("Set permission preset (guarded, full-access, workspace, accept-edits, auto, read-only, or ask)".into()));
         let state = PolicyState::default();

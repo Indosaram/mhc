@@ -1,3 +1,5 @@
+use crate::config::expand;
+use crate::evaluate::evaluate;
 use crate::types::{Action, PermissionPresetName, Rule, Ruleset};
 use std::fmt;
 
@@ -96,6 +98,45 @@ fn parse_permission_entry(entry: &str) -> Result<Rule, DropReason> {
         pattern: pattern.into(),
         action,
     })
+}
+
+/// The value of `--permission` or `--permission-preset` (`flag`) after it was given again: every
+/// `--permission` counts, in order, as if the rules stood in one value. An error says why the two
+/// values cannot be combined: two modes, or a later rule that would lift an earlier deny altogether.
+pub fn combine_permission_flag(flag: &str, earlier: &str, later: &str) -> Result<String, String> {
+    if flag == maho_ext_api::PERMISSION_PRESET_FLAG {
+        if earlier.trim() == later.trim() {
+            return Ok(later.to_owned());
+        }
+        return Err(format!(
+            "--{flag} names two different modes, \"{earlier}\" and \"{later}\". Keep only one of them."
+        ));
+    }
+    if earlier.trim().is_empty() {
+        return Ok(later.to_owned());
+    }
+    let combined = format!("{earlier},{later}");
+    let home = maho_core::config::home_dir();
+    let rules = |value: &str| -> Ruleset {
+        parse_permission_flag(value)
+            .into_iter()
+            .map(|rule| Rule {
+                pattern: expand(&rule.pattern, &home),
+                ..rule
+            })
+            .collect()
+    };
+    let (before, after) = (rules(earlier), rules(&combined));
+    for deny in before.iter().filter(|rule| rule.action == Action::Deny) {
+        let action = |rules: &[Rule]| evaluate(&deny.permission, &deny.pattern, &[rules]).action;
+        if action(&before) == Action::Deny && action(&after) != Action::Deny {
+            return Err(format!(
+                "--{flag} \"{later}\" would lift the rule {}:{}=deny of an earlier --{flag}. Remove one of them, or write both rules in one value, separated by a comma, where the last match wins.",
+                deny.permission, deny.pattern
+            ));
+        }
+    }
+    Ok(combined)
 }
 
 pub fn parse_permission_preset_name(value: &str) -> Option<PermissionPresetName> {
