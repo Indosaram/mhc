@@ -6,7 +6,7 @@ publish.workspace = true
 license = "MIT"
 autotests = false
 
-# Mirrors the workspace lints; unsafe_code is deny (not forbid) so the Windows console-input wait
+# Mirrors the workspace lints; unsafe_code is deny (not forbid) so the Windows console-input waits
 # in src/terminal.rs can allow it locally.
 [lints.rust]
 unsafe_code = "deny"
@@ -47,7 +47,7 @@ tiff = "=0.9.1"
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "=5.4.1"
 crossterm_winapi = "=0.9.1"
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [dev-dependencies]
 serde = { workspace = true, features = ["derive"] }

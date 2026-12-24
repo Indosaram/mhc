@@ -198,6 +198,149 @@ async fn real_print_entry_persists_its_session_with_no_shell_on_path() {
     );
 }
 
+/// Where a command that the bash tool started in the test below reports to.
+const COMMAND_ADDRESS: &str = "MHC_PRINT_TEST_ADDRESS";
+
+/// Ctrl+C, or Ctrl+Break on Windows, ends a print run with the interrupt code, and the command that
+/// its bash tool started ends as well. This test is also that command.
+#[tokio::test]
+async fn an_interrupted_print_run_ends_its_command_and_reports_the_interrupt() {
+    use tokio::io::AsyncReadExt;
+    if let Ok(address) = std::env::var(COMMAND_ADDRESS) {
+        // Blocks until this process is ended.
+        let mut started = std::net::TcpStream::connect(address).expect("report the start");
+        let _ = std::io::Read::read_to_end(&mut started, &mut Vec::new());
+        return;
+    }
+    let bind = || tokio::net::TcpListener::bind("127.0.0.1:0");
+    let model = bind().await.expect("model listener");
+    let started = bind().await.expect("command listener");
+    let model_address = model.local_addr().expect("model address");
+    let command_address = started.local_addr().expect("command address");
+    let dir = tempfile::tempdir().expect("home");
+    std::fs::create_dir_all(dir.path().join(".omo")).expect("state folder");
+    std::fs::write(dir.path().join(".omo/onboarding-completed"), "{}\n").expect("onboarding");
+    let agent = dir.path().join("agent");
+    std::fs::create_dir_all(agent.join("omo-senpi/omo-native")).expect("agent folder");
+    std::fs::write(
+        agent.join("omo-senpi/omo-native/onboarding-completed"),
+        "{}\n",
+    )
+    .expect("onboarding");
+    std::fs::write(agent.join("models.json"), serde_json::json!({"providers":{"offline":{
+        "api":"openai-completions", "baseUrl":format!("http://{model_address}/v1"), "apiKey":"offline-fixture",
+        "models":[{"id":"offline","reasoning":false,"input":["text"],"contextWindow":128000,"maxTokens":4096}]
+    }}}).to_string()).expect("models");
+    // Git Bash takes a Windows path with slashes.
+    let this_test = std::env::current_exe()
+        .expect("test executable")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let shell_command = format!(
+        "{COMMAND_ADDRESS}={command_address} '{this_test}' --exact --nocapture \
+         print_entry::an_interrupted_print_run_ends_its_command_and_reports_the_interrupt"
+    );
+    let arguments = serde_json::json!({ "command": shell_command }).to_string();
+    let chunk = |delta: serde_json::Value, finish_reason: Option<&str>| {
+        serde_json::json!({
+            "id": "offline", "object": "chat.completion.chunk", "created": 0, "model": "offline",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        })
+    };
+    let call = chunk(
+        serde_json::json!({"role": "assistant", "tool_calls": [{
+            "index": 0, "id": "call_1", "type": "function",
+            "function": {"name": "bash", "arguments": arguments},
+        }]}),
+        None,
+    );
+    let end = chunk(serde_json::json!({}), Some("tool_calls"));
+    let body = format!("data: {call}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+
+    #[cfg(windows)]
+    interrupts::ensure_console();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_mhc"));
+    command
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
+        .env("MAHO_CODING_AGENT_DIR", &agent)
+        .env_remove("__PI_INTERNAL_SPAWN")
+        .args([
+            "-p",
+            "--offline",
+            "--no-session",
+            "--no-extensions",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--tools",
+            "bash",
+            "--model",
+            "offline/offline",
+            "hello",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(interrupts::CREATE_NEW_PROCESS_GROUP);
+    let mut mhc = command.spawn().expect("start mhc");
+    tokio::time::timeout(SAFETY_BOUND, async {
+        let (mut request, _) = model.accept().await.expect("model request");
+        answer_request(&mut request, &body)
+            .await
+            .expect("model answer");
+        // Whatever the quit still asks the model is refused at once.
+        drop(model);
+        let (mut running, _) = started.accept().await.expect("command started");
+
+        interrupts::interrupt(mhc.id().expect("mhc is running"));
+        let status = mhc.wait().await.expect("mhc ended");
+        assert_eq!(status.code(), Some(130));
+        // A killed process ends its connection: in order on Unix, with a reset on Windows.
+        assert!(matches!(running.read(&mut [0]).await, Ok(0) | Err(_)));
+    })
+    .await
+    .expect("the run ended within the safety bound");
+}
+
+#[cfg(unix)]
+mod interrupts {
+    /// Only `mhc` gets the signal, not the command it started.
+    pub fn interrupt(mhc: u32) {
+        use nix::{
+            sys::signal::{Signal, kill},
+            unistd::Pid,
+        };
+        let mhc = i32::try_from(mhc).expect("process id");
+        kill(Pid::from_raw(mhc), Signal::SIGINT).expect("interrupt mhc");
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod interrupts {
+    use windows_sys::Win32::System::Console::{
+        AllocConsole, CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent,
+    };
+
+    /// A console event reaches a chosen process only as the leader of its own group. Windows ignores
+    /// Ctrl+C in such a group, so the test uses Ctrl+Break.
+    pub const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    /// Console events reach only processes on the same console, and a service has none.
+    pub fn ensure_console() {
+        // SAFETY: no preconditions. It fails when there is a console already, which is fine.
+        let _ = unsafe { AllocConsole() };
+    }
+
+    pub fn interrupt(mhc: u32) {
+        // SAFETY: no preconditions; an unknown group makes the call fail.
+        let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, mhc) };
+        assert_ne!(sent, 0, "{}", std::io::Error::last_os_error());
+    }
+}
+
 /// Answers ONE chat-completions request with a fixed streamed reply.
 async fn serve_one_completion(listener: &tokio::net::TcpListener) -> std::io::Result<()> {
     let (mut connection, _) = listener.accept().await?;
@@ -206,6 +349,19 @@ async fn serve_one_completion(listener: &tokio::net::TcpListener) -> std::io::Re
 
 pub async fn answer_completion(
     connection: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+) -> std::io::Result<()> {
+    let body = concat!(
+        "data: {\"id\":\"offline\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"offline\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"offline acceptance\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"offline\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"offline\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    answer_request(connection, body).await
+}
+
+/// Reads one request and answers it with the event stream `body`.
+async fn answer_request(
+    connection: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    body: &str,
 ) -> std::io::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut request = Vec::new();
@@ -238,11 +394,6 @@ pub async fn answer_completion(
             }
         }
     }
-    let body = concat!(
-        "data: {\"id\":\"offline\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"offline\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"offline acceptance\"},\"finish_reason\":null}]}\n\n",
-        "data: {\"id\":\"offline\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"offline\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-        "data: [DONE]\n\n"
-    );
     connection.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await?;
     connection.flush().await
 }
