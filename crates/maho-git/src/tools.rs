@@ -9,7 +9,7 @@ use maho_ext_api::{
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 /// Tools this extension registers.
@@ -35,10 +35,49 @@ fn result(text: String, details: Value) -> ToolResult {
 
 fn repository(cwd: &Path) -> Result<Git, ToolError> {
     let git = Git::new(cwd);
-    let root = git
-        .repo_root()
-        .map_err(|_| ToolError::Message(format!("not a git repository: {}", cwd.display())))?;
-    Ok(Git::new(root))
+    Ok(Git::new(git.repo_root().map_err(message)?))
+}
+
+/// `input` as git names the file: relative to `root`, with `/` and without `.` parts. A path that is
+/// not below `root` stays as given, so git says what is wrong with it.
+///
+/// `windows` makes a backslash a separator; elsewhere it is part of a name.
+fn repository_path(root: &Path, input: &str, windows: bool) -> String {
+    let given = Path::new(input);
+    let path = if given.is_absolute() {
+        let Some(below) = path_below(root, given) else {
+            return input.to_owned();
+        };
+        below.to_path_buf()
+    } else if windows {
+        PathBuf::from(input.replace('\\', "/"))
+    } else {
+        given.to_path_buf()
+    };
+    let parts: Vec<Component<'_>> = path
+        .components()
+        .filter(|part| *part != Component::CurDir)
+        .collect();
+    match parts.first() {
+        Some(Component::Normal(_) | Component::ParentDir) => parts
+            .iter()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+        None if !input.is_empty() => ".".to_owned(),
+        _ => input.to_owned(),
+    }
+}
+
+/// The part of `path` below the folder `root`. Folders are compared as they are on disk, because
+/// `path` may name `root` through a link, in another case or with a verbatim prefix; the file itself
+/// may be deleted.
+fn path_below<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
+    let root = root.canonicalize().ok()?;
+    let base = path
+        .ancestors()
+        .find(|folder| folder.canonicalize().is_ok_and(|real| real == root))?;
+    path.strip_prefix(base).ok()
 }
 
 fn staged(params: &Value) -> bool {
@@ -111,6 +150,10 @@ pub fn file_diff(cwd: &Path, params: &Value) -> Result<ToolResult, ToolError> {
         return Err(ToolError::Message("`files` must name 1 to 10 files".into()));
     }
     let git = repository(cwd)?;
+    let files: Vec<String> = files
+        .iter()
+        .map(|file| repository_path(git.dir(), file, cfg!(windows)))
+        .collect();
     let staged = staged(params);
     let mut diffs = BTreeMap::new();
     for file in &files {
@@ -140,9 +183,9 @@ pub fn hunk(cwd: &Path, params: &Value) -> Result<ToolResult, ToolError> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|f| !f.is_empty())
-        .ok_or_else(|| ToolError::Message("Missing required parameter: file".into()))?
-        .to_owned();
+        .ok_or_else(|| ToolError::Message("Missing required parameter: file".into()))?;
     let git = repository(cwd)?;
+    let file = repository_path(git.dir(), file, cfg!(windows));
     let staged = staged(params);
     let diff = git.diff_text(staged, false, &[&file]).map_err(message)?;
     let parsed = parse_diff_hunks(&diff);
@@ -362,7 +405,24 @@ impl Extension for GitToolsExtension {
 
 #[cfg(test)]
 mod tests {
-    use super::{scope_of, summary_of};
+    use super::{repository_path, scope_of, summary_of};
+    use std::path::Path;
+
+    #[test]
+    fn paths_are_named_as_git_names_them() {
+        let path = |input, windows| repository_path(Path::new("unused"), input, windows);
+        for windows in [false, true] {
+            assert_eq!(path("a.rs", windows), "a.rs");
+            assert_eq!(path("./src/./a.rs", windows), "src/a.rs");
+            assert_eq!(path("../a.rs", windows), "../a.rs");
+            assert_eq!(path(".", windows), ".");
+            assert_eq!(path("", windows), "");
+        }
+        assert_eq!(path(r"src\a.rs", true), "src/a.rs");
+        assert_eq!(path(r".\문서\a.rs", true), "문서/a.rs");
+        #[cfg(unix)]
+        assert_eq!(path(r"src\a.rs", false), r"src\a.rs");
+    }
 
     #[test]
     fn conventional_subjects() {

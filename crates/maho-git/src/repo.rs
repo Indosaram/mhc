@@ -75,6 +75,16 @@ pub struct ApplyOptions {
     pub check: bool,
 }
 
+/// Settings every command gets. Git for Windows refuses paths over 260 characters without
+/// `core.longpaths`; the setting reaches the git processes a command starts itself.
+fn config_args(windows: bool) -> Vec<&'static str> {
+    let mut args = vec!["-c", "core.quotepath=false", "-c", "color.ui=false"];
+    if windows {
+        args.extend(["-c", "core.longpaths=true"]);
+    }
+    args
+}
+
 /// `git` bound to a working directory and, optionally, a temporary index file.
 #[derive(Clone, Debug)]
 pub struct Git {
@@ -109,26 +119,34 @@ impl Git {
         S: AsRef<OsStr>,
     {
         let mut command = Command::new("git");
+        maho_support::clear_repository_env(&mut command);
+        // The environment may be the only place the user's identity is set.
+        for name in [
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
         command
             .arg("-C")
             .arg(&self.dir)
-            .args(["-c", "core.quotepath=false", "-c", "color.ui=false"])
+            .args(config_args(cfg!(windows)))
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        match &self.index_file {
-            Some(index) => {
-                command.env("GIT_INDEX_FILE", index);
-            }
-            None => {
-                command.env_remove("GIT_INDEX_FILE");
-            }
+        if let Some(index) = &self.index_file {
+            command.env("GIT_INDEX_FILE", index);
         }
+        // CREATE_NO_WINDOW: a host without a console would open a window for each git.
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
         command
     }
 
@@ -146,7 +164,11 @@ impl Git {
     /// # Errors
     /// Spawn failure or non-zero exit.
     pub fn run_with_input(&self, args: &[&str], input: Option<&[u8]>) -> GitResult<Vec<u8>> {
-        let mut command = self.command(args);
+        Self::execute(self.command(args), args, input)
+    }
+
+    /// Runs `command`, which [`Self::command`] made of `args`.
+    fn execute(mut command: Command, args: &[&str], input: Option<&[u8]>) -> GitResult<Vec<u8>> {
         if input.is_some() {
             command.stdin(Stdio::piped());
         }
@@ -218,13 +240,23 @@ impl Git {
     /// Top level of the work tree containing `dir`.
     ///
     /// # Errors
-    /// [`GitError::NotARepository`] outside a work tree.
+    /// [`GitError::NotARepository`] outside a repository; any other failure as git reported it.
     pub fn repo_root(&self) -> GitResult<PathBuf> {
-        match self.line(&["rev-parse", "--show-toplevel"]) {
-            Ok(root) if !root.is_empty() => Ok(PathBuf::from(root)),
-            Ok(_) | Err(GitError::Failed { .. }) => Err(GitError::NotARepository(self.dir.clone())),
-            Err(error) => Err(error),
+        let args = ["rev-parse", "--show-toplevel"];
+        let mut command = self.command(args);
+        // The message is matched below: keep git from translating it.
+        command.env("LC_ALL", "C");
+        let root = match Self::execute(command, &args, None) {
+            Ok(out) => String::from_utf8_lossy(&out).trim().to_owned(),
+            Err(GitError::Failed { stderr, .. }) if stderr.contains("not a git repository") => {
+                String::new()
+            }
+            Err(error) => return Err(error),
+        };
+        if root.is_empty() {
+            return Err(GitError::NotARepository(self.dir.clone()));
         }
+        Ok(PathBuf::from(root))
     }
 
     /// Whether `dir` is inside a git work tree.
@@ -553,4 +585,25 @@ pub fn split_nul(bytes: &[u8]) -> Vec<String> {
         .filter(|part| !part.is_empty())
         .map(|part| String::from_utf8_lossy(part).into_owned())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Git, config_args};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn long_paths_are_turned_on_for_windows_only() {
+        assert!(config_args(true).ends_with(&["-c", "core.longpaths=true"]));
+        assert!(!config_args(false).contains(&"core.longpaths=true"));
+
+        let command = Git::new("repo").command(["status"]);
+        let args: Vec<&OsStr> = command.get_args().collect();
+        // Settings only count before the subcommand.
+        assert_eq!(args.last(), Some(&OsStr::new("status")));
+        assert_eq!(
+            args.contains(&OsStr::new("core.longpaths=true")),
+            cfg!(windows)
+        );
+    }
 }
