@@ -4,6 +4,7 @@
 //! the process-wide sink maho's own writers use (maho_write_stdout / maho_write_stderr) and applies
 //! the same takeover rules to it.
 
+use std::any::Any;
 use std::cell::Cell;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +23,10 @@ thread_local! {
     static IN_GUARDED_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
     static HANDLER_ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
+
+/// A panic report went to the debug log because the TUI owned the terminal. A panic somebody caught
+/// sets it too; [`restore_stderr`] clears it when the TUI ends without unwinding.
+static PANIC_REPORT_HIDDEN: AtomicBool = AtomicBool::new(false);
 
 struct StdoutTakeover {
     raw_stdout_write: WriteSink,
@@ -274,6 +279,14 @@ pub fn take_over_stderr(
                 default_stderr_write()(&text);
             }
         } else {
+            let hidden = state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stderr_takeover
+                .is_some();
+            if hidden {
+                PANIC_REPORT_HIDDEN.store(true, Ordering::SeqCst);
+            }
             maho_write_stderr(&text);
         }
     }));
@@ -289,13 +302,53 @@ fn describe_panic(info: &std::panic::PanicHookInfo<'_>) -> String {
     let location = info
         .location()
         .map_or_else(String::new, |location| format!(" at {location}"));
-    let detail = payload
+    format!("panicked{location}:\n{}\n", panic_message(payload))
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        return (*message).to_owned();
+    }
+    if let Some(message) = payload.downcast_ref::<String>() {
+        return message.clone();
+    }
+    payload
         .downcast_ref::<maho_ext_api::ExtensionFailure>()
         .map_or_else(
             || "non-string panic payload".to_owned(),
             |failure| format!("ExtensionFailure: {}", failure.message),
-        );
-    format!("panicked{location}:\n{detail}\n")
+        )
+}
+
+/// What the terminal still has to be told about the panic that ends the process (senpi
+/// `uncaughtCrash`), once unwinding has put the terminal back. `None` when the panic hook already
+/// said it there.
+pub fn report_uncaught_panic(payload: &(dyn Any + Send)) -> Option<String> {
+    let hidden = PANIC_REPORT_HIDDEN.swap(false, Ordering::SeqCst);
+    if let Some(failure) = payload.downcast_ref::<maho_ext_api::ExtensionFailure>()
+        && (!hidden
+            || crate::stale_extension_containment::is_stale_extension_context_error(
+                &failure.message,
+            ))
+    {
+        return Some(failure.message.clone());
+    }
+    if !hidden {
+        return None;
+    }
+    let message = panic_message(payload);
+    crate::hidden_stdout_log::append_uncaught_crash_log("uncaughtException", &message);
+    Some(uncaught_panic_text(
+        &crate::config::app_command(),
+        &message,
+        &crate::config::get_debug_log_path(),
+    ))
+}
+
+/// One readable line and where to look: the full report is in the debug log.
+fn uncaught_panic_text(command: &str, message: &str, debug_log_path: &str) -> String {
+    let summary = message.lines().next().unwrap_or_default();
+    format!("{command} exiting due to uncaughtException: {summary}\nDetails: {debug_log_path}")
 }
 
 fn process_stderr_before_takeover() -> &'static Mutex<Option<maho_tui::process_stdio::StreamWrite>>
@@ -310,6 +363,9 @@ fn process_panic_hook_before_takeover() -> &'static Mutex<Option<PanicHook>> {
 }
 
 pub fn restore_stderr() {
+    if !std::thread::panicking() {
+        PANIC_REPORT_HIDDEN.store(false, Ordering::SeqCst);
+    }
     // Called from drop guards, possibly while unwinding: a second panic here aborts the process.
     let mut guard = state()
         .lock()
@@ -478,6 +534,75 @@ mod tests {
         assert!(!maho_write_stderr("hidden"));
         restore_stderr();
         reset();
+    }
+
+    /// A panic while the TUI owns the terminal is only in the debug log, so the exit path must still
+    /// name it; one that was caught before the TUI ended normally must not be blamed later.
+    #[test]
+    fn a_panic_hidden_by_the_takeover_is_remembered_until_the_tui_ends_normally() {
+        let _serial = serial_guard();
+        reset();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let capture = Arc::clone(&seen);
+        let take_over = move || {
+            let capture = Arc::clone(&capture);
+            take_over_stderr(
+                Some(Arc::new(move |text| {
+                    capture.lock().expect("lock").push(text.to_owned())
+                })),
+                None,
+            );
+        };
+
+        take_over();
+        assert!(std::panic::catch_unwind(|| panic!("render boom")).is_err());
+        assert!(PANIC_REPORT_HIDDEN.load(Ordering::SeqCst));
+        restore_stderr();
+        assert!(!PANIC_REPORT_HIDDEN.load(Ordering::SeqCst));
+
+        // The interactive entry's guard restores stderr while the panic unwinds.
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                restore_stderr();
+            }
+        }
+        take_over();
+        let unwound = std::panic::catch_unwind(|| {
+            let _restore = Restore;
+            panic!("loop boom")
+        });
+        assert!(unwound.is_err());
+        assert!(PANIC_REPORT_HIDDEN.swap(false, Ordering::SeqCst));
+        let seen = seen.lock().expect("lock").join("");
+        assert!(seen.contains("render boom") && seen.contains("loop boom"));
+        reset();
+    }
+
+    #[test]
+    fn the_uncaught_panic_text_is_one_line_and_the_log_path() {
+        let failure = maho_ext_api::ExtensionFailure::new("first\nsecond");
+        assert_eq!(
+            uncaught_panic_text("mhc", &panic_message(&failure), "/logs/maho-debug.log"),
+            "mhc exiting due to uncaughtException: ExtensionFailure: first\nDetails: /logs/maho-debug.log"
+        );
+        assert_eq!(panic_message(&"static"), "static");
+        assert_eq!(panic_message(&"owned".to_owned()), "owned");
+        assert_eq!(panic_message(&7_u8), "non-string panic payload");
+    }
+
+    /// A stale extension ctx is contained by the hook, so only its own message is printed; a panic
+    /// the ordinary hook reported on stderr is not repeated.
+    #[test]
+    fn a_contained_or_already_visible_panic_gets_no_crash_banner() {
+        let _serial = serial_guard();
+        let stale = maho_ext_api::ExtensionFailure::new(format!(
+            "{} retired",
+            crate::stale_extension_containment::STALE_EXTENSION_CONTEXT_ERROR_PREFIX
+        ));
+        PANIC_REPORT_HIDDEN.store(true, Ordering::SeqCst);
+        assert_eq!(report_uncaught_panic(&stale), Some(stale.message.clone()));
+        assert_eq!(report_uncaught_panic(&"boom"), None);
     }
 
     #[test]

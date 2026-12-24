@@ -2921,7 +2921,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                 .as_ref()
                 .and_then(|value| value.get("safetyBufferSeconds"))
                 .and_then(Value::as_f64),
-            &std::env::vars().collect(),
+            &maho_support::utf8_env().into_iter().collect(),
         )
         .map(|value| value as f64)
     }

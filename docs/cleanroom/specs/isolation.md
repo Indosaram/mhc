@@ -42,13 +42,13 @@ back"). `auto` never picks one of them.
    root (copy backend only). The child's cwd is the same relative position inside the isolation.
 2. Refuse when the base dir's owner marker names another live process. Otherwise remove anything
    there, create it and write the owner marker
-   `.mhc-isolation-owner.json` = `{pid, id, startToken?}` (Linux `/proc/<pid>/stat` field 22) before
+   `.mhc-isolation-owner.json` = `{pid, id, startToken?}` (the start time the system reports) before
    materialising. This step and each removal of §5 hold the OS lock on `<base>/.slots.lock`, so a
    slot cannot change owner between the check and the claim.
 3. Git worktree: `git -C <root> worktree add --detach <m> HEAD`, then mirror the parent's live
    state: staged diff (`--binary --cached`) applied to index and tree, unstaged diff applied to the
    tree, and every untracked, non-ignored path copied (symlinks recreated, mtimes kept). Copy: copy
-   every entry recursively, keeping file modes and mtimes; symlinks are recreated, not followed;
+   every entry recursively, keeping file modes and mtimes; symlinks are recreated, not followed; on Windows without the right to make symlinks a directory link becomes a junction, a file link a copy, and a link that leads nowhere is left out;
    sockets, fifos and devices are left out. Copy and copy-on-write trees also carry the parent's
    ignored files. When one of them holds a Cargo target directory, every `.rs` file outside it gets
    the current time, so Cargo rebuilds the workspace crates instead of running binaries that were

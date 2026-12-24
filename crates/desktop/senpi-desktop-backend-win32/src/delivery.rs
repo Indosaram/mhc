@@ -166,6 +166,7 @@ pub const fn posts_double_click(index: u32, class_wants_double: bool) -> bool {
 pub enum TextUnit {
     Char(char),
     Enter,
+    Tab,
 }
 
 pub fn text_units(text: &str) -> impl Iterator<Item = TextUnit> + '_ {
@@ -180,6 +181,7 @@ pub(crate) fn text_steps(text: &str) -> impl Iterator<Item = (TextUnit, usize)> 
         Some(match character {
             '\r' if characters.next_if_eq(&'\n').is_some() => (TextUnit::Enter, 2),
             '\n' | '\r' => (TextUnit::Enter, 1),
+            '\t' => (TextUnit::Tab, 1),
             other => (TextUnit::Char(other), 1),
         })
     })
@@ -232,7 +234,7 @@ pub fn background_refusal_for(
 pub fn uipi_check(id: &str, elevated: Option<bool>) -> Result<(), DesktopError> {
     match elevated {
         Some(true) => Err(DesktopError::permission_denied(format!(
-            "window {id}: elevated window (UIPI); run senpi elevated or use ax"
+            "window {id}: elevated window (UIPI); run mhc elevated or use ax"
         ))),
         Some(false) | None => Ok(()),
     }

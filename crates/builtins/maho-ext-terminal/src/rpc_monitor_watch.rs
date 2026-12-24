@@ -12,6 +12,7 @@ use crate::rpc_monitor_targets::{
     RpcEvents, RpcTarget, endpoint_sockets, matches_task, subscription_for, wants_record,
 };
 use crate::rpc_remote_source::{RpcRemoteTarget, SharedRpcRemoteSource, current_rpc_remote_source};
+use maho_rpc::host_endpoints::{endpoint_kind_of_socket, endpoint_probe_timeout_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -45,7 +46,7 @@ pub type EndpointLister = Arc<dyn Fn() -> BoxFuture<Vec<String>> + Send + Sync>;
 /// How an endpoint is observed: `openRpcObserver` in production (the upstream module seam its
 /// lifecycle test mocks).
 pub type ObserverOpener = Arc<
-    dyn Fn(String, Value, RpcObserverHandlers) -> BoxFuture<Result<RpcObserver, String>>
+    dyn Fn(String, Value, RpcObserverHandlers) -> BoxFuture<std::io::Result<RpcObserver>>
         + Send
         + Sync,
 >;
@@ -84,11 +85,34 @@ struct WatchState {
     hosts: indexmap::IndexMap<String, RpcHostIdentity>,
     renderer: RpcMonitorRenderer,
     task_sessions: HashSet<String>,
+    /// Endpoints already reported as not watched; an endpoint that answers leaves the set.
+    unwatched: HashSet<String>,
     rescan: Option<tokio::task::JoinHandle<()>>,
     remote: Option<RpcRemoteFeed>,
     stopped: bool,
     next_token: u64,
 }
+
+/// An endpoint that could not be observed.
+struct OpenFailure {
+    socket: String,
+    /// Names the endpoint and what went wrong.
+    reason: String,
+    /// Nothing serves the endpoint: the ordinary state of a directory whose host has exited.
+    absent: bool,
+}
+
+/// What one pass over the endpoints found.
+#[derive(Default)]
+struct Joined {
+    rows: Vec<String>,
+    /// Some endpoint took the subscription, whether or not a session matched.
+    answered: bool,
+    failures: Vec<OpenFailure>,
+}
+
+/// How many endpoints a refusal names.
+const NAMED_FAILURES: usize = 3;
 
 struct WatchInner {
     options: RpcWatchOptions,
@@ -107,23 +131,15 @@ fn default_opener() -> ObserverOpener {
         |socket: String,
          subscription: Value,
          handlers: RpcObserverHandlers|
-         -> BoxFuture<Result<RpcObserver, String>> {
+         -> BoxFuture<std::io::Result<RpcObserver>> {
             Box::pin(async move {
-                #[cfg(unix)]
-                {
-                    crate::rpc_monitor_observer::open_rpc_observer(
-                        &socket,
-                        &subscription,
-                        handlers,
-                        None,
-                    )
-                    .await
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = (socket, subscription, handlers);
-                    Err("rpc monitor: unix sockets only".to_owned())
-                }
+                crate::rpc_monitor_observer::open_rpc_observer(
+                    &socket,
+                    &subscription,
+                    handlers,
+                    None,
+                )
+                .await
             })
         },
     )
@@ -151,7 +167,7 @@ impl WatchInner {
         }
     }
 
-    async fn join(self: Arc<Self>) -> Vec<String> {
+    async fn join(self: Arc<Self>) -> Joined {
         let sockets = match &self.options.endpoints {
             Some(list) => list().await,
             None => endpoint_sockets(&self.options.agent_dir),
@@ -165,20 +181,101 @@ impl WatchInner {
         };
         let tasks: Vec<_> = fresh
             .into_iter()
-            .map(|socket| tokio::spawn(self.clone().observe(socket)))
+            .map(|socket| (socket.clone(), tokio::spawn(self.clone().observe(socket))))
             .collect();
-        let mut rows = Vec::new();
-        for task in tasks {
-            rows.extend(task.await.unwrap_or_default());
+        let mut joined = Joined::default();
+        for (socket, task) in tasks {
+            let observed = task.await.unwrap_or_else(|error| {
+                Err(OpenFailure {
+                    reason: format!("{socket}: {error}"),
+                    socket: socket.clone(),
+                    absent: false,
+                })
+            });
+            match observed {
+                Ok(rows) => {
+                    joined.rows.extend(rows);
+                    joined.answered = true;
+                    self.state().unwatched.remove(&socket);
+                }
+                Err(failure) => joined.failures.push(failure),
+            }
         }
-        rows
+        joined
     }
 
-    async fn observe(self: Arc<Self>, socket: String) -> Vec<String> {
+    /// Why a first join that reached nothing must fail instead of reporting a started watch. An id
+    /// names one session, so any endpoint that did not answer may be the one holding it; the other
+    /// targets also cover hosts that start later, so endpoints nothing serves do not count.
+    fn refusal(&self, joined: &Joined) -> Option<String> {
+        let (named, target) = match &self.options.target {
+            RpcTarget::Id { id } => (true, format!("session {id}")),
+            RpcTarget::Task { task_id } => (false, format!("task {task_id}")),
+            RpcTarget::Children { .. } => (false, "children".to_owned()),
+            RpcTarget::All | RpcTarget::Remote { .. } => (false, "any session".to_owned()),
+        };
+        let reached = if named {
+            !joined.rows.is_empty()
+        } else {
+            joined.answered
+        };
+        if reached {
+            return None;
+        }
+        let (absent, refused): (Vec<_>, Vec<_>) =
+            joined.failures.iter().partition(|failure| failure.absent);
+        let failures: Vec<&str> = refused
+            .into_iter()
+            .chain(absent.into_iter().filter(|_| named))
+            .map(|failure| failure.reason.as_str())
+            .collect();
+        if failures.is_empty() {
+            return None;
+        }
+        let shown = failures.len().min(NAMED_FAILURES);
+        let more = match failures.len() - shown {
+            0 => String::new(),
+            more => format!("; and {more} more"),
+        };
+        Some(format!(
+            "Could not watch {target}: {}{more}",
+            failures[..shown].join("; ")
+        ))
+    }
+
+    /// One line for every endpoint that is served but cannot be watched, once until it answers.
+    fn newly_unwatched(&self, failures: Vec<OpenFailure>) -> Vec<String> {
+        let mut state = self.state();
+        // The one session an id names is being watched: the other endpoints do not matter.
+        if state.stopped
+            || (matches!(self.options.target, RpcTarget::Id { .. }) && !state.observers.is_empty())
+        {
+            return vec![];
+        }
+        failures
+            .into_iter()
+            .filter(|failure| !failure.absent && state.unwatched.insert(failure.socket.clone()))
+            .map(|failure| format!("rpc host not watched: {}", failure.reason))
+            .collect()
+    }
+
+    /// Ends an observer that never became part of the watch.
+    fn abandon(&self, socket: &str, token: u64, close: &Close) {
+        {
+            let mut state = self.state();
+            if state.observers.get(socket).map(|(own, _)| *own) == Some(token) {
+                state.observers.remove(socket);
+            }
+        }
+        close();
+    }
+
+    /// The matched sessions of one endpoint; none when the watch was stopped meanwhile.
+    async fn observe(self: Arc<Self>, socket: String) -> Result<Vec<String>, OpenFailure> {
         let token = {
             let mut state = self.state();
             if state.stopped {
-                return vec![];
+                return Ok(vec![]);
             }
             state.next_token += 1;
             state.next_token
@@ -209,9 +306,16 @@ impl WatchInner {
         };
         let opener = self.options.opener.clone().unwrap_or_else(default_opener);
         let subscription = subscription_for(target, &self.options.events);
-        let Ok(observer) = opener(socket.clone(), subscription, handlers).await else {
-            return vec![];
-        };
+        let observer = opener(socket.clone(), subscription, handlers)
+            .await
+            .map_err(|error| OpenFailure {
+                socket: socket.clone(),
+                reason: format!("{socket}: {error}"),
+                absent: matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ),
+            })?;
         let (subscribed, close) = observer.into_parts();
         let close: Close = Arc::from(close);
         // A stop that landed while this observer was connecting has already closed every other one.
@@ -225,22 +329,47 @@ impl WatchInner {
         }
         if self.state().stopped {
             close();
-            return vec![];
+            return Ok(vec![]);
         }
-        let answer = subscribed.await.ok().and_then(Result::ok);
+        let failed = |reason: String| OpenFailure {
+            socket: socket.clone(),
+            reason,
+            absent: false,
+        };
+        // A connected host that never answers (hung, suspended) must not hold the caller.
+        let limit = endpoint_probe_timeout_ms(
+            endpoint_kind_of_socket(&socket, &self.options.agent_dir),
+            None,
+        );
+        let answer =
+            match tokio::time::timeout(std::time::Duration::from_millis(limit), subscribed).await {
+                Ok(Ok(answer)) => answer.map_err(failed),
+                Ok(Err(_)) => Err(failed(format!("{socket}: connection closed"))),
+                Err(_) => Err(failed(format!("{socket}: no answer within {limit} ms"))),
+            };
         if self.state().stopped {
             close();
-            return vec![];
+            return Ok(vec![]);
         }
-        let Some(data) = answer
-            .as_ref()
-            .and_then(|answer| answer.get("data"))
-            .filter(|data| !data.is_null())
-        else {
-            return vec![];
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(failure) => {
+                self.abandon(&socket, token, &close);
+                return Err(failure);
+            }
+        };
+        let Some(data) = answer.get("data").filter(|data| !data.is_null()) else {
+            self.abandon(&socket, token, &close);
+            return Err(failed(format!(
+                "{socket}: the host answered without its sessions"
+            )));
         };
         let rows = {
             let mut state = self.state();
+            // `lost` ran between the answer and here, when there was nothing to report yet.
+            if !state.stopped && state.observers.get(&socket).map(|(own, _)| *own) != Some(token) {
+                return Err(failed(format!("{socket}: connection closed")));
+            }
             state.hosts.insert(
                 socket.clone(),
                 RpcHostIdentity {
@@ -265,12 +394,12 @@ impl WatchInner {
                 state.observers.remove(&socket);
                 drop(state);
                 close();
-                return vec![];
+                return Ok(vec![]);
             }
             state.renderer.seed(&socket, &matched)
         };
         self.emit_checkpoint();
-        rows
+        Ok(rows)
     }
 
     /// An endpoint's connection ended: say so once, and forget what it reported until it is joined again.
@@ -425,9 +554,21 @@ impl RpcMonitorWatch {
         }
     }
 
-    /// Joins every endpoint now; resolves to the arm-time RESULT rows (one per matched session),
-    /// then rejoins every `RPC_RESCAN_MS`. Remote targets open the registered `RpcRemoteSource` instead.
+    /// Joins every endpoint now; resolves to the arm-time RESULT rows (one per matched session, then
+    /// one per endpoint that is served but cannot be watched), then rejoins every `RPC_RESCAN_MS`.
+    /// Fails when nothing can be watched because of an endpoint that did not answer.
+    /// Remote targets open the registered `RpcRemoteSource` instead.
     pub async fn start(&self) -> Result<Vec<String>, String> {
+        self.open(false).await
+    }
+
+    /// `start` for a watch that a restore brings back: an endpoint that does not answer yet is a
+    /// line, never the end of the watch.
+    pub async fn restart(&self) -> Result<Vec<String>, String> {
+        self.open(true).await
+    }
+
+    async fn open(&self, restored: bool) -> Result<Vec<String>, String> {
         if let RpcTarget::Remote { device, session } = &self.inner.options.target {
             let source = self
                 .inner
@@ -467,7 +608,22 @@ impl RpcMonitorWatch {
             }
             return feed.start().await;
         }
-        let rows = self.inner.clone().join().await;
+        let joined = self.inner.clone().join().await;
+        if self.inner.state().stopped {
+            return Ok(joined.rows);
+        }
+        if !restored && let Some(refusal) = self.inner.refusal(&joined) {
+            return Err(refusal);
+        }
+        let mut rows = joined.rows;
+        let unwatched = self.inner.newly_unwatched(joined.failures);
+        if restored {
+            for line in unwatched {
+                (self.inner.options.line)(line);
+            }
+        } else {
+            rows.extend(unwatched);
+        }
         let weak = Arc::downgrade(&self.inner);
         let rescan = tokio::spawn(async move {
             let period = std::time::Duration::from_millis(RPC_RESCAN_MS);
@@ -478,7 +634,10 @@ impl RpcMonitorWatch {
                 let Some(watch) = weak.upgrade() else {
                     return;
                 };
-                watch.join().await;
+                let joined = watch.clone().join().await;
+                for line in watch.newly_unwatched(joined.failures) {
+                    (watch.options.line)(line);
+                }
             }
         });
         let mut state = self.inner.state();
@@ -596,7 +755,7 @@ mod tests {
                 move |_socket: String,
                       _subscription: Value,
                       handlers: RpcObserverHandlers|
-                      -> BoxFuture<Result<RpcObserver, String>> {
+                      -> BoxFuture<std::io::Result<RpcObserver>> {
                     let mock = mock.clone();
                     Box::pin(async move {
                         mock.entered.notify_one();
@@ -678,6 +837,331 @@ mod tests {
             vec!["rpc host /tmp/h.sock gone (1 session no longer watched)"]
         );
         assert_eq!(subject.checkpoint(), RpcMonitorCheckpoint::default());
+        subject.stop();
+    }
+
+    type OpenScript = Arc<dyn Fn(&str) -> std::io::Result<Value> + Send + Sync>;
+    /// A watch over `sockets` whose observers answer (or fail to open) as `script` says; its lines
+    /// and every open arrive on the channels.
+    fn scripted(
+        target: RpcTarget,
+        sockets: &Arc<Mutex<Vec<&'static str>>>,
+        script: OpenScript,
+    ) -> (
+        RpcMonitorWatch,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        let (line_tx, line_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (open_tx, open_rx) = tokio::sync::mpsc::unbounded_channel();
+        let sockets = sockets.clone();
+        let subject = RpcMonitorWatch::new(RpcWatchOptions {
+            agent_dir: "/tmp".into(),
+            target,
+            events: RpcEvents::Kinds(vec!["session_status".into()]),
+            exclude: vec![],
+            endpoints: Some(Arc::new(move || -> BoxFuture<Vec<String>> {
+                let listed = sockets
+                    .lock()
+                    .expect("sockets")
+                    .iter()
+                    .map(|socket| (*socket).to_owned())
+                    .collect();
+                Box::pin(async move { listed })
+            })),
+            line: Arc::new(move |line| {
+                let _ = line_tx.send(line);
+            }),
+            checkpoint: None,
+            opener: Some(Arc::new(
+                move |socket: String,
+                      _subscription: Value,
+                      _handlers: RpcObserverHandlers|
+                      -> BoxFuture<std::io::Result<RpcObserver>> {
+                    let answer = script(&socket);
+                    let _ = open_tx.send(socket);
+                    Box::pin(async move {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        let _ = tx.send(Ok(answer?));
+                        Ok(RpcObserver::new(rx, || {}))
+                    })
+                },
+            )),
+            remote_source: None,
+            restored_from: None,
+            ended: None,
+        });
+        (subject, line_rx, open_rx)
+    }
+    fn one_busy_session() -> Value {
+        json!({"data":{"hostInstanceId":"i","hostGeneration":"1",
+            "snapshot":[{"sessionId":"s1","status":"busy"}]}})
+    }
+    fn id(id: &str) -> RpcTarget {
+        RpcTarget::Id { id: id.to_owned() }
+    }
+
+    /// Nothing could be watched: the start fails with the reason. A leftover endpoint nothing serves
+    /// blocks only a target that names one session.
+    #[tokio::test]
+    async fn a_first_open_that_fails_fails_the_start() {
+        let sockets = Arc::new(Mutex::new(vec!["/tmp/h.sock"]));
+        let refused: OpenScript = Arc::new(|_: &str| Err(std::io::Error::other("secret refused")));
+        let absent: OpenScript = Arc::new(|_: &str| Err(std::io::ErrorKind::NotFound.into()));
+        let absent_text = std::io::Error::from(std::io::ErrorKind::NotFound);
+        for (target, script, expected) in [
+            (
+                id("abc"),
+                &refused,
+                Err("Could not watch session abc: /tmp/h.sock: secret refused".to_owned()),
+            ),
+            (
+                RpcTarget::All,
+                &refused,
+                Err("Could not watch any session: /tmp/h.sock: secret refused".to_owned()),
+            ),
+            (
+                id("abc"),
+                &absent,
+                Err(format!(
+                    "Could not watch session abc: /tmp/h.sock: {absent_text}"
+                )),
+            ),
+            (RpcTarget::All, &absent, Ok(vec![])),
+        ] {
+            let (subject, ..) = scripted(target, &sockets, script.clone());
+            assert_eq!(subject.start().await, expected);
+            subject.stop();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_names_a_few_endpoints_and_a_found_id_ignores_the_others() {
+        let sockets = Arc::new(Mutex::new(vec![
+            "/gone", "/bad1", "/bad2", "/bad3", "/s1.sock",
+        ]));
+        let script: OpenScript = Arc::new(|socket: &str| match socket {
+            "/s1.sock" => Ok(one_busy_session()),
+            "/gone" => Err(std::io::ErrorKind::NotFound.into()),
+            _ => Err(std::io::Error::other("no")),
+        });
+        let (found, ..) = scripted(id("s1"), &sockets, script.clone());
+        assert_eq!(found.start().await, Ok(vec!["s1 busy (0 attached)".into()]));
+        found.stop();
+        sockets.lock().unwrap().pop();
+        let (lost, ..) = scripted(id("s1"), &sockets, script);
+        assert_eq!(
+            lost.start().await,
+            Err("Could not watch session s1: /bad1: no; /bad2: no; /bad3: no; and 1 more".into())
+        );
+        lost.stop();
+    }
+
+    /// Beside an endpoint that answers, one that refuses is part of the arm-time answer; one that
+    /// appears later is one line, however often the rescan meets it.
+    #[tokio::test(start_paused = true)]
+    async fn an_endpoint_that_cannot_be_watched_is_reported_once() {
+        let sockets = Arc::new(Mutex::new(vec!["/good", "/bad"]));
+        let script: OpenScript = Arc::new(|socket: &str| match socket {
+            "/good" => Ok(one_busy_session()),
+            _ => Err(std::io::Error::other("secret refused")),
+        });
+        let (subject, mut lines, mut opens) = scripted(RpcTarget::All, &sockets, script);
+        assert_eq!(
+            subject.start().await.unwrap(),
+            vec![
+                "s1 busy (0 attached)",
+                "rpc host not watched: /bad: secret refused"
+            ]
+        );
+        sockets.lock().unwrap().push("/late");
+        assert_eq!(
+            lines.recv().await.as_deref(),
+            Some("rpc host not watched: /late: secret refused")
+        );
+        // The third open of the late endpoint starts after the second one was fully handled.
+        let mut late = 0;
+        while late < 3 {
+            late += usize::from(opens.recv().await.expect("rescan") == "/late");
+        }
+        assert!(lines.try_recv().is_err());
+        subject.stop();
+    }
+
+    /// A refused subscription and a connected host that never answers both fail the start and close
+    /// the connection.
+    #[tokio::test(start_paused = true)]
+    async fn a_subscription_without_an_answer_fails_the_start_and_closes_the_connection() {
+        for (refusal, expected) in [
+            (
+                Some("rpc monitor: /tmp/h.sock refused the subscription: nope"),
+                "Could not watch any session: rpc monitor: /tmp/h.sock refused the subscription: nope",
+            ),
+            (
+                None,
+                "Could not watch any session: /tmp/h.sock: no answer within 10000 ms",
+            ),
+        ] {
+            let closed = Arc::new(AtomicBool::new(false));
+            let seen = closed.clone();
+            let pending = Arc::new(Mutex::new(None));
+            let mut subject = watch(&Mock::default(), &Arc::default(), RpcTarget::All);
+            Arc::get_mut(&mut subject.inner)
+                .expect("an unshared watch")
+                .options
+                .opener = Some(Arc::new(
+                move |_socket: String,
+                      _subscription: Value,
+                      _handlers: RpcObserverHandlers|
+                      -> BoxFuture<std::io::Result<RpcObserver>> {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    match refusal {
+                        Some(refusal) => {
+                            let _ = tx.send(Err(refusal.to_owned()));
+                        }
+                        None => *pending.lock().unwrap() = Some(tx),
+                    }
+                    let closed = seen.clone();
+                    Box::pin(async move {
+                        Ok(RpcObserver::new(rx, move || {
+                            closed.store(true, Ordering::SeqCst)
+                        }))
+                    })
+                },
+            ));
+            assert_eq!(subject.start().await, Err(expected.to_owned()));
+            assert!(closed.load(Ordering::SeqCst));
+            subject.stop();
+        }
+    }
+
+    /// The production opener over the platform's own transport (a named pipe on Windows): the start
+    /// lists the session, one status change is one line, and a host that ends is one line.
+    #[tokio::test]
+    async fn a_status_change_over_the_real_transport_is_one_line() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("host.sock").to_str().unwrap().to_owned();
+        #[cfg(unix)]
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        #[cfg(windows)]
+        let (listener, secret) = {
+            use maho_rpc::socket_transport::{
+                create_socket_secret, resolve_socket_transport_address, socket_secret_path,
+            };
+            let secret_path = socket_secret_path(&socket).unwrap();
+            let secret = create_socket_secret(std::path::Path::new(&secret_path)).unwrap();
+            let address =
+                resolve_socket_transport_address(&socket, "win32", Some(&secret)).unwrap();
+            (
+                maho_rpc::host_lifecycle::win32_pipe::create_first_instance(&address).unwrap(),
+                secret,
+            )
+        };
+        let (change, changed) = tokio::sync::oneshot::channel::<()>();
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            #[cfg(unix)]
+            let stream = listener.accept().await.unwrap().0;
+            #[cfg(windows)]
+            let stream = {
+                listener.connect().await.unwrap();
+                let mut stream = listener;
+                maho_rpc::socket_transport::authenticate_socket(&mut stream, &secret)
+                    .await
+                    .unwrap();
+                stream
+            };
+            let (read, mut write) = tokio::io::split(stream);
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            loop {
+                let request: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                let subscribes = request["type"] == "subscribe_sessions";
+                let data = if subscribes {
+                    one_busy_session()["data"].clone()
+                } else {
+                    json!({})
+                };
+                let answer =
+                    json!({"type":"response","id":request["id"],"success":true,"data":data});
+                write
+                    .write_all(format!("{answer}\n").as_bytes())
+                    .await
+                    .unwrap();
+                if subscribes {
+                    break;
+                }
+            }
+            changed.await.unwrap();
+            write
+                .write_all(b"{\"type\":\"session_status\",\"sessionId\":\"s1\",\"status\":\"idle\",\"seq\":2}\n")
+                .await
+                .unwrap();
+            finished.await.unwrap();
+        });
+        let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel();
+        let listed = socket.clone();
+        let subject = RpcMonitorWatch::new(RpcWatchOptions {
+            agent_dir: temp.path().into(),
+            target: RpcTarget::All,
+            events: RpcEvents::Kinds(vec!["session_status".into()]),
+            exclude: vec![],
+            endpoints: Some(Arc::new(move || -> BoxFuture<Vec<String>> {
+                let listed = listed.clone();
+                Box::pin(async move { vec![listed] })
+            })),
+            line: Arc::new(move |line| {
+                let _ = line_tx.send(line);
+            }),
+            checkpoint: None,
+            opener: None,
+            remote_source: None,
+            restored_from: None,
+            ended: None,
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            assert_eq!(subject.start().await.unwrap(), vec!["s1 busy (0 attached)"]);
+            change.send(()).unwrap();
+            assert_eq!(
+                line_rx.recv().await.as_deref(),
+                Some("rpc s1 (s1) status busy -> idle seq=2")
+            );
+            finish.send(()).unwrap();
+            assert_eq!(
+                line_rx.recv().await,
+                Some(format!(
+                    "rpc host {socket} gone (1 session no longer watched)"
+                ))
+            );
+        })
+        .await
+        .expect("the status change and the end of the host arrive");
+        server.await.unwrap();
+        subject.stop();
+        assert!(line_rx.try_recv().is_err());
+    }
+
+    /// The production opener against an endpoint nothing serves.
+    #[tokio::test]
+    async fn a_session_on_an_unreachable_endpoint_is_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("gone.sock").to_str().unwrap().to_owned();
+        let listed = socket.clone();
+        let mut subject = watch(&Mock::default(), &Arc::default(), id("abc"));
+        let options = &mut Arc::get_mut(&mut subject.inner)
+            .expect("an unshared watch")
+            .options;
+        options.opener = None;
+        options.endpoints = Some(Arc::new(move || -> BoxFuture<Vec<String>> {
+            let listed = listed.clone();
+            Box::pin(async move { vec![listed] })
+        }));
+        let error = subject.start().await.unwrap_err();
+        assert!(
+            error.starts_with(&format!("Could not watch session abc: {socket}: ")),
+            "{error}"
+        );
         subject.stop();
     }
 

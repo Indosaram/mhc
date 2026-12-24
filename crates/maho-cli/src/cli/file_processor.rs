@@ -55,8 +55,12 @@ pub async fn process_file_arguments(
                 )),
             }
         } else {
-            let content = String::from_utf8_lossy(&bytes);
-            let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
+            let content =
+                crate::utils::piped_stdin::decode_input(&bytes, &path.display().to_string());
+            if let Some(warning) = content.warning {
+                maho_core::output_guard::maho_write_stderr(&warning);
+            }
+            let content = content.text;
             text.push_str(&format!(
                 "<file name=\"{}\">\n{content}\n</file>\n",
                 path.display()

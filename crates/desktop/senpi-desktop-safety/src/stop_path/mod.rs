@@ -79,7 +79,8 @@ impl StopPathError {
 /// heartbeat current, and latches a stop when its trigger fires.
 pub trait StopPathListener {
     /// Arms the listener for `chord`. On success it has marked its
-    /// [`crate::StopPathId`] live on `sup`.
+    /// [`crate::StopPathId`] live on `sup`, or withheld while the OS hides
+    /// key events from the running listener.
     ///
     /// # Errors
     /// Why the listener cannot run; the path then stays not live.

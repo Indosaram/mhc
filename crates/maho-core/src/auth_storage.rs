@@ -459,6 +459,15 @@ impl FileAuthStorageBackend {
         &self,
         action: impl FnOnce(Option<&str>) -> Result<(T, Option<String>), String>,
     ) -> Result<T, String> {
+        self.with_lock_then(action, || Ok(()))
+    }
+
+    /// `with_lock`, with `stored` run after the new content is on disk and before the lock is released.
+    pub fn with_lock_then<T>(
+        &self,
+        action: impl FnOnce(Option<&str>) -> Result<(T, Option<String>), String>,
+        stored: impl FnOnce() -> Result<(), String>,
+    ) -> Result<T, String> {
         self.ensure_parent_dir()?;
         let mut guard = acquire_lock_sync(&self.auth_path, FILE_STORAGE_SYNC_LOCK_BUDGET_MS)
             .map_err(|error: CredentialStoreBusyError| error.message())?;
@@ -471,6 +480,7 @@ impl FileAuthStorageBackend {
         {
             write_auth_file(&self.auth_path, &next)?;
         }
+        stored()?;
         Ok(result)
     }
 
@@ -1846,6 +1856,27 @@ mod tests {
 
     fn api_key(key: &str) -> Value {
         json!({ "type": "api_key", "key": key })
+    }
+
+    #[test]
+    fn work_after_the_write_still_runs_under_the_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auth.json").to_string_lossy().into_owned();
+        let storage = FileAuthStorageBackend::new(&path);
+        let mut ran = false;
+        storage
+            .with_lock_then(
+                |_| Ok(((), Some("{\"a\":1}".to_owned()))),
+                || {
+                    ran = true;
+                    assert_eq!(std::fs::read_to_string(&path).expect("auth"), "{\"a\":1}");
+                    assert!(acquire_lock_sync(&path, 0).is_err());
+                    Ok(())
+                },
+            )
+            .expect("stored");
+        assert!(ran);
+        acquire_lock_sync(&path, 0).expect("released");
     }
 
     #[tokio::test]

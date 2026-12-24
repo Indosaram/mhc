@@ -64,6 +64,7 @@ pub(crate) fn spawn_claude_cli(
         .args(args)
         .current_dir(&run.config_dir)
         .env_clear()
+        .envs(crate::claude_cli_environment::non_utf8_environment())
         .envs(crate::claude_cli_environment::build_claude_cli_environment(
             run.parent_env,
             &run.config_dir,

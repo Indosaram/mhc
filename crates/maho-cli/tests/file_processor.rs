@@ -26,6 +26,26 @@ async fn reads_text_strips_bom_and_skips_empty_files() {
     );
 }
 #[tokio::test]
+async fn text_files_in_windows_encodings_reach_the_prompt_as_clean_text() {
+    let directory = tempfile::tempdir().unwrap();
+    let cases: [(&str, &[u8]); 3] = [
+        ("utf16le.txt", b"\xff\xfe\x4d\xd1\xa4\xc2\xb8\xd2"),
+        ("utf16be.txt", b"\xfe\xff\xd1\x4d\xc2\xa4\xd2\xb8"),
+        ("cp949.txt", b"\xc5\xd8\xbd\xba\xc6\xae"),
+    ];
+    for (name, bytes) in cases {
+        let path = directory.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let result = process_file_arguments(&[name.to_owned()], directory.path(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            result.text,
+            format!("<file name=\"{}\">\n텍스트\n</file>\n", path.display())
+        );
+    }
+}
+#[tokio::test]
 async fn processes_real_image_as_attachment() {
     let directory = tempfile::tempdir().unwrap();
     let bytes = photon_rs::PhotonImage::new(vec![255; 4], 1, 1).get_bytes();

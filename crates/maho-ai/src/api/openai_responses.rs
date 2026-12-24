@@ -183,7 +183,7 @@ pub(crate) fn responses_stream_error(
 pub(crate) fn responses_transport_error(error: reqwest::Error) -> ResponsesApiError {
     ResponsesApiError::Provider {
         diagnostic: crate::utils::provider_diagnostic_carrier::diagnostic_from_transport(&error),
-        message: error.to_string(),
+        message: crate::utils::http_client::describe_request_error(&error),
         error_cause: None,
     }
 }
@@ -1284,8 +1284,7 @@ pub struct TungsteniteWebSocket {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-type TungsteniteStream =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type TungsteniteStream = tokio_tungstenite::WebSocketStream<crate::utils::dial::BoxedStream>;
 
 impl TungsteniteWebSocket {
     #[cfg(not(target_arch = "wasm32"))]
@@ -1434,14 +1433,15 @@ pub(crate) async fn wait_for_abort(signal: Option<&AbortSignal>) {
 }
 
 /// `connectWebSocket`: opens the socket with the request headers, honoring the abort signal and an
-/// optional connect timeout (`0`/absent disables it).
+/// optional connect timeout (`0`/absent disables it). `env` holds the proxy settings of the request.
 pub async fn connect_web_socket(
     url: &str,
     headers: &BTreeMap<String, String>,
     signal: Option<&AbortSignal>,
     connect_timeout_ms: Option<u64>,
+    env: Option<&ProviderEnv>,
 ) -> Result<Arc<TungsteniteWebSocket>, String> {
-    connect_web_socket_typed(url, headers, signal, connect_timeout_ms)
+    connect_web_socket_typed(url, headers, signal, connect_timeout_ms, env)
         .await
         .map_err(|error| error.to_string())
 }
@@ -1452,7 +1452,10 @@ pub(crate) async fn connect_web_socket_typed(
     headers: &BTreeMap<String, String>,
     signal: Option<&AbortSignal>,
     connect_timeout_ms: Option<u64>,
+    env: Option<&ProviderEnv>,
 ) -> Result<Arc<TungsteniteWebSocket>, ResponsesApiError> {
+    let target =
+        url::Url::parse(url).map_err(|error| ResponsesApiError::Message(error.to_string()))?;
     let mut request = url
         .into_client_request()
         .map_err(|error| ResponsesApiError::Message(error.to_string()))?;
@@ -1465,11 +1468,19 @@ pub(crate) async fn connect_web_socket_typed(
         }
     }
     let connect = async {
-        let connect = tokio_tungstenite::connect_async(request);
+        let connect = async {
+            // No ALPN: the upgrade exists in HTTP/1.1 only, so HTTP/2 must not be offered.
+            let stream = crate::utils::dial::connect(&target, &[], env)
+                .await
+                .map_err(|error| websocket_transport_error(&error))?;
+            tokio_tungstenite::client_async(request, stream)
+                .await
+                .map_err(websocket_connect_error)
+        };
         match connect_timeout_ms {
             Some(ms) if ms > 0 => {
                 match tokio::time::timeout(Duration::from_millis(ms), connect).await {
-                    Ok(result) => result.map_err(websocket_connect_error),
+                    Ok(result) => result,
                     Err(_) => Err(ResponsesApiError::Provider {
                         message: format!("WebSocket connect timeout after {ms}ms"),
                         diagnostic:
@@ -1480,7 +1491,7 @@ pub(crate) async fn connect_web_socket_typed(
                     }),
                 }
             }
-            _ => connect.await.map_err(websocket_connect_error),
+            _ => connect.await,
         }
     };
     let (socket, _) = tokio::select! {
@@ -1497,6 +1508,7 @@ pub(crate) async fn connect_web_socket_typed(
     _headers: &BTreeMap<String, String>,
     _signal: Option<&AbortSignal>,
     _connect_timeout_ms: Option<u64>,
+    _env: Option<&ProviderEnv>,
 ) -> Result<Arc<TungsteniteWebSocket>, ResponsesApiError> {
     Err(ResponsesApiError::Message(String::from(
         "WebSocket transport is unavailable on wasm32; falling back to HTTP SSE",
@@ -1516,8 +1528,13 @@ fn websocket_connect_error(error: tokio_tungstenite::tungstenite::Error) -> Resp
             headers: response.headers().clone(),
         };
     }
+    websocket_transport_error(&error)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn websocket_transport_error(error: &(dyn std::error::Error + 'static)) -> ResponsesApiError {
     ResponsesApiError::Provider {
-        diagnostic: crate::utils::provider_diagnostic_carrier::diagnostic_from_transport(&error),
+        diagnostic: crate::utils::provider_diagnostic_carrier::diagnostic_from_transport(error),
         message: error.to_string(),
         error_cause: None,
     }
@@ -1795,9 +1812,10 @@ async fn acquire_web_socket(
     headers: &BTreeMap<String, String>,
     session_id: Option<&str>,
     signal: Option<&AbortSignal>,
+    env: Option<&ProviderEnv>,
 ) -> Result<ResponsesWebSocketLease, ResponsesApiError> {
     let Some(session_id) = session_id else {
-        let socket = connect_web_socket_typed(url, headers, signal, None).await?;
+        let socket = connect_web_socket_typed(url, headers, signal, None, env).await?;
         return Ok(ResponsesWebSocketLease {
             socket,
             entry: None,
@@ -1826,7 +1844,7 @@ async fn acquire_web_socket(
         }
     }
 
-    let socket = connect_web_socket_typed(url, headers, signal, None).await?;
+    let socket = connect_web_socket_typed(url, headers, signal, None, env).await?;
     let entry = Arc::new(CachedWebSocketConnection::from_transport(socket.clone()));
     cache_websocket_session(session_id, entry.clone());
     Ok(ResponsesWebSocketLease {
@@ -1851,7 +1869,14 @@ async fn process_web_socket_stream(
     options: &StreamOptions,
 ) -> Result<(), ResponsesApiError> {
     let signal = options.request.signal.clone();
-    let lease = acquire_web_socket(url, headers, cache_session_id, signal.as_ref()).await?;
+    let lease = acquire_web_socket(
+        url,
+        headers,
+        cache_session_id,
+        signal.as_ref(),
+        options.request.env.as_ref(),
+    )
+    .await?;
     let result = async {
         let mut frame = Map::new();
         frame.insert("type".into(), json!("response.create"));
@@ -2293,7 +2318,7 @@ async fn drive(
                                         crate::utils::provider_diagnostic_carrier::diagnostic_from_transport(&error);
                                     crate::utils::tool_choice_fallback::HttpFailure {
                                         status: error.status().map(|status| status.as_u16()),
-                                        message: error.to_string(),
+                                        message: crate::utils::http_client::describe_request_error(&error),
                                     }
                                 })?;
                                 if response.status().is_success() {
@@ -2624,7 +2649,7 @@ pub async fn warm_openai_responses_prompt_cache(
             client.post(url).headers(headers).json(&params),
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| crate::utils::http_client::describe_request_error(&error))?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let body = response.text().await.map_err(|error| error.to_string())?;

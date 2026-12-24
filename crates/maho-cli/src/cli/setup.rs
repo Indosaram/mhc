@@ -2,6 +2,8 @@
 //! process environment senpi's entry modules assign at startup.
 use std::collections::HashMap;
 
+use maho_core::system_proxy::{SystemProxy, apply_system_proxy};
+
 /// senpi `main.ts` `offlineMode`: `--offline` or a truthy brand-prefixed `OFFLINE`.
 pub fn is_offline_mode(argv: &[String], env: &HashMap<String, String>) -> bool {
     argv.iter().any(|arg| arg == "--offline")
@@ -12,13 +14,15 @@ pub fn is_offline_mode(argv: &[String], env: &HashMap<String, String>) -> bool {
 
 /// senpi `cli.ts`/`cli-main.ts`/`rpc-entry.ts` (`scrubBrandFromEnvironment`, `PI_CODING_AGENT`,
 /// `AI_AGENT`) and `main.ts:913-917` (offline mode): the environment the process continues with.
-/// The brand profile must already be resolved, since the brand variable is removed here.
+/// The brand profile must already be resolved, since the brand variable is removed here. The mark of a
+/// headless gateway session is removed too: the sessions and commands it starts are ordinary ones.
 pub fn startup_process_env(
     argv: &[String],
     env: &HashMap<String, String>,
 ) -> HashMap<String, String> {
     let mut next = env.clone();
     maho_core::brand::scrub_brand_from_environment(&mut next);
+    next.remove(super::session_gateway::HEADLESS_ENV);
     next.insert("PI_CODING_AGENT".to_owned(), "true".to_owned());
     next.insert("AI_AGENT".to_owned(), maho_core::config::app_name());
     if is_offline_mode(argv, env) {
@@ -63,13 +67,15 @@ fn python_pycache_prefix(env: &HashMap<String, String>) -> Option<String> {
 }
 
 /// senpi `main.ts:944-945`: `applyHttpProxySettings(bootstrapSettingsManager.getGlobalSettings().httpProxy)`
-/// over settings created with `projectTrusted: false`.
+/// over settings created with `projectTrusted: false`. The environment wins over the setting, and
+/// `read_system` is asked only when neither names a proxy.
 pub fn bootstrap_http_proxy_env(
     argv: &[String],
     cwd: &str,
     agent_dir: &str,
     home_dir: &str,
     env: &HashMap<String, String>,
+    read_system: impl FnOnce() -> Result<Option<SystemProxy>, String>,
 ) -> Result<HashMap<String, String>, String> {
     let settings =
         maho_core::settings_manager::SettingsManager::create(cwd, agent_dir, home_dir, false);
@@ -84,6 +90,11 @@ pub fn bootstrap_http_proxy_env(
         argv.iter().any(|arg| arg == "--multi-session"),
         &mut next,
     )?;
+    if let Err(error) = apply_system_proxy(&mut next, read_system) {
+        eprintln!(
+            "[proxy] the system proxy settings could not be read, connecting directly: {error}"
+        );
+    }
     Ok(next)
 }
 
@@ -131,11 +142,12 @@ mod tests {
     }
 
     #[test]
-    fn startup_env_marks_the_agent_and_scrubs_the_brand() {
+    fn startup_env_marks_the_agent_and_scrubs_the_brand_and_the_headless_mark() {
         let next = startup_process_env(
             &[],
             &env(&[
                 (maho_core::brand::BRAND_ENV_VAR, r#"{"name":"qa"}"#),
+                (super::super::session_gateway::HEADLESS_ENV, "1"),
                 ("KEEP", "1"),
             ]),
         );
@@ -145,6 +157,7 @@ mod tests {
         );
         assert_eq!(next.get("AI_AGENT"), Some(&maho_core::config::app_name()));
         assert!(!next.contains_key(maho_core::brand::BRAND_ENV_VAR));
+        assert!(!next.contains_key(super::super::session_gateway::HEADLESS_ENV));
         assert_eq!(next.get("KEEP").map(String::as_str), Some("1"));
         assert!(!next.contains_key("PI_OFFLINE"));
     }
@@ -268,6 +281,7 @@ mod tests {
             &agent,
             &home,
             &env(&[("HTTPS_PROXY", "http://existing:1")]),
+            || panic!("the environment names a proxy"),
         )
         .expect("proxy applied");
         assert_eq!(
@@ -278,5 +292,56 @@ mod tests {
             next.get("HTTPS_PROXY").map(String::as_str),
             Some("http://existing:1")
         );
+    }
+
+    #[test]
+    fn environment_beats_setting_beats_system() {
+        let root = tempfile::tempdir().expect("temp root");
+        let path = root.path().to_string_lossy();
+        let settings = root.path().join("settings.json");
+        let system = || {
+            Ok(maho_core::system_proxy::parse_windows_proxy(
+                "system.local:1",
+                "*.corp",
+            ))
+        };
+        let start = |env: &HashMap<String, String>| {
+            bootstrap_http_proxy_env(&[], &path, &path, &path, env, system).expect("proxy applied")
+        };
+        let direct = ".corp,localhost,127.0.0.1,::1";
+
+        std::fs::write(&settings, "{}").expect("settings");
+        assert_eq!(
+            start(&HashMap::new()),
+            env(&[
+                ("HTTP_PROXY", "http://system.local:1"),
+                ("HTTPS_PROXY", "http://system.local:1"),
+                ("NO_PROXY", direct),
+            ])
+        );
+
+        std::fs::write(&settings, r#"{"httpProxy":"http://setting.local:1"}"#).expect("settings");
+        assert_eq!(
+            start(&HashMap::new()),
+            env(&[
+                ("HTTP_PROXY", "http://setting.local:1"),
+                ("HTTPS_PROXY", "http://setting.local:1"),
+            ])
+        );
+
+        let mine = env(&[("all_proxy", "socks5h://mine.local:1")]);
+        assert_eq!(start(&mine), mine);
+    }
+
+    #[test]
+    fn unreadable_system_settings_do_not_stop_the_start() {
+        let root = tempfile::tempdir().expect("temp root");
+        let path = root.path().to_string_lossy();
+        let before = env(&[("KEEP", "1")]);
+        let next = bootstrap_http_proxy_env(&[], &path, &path, &path, &before, || {
+            Err("unreadable".to_owned())
+        })
+        .expect("start goes on");
+        assert_eq!(next, before);
     }
 }

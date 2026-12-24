@@ -40,7 +40,7 @@ pub fn package_command_help(command: PackageCommand) -> String {
             "Remove a package and its source from settings.\nAlias: mhc uninstall <source> [-l]\n\nOptions:\n  -l, --local       Remove from project settings (.omo/settings.json)\n  -a, --approve     Trust project-local files for this command\n  -na, --no-approve Ignore project-local files for this command\n\nExamples:\n  mhc remove npm:@foo/bar\n  mhc uninstall npm:@foo/bar\n"
         }
         PackageCommand::Update => {
-            "Update the native application, resource packages, or model catalogs.\n\nOptions:\n  --self                  Update the application only (default)\n  --extensions            Update installed packages only\n  --models                Refresh model catalogs only\n  --all                   Update the application and installed packages\n  --extension <source>    Update one package only\n  -a, --approve           Trust project-local files for this command\n  -na, --no-approve       Ignore project-local files for this command\n\nBranded distributions report their own update command.\n"
+            "Update the native application, resource packages, or model catalogs.\n\nOptions:\n  --self                  Update the application only (default)\n  --extensions            Update installed packages only\n  --models                Refresh model catalogs only\n  --all                   Update the application and installed packages\n  --extension <source>    Update one package only\n  -a, --approve           Trust project-local files for this command\n  -na, --no-approve       Ignore project-local files for this command\n  --force                 Download and verify the latest release even if it is installed, and\n                          repair the installed copy; never installs an older version\n  --allow-unsigned        Accept a release from before releases were signed\n\nBranded distributions report their own update command.\n"
         }
         PackageCommand::List => {
             "List installed packages from user and project settings.\n\nOptions:\n  -a, --approve      Trust project-local files for this command\n  -na, --no-approve  Ignore project-local files for this command\n"
@@ -439,6 +439,7 @@ pub async fn run_package_command(
     {
         return run_self_update(
             maho_core::brand::brand_profile().update.as_ref(),
+            options.force,
             options.allow_unsigned,
         )
         .await;
@@ -517,6 +518,7 @@ pub async fn run_package_command(
 
 async fn run_self_update(
     brand_update: Option<&maho_core::brand::BrandUpdateChannel>,
+    force: bool,
     allow_unsigned: bool,
 ) -> Result<(), PackageCommandError> {
     if let Some(update) = brand_update {
@@ -528,7 +530,7 @@ async fn run_self_update(
         ));
         return Ok(());
     }
-    crate::native_update::update(allow_unsigned)
+    crate::native_update::update(force, allow_unsigned)
         .await
         .map_err(Into::into)
 }
@@ -633,6 +635,7 @@ pub async fn execute_package_command(
                     // The application update goes first so a failing resource package cannot block it.
                     run_self_update(
                         maho_core::brand::brand_profile().update.as_ref(),
+                        options.force,
                         options.allow_unsigned,
                     )
                     .await?;
@@ -647,6 +650,7 @@ pub async fn execute_package_command(
                 UpdateTarget::SelfOnly => {
                     return run_self_update(
                         maho_core::brand::brand_profile().update.as_ref(),
+                        options.force,
                         options.allow_unsigned,
                     )
                     .await;
@@ -933,7 +937,7 @@ mod update_target_tests {
         ))
         .expect("brand profile");
         // When updating the embedded application.
-        let result = run_self_update(profile.update.as_ref(), false).await;
+        let result = run_self_update(profile.update.as_ref(), false, false).await;
         // Then guidance succeeds without running that command or the native release transport.
         assert_eq!(result, Ok(()));
     }

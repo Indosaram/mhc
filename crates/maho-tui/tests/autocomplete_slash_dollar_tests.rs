@@ -527,6 +527,52 @@ fn matches_path_prefixes_case_insensitively_for_ascii_and_unicode_names() {
 }
 
 #[test]
+fn completes_a_decomposed_korean_name_from_composed_input() {
+    let dir = temp_dir();
+    let stored = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}.md";
+    write_file(dir.path(), stored, "text");
+    let mut provider =
+        CombinedAutocompleteProvider::new(vec![], &dir.path().to_string_lossy(), None);
+
+    for line in ["./한", "./한글.md", "./\u{1112}\u{1161}\u{11ab}"] {
+        let (values, _prefix) =
+            force_suggestions(&mut provider, &[line.to_string()], 0, line.len())
+                .expect("suggestions");
+        assert_eq!(values, vec![format!("./{stored}")], "{line}");
+    }
+}
+
+#[test]
+fn completes_below_the_home_folder_without_a_home_variable() {
+    let home = temp_dir();
+    write_file(home.path(), "Documents/plan.md", "text");
+    let elsewhere = temp_dir();
+    let profile = home.path().to_string_lossy().into_owned();
+    // Windows sets only USERPROFILE.
+    maho_tui::process_env::with_overrides(
+        &[("HOME", None), ("USERPROFILE", Some(profile.as_str()))],
+        || {
+            let mut provider = CombinedAutocompleteProvider::new(
+                vec![],
+                &elsewhere.path().to_string_lossy(),
+                None,
+            );
+            for (line, expected) in [
+                ("~", "~/Documents/"),
+                ("~/", "~/Documents/"),
+                ("~/doc", "~/Documents/"),
+                ("~/Documents/pl", "~/Documents/plan.md"),
+            ] {
+                let (values, _prefix) =
+                    force_suggestions(&mut provider, &[line.to_string()], 0, line.len())
+                        .expect("suggestions");
+                assert_eq!(values, vec![expected], "{line}");
+            }
+        },
+    );
+}
+
+#[test]
 fn quotes_paths_with_spaces_for_direct_completion() {
     let dir = temp_dir();
     write_file(dir.path(), "my folder/test.txt", "content");
@@ -684,6 +730,19 @@ fn matches_file_with_extension_in_query() {
 
     let values = at_values(&mut fixture.provider(&fd), "@file.txt");
     assert!(values.contains(&"@file.txt".to_string()), "{values:?}");
+}
+
+#[test]
+fn finds_a_decomposed_korean_name_from_a_composed_at_query() {
+    let Some(fd) = fd_path() else { return };
+    let fixture = FdFixture::new();
+    let stored = "docs/\u{1112}\u{1161}\u{11ab}.md";
+    write_file(&fixture.base(), stored, "text");
+
+    for query in ["@한", "@docs/한"] {
+        let values = at_values(&mut fixture.provider(&fd), query);
+        assert_eq!(values, vec![format!("@{stored}")], "{query}");
+    }
 }
 
 #[test]

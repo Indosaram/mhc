@@ -224,7 +224,7 @@ mod tests {
         );
         eprintln!(
             "RP2_OWNER {}",
-            serde_json::json!({"tag": "tail", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": r})
+            serde_json::json!({"tag": "tail", "argv": maho_support::args_lossy().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": r})
         );
         assert_eq!(r.content, "글");
         assert!(r.last_line_partial);

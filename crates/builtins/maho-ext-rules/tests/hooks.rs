@@ -745,3 +745,63 @@ async fn rules_show_without_a_rule_id_is_rejected() {
         [("Rule ID is required".to_owned(), NotificationType::Error)]
     );
 }
+
+#[test]
+fn home_rules_load_from_userprofile_without_home() {
+    let home = tempfile::tempdir().expect("home");
+    std::fs::create_dir(home.path().join(".claude")).expect("claude dir");
+    std::fs::write(
+        home.path().join(".claude/CLAUDE.md"),
+        "fixture rule of the user profile",
+    )
+    .expect("rule");
+    let output = std::process::Command::new(std::env::current_exe().expect("test program"))
+        .args(["--exact", "hooks::userprofile_child", "--nocapture"])
+        .env_remove("HOME")
+        .env_remove("PI_RULES_DISABLED")
+        .env("USERPROFILE", home.path())
+        .env("MAHO_RULES_USERPROFILE_CHILD", "1")
+        .output()
+        .expect("child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The body of [`home_rules_load_from_userprofile_without_home`], in a process whose environment it set.
+#[tokio::test]
+async fn userprofile_child() {
+    if std::env::var_os("MAHO_RULES_USERPROFILE_CHILD").is_none() {
+        return;
+    }
+    let project = tempfile::tempdir().expect("project");
+    std::fs::write(project.path().join("Cargo.toml"), "").expect("marker");
+    let ctx = with_cwd(context(), project.path());
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("rules", "/tmp".into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    maho_ext_rules::Rules.register(&mut api);
+    let mut event = ExtensionEvent::BeforeAgentStart(BeforeAgentStartEvent {
+        prompt: String::new(),
+        trigger: "prompt".into(),
+        preview: false,
+        images: None,
+        system_prompt: "base".into(),
+        system_prompt_options: (ctx.get_system_prompt_options_fn)(),
+    });
+    let hook = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
+    let EventResult::BeforeAgentStart(result) = hook(&mut event, &ctx).await.expect("hook") else {
+        panic!("no rule was injected")
+    };
+    let prompt = result.system_prompt.expect("system prompt");
+    assert!(
+        prompt.contains("fixture rule of the user profile"),
+        "{prompt}"
+    );
+}

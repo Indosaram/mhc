@@ -3,6 +3,7 @@
 //! lies on. A window whose origin is on no captured monitor is not captured.
 
 use image::{imageops, RgbaImage};
+use senpi_desktop_backend_atspi::origin_unreported;
 use senpi_desktop_core::error::{CoreResult, DesktopError};
 use senpi_desktop_core::frame::FrameGeometry;
 use senpi_desktop_core::types::{DesktopDisplay, DesktopWindow};
@@ -41,6 +42,16 @@ pub fn window_crop(
     ))
 }
 
+/// Whether `window` fills the monitor at the desktop's origin: a full-screen
+/// window there really is at (0, 0).
+fn covers_origin_display(displays: &[DesktopDisplay], window: &DesktopWindow) -> bool {
+    displays.iter().any(|display| {
+        (display.x, display.y) == (0, 0)
+            && window.width >= display.width
+            && window.height >= display.height
+    })
+}
+
 pub fn crop_window(
     composite: &RgbaImage,
     displays: &[DesktopDisplay],
@@ -51,6 +62,12 @@ pub fn crop_window(
         .into_iter()
         .find(|window| window.id == id)
         .ok_or_else(|| DesktopError::window_not_found(format!("Wayland window {id} not found")))?;
+    if origin_unreported(window.x, window.y) && !covers_origin_display(displays, &window) {
+        return Err(DesktopError::capture_failed(format!(
+            "window {id} does not report its position on Wayland, so its picture cannot be cut out \
+             of the screen; capture the desktop instead"
+        )));
+    }
     let (x, y, width, height) = window_crop(displays, &window).ok_or_else(|| {
         DesktopError::capture_failed(format!(
             "Wayland window {id} is outside every captured monitor"

@@ -22,13 +22,22 @@ fn main() {
     maho_core::engine_build_identity::set_engine_version(
         maho_cli::native_update::release::engine_version(),
     );
-    let early_args: Vec<String> = std::env::args().skip(1).collect();
+    // The kill guard judges any command line, also one that is not UTF-8.
+    let early_args: Vec<String> = maho_support::args_lossy().skip(1).collect();
     if let Some(code) = maho_cli::cli::kill_guard_command::dispatch_kill_guard_command(&early_args)
     {
         std::process::exit(code);
     }
+    let argv = match maho_support::utf8_args() {
+        Ok(argv) => argv,
+        Err(message) => {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{message}");
+            std::process::exit(2);
+        }
+    };
     if let Err(error) =
-        maho_cli::cli::session_of_pid_command::dispatch_session_of_pid_command(&early_args)
+        maho_cli::cli::session_of_pid_command::dispatch_session_of_pid_command(&argv)
     {
         eprintln!("{error}");
         std::process::exit(1);
@@ -37,7 +46,7 @@ fn main() {
     maho_cli::internal_role::run_internal_role();
     // Before anything can spawn: no descendant may keep this process's stdio pipes open behind its
     // back. After the internal roles, which pass their standard handles on as they are.
-    if let Err(error) = maho_process_env::std_handles::make_std_handles_private() {
+    if let Err(error) = maho_process_env::std_handles::make_inherited_handles_private() {
         use std::io::Write;
         let _ = writeln!(
             std::io::stderr(),
@@ -58,16 +67,17 @@ fn main() {
     let entry = std::thread::Builder::new()
         .name("main".to_owned())
         .stack_size(ENTRY_THREAD_STACK_BYTES)
-        .spawn(run);
+        .spawn(move || run(argv));
     let result = match entry {
         Ok(entry) => match entry.join() {
             Ok(result) => result,
-            // The panic hook already reported it, except a stale extension ctx, which it contains;
-            // keep the exit code a main-thread panic has.
+            // Unwinding has put the terminal back, so what the panic hook could not say there while
+            // the TUI owned it is said now; keep the exit code a main-thread panic has.
             Err(payload) => {
-                if let Some(failure) = payload.downcast_ref::<maho_ext_api::ExtensionFailure>() {
+                if let Some(text) = maho_core::output_guard::report_uncaught_panic(payload.as_ref())
+                {
                     use std::io::Write;
-                    let _ = writeln!(std::io::stderr(), "{}", failure.message);
+                    let _ = writeln!(std::io::stderr(), "{text}");
                 }
                 std::process::exit(101)
             }
@@ -160,9 +170,8 @@ fn ensure_managed_tool(
         }
     }))
 }
-fn run() -> Result<(), String> {
+fn run(mut argv: Vec<String>) -> Result<(), String> {
     use std::path::PathBuf;
-    let mut argv: Vec<String> = std::env::args().skip(1).collect();
     // senpi main.ts `main()`: `resetTimings()` opens the startup phase timeline (`PI_TIMING=1`).
     maho_core::timings::reset_timings(maho_core::timings::TimingLabel::Main);
     maho_cli::valid_cwd::ensure_valid_cwd().map_err(|e| e.to_string())?;
@@ -198,6 +207,10 @@ fn run() -> Result<(), String> {
         &startup_env,
         &maho_cli::cli::setup::startup_process_env(&argv, &startup_env),
     );
+    maho_process_env::remove([
+        maho_core::brand::BRAND_ENV_VAR,
+        maho_cli::cli::session_gateway::HEADLESS_ENV,
+    ]);
     if let Some(result) = run_memory_entry(&argv) {
         return result;
     }
@@ -232,11 +245,9 @@ fn run() -> Result<(), String> {
         std::env::var_os(maho_cli::internal_process::INTERNAL_PROCESS_ENV).is_some();
     let version_only =
         !internal_role && argv.len() == 1 && matches!(argv[0].as_str(), "--version" | "-v");
-    let _installation_lease = if version_only {
-        None
-    } else {
-        maho_cli::native_update::install::session_lease()?
-    };
+    if !version_only {
+        maho_cli::native_update::install::hold_session_lease()?;
+    }
     // senpi bun/runtime-modules.ts `registerBunRuntimeModules`: the standalone binary registers its
     // statically embedded OAuth flows once per process before any login/auth resolution.
     maho_ai::bun_oauth::register_bun_oauth_flows();
@@ -279,6 +290,22 @@ fn run() -> Result<(), String> {
     }
     if maho_cli::cli::auth_command::is_auth_command_help(&argv) {
         return output(maho_cli::cli::auth_command::auth_command_help());
+    }
+    // senpi main.ts:944-945: the bootstrap (project-untrusted) global `httpProxy` before
+    // package commands and the runtime; still single-threaded here. mhc also applies it before model
+    // discovery and the auth commands, which use the network, and falls back to the system's proxy.
+    {
+        let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+        let current = maho_core::config::current_env();
+        let next = maho_cli::cli::setup::bootstrap_http_proxy_env(
+            &argv,
+            &cwd.to_string_lossy(),
+            &maho_core::config::get_agent_dir(),
+            &maho_core::config::home_dir(),
+            &current,
+            maho_core::system_proxy::read_system_proxy,
+        )?;
+        maho_process_env::apply(&current, &next);
     }
     let env = maho_core::config::current_env();
     let grok = maho_cli::cli::grok_neo_gate::is_grok_neo_enabled(&env);
@@ -434,20 +461,6 @@ fn run() -> Result<(), String> {
             if code != 0 { std::process::exit(code); }
             Ok(())
         });
-    }
-    // senpi main.ts:944-945: the bootstrap (project-untrusted) global `httpProxy` before package
-    // commands and the runtime; still single-threaded here.
-    {
-        let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-        let current = maho_core::config::current_env();
-        let next = maho_cli::cli::setup::bootstrap_http_proxy_env(
-            &argv,
-            &cwd.to_string_lossy(),
-            &maho_core::config::get_agent_dir(),
-            &maho_core::config::home_dir(),
-            &current,
-        )?;
-        maho_process_env::apply(&current, &next);
     }
     if let Some(command) = maho_cli::package_manager_cli::parse_package_command(&argv) {
         use maho_cli::package_manager_cli::{
@@ -914,10 +927,17 @@ fn run() -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    let result = runtime.block_on(maho_cli::cli::runtime::run(parsed));
-    // senpi returns as soon as `dispose()` resolves; Rust's `Runtime::drop` waits forever for
-    // `spawn_blocking` closures, so a memory settle save that outlived its deadline kept mhc alive
-    // after the TUI had already stopped and printed its resume hint. Bound that wait here.
+    let run = maho_cli::cli::runtime::run(
+        parsed,
+        maho_cli::cli::session_gateway::input_end(&startup_env),
+    );
+    run_to_the_end(runtime, run)
+}
+/// senpi returns as soon as `dispose()` resolves; Rust's `Runtime::drop` waits forever for `spawn_blocking`
+/// closures, so a memory settle save that outlived its deadline kept mhc alive after the TUI had already stopped and
+/// printed its resume hint. Bound that wait here, also after a panic: nothing reports it before the runtime is gone.
+fn run_to_the_end<T>(runtime: tokio::runtime::Runtime, run: impl Future<Output = T>) -> T {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(run)));
     let draining_at = std::time::Instant::now();
     runtime.shutdown_timeout(POST_SESSION_BLOCKING_GRACE);
     if draining_at.elapsed() >= POST_SESSION_BLOCKING_GRACE {
@@ -925,7 +945,7 @@ fn run() -> Result<(), String> {
             "post-session blocking work overran {POST_SESSION_BLOCKING_GRACE:?}; exited without it"
         ));
     }
-    result
+    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 /// senpi main.ts:1032-1034: the startup-cwd settings diagnostics precede the help, list-tips and
 /// list-models answers.
@@ -1022,6 +1042,40 @@ fn run_rpc_session_worker_entry() -> Result<(), String> {
     )))
 }
 
+#[cfg(test)]
+mod exit_tests {
+    /// Blocking work that never ends must not keep the panic from the caller, which reports it.
+    #[test]
+    fn a_panic_leaves_the_runtime_although_blocking_work_goes_on() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (reported, report) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::run_to_the_end(runtime, async move {
+                    let (running, started) = tokio::sync::oneshot::channel();
+                    tokio::task::spawn_blocking(move || {
+                        running.send(()).expect("the run waits for the start");
+                        let _ = released.recv();
+                    });
+                    started.await.expect("the blocking work runs");
+                    panic!("render boom")
+                })
+            }));
+            reported.send(unwound.map(|(): ()| ()))
+        });
+        let unwound = report
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the panic comes through while the work still runs");
+        assert_eq!(
+            unwound.expect_err("a panic").downcast_ref(),
+            Some(&"render boom")
+        );
+        drop(release);
+    }
+}
 #[cfg(test)]
 mod metadata_tests {
     use super::root_metadata_output;

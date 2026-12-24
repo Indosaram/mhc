@@ -1,4 +1,8 @@
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, thiserror::Error)]
@@ -580,15 +584,58 @@ const EMBEDDED_RUNTIME_ASSETS: &[(&str, &str)] = &[
 
 /// Makes sure every embedded asset is on disk in a content-addressed directory (scripts import their
 /// siblings) and returns the path for `package_relative_path`, or `None` when it is not embedded or
-/// extraction failed. The tree is checked on every call and neither a path nor a failure is remembered:
-/// the temp dir is not ours (macOS removes `$TMPDIR` files that were not accessed for days), so a kernel
-/// that starts again after a reset or an idle park must not be handed a path whose files are gone.
+/// extraction failed. The files live in the user's cache folder, or in a private temporary folder of this
+/// process when that one is unusable. The tree is checked on every call and neither a path nor a failure is
+/// remembered: cache and temp cleaners may remove it at any time, so a kernel that starts again after a
+/// reset or an idle park must not be handed a path whose files are gone.
 pub fn materialize_embedded_runtime_asset(package_relative_path: &Path) -> Option<PathBuf> {
-    materialize_embedded_runtime_asset_in(&std::env::temp_dir(), package_relative_path)
+    // The name is random, so no other user can create the folder first.
+    static PROCESS_TEMP_BASE: OnceLock<PathBuf> = OnceLock::new();
+    let temp_base = PROCESS_TEMP_BASE.get_or_init(|| {
+        std::env::temp_dir().join(format!("mhc-codemode-{}", uuid::Uuid::new_v4()))
+    });
+    let cache_base = user_cache_dir(
+        std::env::consts::OS,
+        |name| std::env::var_os(name),
+        maho_support::home_dir,
+    )
+    .map(|cache| cache.join("mhc"));
+    let bases: Vec<&Path> = cache_base
+        .as_deref()
+        .into_iter()
+        .chain([temp_base.as_path()])
+        .collect();
+    materialize_embedded_runtime_asset_in(&bases, package_relative_path)
 }
 
+/// The user's cache folder on `os`, the one that also holds `mhc/pycache`. `None` when no absolute one is
+/// known.
+fn user_cache_dir(
+    os: &str,
+    var: impl Fn(&str) -> Option<OsString>,
+    home: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let absolute = |name: &str| {
+        var(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    if os == "windows" {
+        return absolute("LOCALAPPDATA").or_else(|| absolute("APPDATA"));
+    }
+    absolute("XDG_CACHE_HOME").or_else(|| {
+        let home = home().filter(|path| path.is_absolute())?;
+        Some(if os == "macos" {
+            home.join("Library").join("Caches")
+        } else {
+            home.join(".cache")
+        })
+    })
+}
+
+/// Uses the first of `bases` that holds, or can be given, a complete private tree.
 fn materialize_embedded_runtime_asset_in(
-    base: &Path,
+    bases: &[&Path],
     package_relative_path: &Path,
 ) -> Option<PathBuf> {
     static LOGGED_EXTRACTION_FAILURE: AtomicBool = AtomicBool::new(false);
@@ -596,23 +643,35 @@ fn materialize_embedded_runtime_asset_in(
     EMBEDDED_RUNTIME_ASSETS
         .iter()
         .find(|(path, _)| *path == relative)?;
-    match extract_embedded_runtime_assets(base) {
-        Ok(root) => Some(root.join(relative)),
-        Err(error) => {
-            // A failure is retried on every call, so it is reported once rather than on each one.
-            if !LOGGED_EXTRACTION_FAILURE.swap(true, Ordering::Relaxed) {
-                maho_ext_api::diagnostic(&format!(
-                    "codemode runtime assets could not be extracted: {error}"
-                ));
+    let mut failures = Vec::new();
+    let mut root = None;
+    for base in bases {
+        match extract_embedded_runtime_assets(base) {
+            Ok(extracted) => {
+                root = Some(extracted);
+                break;
             }
-            None
+            Err(error) => failures.push(error.to_string()),
         }
     }
+    // A failure is retried on every call, so it is reported once rather than on each one.
+    if !failures.is_empty() && !LOGGED_EXTRACTION_FAILURE.swap(true, Ordering::Relaxed) {
+        let outcome = root.as_ref().map_or_else(
+            || "could not be extracted".to_owned(),
+            |root| format!("are kept in {}", root.display()),
+        );
+        maho_ext_api::diagnostic(&format!(
+            "codemode runtime assets {outcome}: {}",
+            failures.join("; ")
+        ));
+    }
+    root.map(|root| root.join(relative))
 }
 
 /// Writes each embedded asset under `base` that is missing or differs from the embedded copy and leaves a
-/// complete tree untouched. Returns the content-addressed root.
-pub fn extract_embedded_runtime_assets(base: &Path) -> std::io::Result<PathBuf> {
+/// complete tree untouched. Returns the content-addressed root. The files are executed after this check, so
+/// `base` and every folder below it must be a real folder that only this user can write.
+pub fn extract_embedded_runtime_assets(base: &Path) -> io::Result<PathBuf> {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
     for (path, content) in EMBEDDED_RUNTIME_ASSETS {
@@ -627,29 +686,82 @@ pub fn extract_embedded_runtime_assets(base: &Path) -> std::io::Result<PathBuf> 
         .take(8)
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    let root = base.join(format!("maho-codemode-assets-{digest}"));
+    let root = base.join(format!("codemode-assets-{digest}"));
+    if let Some(parent) = base.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot create {}: {error}", parent.display()),
+            )
+        })?;
+    }
+    #[cfg(unix)]
+    remove_shared_write(base)?;
+    ensure_private_dir(base)?;
+    ensure_private_dir(&root)?;
+    // Sorted, so a folder comes before the folders inside it.
+    let folders: BTreeSet<&Path> = EMBEDDED_RUNTIME_ASSETS
+        .iter()
+        .flat_map(|(path, _)| Path::new(path).ancestors().skip(1))
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .collect();
+    for folder in folders {
+        ensure_private_dir(&root.join(folder))?;
+    }
     for (path, content) in EMBEDDED_RUNTIME_ASSETS {
         let target = root.join(path);
         if std::fs::read(&target).is_ok_and(|existing| existing == content.as_bytes()) {
             continue;
         }
-        let parent = target.parent().unwrap_or(&root);
-        std::fs::create_dir_all(parent)?;
-        let staging = parent.join(format!(
-            ".{}.{}.tmp",
-            target
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("asset"),
-            uuid::Uuid::new_v4()
-        ));
+        // Not synced to disk: a file that a crash damaged is written again on the next use.
+        let staging = maho_support::unique_temp_path(&target);
         std::fs::write(&staging, content)
-            .and_then(|()| std::fs::rename(&staging, &target))
-            .inspect_err(|_| {
+            .and_then(|()| maho_support::rename_over(&staging, &target))
+            .map_err(|error| {
                 let _ = std::fs::remove_file(&staging);
+                io::Error::new(
+                    error.kind(),
+                    format!("cannot write {}: {error}", target.display()),
+                )
             })?;
     }
     Ok(root)
+}
+
+fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    use maho_ext_api::private_dir::create_private_dir;
+    // The second call accepts the folder another mhc process created while the first one ran.
+    create_private_dir(dir)
+        .or_else(|| create_private_dir(dir))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "cannot use {}: it cannot be created, or it is not a real folder that only this user can write",
+                    dir.display()
+                ),
+            )
+        })
+}
+
+/// Takes group and other write access away from mhc's own cache folder. With a umask of 002 another part of
+/// mhc (the Python bytecode cache) may have created it group-writable.
+#[cfg(unix)]
+fn remove_shared_write(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(metadata) = std::fs::symlink_metadata(dir) else {
+        return Ok(());
+    };
+    let mode = metadata.permissions().mode() & 0o7777;
+    if !metadata.is_dir() || mode & 0o022 == 0 {
+        return Ok(());
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode & !0o022)).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot make {} private: {error}", dir.display()),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -685,16 +797,16 @@ mod tests {
         let root = extract_embedded_runtime_assets(base).expect("extract");
         let entry = root.join(relative);
 
-        // The temp reaper takes the whole tree, or only some of it.
+        // A cache cleaner takes the whole tree, or only some of it.
         std::fs::remove_dir_all(&root).expect("purge");
         assert_eq!(
-            materialize_embedded_runtime_asset_in(base, relative).as_deref(),
+            materialize_embedded_runtime_asset_in(&[base], relative).as_deref(),
             Some(entry.as_path())
         );
         assert_tree_intact(&root);
 
         std::fs::write(&entry, "stale").expect("alter");
-        materialize_embedded_runtime_asset_in(base, relative).expect("use after alteration");
+        materialize_embedded_runtime_asset_in(&[base], relative).expect("use after alteration");
         assert_tree_intact(&root);
     }
 
@@ -705,13 +817,122 @@ mod tests {
         std::fs::write(&blocker, "").expect("file in the way");
         let relative = Path::new("kernels/js/worker-entry.js");
         assert_eq!(
-            materialize_embedded_runtime_asset_in(&blocker, relative),
+            materialize_embedded_runtime_asset_in(&[&blocker], relative),
             None
         );
 
         std::fs::remove_file(&blocker).expect("clear the way");
-        let entry = materialize_embedded_runtime_asset_in(&blocker, relative).expect("retry");
+        let entry = materialize_embedded_runtime_asset_in(&[&blocker], relative).expect("retry");
         assert!(entry.is_file());
+    }
+
+    #[test]
+    fn a_second_start_reuses_the_files() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let root = extract_embedded_runtime_assets(base.path()).expect("extract");
+        let entry = root.join("kernels/js/worker-entry.js");
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&entry)
+            .and_then(|file| file.set_modified(old))
+            .expect("age the file");
+
+        extract_embedded_runtime_assets(base.path()).expect("second start");
+        let modified = std::fs::metadata(&entry).and_then(|metadata| metadata.modified());
+        assert_eq!(modified.expect("modified time"), old);
+    }
+
+    #[test]
+    fn an_unusable_cache_folder_falls_back_to_the_next_base() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let blocker = tmp.path().join("cache");
+        std::fs::write(&blocker, "").expect("file in the way");
+        let cache = blocker.join("mhc");
+        let fallback = tmp.path().join("process");
+        let relative = Path::new("kernels/js/worker-entry.js");
+        let bases = [cache.as_path(), fallback.as_path()];
+
+        let entry = materialize_embedded_runtime_asset_in(&bases, relative).expect("fallback");
+        assert!(entry.starts_with(&fallback) && entry.is_file());
+        assert_eq!(
+            materialize_embedded_runtime_asset_in(&bases, relative),
+            Some(entry)
+        );
+
+        std::fs::remove_file(&blocker).expect("clear the way");
+        let entry = materialize_embedded_runtime_asset_in(&bases, relative).expect("cache");
+        assert!(entry.starts_with(&cache) && entry.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_asset_folder_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let base = tmp.path().join("mhc");
+        let root = extract_embedded_runtime_assets(&base).expect("extract");
+        let moved = tmp.path().join("elsewhere");
+
+        // A link to a complete tree: its contents match, but its owner could change them later.
+        for planted in [root.clone(), root.join("kernels")] {
+            std::fs::rename(&planted, &moved).expect("move away");
+            std::os::unix::fs::symlink(&moved, &planted).expect("link");
+            let error = extract_embedded_runtime_assets(&base).expect_err("a link is refused");
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains(&planted.display().to_string()));
+            std::fs::remove_file(&planted).expect("unlink");
+            std::fs::rename(&moved, &planted).expect("move back");
+        }
+
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).expect("open up");
+        extract_embedded_runtime_assets(&base).expect_err("a folder anyone can write is refused");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_folder_is_writable_by_this_user_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |dir: &Path| {
+            let metadata = std::fs::metadata(dir).expect("folder");
+            metadata.permissions().mode() & 0o777
+        };
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let base = tmp.path().join("mhc");
+        std::fs::create_dir(&base).expect("existing cache folder");
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o775))
+            .expect("group-writable");
+
+        let root = extract_embedded_runtime_assets(&base).expect("extract");
+        assert_eq!(mode(&base), 0o755);
+        for folder in ["", "kernels", "kernels/js", "skill/bun/references"] {
+            assert_eq!(mode(&root.join(folder)), 0o700, "{folder}");
+        }
+    }
+
+    #[test]
+    fn the_cache_folder_follows_the_system() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let (home, set) = (tmp.path().join("home"), tmp.path().join("set"));
+        let find = |os: &str, name: &str, value: &Path| {
+            user_cache_dir(
+                os,
+                |asked| (asked == name).then(|| value.as_os_str().to_owned()),
+                || Some(home.clone()),
+            )
+        };
+        let relative = Path::new("relative");
+        for (os, default) in [("linux", ".cache"), ("macos", "Library/Caches")] {
+            assert_eq!(find(os, "XDG_CACHE_HOME", &set), Some(set.clone()));
+            assert_eq!(
+                find(os, "XDG_CACHE_HOME", relative),
+                Some(home.join(default))
+            );
+            assert_eq!(user_cache_dir(os, |_| None, || None), None);
+        }
+        assert_eq!(find("windows", "LOCALAPPDATA", &set), Some(set.clone()));
+        assert_eq!(find("windows", "APPDATA", &set), Some(set.clone()));
+        assert_eq!(find("windows", "LOCALAPPDATA", relative), None);
     }
 
     #[test]

@@ -759,7 +759,7 @@ async fn attach_context(
     binding: Arc<Mutex<Option<Arc<crate::service::McpSessionBinding>>>>,
     mcp_config: Option<maho_ext_api::FlagValue>,
 ) -> Result<(), ExtensionFailure> {
-    let env = std::env::vars().collect();
+    let env = maho_support::utf8_env().into_iter().collect();
     let declarations = if ctx.extension_connects_mcp_servers() {
         Vec::new()
     } else {

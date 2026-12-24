@@ -76,6 +76,8 @@ pub enum StopPathReason {
     HeartbeatStale,
     /// Only the host relay is live and `computer.allowHostRelayOnlyStop` is off.
     HostRelayNotAllowed,
+    /// macOS secure input hides key presses from the global listener.
+    SecureInputActive,
     /// The macOS SkyLight receipt canary failed (reported by the backend).
     SkylightCanaryFailed,
 }
@@ -88,7 +90,19 @@ impl StopPathReason {
             Self::NoGlobalListener => "no-global-listener",
             Self::HeartbeatStale => "heartbeat-stale",
             Self::HostRelayNotAllowed => "host-relay-not-allowed",
+            Self::SecureInputActive => "secure-input-active",
             Self::SkylightCanaryFailed => "skylight-canary-failed",
+        }
+    }
+
+    /// The refusal text: the token, plus what to do about a state the user
+    /// can end.
+    const fn refusal(self) -> &'static str {
+        match self {
+            Self::SecureInputActive => {
+                "secure-input-active: a password field or a terminal with Secure Keyboard Entry is active, so the stop chord cannot be seen; input works again when it ends, and /computer stop still works"
+            }
+            _ => self.as_str(),
         }
     }
 }
@@ -99,22 +113,28 @@ impl SupervisorStatus {
     #[must_use]
     pub const fn stop_path_unavailable(self, policy: &StopPolicy) -> Option<StopPathReason> {
         match (self.stop_path, self.heartbeat_fresh) {
-            (ActiveStopPath::None, _) => Some(match self.global_failure {
-                Some(StopPathFailure::AccessibilityDenied) => StopPathReason::AccessibilityDenied,
-                _ => StopPathReason::NoGlobalListener,
-            }),
+            (ActiveStopPath::None, _) => {
+                Some(self.global_unavailable(StopPathReason::NoGlobalListener))
+            }
             (ActiveStopPath::HostRelay, _) if !policy.allow_host_relay_only => {
-                Some(match self.global_failure {
-                    Some(StopPathFailure::AccessibilityDenied) => {
-                        StopPathReason::AccessibilityDenied
-                    }
-                    _ => StopPathReason::HostRelayNotAllowed,
-                })
+                Some(self.global_unavailable(StopPathReason::HostRelayNotAllowed))
             }
             (ActiveStopPath::Global | ActiveStopPath::HostRelay, false) => {
                 Some(StopPathReason::HeartbeatStale)
             }
             (ActiveStopPath::Global | ActiveStopPath::HostRelay, true) => None,
+        }
+    }
+
+    /// Why the global listener is not live, or `otherwise` when it gave no
+    /// reason of its own.
+    const fn global_unavailable(self, otherwise: StopPathReason) -> StopPathReason {
+        if self.global_withheld {
+            return StopPathReason::SecureInputActive;
+        }
+        match self.global_failure {
+            Some(StopPathFailure::AccessibilityDenied) => StopPathReason::AccessibilityDenied,
+            Some(StopPathFailure::Unavailable) | None => otherwise,
         }
     }
 }
@@ -130,7 +150,7 @@ impl fmt::Display for StopPathReason {
 pub enum GateError {
     #[error("input is suspended until the user resumes it")]
     Suspended,
-    #[error("{reason}")]
+    #[error("{}", .reason.refusal())]
     StopPathUnavailable { reason: StopPathReason },
     #[error("the interactive session is behind the lock screen")]
     ScreenLocked,

@@ -275,14 +275,6 @@ fn wait_for_terminal_session_exit(
 ) -> Result<bool, RuntimeError> {
     match runtime.wait(grace) {
         Err(RuntimeError::WaitTimeout) => Ok(false),
-        Err(RuntimeError::Pty(ref err))
-            if err.to_string().contains("258")
-                || err.to_string().contains("os error 6")
-                || err.to_string().contains("os error 5")
-                || err.to_string().contains("os error 2") =>
-        {
-            Ok(false)
-        }
         Err(RuntimeError::Poisoned) => Err(RuntimeError::Poisoned),
         _ => runtime.exited(),
     }
@@ -306,6 +298,14 @@ struct Entry {
     stopping: bool,
     exited_at: Option<f64>,
     detached: SharedDetached,
+}
+impl Entry {
+    /// The command still runs: it is not reported as exited, and the next stop tries again.
+    fn kill_refused(&mut self) {
+        self.stop_requested = false;
+        self.force_killed = false;
+        self.stopping = true;
+    }
 }
 pub struct TerminalManager {
     entries: BTreeMap<String, Entry>,
@@ -705,6 +705,12 @@ impl TerminalManager {
             .map(|(id, entry)| (id.as_str(), &entry.runtime))
             .collect()
     }
+    /// See `TerminalRuntimeSession::terminal_held`; `false` for an unknown id.
+    pub fn terminal_held(&self, id: &str) -> bool {
+        self.entries
+            .get(id)
+            .is_some_and(|entry| entry.runtime.terminal_held())
+    }
     /// Tree-stop one session: SIGTERM, a bounded wait, then SIGKILL (registry.ts `stopEntry`). A
     /// session that outlives the forced signal stays registered as stopping; that is not an error.
     pub fn stop(&mut self, id: &str) -> Result<bool, RuntimeError> {
@@ -717,19 +723,33 @@ impl TerminalManager {
     /// registry.ts `teardown`: stop every session concurrently, SIGKILL every survivor, then forget all
     /// entries even when one is stuck, so later sessions are still stopped and disposed.
     pub fn teardown(&mut self) -> Result<(), RuntimeError> {
+        self.stop_all().map(drop)
+    }
+    /// `teardown` that returns the ids of the sessions whose terminal a detached process still holds.
+    pub fn stop_all(&mut self) -> Result<Vec<String>, RuntimeError> {
         let ids = self.entries.keys().cloned().collect::<Vec<_>>();
         let mut first_error = self.stop_entries(&ids).err();
         if let Err(error) = self.force_kill_entries(&ids) {
             first_error.get_or_insert(error);
         }
-        for entry in std::mem::take(&mut self.entries).into_values() {
+        let (held, error) = self.dispose_all();
+        first_error.or(error).map_or(Ok(held), Err)
+    }
+    /// Forget every session; returns those whose terminal is still held and the first failure.
+    fn dispose_all(&mut self) -> (Vec<String>, Option<RuntimeError>) {
+        let mut held = Vec::new();
+        let mut first_error = None;
+        for (id, entry) in std::mem::take(&mut self.entries) {
+            if entry.runtime.terminal_held() {
+                held.push(id);
+            }
             if let Err(error) = entry.runtime.dispose() {
                 first_error.get_or_insert(error);
             }
         }
         self.monitor_ids.clear();
         self.id_counters.clear();
-        first_error.map_or(Ok(()), Err)
+        (held, first_error)
     }
     /// SIGTERM every live, not-yet-stopping entry and hand back its exit watch.
     fn signal_stop_entries(
@@ -757,13 +777,14 @@ impl TerminalManager {
             }
             match entry.runtime.stop() {
                 Ok(()) => pending.push((id.clone(), entry.runtime.subscribe_exit())),
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                    if let Err(error) = entry.runtime.kill() {
+                // Only a refused kill leaves the command running, so only that is an error.
+                Err(_) => match entry.runtime.kill() {
+                    Ok(()) => pending.push((id.clone(), entry.runtime.subscribe_exit())),
+                    Err(error) => {
                         first_error.get_or_insert(error);
+                        entry.kill_refused();
                     }
-                    entry.runtime.settle_cancelled();
-                }
+                },
             }
         }
         (pending, first_error)
@@ -842,7 +863,7 @@ impl TerminalManager {
                 Ok(()) => pending.push((id.clone(), entry.runtime.subscribe_exit())),
                 Err(error) => {
                     first_error.get_or_insert(error);
-                    entry.runtime.settle_cancelled();
+                    entry.kill_refused();
                 }
             }
         }
@@ -963,6 +984,12 @@ pub async fn stop_shared(
 /// registry.ts `teardown` for a shared manager: stop every session, SIGKILL every survivor, then
 /// forget all entries, awaiting each grace off the lock.
 pub async fn teardown_shared(manager: &Arc<Mutex<TerminalManager>>) -> Result<(), RuntimeError> {
+    stop_all_shared(manager).await.map(drop)
+}
+/// `TerminalManager::stop_all` for a shared manager.
+pub async fn stop_all_shared(
+    manager: &Arc<Mutex<TerminalManager>>,
+) -> Result<Vec<String>, RuntimeError> {
     let ids = lock_manager(manager)
         .entries
         .keys()
@@ -979,17 +1006,8 @@ pub async fn teardown_shared(manager: &Arc<Mutex<TerminalManager>>) -> Result<()
     }
     let forced = lock_manager(manager).graces.forced;
     wait_exit_watches(pending, forced).await;
-    let mut manager = manager
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for entry in std::mem::take(&mut manager.entries).into_values() {
-        if let Err(error) = entry.runtime.dispose() {
-            first_error.get_or_insert(error);
-        }
-    }
-    manager.monitor_ids.clear();
-    manager.id_counters.clear();
-    first_error.map_or(Ok(()), Err)
+    let (held, error) = lock_manager(manager).dispose_all();
+    first_error.or(error).map_or(Ok(held), Err)
 }
 /// Upstream `isCapacityError`: whether a create failed because every registry slot is live.
 pub fn is_capacity_error(error: &ManagerError) -> bool {
@@ -1642,6 +1660,39 @@ mod tests {
         assert_eq!(capped.forced, Duration::from_millis(2_147_483_647));
         assert_eq!(capped.detached, Duration::from_millis(250));
     }
+    #[tokio::test]
+    async fn a_refused_kill_is_reported_again_until_it_works() -> Result<(), ManagerError> {
+        let mut manager = TerminalManager::new(1);
+        let id = manager.create("read", crate::shared::test_sh_options("read value"))?;
+        manager.get(&id).expect("session").refuse_signals = true;
+        for _ in 0..2 {
+            assert!(manager.stop(&id).is_err());
+            assert!(!manager.get(&id).expect("session").exited()?);
+        }
+        manager.get(&id).expect("session").refuse_signals = false;
+        assert!(manager.stop(&id)?);
+        assert!(manager.get(&id).expect("session").exited()?);
+        Ok(())
+    }
+    /// registry.test.ts "keeps a stopped-but-live session in stopping state until exit is observed".
+    #[tokio::test]
+    async fn a_session_that_outlives_the_forced_signal_is_stopping_until_it_exits()
+    -> Result<(), ManagerError> {
+        let mut manager = TerminalManager::new(1);
+        let id = manager.create("read", crate::shared::test_sh_options("read value"))?;
+        manager.mark_stopping(std::slice::from_ref(&id));
+        assert_eq!(
+            manager.session_state(&id)?,
+            Some((TerminalSessionState::Stopping, None))
+        );
+        assert!(manager.stop(&id)?);
+        assert!(matches!(
+            manager.session_state(&id)?,
+            Some((TerminalSessionState::Exited, Some(_)))
+        ));
+        manager.teardown()?;
+        Ok(())
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_sends_sigterm_so_traps_clean_up_before_any_sigkill() -> Result<(), ManagerError> {
@@ -1667,11 +1718,10 @@ mod tests {
     }
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn teardown_continues_past_a_session_whose_pty_outlives_sigkill()
-    -> Result<(), ManagerError> {
+    async fn stop_ends_a_descendant_that_left_the_session() -> Result<(), ManagerError> {
         let mut manager = TerminalManager::new(2);
-        let stuck = manager.create(
-            "stuck",
+        let escaped = manager.create(
+            "escaped",
             PtySessionOptions::new("/bin/sh")
                 .arg("-c")
                 .arg("stty -echo; setsid sh -c \"printf 'ready\\\\n'; exec sleep 20\" & wait"),
@@ -1682,7 +1732,7 @@ mod tests {
                 .arg("-c")
                 .arg("read value"),
         )?;
-        let (history, mut output) = manager.get(&stuck).expect("session").subscribe_output()?;
+        let (history, mut output) = manager.get(&escaped).expect("session").subscribe_output()?;
         let mut observed = history;
         tokio::time::timeout(Duration::from_secs(5), async {
             while !observed.contains("ready") {
@@ -1692,18 +1742,10 @@ mod tests {
         .await
         .expect("ready line");
         let mut other_exit = manager.get(&other).expect("session").subscribe_exit();
-        assert!(manager.stop(&stuck)?);
-        assert!(
-            !manager
-                .get(&stuck)
-                .expect("stopping entry stays registered")
-                .exited()?
-        );
-        // registry.test.ts "keeps a stopped-but-live session in stopping state until exit is observed".
-        assert_eq!(
-            manager.session_state(&stuck)?,
-            Some((TerminalSessionState::Stopping, None))
-        );
+        assert!(manager.stop(&escaped)?);
+        assert!(manager.get(&escaped).expect("stopped entry").exited()?);
+        // The terminal ended by itself: the process that left the session is gone too.
+        assert!(!manager.terminal_held(&escaped));
         manager.teardown()?;
         assert_eq!(manager.size(), 0);
         tokio::time::timeout(Duration::from_secs(5), async {

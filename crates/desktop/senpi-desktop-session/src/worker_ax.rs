@@ -30,12 +30,19 @@ impl Worker {
         ax::query(backend, registry, &window, &params.query).map(Response::Nodes)
     }
 
-    /// Hit-test at global logical desktop coordinates; needs no capture.
+    /// Hit-test at a pixel of the named capture, or, without a frame id, at
+    /// global logical desktop coordinates.
     pub(crate) fn ax_element_at(&mut self, params: &AxElementAtParams) -> CoreResult<Response> {
         let target = Target::parse(&params.target);
+        let (x, y) = match params.frame_id.as_deref() {
+            Some(frame_id) => {
+                let (frame, current) = self.frame_for(&target, Some(frame_id))?;
+                frame.map_point(params.x, params.y, current.as_ref())?
+            }
+            None => (params.x, params.y),
+        };
         let (backend, registry) = self.ax_parts()?;
-        ax::element_at_node(backend, registry, target.key(), params.x, params.y)
-            .map(Response::MaybeNode)
+        ax::element_at_node(backend, registry, target.key(), x, y).map(Response::MaybeNode)
     }
 
     pub(crate) fn ax_focused(&mut self) -> CoreResult<Response> {

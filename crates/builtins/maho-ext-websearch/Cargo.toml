@@ -20,7 +20,7 @@ maho-ext-openai-web-search = { path = "../maho-ext-openai-web-search" }
 maho-tools = { path = "../../maho-tools" }
 maho-tui = { path = "../../maho-tui" }
 maho-interactive = { path = "../../maho-interactive" }
-reqwest = { version = "=0.13.2", default-features = false, features = ["rustls"] }
+reqwest = { version = "=0.13.2", default-features = false, features = ["rustls", "socks"] }
 tokio = { version = "=1.52.3", features = ["time", "net", "io-util", "macros", "rt", "fs", "sync"] }
 
 [dev-dependencies]

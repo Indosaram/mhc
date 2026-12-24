@@ -3,14 +3,16 @@
 //! mock.
 
 use senpi_desktop_core::backend::{Backend, DeliveryMode, Modifiers, MouseButton, PointerEvent};
-use senpi_desktop_core::error::ErrorCode;
+use senpi_desktop_core::error::{DesktopError, ErrorCode};
 use senpi_desktop_core::frame::FrameGeometry;
 use senpi_desktop_core::types::Target;
 
 use super::eis_tests::{session, session_with_topology};
 use super::tests::FR;
-use crate::test_support::env_lock;
+use super::WaylandBackend;
 use crate::test_support::fake_eis::{DeviceTopology, EisConfig, Recorded};
+use crate::test_support::fake_portal::{fake_bus, Mode, Reply, Shot};
+use crate::test_support::{env_lock, LibeiSocketEnv};
 
 fn pointer(backend: &mut impl Backend, event: PointerEvent) -> Result<(), ErrorCode> {
     backend
@@ -149,4 +151,65 @@ fn scroll_delta_is_emitted_as_discrete_wheel_units() {
     assert_eq!(log.events, [Recorded::Motion { x: 50.0, y: 60.0 }]);
     assert!(log.continuous_scroll.is_empty());
     assert_eq!(log.discrete_scroll, [(120, -240)]);
+}
+
+/// The session's half, that a request cancelled meanwhile stops after
+/// `prepare_input`, is `consent_that_outlives_the_request_sends_no_input` there.
+#[test]
+fn an_approval_after_the_request_gave_up_connects_and_clicks_nothing() {
+    // Given: a request that waits in the RemoteDesktop dialog
+    let _env = env_lock();
+    let bus = fake_bus(Mode {
+        remote_desktop: Reply::GrantWhenApproved,
+        global_shortcuts: Reply::Absent,
+        screenshot: Shot::Absent,
+        eis: EisConfig {
+            keymap: FR,
+            group: 0,
+        },
+    });
+    let _libei = LibeiSocketEnv::set(None);
+    let mut backend = WaylandBackend::with_ax(Err(DesktopError::ax_unsupported()));
+
+    // When: the user approves only after the request was given up
+    let prepared = std::thread::scope(|scope| {
+        let prepared = scope.spawn(|| backend.prepare_input(&Target::Desktop));
+        bus.wait_for_dialog();
+        bus.approve();
+        prepared.join().expect("prepare_input must not panic")
+    });
+    // and the next request moves the pointer
+    let moved = pointer(&mut backend, PointerEvent::Move { x: 30.0, y: 40.0 });
+
+    // Then: only that request's input arrived, without a second dialog
+    assert_eq!((prepared, moved), (Ok(()), Ok(())));
+    let recorded = bus.state.recorded();
+    let log = recorded
+        .eis
+        .as_ref()
+        .expect("ConnectToEIS served")
+        .wait_for(|log| log.bursts >= 1);
+    assert_eq!(log.events, [Recorded::Motion { x: 30.0, y: 40.0 }]);
+    assert_eq!((log.bursts, recorded.dialogs), (1, 1));
+}
+
+#[test]
+fn preparing_input_for_a_window_never_asks_the_user() {
+    let _env = env_lock();
+    let bus = fake_bus(Mode {
+        remote_desktop: Reply::Grant,
+        global_shortcuts: Reply::Absent,
+        screenshot: Shot::Absent,
+        eis: EisConfig {
+            keymap: FR,
+            group: 0,
+        },
+    });
+    let _libei = LibeiSocketEnv::set(None);
+    let mut backend = WaylandBackend::with_ax(Err(DesktopError::ax_unsupported()));
+
+    let prepared = backend.prepare_input(&Target::Window("w1".to_owned()));
+
+    assert_eq!(prepared, Ok(()));
+    assert_eq!(bus.state.recorded().dialogs, 0);
 }

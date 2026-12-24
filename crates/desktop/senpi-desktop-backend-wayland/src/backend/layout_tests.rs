@@ -69,7 +69,7 @@ fn connected(shot: Shot, regions: Vec<EisRegion>) -> Scaled {
     let socket_env = LibeiSocketEnv::set(Some(&socket));
     let mut backend = WaylandBackend::with_ax(Err(DesktopError::ax_unsupported()));
     backend
-        .prepare_input(&Target::Desktop, "test input")
+        .prepare_input(&Target::Desktop)
         .expect("libei connected");
     Scaled {
         eis,
@@ -231,7 +231,7 @@ fn live_frame(layout: EisRegion) -> (u32, u32, FrameGeometry) {
     let _socket = LibeiSocketEnv::set(Some(&socket));
     let mut backend = WaylandBackend::new(senpi_desktop_core::types::DisplaySelector::All);
     backend
-        .prepare_input(&Target::Desktop, "qa input")
+        .prepare_input(&Target::Desktop)
         .expect("libei connected");
     let (image, frame) = backend
         .capture(&Target::Desktop, &CaptureCaps::default())

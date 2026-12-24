@@ -16,33 +16,24 @@ pub const ALIAS_LINK: &str = "d";
 pub const ALIAS_OWNER: &str = ".owner";
 const SHORT_TEMP_ROOT: &str = "/tmp";
 #[cfg(unix)]
-const BIND_DIR_ATTEMPTS: usize = 8;
+const FRESH_DIR_ATTEMPTS: usize = 8;
 
 /// senpi `resolveSocketPath`: expands `unix://` / `unix://...` `--listen` values.
-pub fn resolve_socket_path(value: &str, agent_dir: &str) -> String {
-    if value == "unix://" {
-        return Path::new(agent_dir)
+pub fn resolve_socket_path(value: &str, agent_dir: &Path) -> String {
+    let Some(path) = value.strip_prefix("unix://") else {
+        return value.to_owned();
+    };
+    if path.is_empty() {
+        return agent_dir
             .join("rpc")
             .join("rpc.sock")
             .to_string_lossy()
             .into_owned();
     }
-    if let Some(rest) = value.strip_prefix("unix://") {
-        if rest.is_empty() {
-            return Path::new(agent_dir)
-                .join("rpc")
-                .join("rpc.sock")
-                .to_string_lossy()
-                .into_owned();
-        }
-        if let Some(abstract_name) = rest.strip_prefix('@')
-            && cfg!(target_os = "linux")
-        {
-            return format!("\0{abstract_name}");
-        }
-        return rest.to_owned();
+    match path.strip_prefix('@') {
+        Some(abstract_name) if cfg!(target_os = "linux") => format!("\0{abstract_name}"),
+        _ => path.to_owned(),
     }
-    value.to_owned()
 }
 
 pub fn format_socket_address(socket_path: &str) -> String {
@@ -74,23 +65,8 @@ fn guarded_root(root: &Path) -> bool {
     if !meta.is_dir() {
         return false;
     }
-    // SAFETY: libc::geteuid() has no preconditions or memory side effects; avoid unsafe via nix/std or
-    // check ownership when uid matches file owner or root. Wait: `unsafe_code = "forbid"` applies in maho-rpc!
-    // We can check effective uid without unsafe by comparing against our `/proc/self` / tempfile owner,
-    // or probing `std::fs::metadata("/proc/self")` on Linux (and `root_mode_is_guarded` directly).
-    let self_uid = probe_self_uid();
-    root_mode_is_guarded(meta.mode(), meta.uid(), self_uid)
-}
-
-#[cfg(unix)]
-fn probe_self_uid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    if let Ok(meta) = std::fs::metadata("/proc/self") {
-        return Some(meta.uid());
-    }
-    std::fs::metadata(std::env::temp_dir())
-        .ok()
-        .map(|meta| meta.uid())
+    let self_uid = rustix::process::getuid().as_raw();
+    root_mode_is_guarded(meta.mode(), meta.uid(), Some(self_uid))
 }
 
 #[cfg(unix)]
@@ -113,40 +89,58 @@ fn alias_root() -> std::io::Result<PathBuf> {
     )))
 }
 
+/// The random end of a temporary name, as `mkdtemp` makes it: 6 letters and digits. A Unix socket's path has room for
+/// little more.
 #[cfg(unix)]
-fn random_hex_12() -> String {
-    let mut bytes = [0u8; 6];
-    let _ = getrandom::fill(&mut bytes);
-    hex::encode(bytes)
+pub(crate) fn random_suffix() -> String {
+    const ALPHABET: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    // The first 6 bytes of a version 4 uuid are all random.
+    uuid::Uuid::new_v4().as_bytes()[..6]
+        .iter()
+        .map(|byte| char::from(ALPHABET[usize::from(*byte) % ALPHABET.len()]))
+        .collect()
 }
 
+/// Creates a 0700 directory that did not exist, under the first of the names `name` makes that is free.
 #[cfg(unix)]
-fn make_bind_dir(socket_path: &str) -> std::io::Result<PathBuf> {
+pub(crate) fn create_fresh_private_dir(name: impl Fn() -> PathBuf) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
-    for attempt in 1..=BIND_DIR_ATTEMPTS {
-        let suffix = random_hex_12();
-        let candidate = PathBuf::from(format!("{socket_path}{BIND_SCRATCH_INFIX}{suffix}"));
-        let mut builder = std::fs::DirBuilder::new();
-        builder.mode(0o700);
-        match builder.create(&candidate) {
+    let mut attempt = 1;
+    loop {
+        let candidate = name();
+        match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
             Ok(()) => return Ok(candidate),
-            Err(err)
-                if err.kind() == std::io::ErrorKind::AlreadyExists
-                    && attempt < BIND_DIR_ATTEMPTS =>
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    && attempt < FRESH_DIR_ATTEMPTS =>
             {
-                continue;
+                attempt += 1;
             }
-            Err(err) => return Err(err),
+            Err(error) => return Err(error),
         }
     }
-    unreachable!("loop returns on final attempt")
 }
 
-/// Drops scratch bind directories (both `<socket_path>.bind-<hex>` and any `/tmp/senpi-bind-*` alias)
-/// once the bound listener is no longer active.
+/// `<socket_path>.bind-<hex>`: beside the endpoint, so that `link(2)` can publish from it, and named after it, so that
+/// `host gc` reclaims one a crash left. Absolute, because the alias links to it and `lsof` matches absolute names only.
+#[cfg(unix)]
+fn make_bind_dir(socket_path: &str) -> std::io::Result<PathBuf> {
+    let endpoint = std::path::absolute(socket_path)?;
+    create_fresh_private_dir(|| {
+        let random = uuid::Uuid::new_v4().simple().to_string();
+        let mut name = endpoint.clone().into_os_string();
+        name.push(format!("{BIND_SCRATCH_INFIX}{}", &random[..12]));
+        PathBuf::from(name)
+    })
+}
+
+/// The directories a listener was bound through: `<socket_path>.bind-<hex>` and, for a long path, its
+/// `senpi-bind-XXXXXX` alias. The kernel knows the socket by its name in there, and on macOS that name is what proves a
+/// listener with a full backlog alive. So whoever holds the listener holds this too, and drops it before it calls
+/// `process::exit`.
 #[derive(Debug, Default)]
 pub struct BindScratchGuard {
-    paths: Vec<PathBuf>,
+    pub(crate) paths: Vec<PathBuf>,
 }
 
 impl BindScratchGuard {
@@ -170,17 +164,10 @@ pub fn listen_owned(
     socket_path: &str,
 ) -> std::io::Result<(
     tokio::net::UnixListener,
-    Option<SocketFileIdentity>,
+    SocketFileIdentity,
     BindScratchGuard,
 )> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    if socket_path.starts_with('\0') {
-        let std_listener = std::os::unix::net::UnixListener::bind(socket_path)?;
-        std_listener.set_nonblocking(true)?;
-        let listener = tokio::net::UnixListener::from_std(std_listener)?;
-        return Ok((listener, None, BindScratchGuard::default()));
-    }
-
     let bind_dir = make_bind_dir(socket_path)?;
     let mut guard = BindScratchGuard {
         paths: vec![bind_dir.clone()],
@@ -190,11 +177,9 @@ pub fn listen_owned(
     let bind_target = if direct.len() <= MAX_SOCKET_PATH_BYTES {
         PathBuf::from(&direct)
     } else {
-        #[cfg(unix)]
-        use std::os::unix::fs::DirBuilderExt;
         let root = alias_root()?;
-        let alias_path = root.join(format!("{ALIAS_PREFIX}{}", random_hex_12()));
-        std::fs::DirBuilder::new().mode(0o700).create(&alias_path)?;
+        let alias_path =
+            create_fresh_private_dir(|| root.join(format!("{ALIAS_PREFIX}{}", random_suffix())))?;
         guard.paths.push(alias_path.clone());
         let pid = std::process::id();
         let start_time = crate::host_reservations::read_process_start_time(pid).unwrap_or_default();
@@ -219,8 +204,10 @@ pub fn listen_owned(
     std_listener.set_nonblocking(true)?;
     std::fs::set_permissions(&bound, std::fs::Permissions::from_mode(0o600))?;
     let entry = std::fs::symlink_metadata(&bound)?;
+    let listener = tokio::net::UnixListener::from_std(std_listener)?;
+    // Published last: nothing after this can fail and leave the entry behind.
     if let Err(err) = std::fs::hard_link(&bound, socket_path) {
-        drop(std_listener);
+        drop(listener);
         if err.kind() == std::io::ErrorKind::AlreadyExists {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -231,12 +218,11 @@ pub fn listen_owned(
         }
         return Err(err);
     }
-    let listener = tokio::net::UnixListener::from_std(std_listener)?;
     let identity = SocketFileIdentity {
         dev: entry.dev(),
         ino: entry.ino(),
     };
-    Ok((listener, Some(identity), guard))
+    Ok((listener, identity, guard))
 }
 
 #[cfg(test)]
@@ -245,14 +231,24 @@ mod tests {
 
     #[test]
     fn resolves_and_formats_unix_socket_addresses() {
-        assert_eq!(
-            resolve_socket_path("unix://", "/tmp/agent"),
-            "/tmp/agent/rpc/rpc.sock"
-        );
-        assert_eq!(
-            resolve_socket_path("unix:///var/run/a.sock", "/tmp/agent"),
-            "/var/run/a.sock"
-        );
+        let agent_dir = Path::new("/tmp/agent");
+        let default = agent_dir.join("rpc").join("rpc.sock");
+        for (value, path) in [
+            ("unix://", &*default.to_string_lossy()),
+            ("unix:///x", "/x"),
+            ("unix://a.sock", "a.sock"),
+            ("/x", "/x"),
+            ("a.sock", "a.sock"),
+            ("./a.sock", "./a.sock"),
+        ] {
+            assert_eq!(resolve_socket_path(value, agent_dir), path, "{value}");
+        }
+        let named = if cfg!(target_os = "linux") {
+            "\0name"
+        } else {
+            "@name"
+        };
+        assert_eq!(resolve_socket_path("unix://@name", agent_dir), named);
         assert_eq!(
             format_socket_address("/var/run/a.sock"),
             "unix:///var/run/a.sock"
@@ -273,15 +269,46 @@ mod tests {
     async fn listen_owned_publishes_via_hard_link_and_refuses_preexisting_entry() {
         let dir = tempfile::tempdir().expect("tempdir");
         let sock = dir.path().join("rpc.sock");
-        let (listener, identity, mut guard) =
+        let (listener, identity, guard) =
             listen_owned(sock.to_str().expect("utf8")).expect("listen_owned");
-        assert!(identity.is_some());
-        assert!(sock.exists());
+        let published = || crate::socket_ownership::stat_socket_identity(&sock).expect("stat");
+        assert_eq!(published(), Some(identity));
+        // While the listener lives, the name the kernel knows it by is there and is the same socket.
+        let scratch = guard.paths.clone();
+        let bound = scratch[0].join(BIND_SCRATCH_SOCKET);
+        assert_eq!(
+            crate::socket_ownership::stat_socket_identity(&bound).expect("stat"),
+            Some(identity)
+        );
 
         // Attempting to publish over an occupied path fails with AlreadyExists.
         let err = listen_owned(sock.to_str().expect("utf8")).expect_err("must fail EEXIST");
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(published(), Some(identity));
+        assert!(bound.exists());
         drop(listener);
-        guard.sweep();
+        drop(guard);
+        assert!(scratch.iter().all(|path| !path.exists()));
+        assert_eq!(published(), Some(identity));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fresh_private_directory_never_reuses_a_taken_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let taken = dir.path().join("taken");
+        std::fs::create_dir(&taken).expect("mkdir");
+        let names = std::cell::RefCell::new(vec![dir.path().join("free"), taken.clone()]);
+        let created =
+            create_fresh_private_dir(|| names.borrow_mut().pop().expect("name")).expect("free");
+        assert_eq!(created, dir.path().join("free"));
+        let mode = std::fs::metadata(&created)
+            .expect("stat")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let error = create_fresh_private_dir(|| taken.clone()).expect_err("only taken names");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
     }
 }

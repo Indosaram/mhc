@@ -4,12 +4,13 @@ use senpi_desktop_core::error::ErrorCode;
 use senpi_desktop_core::frame::FrameGeometry;
 use senpi_desktop_core::types::DesktopWindow;
 
-use super::composite;
 use super::lib::loadable;
 use super::pixels::to_rgba;
 use super::pod::{enum_format, parse_format, Negotiated, VideoFormat};
 use super::screencast::MonitorStream;
+use super::stream::GrabError;
 use super::window::{crop_window, window_crop};
+use super::{composite, grab_all, keeps_cast};
 
 fn words(bytes: &[u8]) -> Vec<u32> {
     bytes
@@ -152,6 +153,64 @@ fn monitors_composite_at_their_logical_positions_with_their_own_scale() {
 }
 
 #[test]
+fn only_a_dead_or_twice_silent_cast_is_dropped() {
+    let message = || "reason".to_owned();
+    for (error, kept) in [
+        (GrabError::Format(message()), true),
+        (GrabError::Timeout, false),
+        (GrabError::Stream(message()), false),
+        (GrabError::Connect(message()), false),
+    ] {
+        assert_eq!(keeps_cast(&error), kept, "{error:?}");
+    }
+}
+
+fn two_monitors() -> [MonitorStream; 2] {
+    [(1, 0), (2, 1920)].map(|(node, x)| MonitorStream {
+        node,
+        position: (x, 0),
+        size: Some((1920, 1080)),
+    })
+}
+
+#[test]
+fn a_monitor_that_misses_one_frame_is_asked_again_on_the_same_cast() {
+    // Given: each monitor times out on its first grab
+    let mut asked = Vec::new();
+
+    // When
+    let frames = grab_all(&two_monitors(), |monitor| {
+        let first = !asked.contains(&monitor.node);
+        asked.push(monitor.node);
+        if first {
+            Err(GrabError::Timeout)
+        } else {
+            Ok(RgbaImage::new(1, 1))
+        }
+    });
+
+    // Then
+    assert_eq!(frames.map(|frames| frames.len()), Ok(2));
+    assert_eq!(asked, [1, 1, 2, 2]);
+}
+
+#[test]
+fn a_second_timeout_in_a_row_or_any_other_failure_ends_the_grab() {
+    for (error, expected) in [
+        (GrabError::Timeout, vec![1, 1]),
+        (GrabError::Stream("node is gone".to_owned()), vec![1]),
+    ] {
+        let mut asked = Vec::new();
+        let grabbed = grab_all(&two_monitors(), |monitor| {
+            asked.push(monitor.node);
+            Err(error.clone())
+        });
+        assert_eq!(grabbed.map(|frames| frames.len()), Err(error));
+        assert_eq!(asked, expected);
+    }
+}
+
+#[test]
 fn a_missing_libpipewire_is_reported_not_loadable() {
     assert!(!loadable("libpipewire-senpi-does-not-exist.so.0"));
 }
@@ -179,10 +238,7 @@ fn hidpi_monitor() -> (RgbaImage, Vec<senpi_desktop_core::types::DesktopDisplay>
         size: Some((1280, 1440)),
     };
     let cast = composite(&[(monitor, RgbaImage::new(2560, 2880))], None);
-    let (canvas, mut displays) = (cast.image, cast.displays);
-    displays[0].x = 100;
-    displays[0].y = 50;
-    (canvas, displays)
+    (cast.image, cast.displays)
 }
 
 #[test]
@@ -258,4 +314,37 @@ fn capture_rejects_unknown_window_id_via_backend_lookup() {
     )
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::WindowNotFound);
+}
+
+/// M-62: GTK4 and others report (0, 0) for a window that is somewhere else.
+#[test]
+fn a_window_at_the_origin_is_cut_out_only_when_it_covers_its_monitor() {
+    // Given: a monitor whose origin is the desktop's
+    let monitor = MonitorStream {
+        node: 1,
+        position: (0, 0),
+        size: Some((1280, 720)),
+    };
+    let cast = composite(&[(monitor, RgbaImage::new(1280, 720))], None);
+    let capture = |window: DesktopWindow| {
+        let id = window.id.clone();
+        crop_window(&cast.image, &cast.displays, vec![window], &id)
+            .map(|(image, _)| image.dimensions())
+    };
+
+    // When
+    let small = capture(portal_window("small", 0, 0, 640, 480));
+    let full = capture(portal_window("full", 0, 0, 1280, 720));
+    let placed = capture(portal_window("placed", 0, 32, 640, 480));
+
+    // Then
+    let error = small.expect_err("the window's place is unknown");
+    assert_eq!(error.code, ErrorCode::CaptureFailed);
+    assert!(
+        error.message.contains("does not report its position"),
+        "{}",
+        error.message
+    );
+    assert_eq!(full, Ok((1280, 720)));
+    assert_eq!(placed, Ok((640, 480)));
 }

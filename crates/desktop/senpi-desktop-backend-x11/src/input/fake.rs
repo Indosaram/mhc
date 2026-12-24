@@ -1,15 +1,15 @@
 //! Recording `InputServer` for the unit tests: every input request lands in
 //! `calls` in order, activation takes effect at once, and one input request
-//! can be made to fail.
+//! and one keymap change can be made to fail.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use senpi_desktop_core::error::{CoreResult, DesktopError};
 use x11rb::protocol::xproto::Window;
 use xkeysym::Keysym;
 
-use super::keys::Keymap;
+use super::keys::{Keymap, Stroke};
 use super::server::{FakeInput, InputServer, SentEvent};
 
 pub const ROOT: Window = 1;
@@ -20,6 +20,11 @@ pub const KEY_CONTROL_L: u8 = 12;
 pub const KEY_SHIFT_L: u8 = 13;
 pub const KEY_ALT_L: u8 = 14;
 pub const KEY_SHIFT_R: u8 = 17;
+/// The keys `wide_keymap` adds.
+pub const KEY_Q: u8 = 19;
+pub const KEY_LEVEL3: u8 = 20;
+pub const SPARE_1: u8 = 21;
+pub const SPARE_2: u8 = 22;
 
 /// Two keysyms per keycode from keycode 8: `(unshifted, shifted)`.
 const ROWS: [(Keysym, Keysym); 11] = [
@@ -47,6 +52,68 @@ pub fn keymap() -> Keymap {
     }
 }
 
+/// `keymap` as an XKB server reports two layouts: six keysyms per keycode
+/// (two groups of two levels, then `AltGr` levels of the first group), plus a
+/// Latin/Cyrillic Q key, `AltGr`, and two keycodes without keysyms.
+pub fn wide_keymap() -> Keymap {
+    let none = Keysym::NoSymbol;
+    let single = ROWS
+        .iter()
+        .map(|&(plain, shifted)| [plain, shifted, plain, shifted, none, none]);
+    let added = [
+        [
+            Keysym::q,
+            Keysym::Q,
+            Keysym::Cyrillic_shorti,
+            Keysym::Cyrillic_SHORTI,
+            Keysym::at,
+            Keysym::Greek_OMEGA,
+        ],
+        [Keysym::ISO_Level3_Shift, none, none, none, none, none],
+        [none; 6],
+        [none; 6],
+    ];
+    Keymap {
+        min_keycode: 8,
+        keysyms_per_keycode: 6,
+        keysyms: single.chain(added).flatten().map(Keysym::raw).collect(),
+    }
+}
+
+/// The same six columns from a keyboard with three layouts, where the last two
+/// hold the third group: Latin Q, Hangul, Cyrillic short I.
+pub fn three_group_keymap() -> Keymap {
+    let mut keymap = wide_keymap();
+    let start = usize::from(KEY_Q - keymap.min_keycode) * 6;
+    let row = [
+        Keysym::q,
+        Keysym::Q,
+        Keysym::Hangul_Pieub,
+        Keysym::Hangul_SsangPieub,
+        Keysym::Cyrillic_shorti,
+        Keysym::Cyrillic_SHORTI,
+    ];
+    keymap.keysyms[start..start + 6].copy_from_slice(&row.map(Keysym::raw));
+    keymap
+}
+
+/// The modifier map of both keymaps: Shift, Control, Mod1 and Mod5.
+fn modifiers() -> Vec<Stroke> {
+    [
+        (KEY_SHIFT_L, 0),
+        (KEY_SHIFT_R, 0),
+        (KEY_CONTROL_L, 2),
+        (KEY_ALT_L, 3),
+        (KEY_LEVEL3, 7),
+    ]
+    .into_iter()
+    .map(|(code, bit)| Stroke {
+        code,
+        mask: 1 << bit,
+    })
+    .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Call {
     Fake(FakeInput),
@@ -54,6 +121,10 @@ pub enum Call {
     Activate(Window),
     Focus(Window),
     Warp(i16, i16),
+    /// A keycode given this keysym on its first level.
+    SetKeysym(u8, u32),
+    /// Clients were given time to look up the keys sent so far.
+    AwaitLookups,
     /// One probe of whether another client holds the pointer.
     HeldProbe,
 }
@@ -78,7 +149,14 @@ pub struct FakeInputServer {
     /// dispatches to), keyed by parent.
     children: HashMap<Window, Window>,
     parents: HashMap<Window, Window>,
-    keymap: Keymap,
+    properties: HashSet<(Window, &'static str)>,
+    pub keymap: RefCell<Keymap>,
+    pub group: Cell<u8>,
+    pub groups: Cell<u8>,
+    pub modifiers: RefCell<Vec<Stroke>>,
+    /// The 0-based index of the keymap change that fails.
+    pub fail_change_at: Cell<Option<usize>>,
+    changes: Cell<usize>,
     /// The 0-based index of the input request (fake/send) that fails.
     pub fail_at: Cell<Option<usize>>,
     inputs: Cell<usize>,
@@ -101,7 +179,13 @@ impl FakeInputServer {
             origins: HashMap::new(),
             children: HashMap::new(),
             parents: HashMap::new(),
-            keymap: keymap(),
+            properties: HashSet::new(),
+            keymap: RefCell::new(keymap()),
+            group: Cell::new(0),
+            groups: Cell::new(2),
+            modifiers: RefCell::new(modifiers()),
+            fail_change_at: Cell::new(None),
+            changes: Cell::new(0),
             fail_at: Cell::new(None),
             inputs: Cell::new(0),
         }
@@ -111,6 +195,17 @@ impl FakeInputServer {
     pub fn window(mut self, window: Window, origin: (i16, i16), wm_class: &[u8]) -> Self {
         self.origins.insert(window, origin);
         self.classes.insert(window, wm_class.to_vec());
+        self
+    }
+
+    /// `window` has the property `name`.
+    pub fn property(mut self, window: Window, name: &'static str) -> Self {
+        self.properties.insert((window, name));
+        self
+    }
+
+    pub fn with_keymap(self, keymap: Keymap) -> Self {
+        self.keymap.replace(keymap);
         self
     }
 
@@ -156,7 +251,42 @@ impl InputServer for FakeInputServer {
     }
 
     fn keymap(&self) -> CoreResult<Keymap> {
-        Ok(self.keymap.clone())
+        Ok(self.keymap.borrow().clone())
+    }
+
+    fn active_group(&self) -> CoreResult<u8> {
+        Ok(self.group.get())
+    }
+
+    fn group_count(&self) -> CoreResult<u8> {
+        Ok(self.groups.get())
+    }
+
+    fn modifier_map(&self) -> CoreResult<Vec<Stroke>> {
+        Ok(self.modifiers.borrow().clone())
+    }
+
+    fn set_keysyms(&self, code: u8, keysyms: &[u32]) -> CoreResult<()> {
+        let index = self.changes.get();
+        self.changes.set(index + 1);
+        if self.fail_change_at.get() == Some(index) {
+            return Err(DesktopError::input_failed("injected keymap failure"));
+        }
+        let mut keymap = self.keymap.borrow_mut();
+        let width = usize::from(keymap.keysyms_per_keycode);
+        let start = usize::from(code - keymap.min_keycode) * width;
+        // As the server does: columns the request leaves out become empty.
+        for (column, slot) in keymap.keysyms[start..start + width].iter_mut().enumerate() {
+            *slot = keysyms.get(column).copied().unwrap_or(0);
+        }
+        self.calls
+            .borrow_mut()
+            .push(Call::SetKeysym(code, keysyms[0]));
+        Ok(())
+    }
+
+    fn await_key_lookups(&self) {
+        self.calls.borrow_mut().push(Call::AwaitLookups);
     }
 
     fn fake(&self, input: FakeInput) -> CoreResult<()> {
@@ -228,6 +358,12 @@ impl InputServer for FakeInputServer {
 
     fn wm_class(&self, window: Window) -> Option<Vec<u8>> {
         self.classes.get(&window).cloned()
+    }
+
+    fn has_property(&self, window: Window, name: &str) -> bool {
+        self.properties
+            .iter()
+            .any(|&(owner, property)| owner == window && property == name)
     }
 
     fn flush(&self) -> CoreResult<()> {

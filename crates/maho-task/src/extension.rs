@@ -3891,8 +3891,7 @@ mod delegation_tests {
                 .collect()
         };
         let value_of = |args: &[String], flag: &str| {
-            let end = args.iter().position(|arg| arg == "--").expect("--");
-            let at = args[..end].iter().position(|arg| arg == flag)?;
+            let at = args.iter().position(|arg| arg == flag)?;
             Some(args[at + 1].clone())
         };
         let result = harness
@@ -4211,20 +4210,22 @@ mod delegation_tests {
         }
     }
 
-    /// The real process runner: argv at the exec boundary carries the mode and nothing of
-    /// `--mcp-config`.
+    /// The real process runner: argv at the exec boundary carries the mode, nothing of
+    /// `--mcp-config` and not the prompt, which arrives on stdin.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_real_child_argv_has_the_mode_and_no_mcp_config() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().expect("tmp");
         let dump = dir.path().join("argv.txt");
+        let input = dir.path().join("stdin.txt");
         let script = dir.path().join("fake-mhc.sh");
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{}'\nprintf done\n",
-                dump.display()
+                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{}'\ncat > '{}'\nprintf done\n",
+                dump.display(),
+                input.display()
             ),
         )
         .expect("script");
@@ -4279,16 +4280,17 @@ mod delegation_tests {
             .position(|l| *l == "--permission-preset")
             .expect("preset flag");
         assert_eq!(
-            &lines[at..at + 5],
+            &lines[at..at + 4],
             [
                 "--permission-preset",
                 "read-only",
                 "--permission",
-                "bash=deny,edit=ask",
-                "--"
+                "bash=deny,edit=ask"
             ]
         );
-        assert_eq!(lines.last().copied(), Some("where is it"));
+        let input = std::fs::read_to_string(&input).expect("stdin dump");
+        assert_eq!(input, "where is it");
+        assert!(!argv.contains("where is it"), "{argv}");
         assert!(
             !argv.contains("mcp-config") && !argv.contains("sentinel-token-file"),
             "{argv}"

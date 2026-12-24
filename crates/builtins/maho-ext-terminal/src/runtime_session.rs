@@ -1,3 +1,4 @@
+use crate::conpty_text::ConptyText;
 use crate::pipe_fallback::{PipeFallbackSession, should_use_pipe_fallback};
 use crate::shared::MAX_SESSION_OUTPUT_CHARS;
 use maho_pty::{PtyError, PtyExit, PtyResult, PtySession, PtySessionOptions};
@@ -31,6 +32,9 @@ struct OutputState {
     pending_utf8: Vec<u8>,
     dropped_chars: usize,
     consumed: usize,
+    /// Set while the output comes from a Windows pseudo console: only the screen gets that stream as
+    /// it is, everything else reads the text made from it.
+    conpty: Option<ConptyText>,
 }
 
 /// `String::from_utf16_lossy` over the retained ring without making it contiguous.
@@ -189,17 +193,19 @@ fn deliver(
     if text.is_empty() {
         return;
     }
-    state.append(&text);
-    let decoded = crate::screen_text::sanitize_string(&text);
+    let mut decoded = crate::screen_text::sanitize_string(&text);
     if let Ok(mut screen) = screen.lock()
         && let Some(screen) = screen.as_mut()
     {
         screen.feed(&decoded);
     }
+    if let Some(conpty) = &mut state.conpty {
+        decoded = conpty.feed(&decoded);
+    }
+    state.append(&decoded);
     if !decoded.is_empty()
         && let Ok(mut listeners) = listeners.lock()
     {
-        let mut decoded = decoded;
         let last = listeners.len();
         let mut index = 0;
         listeners.retain(|listener| {
@@ -363,6 +369,16 @@ fn settle_exit(
     exit.1.notify_all();
 }
 
+/// A session that exited between the state check and the signal is already stopped. Anything else
+/// that went wrong means that the command may still run, and is reported.
+fn signal_outcome(result: PtyResult<()>, exited: bool) -> PtyResult<()> {
+    match result {
+        Err(PtyError::Closed) => Ok(()),
+        Err(_) if exited => Ok(()),
+        result => result,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalScreenSnapshot {
     pub cols: u16,
@@ -435,6 +451,8 @@ pub struct TerminalRuntimeSession {
     argv: Vec<String>,
     session: TerminalSessionBackend,
     kill_requested: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub(crate) refuse_signals: bool,
     output: Arc<Mutex<OutputState>>,
     exit: ExitState,
     exit_thread: Option<std::thread::JoinHandle<()>>,
@@ -491,6 +509,7 @@ impl TerminalRuntimeSession {
             );
         }
         let chunk_redaction = redaction.clone();
+        let terminal = Arc::clone(&output);
         let on_chunk = move |chunk: &[u8]| {
             if let Ok(mut state) = sink.lock() {
                 ingest_chunk(
@@ -506,7 +525,21 @@ impl TerminalRuntimeSession {
             options,
             on_chunk,
             should_use_pipe_fallback(std::env::var("SENPI_PTY_FORCE_PIPE").ok().as_deref()),
-            PtySession::start,
+            |options, on_chunk| {
+                let set_conpty = |conpty| {
+                    terminal
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .conpty = conpty;
+                };
+                set_conpty(cfg!(windows).then(|| ConptyText::new(options.cols, options.rows)));
+                let started = PtySession::start(options, on_chunk);
+                if started.is_err() {
+                    // The pipes that may follow carry what the program wrote.
+                    set_conpty(None);
+                }
+                started
+            },
         )?;
         let started_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -570,6 +603,8 @@ impl TerminalRuntimeSession {
             argv,
             session,
             kill_requested,
+            #[cfg(test)]
+            refuse_signals: false,
             output,
             exit,
             exit_thread: Some(exit_thread),
@@ -797,6 +832,15 @@ impl TerminalRuntimeSession {
                 TerminalSessionBackend::PipeFallback(session) => session.resize(cols, rows),
             }
         };
+        if session_resize.is_ok()
+            && let Some(conpty) = &mut self
+                .output
+                .lock()
+                .map_err(|_| RuntimeError::Poisoned)?
+                .conpty
+        {
+            conpty.resize(cols, rows);
+        }
         // runtime-session.ts `resizeScreen`: the screen replays its own operation history at the new
         // geometry (pi-pty screen.ts), independent of the log buffer and its read cursor.
         if let Some(screen) = self
@@ -810,8 +854,17 @@ impl TerminalRuntimeSession {
         session_resize?;
         Ok(())
     }
+    /// Whether the session ended while a detached process still had its terminal open; that process
+    /// was not killed. Pipes are waited for until they close, so nothing can still hold them.
+    pub fn terminal_held(&self) -> bool {
+        match &self.session {
+            TerminalSessionBackend::Native(session) => session.terminal_held(),
+            TerminalSessionBackend::PipeFallback(_) => false,
+        }
+    }
     /// session.ts `stop()`: the default SIGTERM (registry-session.ts `DEFAULT_SIGNAL`), letting the
-    /// process tree clean up before a caller escalates to `kill`.
+    /// process tree clean up before a caller escalates to `kill`. Windows has no such request, so there
+    /// this already is a forced kill.
     pub fn stop(&mut self) -> Result<(), RuntimeError> {
         self.signal("SIGTERM")
     }
@@ -819,35 +872,22 @@ impl TerminalRuntimeSession {
         self.signal("SIGKILL")
     }
     fn signal(&mut self, signal: &str) -> Result<(), RuntimeError> {
+        #[cfg(test)]
+        if self.refuse_signals {
+            return Err(PtyError::Failed("refused".to_owned()).into());
+        }
         self.kill_requested.store(true, Ordering::SeqCst);
         let result = match &mut self.session {
             TerminalSessionBackend::Native(session) if signal == "SIGKILL" => session.kill(),
             TerminalSessionBackend::Native(session) => session.signal(signal),
             TerminalSessionBackend::PipeFallback(session) => session.kill(signal),
         };
-        // A session that exited between the state check and the signal is already stopped.
-        match result {
-            Ok(()) => Ok(()),
-            Err(error)
-                if error.to_string() == "pty session is closed"
-                    || error.to_string().contains("No such process")
-                    || (cfg!(windows)
-                        && (error.to_string().contains("Access is denied")
-                            || error.to_string().contains("os error 5")
-                            || error.to_string().contains("os error 6")
-                            || error.to_string().contains("os error 2")
-                            || error.to_string().contains("os error 258"))) =>
-            {
-                Ok(())
-            }
-            Err(_) if self.exited()? => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+        Ok(signal_outcome(result, self.exited()?)?)
     }
     pub fn dispose(mut self) -> Result<(), RuntimeError> {
         let cleanup = if !self.exited()? { self.kill() } else { Ok(()) };
-        // Only join a settled waiter: a descendant still holding the PTY keeps the reader (and so the
-        // waiter) blocked, and disposal must not hang on it (upstream dispose never waits).
+        // Only join a settled waiter: a descendant still holding the terminal keeps the waiter for
+        // seconds, and disposal must not hang on it (upstream dispose never waits).
         self.settle_cancelled();
         cleanup?;
         if self
@@ -902,6 +942,19 @@ mod tests {
         KillTreeOptions, OWNER_START_TOLERANCE_MS, OwnerProbes, OwnerVerdict, ReapAction,
         ReapResult, Signal, confirm_owner, reap_before_respawn,
     };
+    #[test]
+    fn a_denied_kill_is_reported_as_failed() {
+        for denied in [
+            "Access is denied. (os error 5)",
+            "Operation not permitted (os error 1)",
+        ] {
+            let denied = Err(PtyError::Failed(denied.to_owned()));
+            assert_eq!(signal_outcome(denied.clone(), false), denied);
+            assert_eq!(signal_outcome(denied, true), Ok(()));
+        }
+        assert_eq!(signal_outcome(Err(PtyError::Closed), false), Ok(()));
+        assert_eq!(signal_outcome(Ok(()), false), Ok(()));
+    }
     #[test]
     fn only_a_missing_pty_moves_the_command_to_pipes() {
         let output = Arc::new(Mutex::new(Vec::new()));
@@ -1198,6 +1251,52 @@ mod tests {
             }
         );
         assert!(state.read_delta().text.is_empty());
+    }
+
+    #[test]
+    fn conpty_moves_reach_the_log_as_text_and_the_screen_as_they_are() {
+        let mut state = OutputState {
+            conpty: Some(ConptyText::new(20, 5)),
+            ..OutputState::default()
+        };
+        let screen = Mutex::new(Some(crate::screen::TerminalScreen::new(20, 5, 10)));
+        let (sender, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let listeners: OutputObservers = Arc::new(Mutex::new(vec![sender]));
+        let mut deltas = Vec::new();
+        for chunk in ["first\x1b[3", ";3Hthird\r\n", "\x1b[1;1HFIRST"] {
+            deliver(&mut state, chunk.to_owned(), &screen, &listeners);
+            deltas.push(state.read_delta().text);
+        }
+        assert_eq!(deltas, ["first", "\r\n\r\n  third\r\n", "\x1b[3AFIRST"]);
+        let mut published = String::new();
+        while let Ok(text) = observed.try_recv() {
+            published.push_str(&text);
+        }
+        assert_eq!(published, deltas.concat());
+        assert_eq!(
+            crate::output_format::lay_out(&published),
+            "FIRST\n\n  third\n"
+        );
+        let mut screen = screen.lock().unwrap();
+        assert_eq!(
+            screen.as_mut().unwrap().snapshot().visible_grid,
+            ["FIRST", "", "  third", "", ""]
+        );
+    }
+
+    #[test]
+    fn a_terminal_command_keeps_its_empty_lines_and_spaces() -> Result<(), RuntimeError> {
+        let runtime = TerminalRuntimeSession::start(
+            "text",
+            crate::shared::test_sh_options("printf 'one\\n\\n\\n    two   three\\nend\\n'")
+                .size(80, 24),
+        )?;
+        runtime.wait(Duration::from_secs(30))?;
+        assert_eq!(
+            crate::output_format::format_terminal_tool_output(&runtime.full_output()?).text,
+            "one\n\n\n    two   three\nend"
+        );
+        runtime.dispose()
     }
 
     #[test]

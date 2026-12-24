@@ -4,7 +4,6 @@ const APP_SHELL: &str = r#"<!doctype html><html><head><title>Board</title>
 <script type="module" src="/assets/index.js"></script></head>
 <body><noscript>You need to enable JavaScript to run this app.</noscript><div id="root"></div></body></html>"#;
 
-#[cfg(unix)]
 const RENDERED: &str = r#"<!doctype html><html><head><title>Board</title><script>window.__TOKEN__="secret-token-123"</script></head><body><div id="root">
 <main><h1>Team board</h1><p>Three cards are waiting for review, and the release column is empty this week.</p>
 <p>Drag a card to the done column once its pull request has merged and the release notes are written.</p></main>
@@ -48,8 +47,7 @@ fn detects_app_shells_accurately() {
     }
 }
 
-#[cfg(unix)]
-mod unix_daemon_tests {
+mod daemon_tests {
     use super::*;
     use maho_ext_webfetch::webfetch::{
         browser_skill::{
@@ -70,7 +68,7 @@ mod unix_daemon_tests {
     };
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::{TcpListener, UnixListener};
+    use tokio::net::TcpListener;
 
     const FIVE_MIB: usize = 5 * 1024 * 1024;
 
@@ -87,6 +85,64 @@ mod unix_daemon_tests {
 
     type HandlerFuture = Pin<Box<dyn Future<Output = Reply> + Send>>;
     type DaemonHandler = Arc<dyn Fn(DaemonCall) -> HandlerFuture + Send + Sync>;
+
+    /// Where the fake daemon listens: a socket in its home, or a named pipe on Windows.
+    #[cfg(unix)]
+    struct DaemonListener(tokio::net::UnixListener);
+    #[cfg(unix)]
+    impl DaemonListener {
+        fn bind(home: &std::path::Path) -> (Self, String) {
+            let sock_path = home.join("d.sock");
+            let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind unix socket");
+            (
+                Self(listener),
+                sock_path.to_str().expect("socket path").to_owned(),
+            )
+        }
+
+        async fn accept(&mut self) -> std::io::Result<tokio::net::UnixStream> {
+            Ok(self.0.accept().await?.0)
+        }
+    }
+
+    #[cfg(windows)]
+    struct DaemonListener {
+        address: String,
+        server: tokio::net::windows::named_pipe::NamedPipeServer,
+    }
+    #[cfg(windows)]
+    impl DaemonListener {
+        fn bind(home: &std::path::Path) -> (Self, String) {
+            let address = pipe_address(home);
+            let server = tokio::net::windows::named_pipe::ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&address)
+                .expect("create named pipe");
+            (
+                Self {
+                    address: address.clone(),
+                    server,
+                },
+                address,
+            )
+        }
+
+        async fn accept(
+            &mut self,
+        ) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+            self.server.connect().await?;
+            let next =
+                tokio::net::windows::named_pipe::ServerOptions::new().create(&self.address)?;
+            Ok(std::mem::replace(&mut self.server, next))
+        }
+    }
+
+    /// A pipe name of its own for each temporary home.
+    #[cfg(windows)]
+    fn pipe_address(home: &std::path::Path) -> String {
+        let name = home.file_name().expect("home name").to_string_lossy();
+        format!(r"\\.\pipe\maho-webfetch-{}-{name}", std::process::id())
+    }
 
     struct FakeDaemon {
         _dir: tempfile::TempDir,
@@ -108,8 +164,7 @@ mod unix_daemon_tests {
         async fn start(handler: DaemonHandler) -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let home = dir.path().to_path_buf();
-            let sock_path = home.join("d.sock");
-            let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+            let (mut listener, sock_path) = DaemonListener::bind(&home);
             std::fs::write(
                 home.join("daemon.json"),
                 json!({ "sock_path": sock_path }).to_string(),
@@ -128,7 +183,7 @@ mod unix_daemon_tests {
 
             let handle = tokio::spawn(async move {
                 loop {
-                    let Ok((stream, _)) = listener.accept().await else {
+                    let Ok(stream) = listener.accept().await else {
                         return;
                     };
                     conns_bg.fetch_add(1, Ordering::SeqCst);
@@ -137,10 +192,9 @@ mod unix_daemon_tests {
                     let live = Arc::clone(&live_bg);
                     let max = Arc::clone(&max_bg);
                     tokio::spawn(async move {
-                        let (read_half, mut write_half) = stream.into_split();
-                        let mut reader = BufReader::new(read_half);
+                        let mut stream = BufReader::new(stream);
                         let mut line = String::new();
-                        let Ok(n) = reader.read_line(&mut line).await else {
+                        let Ok(n) = stream.read_line(&mut line).await else {
                             return;
                         };
                         if n == 0 {
@@ -164,19 +218,15 @@ mod unix_daemon_tests {
                         if method == "session.stop" {
                             live.fetch_sub(1, Ordering::SeqCst);
                         }
-                        match handler(call).await {
-                            Reply::Never => {
-                                // Keep socket open until peer disconnects.
-                                let mut sink = [0u8; 64];
-                                while matches!(reader.read(&mut sink).await, Ok(m) if m > 0) {}
+                        if let Reply::Json(mut reply) = handler(call).await {
+                            if reply.get("id").is_none() {
+                                reply["id"] = json!(id);
                             }
-                            Reply::Json(mut reply) => {
-                                if reply.get("id").is_none() {
-                                    reply["id"] = json!(id);
-                                }
-                                let _ = write_half.write_all(format!("{reply}\n").as_bytes()).await;
-                            }
+                            let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
                         }
+                        // Keep the connection open until the peer disconnects.
+                        let mut sink = [0u8; 64];
+                        while matches!(stream.read(&mut sink).await, Ok(m) if m > 0) {}
                     });
                 }
             });
@@ -426,7 +476,15 @@ mod unix_daemon_tests {
     #[tokio::test]
     async fn refuses_invalid_daemon_json_socket_paths_as_no_daemon() {
         let (url, server) = serve_html(APP_SHELL.into()).await;
-        for (kind, expected_detail) in [("regular", "not a socket"), ("relative", "not absolute")] {
+        let cases = if cfg!(windows) {
+            [
+                ("regular", "not a named pipe"),
+                ("relative", "not a named pipe"),
+            ]
+        } else {
+            [("regular", "not a socket"), ("relative", "not absolute")]
+        };
+        for (kind, expected_detail) in cases {
             let home = tempfile::tempdir().expect("tempdir");
             let sock_path = if kind == "regular" {
                 let p = home.path().join("plain");
@@ -462,6 +520,78 @@ mod unix_daemon_tests {
         server.abort();
     }
 
+    /// The status call finds the only instance of the pipe taken and gets through once there is another.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn waits_for_a_busy_pipe_and_reads_its_reply() {
+        use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+        let home = tempfile::tempdir().expect("tempdir");
+        let address = pipe_address(home.path());
+        let taken = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&address)
+            .expect("create named pipe");
+        std::fs::write(
+            home.path().join("daemon.json"),
+            json!({ "sock_path": address }).to_string(),
+        )
+        .expect("write daemon.json");
+        let _occupant = ClientOptions::new().open(&address).expect("occupy");
+        taken.connect().await.expect("occupant connected");
+
+        let renderer = create_browser_skill_renderer(BrowserSkillOptions {
+            home: Some(home.path().to_path_buf()),
+            status_timeout_ms: Some(5_000),
+            ..Default::default()
+        });
+        let mut render = renderer.render(
+            "https://example.test/",
+            PageRenderOptions {
+                mode: BrowserMode::Incognito,
+                timeout_ms: 5_000,
+                signal: None,
+                browser: None,
+            },
+        );
+        // One poll runs the renderer up to its wait for the busy pipe.
+        tokio::select! {
+            biased;
+            outcome = &mut render => panic!("the busy pipe ended the call: {outcome:?}"),
+            () = std::future::ready(()) => {}
+        }
+        let server = ServerOptions::new()
+            .create(&address)
+            .expect("create the next instance");
+
+        let serve = async {
+            server.connect().await.expect("renderer connected");
+            let mut stream = BufReader::new(server);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.expect("request");
+            let request: Value = serde_json::from_str(&line).expect("request frame");
+            assert_eq!(request["method"], "system.status");
+            let mut reply = status_reply(Vec::new(), "1.4");
+            reply["id"] = request["id"].clone();
+            stream
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .expect("reply");
+            // The peer closing its end is the end of the call.
+            let mut sink = [0u8; 64];
+            while matches!(stream.read(&mut sink).await, Ok(m) if m > 0) {}
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(render, serve)
+        })
+        .await
+        .expect("the call completes");
+        let Err(RenderError::Skip(skip)) = outcome else {
+            panic!("expected a skip, got {outcome:?}");
+        };
+        assert_eq!(skip.cause, Some(WebfetchNotConnectedCause::NoBrowser));
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn refuses_socket_owned_by_another_user_without_connecting() {
         let (url, server) = serve_html(APP_SHELL.into()).await;

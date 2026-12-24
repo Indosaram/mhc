@@ -11,6 +11,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
+use unicode_normalization::UnicodeNormalization;
+
 use crate::dollar_invocation_autocomplete::{
     find_dollar_skill_mentions, get_dollar_invocation_context, get_dollar_invocation_suggestions,
     known_skill_names,
@@ -225,10 +227,29 @@ fn escape_regex(value: &str) -> String {
     out
 }
 
+/// `segment` as a literal pattern. File names may be stored composed or decomposed (macOS keeps what
+/// the program wrote), so a segment whose two forms differ matches either.
+fn fd_segment_pattern(segment: &str) -> String {
+    let composed: String = segment.nfc().collect();
+    let decomposed: String = segment.nfd().collect();
+    if composed == decomposed {
+        return escape_regex(segment);
+    }
+    format!(
+        "(?:{}|{})",
+        escape_regex(&composed),
+        escape_regex(&decomposed)
+    )
+}
+
 fn build_fd_path_query(query: &str) -> String {
     let normalized = to_display_path(query);
     if !normalized.contains('/') {
-        return normalized;
+        return if normalized.nfc().eq(normalized.nfd()) {
+            normalized
+        } else {
+            fd_segment_pattern(&normalized)
+        };
     }
 
     let has_trailing_separator = normalized.ends_with('/');
@@ -241,7 +262,7 @@ fn build_fd_path_query(query: &str) -> String {
     let segments: Vec<String> = trimmed
         .split('/')
         .filter(|segment| !segment.is_empty())
-        .map(escape_regex)
+        .map(fd_segment_pattern)
         .collect();
     if segments.is_empty() {
         return normalized;
@@ -349,7 +370,7 @@ fn build_completion_value(path: &str, is_at_prefix: bool, is_quoted_prefix: bool
     format!("{prefix}\"{path}\"")
 }
 
-// ---------- posix path helpers (Node `path` parity on Linux) ----------
+// ---------- path helpers on `/` paths (Node `path` parity on Linux) ----------
 
 fn normalize_posix(path: &str) -> String {
     let is_absolute = path.starts_with('/');
@@ -386,52 +407,16 @@ fn normalize_posix(path: &str) -> String {
 }
 
 fn join_posix(parts: &[&str]) -> String {
-    // Node's `join` on win32 treats `\` as a separator too, so a Windows base path folds `..` per segment.
     let joined = parts
         .iter()
+        .copied()
         .filter(|part| !part.is_empty())
-        .map(|part| {
-            if cfg!(windows) {
-                to_display_path(part)
-            } else {
-                (*part).to_string()
-            }
-        })
         .collect::<Vec<_>>()
         .join("/");
     if joined.is_empty() {
         ".".to_string()
     } else {
         normalize_posix(&joined)
-    }
-}
-
-fn dirname_posix(path: &str) -> String {
-    if path.is_empty() {
-        return ".".to_string();
-    }
-    let bytes = path.as_bytes();
-    let mut end = bytes.len();
-    while end > 1 && bytes[end - 1] == b'/' {
-        end -= 1;
-    }
-    if bytes[..end].iter().all(|&byte| byte == b'/') {
-        return "/".to_string();
-    }
-    match path[..end].rfind('/') {
-        None => ".".to_string(),
-        Some(0) => "/".to_string(),
-        Some(index) => {
-            let mut cut = index;
-            while cut > 0 && bytes[cut - 1] == b'/' {
-                cut -= 1;
-            }
-            if cut == 0 {
-                "/".to_string()
-            } else {
-                path[..cut].to_string()
-            }
-        }
     }
 }
 
@@ -451,22 +436,147 @@ fn basename_posix(path: &str) -> String {
     }
 }
 
-fn expand_home_path(path: &str, home: &str) -> String {
-    if let Some(rest) = path.strip_prefix("~/") {
-        let expanded = join_posix(&[home, rest]);
-        if path.ends_with('/') && !expanded.ends_with('/') {
-            return format!("{expanded}/");
-        }
-        return expanded;
-    }
-    if path == "~" {
-        return home.to_string();
-    }
-    path.to_string()
+/// How a typed path is read: the user's home, if there is one, and whether the Windows forms (`\`,
+/// drives, network shares) apply.
+struct PathRules {
+    home: Option<String>,
+    windows: bool,
 }
 
-fn home_dir() -> String {
-    std::env::var("HOME").unwrap_or_default()
+impl PathRules {
+    fn current() -> Self {
+        Self {
+            home: crate::process_env::home_dir().map(|home| home.to_string_lossy().into_owned()),
+            windows: cfg!(windows),
+        }
+    }
+
+    /// `path` with `/` only. On Unix `\` is an ordinary character of a name.
+    fn with_slashes(&self, path: &str) -> String {
+        if self.windows {
+            to_display_path(path)
+        } else {
+            path.to_string()
+        }
+    }
+
+    /// The length of the part of a `/` path that `..` cannot leave: `/`, and on Windows `C:/`, `C:`
+    /// (the current folder of that drive) and `//server/share/`. `None` for a share that is not typed
+    /// up to its closing separator: asking the network about every letter would stall the editor.
+    fn root_len(&self, path: &str) -> Option<usize> {
+        if self.windows {
+            if let Some(rest) = path.strip_prefix("//") {
+                let (server, rest) = rest.split_once('/')?;
+                let (share, _) = rest.split_once('/')?;
+                return (!server.is_empty() && !share.is_empty())
+                    .then_some("//".len() + server.len() + "/".len() + share.len() + "/".len());
+            }
+            if let [drive, b':', rest @ ..] = path.as_bytes()
+                && drive.is_ascii_alphabetic()
+            {
+                return Some(if rest.first() == Some(&b'/') { 3 } else { 2 });
+            }
+        }
+        Some(usize::from(path.starts_with('/')))
+    }
+
+    /// `relative` (a `/` path) below `base`, with `.` and `..` folded.
+    fn join(&self, base: &str, relative: &str) -> String {
+        let mut base = self.with_slashes(base);
+        if !base.is_empty() && !base.ends_with('/') {
+            base.push('/');
+        }
+        match self.root_len(&base) {
+            None | Some(0) => join_posix(&[&base, relative]),
+            Some(root) => {
+                let below = normalize_posix(&format!("/{}/{relative}", &base[root..]));
+                format!("{}{below}", base[..root].trim_end_matches('/'))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathRoot {
+    Home,
+    Absolute,
+    Relative,
+    /// A network share that is not typed completely; there is no folder to list yet.
+    Incomplete,
+}
+
+/// A typed path as the folder to list and the start of the name to look for in it.
+#[derive(Debug, PartialEq, Eq)]
+struct PathPrefix {
+    root: PathRoot,
+    /// As typed, with `/`; ends with `/` unless it is empty or the current folder of a drive (`C:`).
+    folder: String,
+    name: String,
+}
+
+fn split_path_prefix(prefix: &str, rules: &PathRules) -> PathPrefix {
+    let mut path = rules.with_slashes(prefix);
+    if path == "~" && rules.home.is_some() {
+        path.push('/');
+    }
+    let root_len = rules.root_len(&path);
+    let root = match root_len {
+        _ if rules.home.is_some() && path.starts_with("~/") => PathRoot::Home,
+        None => PathRoot::Incomplete,
+        Some(0) => PathRoot::Relative,
+        Some(_) => PathRoot::Absolute,
+    };
+    let name_start = path
+        .rfind('/')
+        .map_or(0, |index| index + 1)
+        .max(root_len.unwrap_or(0));
+    let name = path.split_off(name_start);
+    PathPrefix {
+        root,
+        folder: path,
+        name,
+    }
+}
+
+impl PathPrefix {
+    /// The folder on disk.
+    fn search_dir(&self, base_path: &str, rules: &PathRules) -> Option<String> {
+        match self.root {
+            PathRoot::Home => Some(rules.join(rules.home.as_deref()?, &self.folder["~/".len()..])),
+            PathRoot::Absolute => Some(self.folder.clone()),
+            PathRoot::Relative => Some(rules.join(base_path, &self.folder)),
+            PathRoot::Incomplete => None,
+        }
+    }
+
+    /// The typed folder followed by the directory entry `name`.
+    fn completed_with(&self, name: &str) -> String {
+        if self.name.is_empty() {
+            return format!("{}{name}", self.folder);
+        }
+        match self.root {
+            PathRoot::Home => {
+                format!("~/{}", join_posix(&[&self.folder["~/".len()..], name]))
+            }
+            PathRoot::Absolute if self.folder.ends_with('/') => {
+                format!("{}/{name}", self.folder.trim_end_matches('/'))
+            }
+            PathRoot::Absolute | PathRoot::Incomplete => format!("{}{name}", self.folder),
+            PathRoot::Relative => {
+                let joined = join_posix(&[&self.folder, name]);
+                if self.folder.starts_with("./") && !joined.starts_with("./") {
+                    format!("./{joined}")
+                } else {
+                    joined
+                }
+            }
+        }
+    }
+}
+
+/// `text` for a comparison that ignores case and whether accents and Hangul are composed.
+fn fold_name(text: &str) -> String {
+    text.nfc().collect::<String>().to_lowercase()
 }
 
 fn locale_compare(left: &str, right: &str) -> std::cmp::Ordering {
@@ -595,17 +705,17 @@ fn walk_directory_with_fd(
     results
 }
 
-/// `name.to_lowercase().starts_with(lower_prefix)`, without lowering an ASCII name: ASCII lowers
-/// byte for byte, and a non-ASCII byte of `lower_prefix` never equals an ASCII byte of `name`.
-fn starts_with_lowercase(name: &str, lower_prefix: &str) -> bool {
+/// `fold_name(name).starts_with(folded_prefix)`, without folding an ASCII name: ASCII lowers byte for
+/// byte, and a non-ASCII byte of `folded_prefix` never equals an ASCII byte of `name`.
+fn starts_with_folded(name: &str, folded_prefix: &str) -> bool {
     // PERF-DIVERGENCE(senpi autocomplete.ts): upstream lowercases every directory entry name; an ASCII name is compared case-insensitively in place instead.
     if name.is_ascii() {
         return name
             .as_bytes()
-            .get(..lower_prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(lower_prefix.as_bytes()));
+            .get(..folded_prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(folded_prefix.as_bytes()));
     }
-    name.to_lowercase().starts_with(lower_prefix)
+    fold_name(name).starts_with(folded_prefix)
 }
 
 pub struct CombinedAutocompleteProvider {
@@ -656,7 +766,12 @@ impl CombinedAutocompleteProvider {
         None
     }
 
-    fn extract_path_prefix(&self, text: &str, force_extract: bool) -> Option<String> {
+    fn extract_path_prefix(
+        &self,
+        text: &str,
+        force_extract: bool,
+        windows: bool,
+    ) -> Option<String> {
         if let Some(quoted) = extract_quoted_prefix(text) {
             return Some(quoted);
         }
@@ -672,7 +787,7 @@ impl CombinedAutocompleteProvider {
 
         if path_prefix.contains('/')
             || path_prefix.starts_with('.')
-            || path_prefix.starts_with("~/")
+            || (windows && path_prefix.contains('\\'))
         {
             return Some(path_prefix);
         }
@@ -687,26 +802,19 @@ impl CombinedAutocompleteProvider {
     fn resolve_scoped_fuzzy_query(
         base_path: &str,
         raw_query: &str,
+        rules: &PathRules,
     ) -> Option<(String, String, String)> {
         let normalized_query = to_display_path(raw_query);
-        let slash_index = normalized_query.rfind('/')?;
-
-        let display_base = normalized_query[..slash_index + 1].to_string();
-        let query = normalized_query[slash_index + 1..].to_string();
-
-        let base_dir = if display_base.starts_with("~/") {
-            expand_home_path(&display_base, &home_dir())
-        } else if display_base.starts_with('/') {
-            display_base.clone()
-        } else {
-            join_posix(&[base_path, display_base.as_str()])
-        };
-
+        if !normalized_query.contains('/') {
+            return None;
+        }
+        let typed = split_path_prefix(&normalized_query, rules);
+        let base_dir = typed.search_dir(base_path, rules)?;
         if !Path::new(&base_dir).is_dir() {
             return None;
         }
 
-        Some((base_dir, query, display_base))
+        Some((base_dir, typed.name, typed.folder))
     }
 
     fn scoped_path_for_display(display_base: &str, relative_path: &str) -> String {
@@ -721,39 +829,11 @@ impl CombinedAutocompleteProvider {
         )
     }
 
-    fn get_file_suggestions(&self, prefix: &str) -> Vec<AutocompleteItem> {
+    fn get_file_suggestions(&self, prefix: &str, rules: &PathRules) -> Vec<AutocompleteItem> {
         let parsed = parse_path_prefix(prefix);
-        let raw_prefix = parsed.raw_prefix.clone();
-        let expanded_prefix = if raw_prefix.starts_with('~') {
-            expand_home_path(&raw_prefix, &home_dir())
-        } else {
-            raw_prefix.clone()
-        };
-
-        let is_root_prefix = raw_prefix.is_empty()
-            || raw_prefix == "./"
-            || raw_prefix == "../"
-            || raw_prefix == "~"
-            || raw_prefix == "~/"
-            || raw_prefix == "/"
-            || (parsed.is_at_prefix && raw_prefix.is_empty());
-
-        let (search_dir, search_prefix) = if is_root_prefix || raw_prefix.ends_with('/') {
-            let search_dir = if raw_prefix.starts_with('~') || expanded_prefix.starts_with('/') {
-                expanded_prefix.clone()
-            } else {
-                join_posix(&[self.base_path.as_str(), expanded_prefix.as_str()])
-            };
-            (search_dir, String::new())
-        } else {
-            let dir = dirname_posix(&expanded_prefix);
-            let file = basename_posix(&expanded_prefix);
-            let search_dir = if raw_prefix.starts_with('~') || expanded_prefix.starts_with('/') {
-                dir
-            } else {
-                join_posix(&[self.base_path.as_str(), dir.as_str()])
-            };
-            (search_dir, file)
+        let typed = split_path_prefix(&parsed.raw_prefix, rules);
+        let Some(search_dir) = typed.search_dir(&self.base_path, rules) else {
+            return Vec::new();
         };
 
         let entries = match std::fs::read_dir(&search_dir) {
@@ -762,10 +842,10 @@ impl CombinedAutocompleteProvider {
         };
 
         let mut suggestions: Vec<AutocompleteItem> = Vec::new();
-        let lower_prefix = search_prefix.to_lowercase();
+        let folded_prefix = fold_name(&typed.name);
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if !starts_with_lowercase(&name, &lower_prefix) {
+            if !starts_with_folded(&name, &folded_prefix) {
                 continue;
             }
 
@@ -785,40 +865,7 @@ impl CombinedAutocompleteProvider {
                 is_directory = metadata.is_dir();
             }
 
-            let display_prefix = raw_prefix.as_str();
-            let relative_path = if display_prefix.ends_with('/') {
-                format!("{display_prefix}{name}")
-            } else if display_prefix.contains('/') || display_prefix.contains('\\') {
-                if let Some(home_relative_dir) = display_prefix.strip_prefix("~/") {
-                    let dir = dirname_posix(home_relative_dir);
-                    if dir == "." {
-                        format!("~/{name}")
-                    } else {
-                        format!("~/{}", join_posix(&[dir.as_str(), name.as_str()]))
-                    }
-                } else if display_prefix.starts_with('/') {
-                    let dir = dirname_posix(display_prefix);
-                    if dir == "/" {
-                        format!("/{name}")
-                    } else {
-                        format!("{dir}/{name}")
-                    }
-                } else {
-                    let joined =
-                        join_posix(&[dirname_posix(display_prefix).as_str(), name.as_str()]);
-                    if display_prefix.starts_with("./") && !joined.starts_with("./") {
-                        format!("./{joined}")
-                    } else {
-                        joined
-                    }
-                }
-            } else if display_prefix.starts_with('~') {
-                format!("~/{name}")
-            } else {
-                name.clone()
-            };
-
-            let relative_path = to_display_path(&relative_path);
+            let relative_path = to_display_path(&typed.completed_with(&name));
             let path_value = if is_directory {
                 format!("{relative_path}/")
             } else {
@@ -850,17 +897,17 @@ impl CombinedAutocompleteProvider {
     }
 
     fn score_entry(file_path: &str, query: &str, is_directory: bool) -> i64 {
-        let file_name = basename_posix(file_path);
-        let lower_file_name = file_name.to_lowercase();
-        let lower_query = query.to_lowercase();
+        let folded_path = fold_name(file_path);
+        let file_name = basename_posix(&folded_path);
+        let folded_query = fold_name(query);
 
-        let mut score = if lower_file_name == lower_query {
+        let mut score = if file_name == folded_query {
             100
-        } else if lower_file_name.starts_with(&lower_query) {
+        } else if file_name.starts_with(&folded_query) {
             80
-        } else if lower_file_name.contains(&lower_query) {
+        } else if file_name.contains(&folded_query) {
             50
-        } else if file_path.to_lowercase().contains(&lower_query) {
+        } else if folded_path.contains(&folded_query) {
             30
         } else {
             0
@@ -891,13 +938,14 @@ impl CombinedAutocompleteProvider {
         fd_path: &str,
         query: &str,
         is_quoted_prefix: bool,
+        rules: &PathRules,
         signal: &AutocompleteSignal,
     ) -> Vec<AutocompleteItem> {
         if signal.is_aborted() {
             return Vec::new();
         }
 
-        let scoped_query = Self::resolve_scoped_fuzzy_query(base_path, query);
+        let scoped_query = Self::resolve_scoped_fuzzy_query(base_path, query, rules);
         let (fd_base_dir, fd_query) = match &scoped_query {
             Some((base_dir, scoped, _)) => (base_dir.clone(), scoped.clone()),
             None => (base_path.to_string(), query.to_string()),
@@ -1011,6 +1059,7 @@ impl AutocompleteProvider for CombinedAutocompleteProvider {
             };
             let parsed = parse_path_prefix(&at_prefix);
             let base_path = self.base_path.clone();
+            let rules = PathRules::current();
             let signal = signal.clone();
             let (sender, receiver) = mpsc::channel();
             std::thread::spawn(move || {
@@ -1019,6 +1068,7 @@ impl AutocompleteProvider for CombinedAutocompleteProvider {
                     &fd_path,
                     &parsed.raw_prefix,
                     parsed.is_quoted_prefix,
+                    &rules,
                     &signal,
                 );
                 let suggestions = (!items.is_empty()).then_some(AutocompleteSuggestions {
@@ -1068,6 +1118,7 @@ impl AutocompleteProvider for CombinedAutocompleteProvider {
                 fd_path,
                 &parsed.raw_prefix,
                 parsed.is_quoted_prefix,
+                &PathRules::current(),
                 &AutocompleteSignal::new(),
             );
             if suggestions.is_empty() {
@@ -1159,8 +1210,9 @@ impl AutocompleteProvider for CombinedAutocompleteProvider {
             });
         }
 
-        let path_match = self.extract_path_prefix(&text_before_cursor, force)?;
-        let suggestions = self.get_file_suggestions(&path_match);
+        let rules = PathRules::current();
+        let path_match = self.extract_path_prefix(&text_before_cursor, force, rules.windows)?;
+        let suggestions = self.get_file_suggestions(&path_match, &rules);
         if suggestions.is_empty() {
             return None;
         }
@@ -1302,5 +1354,176 @@ impl AutocompleteProvider for CombinedAutocompleteProvider {
             return false;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rules(home: Option<&str>, windows: bool) -> PathRules {
+        PathRules {
+            home: home.map(str::to_string),
+            windows,
+        }
+    }
+
+    /// The folder on disk and the completion of `prefix` with an entry called `entry`.
+    fn resolved(prefix: &str, base: &str, rules: &PathRules) -> (Option<String>, String) {
+        let typed = split_path_prefix(prefix, rules);
+        (typed.search_dir(base, rules), typed.completed_with("entry"))
+    }
+
+    fn file_values(base: &Path, prefix: &str, rules: &PathRules) -> Vec<String> {
+        CombinedAutocompleteProvider::new(vec![], &base.to_string_lossy(), None)
+            .get_file_suggestions(prefix, rules)
+            .into_iter()
+            .map(|item| item.value)
+            .collect()
+    }
+
+    #[test]
+    fn splits_windows_paths() {
+        use PathRoot::{Absolute, Home, Incomplete, Relative};
+        let rules = rules(Some(r"C:\Users\me"), true);
+        for (prefix, root, folder, name) in [
+            (r"C:\Us", Absolute, "C:/", "Us"),
+            ("C:/", Absolute, "C:/", ""),
+            (r"d:\a\b c", Absolute, "d:/a/", "b c"),
+            ("C:", Absolute, "C:", ""),
+            ("C:Us", Absolute, "C:", "Us"),
+            (r"\Us", Absolute, "/", "Us"),
+            (r"\\", Incomplete, "//", ""),
+            (r"\\server", Incomplete, "//", "server"),
+            (r"\\server\share", Incomplete, "//server/", "share"),
+            (r"\\server\share\", Absolute, "//server/share/", ""),
+            (r"\\server\share\a\b", Absolute, "//server/share/a/", "b"),
+            ("~", Home, "~/", ""),
+            (r"~\Doc", Home, "~/", "Doc"),
+            (r"src\ma", Relative, "src/", "ma"),
+            ("ma", Relative, "", "ma"),
+        ] {
+            let expected = PathPrefix {
+                root,
+                folder: folder.into(),
+                name: name.into(),
+            };
+            assert_eq!(split_path_prefix(prefix, &rules), expected, "{prefix}");
+        }
+    }
+
+    #[test]
+    fn windows_paths_keep_their_drive_and_share() {
+        let rules = rules(Some(r"C:\Users\me"), true);
+        let share = r"\\server\share\work";
+        for (prefix, base, folder, completed) in [
+            (r"C:\Us", r"D:\work", Some("C:/"), "C:/entry"),
+            ("C:/", r"D:\work", Some("C:/"), "C:/entry"),
+            ("C:Us", r"D:\work", Some("C:"), "C:entry"),
+            (r"..\..\..\x", r"D:\work", Some("D:/"), "../../../entry"),
+            (r".\src\x", r"D:\work", Some("D:/work/src/"), "./src/entry"),
+            ("sr", r"D:\work", Some("D:/work/"), "entry"),
+            (r"~\Doc", r"D:\work", Some("C:/Users/me/"), "~/entry"),
+            ("sr", share, Some("//server/share/work/"), "entry"),
+            (r"..\..\x", share, Some("//server/share/"), "../../entry"),
+            (
+                r"\\server\share\a",
+                "",
+                Some("//server/share/"),
+                "//server/share/entry",
+            ),
+            (r"\\server\sh", r"D:\work", None, "//server/entry"),
+        ] {
+            assert_eq!(
+                resolved(prefix, base, &rules),
+                (folder.map(str::to_string), completed.to_string()),
+                "{prefix} in {base}"
+            );
+        }
+    }
+
+    #[test]
+    fn unix_paths_know_only_the_slash() {
+        let rules = rules(Some("/home/me"), false);
+        for (prefix, folder, completed) in [
+            ("/usr/lo", "/usr/", "/usr/entry"),
+            ("/", "/", "/entry"),
+            ("//a", "//", "/entry"),
+            ("/a/../b", "/a/../", "/a/../entry"),
+            ("~", "/home/me/", "~/entry"),
+            ("~/a/../b", "/home/me/", "~/entry"),
+            ("a/../b", "/work/", "entry"),
+            ("./s", "/work/", "./entry"),
+            ("../s", "/", "../entry"),
+            ("C:/a", "/work/C:/", "C:/entry"),
+            (r"C:\a", "/work/", "entry"),
+            (r"~\a", "/work/", "entry"),
+            (r"dir/a\b", "/work/dir/", "dir/entry"),
+        ] {
+            assert_eq!(
+                resolved(prefix, "/work", &rules),
+                (Some(folder.to_string()), completed.to_string()),
+                "{prefix}"
+            );
+        }
+        assert_eq!(split_path_prefix(r"dir/a\b", &rules).name, r"a\b");
+    }
+
+    #[test]
+    fn completes_typed_backslashes_on_windows_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("src")).expect("mkdir");
+        std::fs::write(dir.path().join("src").join("main.rs"), "").expect("write");
+
+        let provider = CombinedAutocompleteProvider::new(vec![], "", None);
+        let line = r"see src\ma";
+        let typed = provider.extract_path_prefix(line, false, true);
+        assert_eq!(typed.as_deref(), Some(r"src\ma"));
+        assert_eq!(provider.extract_path_prefix(line, false, false), None);
+
+        assert_eq!(
+            file_values(dir.path(), r"src\ma", &rules(None, true)),
+            ["src/main.rs"]
+        );
+        assert!(file_values(dir.path(), r"\\server\src", &rules(None, true)).is_empty());
+        #[cfg(unix)]
+        assert!(file_values(dir.path(), r"src\ma", &rules(None, false)).is_empty());
+    }
+
+    #[test]
+    fn tilde_is_an_ordinary_name_without_a_home() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("~notes.md"), "").expect("write");
+        std::fs::write(dir.path().join("other.md"), "").expect("write");
+        for windows in [false, true] {
+            let rules = rules(None, windows);
+            assert_eq!(file_values(dir.path(), "~", &rules), ["~notes.md"]);
+            assert!(file_values(dir.path(), "~/", &rules).is_empty());
+            assert!(file_values(dir.path(), "~/other", &rules).is_empty());
+            let base = dir.path().to_string_lossy();
+            assert_eq!(
+                CombinedAutocompleteProvider::resolve_scoped_fuzzy_query(&base, "~/other", &rules),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn fuzzy_search_matches_composed_and_decomposed_names() {
+        let decomposed = "\u{1112}\u{1161}\u{11ab}";
+        assert_eq!(build_fd_path_query("한"), format!("(?:한|{decomposed})"));
+        assert_eq!(
+            build_fd_path_query("src/한/a.b"),
+            format!(r"src[\\/](?:한|{decomposed})[\\/]a\.b")
+        );
+        assert_eq!(build_fd_path_query("file.txt"), "file.txt");
+
+        let path = format!("docs/{decomposed}.md");
+        for query in ["한", decomposed] {
+            assert_eq!(
+                CombinedAutocompleteProvider::score_entry(&path, query, false),
+                80
+            );
+        }
     }
 }

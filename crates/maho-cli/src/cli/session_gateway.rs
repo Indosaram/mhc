@@ -25,8 +25,8 @@ pub fn extension() -> maho_gateway::GatewayExtension {
 }
 
 /// Starts long-lived mhc sessions for the thread tools: in a new tmux/cmux pane when one can be
-/// opened (`maho-team` pane backends), otherwise headless in RPC mode with a stdin that never
-/// reaches end of file, so the session lives until it is closed through the gateway.
+/// opened (`maho-team` pane backends), otherwise headless in RPC mode, where the session lives until
+/// it is closed through the gateway.
 #[derive(Debug)]
 pub struct ProcessLauncher;
 
@@ -59,7 +59,7 @@ impl maho_gateway::threads::SessionLauncher for ProcessLauncher {
                 )),
             }
         }
-        let session = launch_headless(&exe, &headless_args(spec), &spec.cwd, &launch_env(spec))?;
+        let session = launch_headless(&exe, spec)?;
         Ok(maho_gateway::threads::Launched {
             pane: None,
             abort: Box::new(move || session.stop()),
@@ -109,19 +109,88 @@ fn headless_args(spec: &maho_gateway::threads::LaunchSpec) -> Vec<String> {
     args
 }
 
-/// A session started without a pane, in its own process group.
+/// Set for a headless session, whose standard input is at its end from the start: RPC mode then
+/// serves until the session is closed. Startup removes it, so no child of the session inherits it.
+pub const HEADLESS_ENV: &str = "MAHO_GATEWAY_HEADLESS";
+
+/// What the end of the standard input means for a process started with `env`.
+pub fn input_end(env: &std::collections::HashMap<String, String>) -> maho_rpc::rpc_mode::InputEnd {
+    if env.get(HEADLESS_ENV).is_some_and(|value| value == "1") {
+        maho_rpc::rpc_mode::InputEnd::KeepServing
+    } else {
+        maho_rpc::rpc_mode::InputEnd::Exit
+    }
+}
+
+/// How long [`HeadlessSession::stop`] waits for the ended process to be gone.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Starts `program`, an mhc executable, as the session `spec` describes, without a pane.
+///
+/// # Errors
+/// The process could not be started, or could not be identified and was stopped again.
+pub fn launch_headless(
+    program: &std::path::Path,
+    spec: &maho_gateway::threads::LaunchSpec,
+) -> Result<HeadlessSession, String> {
+    let mut command = std::process::Command::new(program);
+    command
+        .args(headless_args(spec))
+        .current_dir(&spec.cwd)
+        .envs(launch_env(spec))
+        .env(HEADLESS_ENV, "1");
+    HeadlessSession::start(command)
+}
+
+/// A session process without a pane. It has no standard streams, and it outlives the terminal of
+/// the process that started it.
 #[cfg(unix)]
-struct Headless {
+#[derive(Debug)]
+pub struct HeadlessSession {
     pid: u32,
     /// Set by the reaper thread right after it has waited for the process.
     exited: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
 }
 
 #[cfg(unix)]
-impl Headless {
+impl HeadlessSession {
+    fn start(mut command: std::process::Command) -> Result<Self, String> {
+        use std::os::unix::process::CommandExt;
+        let mut child = command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map_err(|error| format!("cannot start a headless session: {error}"))?;
+        let session = Self {
+            pid: child.id(),
+            exited: std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+        };
+        let marker = std::sync::Arc::clone(&session.exited);
+        let reaper = std::thread::Builder::new()
+            .name("mhc-thread-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+                let (lock, signal) = &*marker;
+                *lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+                signal.notify_all();
+            });
+        if let Err(error) = reaper {
+            // Nobody reaps the process now, so its end cannot be awaited.
+            return Err(match session.kill() {
+                Ok(()) => format!("cannot watch the headless session, so it was stopped: {error}"),
+                Err(stop) => format!("cannot watch the headless session ({error}); {stop}"),
+            });
+        }
+        Ok(session)
+    }
+
     /// Kills the session's process group unless the process has already been reaped. The reaper
     /// marks the exit immediately after reaping, far too soon for the group id to be reused.
-    fn stop(&self) -> Result<(), String> {
+    fn kill(&self) -> Result<(), String> {
         let exited = self
             .exited
             .0
@@ -141,9 +210,21 @@ impl Headless {
         }
     }
 
-    /// Whether the process exits within `limit`.
-    #[cfg(test)]
-    fn wait_exit(&self, limit: std::time::Duration) -> bool {
+    /// Ends the session with every process of its group; a session that has ended is left alone.
+    ///
+    /// # Errors
+    /// The process could not be ended.
+    pub fn stop(&self) -> Result<(), String> {
+        self.kill()?;
+        if self.wait_exit(STOP_WAIT) {
+            Ok(())
+        } else {
+            Err(still_running(self.pid))
+        }
+    }
+
+    /// Whether the process ends within `limit`.
+    pub fn wait_exit(&self, limit: std::time::Duration) -> bool {
         let (lock, signal) = &*self.exited;
         let guard = lock
             .lock()
@@ -155,75 +236,123 @@ impl Headless {
     }
 }
 
-#[cfg(unix)]
-fn launch_headless(
-    program: &std::path::Path,
-    args: &[String],
-    cwd: &std::path::Path,
-    env_pairs: &[(&str, String)],
-) -> Result<Headless, String> {
-    use std::os::unix::process::CommandExt;
-    // The FIFO is opened read-write by the shell before it execs mhc, so mhc holds a writer of
-    // its own stdin and never sees end of file; no helper process outlives the session.
-    let mut command = std::process::Command::new("/bin/sh");
-    command
-        .arg("-c")
-        .arg(r#"p="$(mktemp -u)" && mkfifo "$p" && exec 3<>"$p" && rm -f "$p" && exec "$@" <&3"#)
-        .arg("sh")
-        .arg(program)
-        .args(args)
-        .current_dir(cwd)
-        .envs(env_pairs.iter().map(|(key, value)| (*key, value.as_str())))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .process_group(0);
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("cannot start a headless session: {error}"))?;
-    let session = Headless {
-        pid: child.id(),
-        exited: std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
-    };
-    let marker = std::sync::Arc::clone(&session.exited);
-    let reaper = std::thread::Builder::new()
-        .name("mhc-thread-reaper".into())
-        .spawn(move || {
-            let _ = child.wait();
-            let (lock, signal) = &*marker;
-            *lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-            signal.notify_all();
-        });
-    if let Err(error) = reaper {
-        let stopped = session.stop();
-        return Err(match stopped {
-            Ok(()) => format!("cannot watch the headless session, so it was stopped: {error}"),
-            Err(stop) => format!("cannot watch the headless session ({error}); {stop}"),
-        });
-    }
-    Ok(session)
+/// A session process without a pane. It has a hidden console and no standard streams, and it outlives
+/// the console of the process that started it.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct HeadlessSession {
+    pid: u32,
+    /// The start token of [`maho_support::process_probe`]: a later process may get the same pid.
+    start: String,
 }
 
-#[cfg(not(unix))]
-struct Headless;
+#[cfg(windows)]
+impl HeadlessSession {
+    fn start(mut command: std::process::Command) -> Result<Self, String> {
+        use maho_support::process_probe::{ProcessProbe, probe};
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        // A console of its own that nobody sees. The programs the session starts share it; without any
+        // console each of them would open a window.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut child = command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|error| format!("cannot start a headless session: {error}"))?;
+        // `child` holds the process open, so its pid cannot be reused before this answer.
+        match probe(child.id()) {
+            ProcessProbe::Alive {
+                start: Some(start), ..
+            } => Ok(Self {
+                pid: child.id(),
+                start,
+            }),
+            ProcessProbe::Dead => Err("the headless session ended at once".to_owned()),
+            ProcessProbe::Alive { start: None, .. } | ProcessProbe::Unknown => {
+                // Without its start the process could not be stopped safely later.
+                Err(match child.kill() {
+                    Ok(()) => "cannot identify the headless session, so it was stopped".to_owned(),
+                    Err(error) => format!(
+                        "cannot identify the headless session (process {}), and stopping it failed: {error}",
+                        child.id()
+                    ),
+                })
+            }
+        }
+    }
 
-#[cfg(not(unix))]
-impl Headless {
-    fn stop(&self) -> Result<(), String> {
-        Ok(())
+    /// The process of this session, or `None` once it has ended. While the handle is open, no other
+    /// process gets the pid.
+    fn open(&self) -> Result<Option<winsafe::guard::CloseHandleGuard<winsafe::HPROCESS>>, String> {
+        use winsafe::{HPROCESS, co};
+        match HPROCESS::OpenProcess(co::PROCESS::SYNCHRONIZE, false, self.pid) {
+            Ok(process) => {
+                is_same_process(&self.start, &maho_support::process_probe::probe(self.pid))
+                    .map(|same| same.then_some(process))
+            }
+            // No process has this pid.
+            Err(co::ERROR::INVALID_PARAMETER) => Ok(None),
+            Err(error) => Err(format!("cannot open the headless session: {error}")),
+        }
+    }
+
+    /// Ends the session with every process it started; a session that has ended is left alone, and
+    /// so is another process that got its pid.
+    ///
+    /// # Errors
+    /// The process could not be identified or ended.
+    pub fn stop(&self) -> Result<(), String> {
+        let Some(process) = self.open()? else {
+            return Ok(());
+        };
+        maho_agent::harness::env::windows_process_tree::kill_known_tree(self.pid);
+        if ends_within(&process, STOP_WAIT) {
+            Ok(())
+        } else {
+            Err(still_running(self.pid))
+        }
+    }
+
+    /// Whether the process ends within `limit`.
+    pub fn wait_exit(&self, limit: std::time::Duration) -> bool {
+        match self.open() {
+            Ok(Some(process)) => ends_within(&process, limit),
+            Ok(None) => true,
+            Err(_) => false,
+        }
     }
 }
 
-#[cfg(not(unix))]
-fn launch_headless(
-    _program: &std::path::Path,
-    _args: &[String],
-    _cwd: &std::path::Path,
-    _env_pairs: &[(&str, String)],
-) -> Result<Headless, String> {
-    Err("no terminal multiplexer pane is available, and headless sessions need a Unix host".into())
+#[cfg(windows)]
+fn ends_within(process: &winsafe::HPROCESS, limit: std::time::Duration) -> bool {
+    // The largest value means "without limit" to Windows.
+    let millis = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX - 1);
+    process.WaitForSingleObject(Some(millis)) == Ok(winsafe::co::WAIT::OBJECT_0)
+}
+
+/// Whether `probed` is still the process whose start token was `recorded`.
+#[cfg(any(windows, test))]
+fn is_same_process(
+    recorded: &str,
+    probed: &maho_support::process_probe::ProcessProbe,
+) -> Result<bool, String> {
+    use maho_support::process_probe::ProcessProbe;
+    match probed {
+        ProcessProbe::Dead => Ok(false),
+        ProcessProbe::Alive {
+            start: Some(start), ..
+        } => Ok(start == recorded),
+        ProcessProbe::Alive { start: None, .. } | ProcessProbe::Unknown => {
+            Err("cannot tell whether the headless session still runs".to_owned())
+        }
+    }
+}
+
+fn still_running(pid: u32) -> String {
+    format!("the headless session (process {pid}) is still running")
 }
 
 /// `mhc gateway ...`; returns the exit code.
@@ -344,17 +473,71 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn only_a_headless_session_serves_after_its_input_ended() {
+        use maho_rpc::rpc_mode::InputEnd;
+        let env = |value: &str| {
+            std::collections::HashMap::from([(super::HEADLESS_ENV.to_owned(), value.to_owned())])
+        };
+        assert_eq!(super::input_end(&env("1")), InputEnd::KeepServing);
+        assert_eq!(super::input_end(&env("0")), InputEnd::Exit);
+        assert_eq!(super::input_end(&Default::default()), InputEnd::Exit);
+    }
+
+    #[test]
+    fn a_process_is_the_recorded_one_only_with_the_same_start() {
+        use maho_support::process_probe::ProcessProbe;
+        let alive = |start: Option<&str>| ProcessProbe::Alive {
+            start: start.map(str::to_owned),
+            started_ms: None,
+        };
+        assert_eq!(super::is_same_process("7", &alive(Some("7"))), Ok(true));
+        assert_eq!(super::is_same_process("7", &alive(Some("8"))), Ok(false));
+        assert_eq!(super::is_same_process("7", &ProcessProbe::Dead), Ok(false));
+        assert!(super::is_same_process("7", &alive(None)).is_err());
+        assert!(super::is_same_process("7", &ProcessProbe::Unknown).is_err());
+    }
+
+    /// A session of a system program that runs for a minute without reading its input.
+    fn idle_session() -> super::HeadlessSession {
+        #[cfg(unix)]
+        let command = {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("60");
+            command
+        };
+        #[cfg(windows)]
+        let command = {
+            let mut command = std::process::Command::new("ping.exe");
+            command.args(["-n", "60", "127.0.0.1"]);
+            command
+        };
+        super::HeadlessSession::start(command).expect("started")
+    }
+
     #[test]
     fn given_a_headless_session_when_it_is_stopped_then_its_process_exits() {
-        // `cat` reads the never-ending stdin the launcher gives it, like an idle session.
-        let session =
-            super::launch_headless(std::path::Path::new("cat"), &[], &std::env::temp_dir(), &[])
-                .expect("started");
+        let session = idle_session();
+        assert!(!session.wait_exit(std::time::Duration::ZERO));
         session.stop().expect("stopped");
-        assert!(session.wait_exit(std::time::Duration::from_secs(10)));
+        assert!(session.wait_exit(std::time::Duration::ZERO));
         session
             .stop()
             .expect("stopping an exited session is a no-op");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn given_a_process_with_another_start_when_the_session_is_stopped_then_nothing_is_killed() {
+        let running = idle_session();
+        let ended = super::HeadlessSession {
+            pid: running.pid,
+            start: "1".to_owned(),
+        };
+        let stopped = ended.stop();
+        let survived = !running.wait_exit(std::time::Duration::ZERO);
+        running.stop().expect("stopped");
+        assert_eq!(stopped, Ok(()));
+        assert!(survived);
     }
 }

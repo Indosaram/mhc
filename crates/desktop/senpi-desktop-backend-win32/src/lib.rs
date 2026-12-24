@@ -3,15 +3,17 @@
 //! accessibility, the mandatory integrity label of the engine and of each
 //! window's process, `SendInput`/enigo input behind the
 //! `SetForegroundWindow` focus guard, `PostMessageW` background input gated
-//! by the toolkit class matrix, and the `RegisterHotKey` kill switch (the
+//! by the toolkit class matrix, and the stop-chord kill switch (the
 //! `Global` stop path).
 //!
 //! The class matrix ([`delivery`]), the key vocabulary ([`input::keys`]),
-//! and the stop-chord mapping ([`stop_path::chord`]) are pure and compile on
-//! every host so their tests run everywhere; everything else is Windows-only.
+//! the lock-screen mapping ([`session_lock`]), and the stop-chord mapping
+//! ([`stop_path::chord`]) are pure and compile on every host so their tests
+//! run everywhere; everything else is Windows-only.
 
 pub mod delivery;
 pub mod input;
+pub mod session_lock;
 pub mod stop_path;
 
 #[cfg(target_os = "windows")]

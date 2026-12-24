@@ -30,13 +30,18 @@ impl IsolationBackend for RcopyBackend {
     }
 
     fn stop(&self, merged: &Path) -> IsoResult<()> {
-        // Best effort: a registered worktree is removed through git so the parent's worktree list
-        // stays consistent; otherwise (and afterwards) the tree is removed.
-        if is_git_worktree(merged) {
-            let _ = maho_git::Git::new(merged).run(&["worktree", "remove", "--force", "."]);
+        // The repository a worktree belongs to is known only while the worktree exists.
+        let repository = is_git_worktree(merged)
+            .then(|| maho_git::Git::new(merged).common_dir().ok())
+            .flatten();
+        crate::tree::remove_existing(merged).map_err(|err| {
+            IsoError::other(format!("unable to remove {}: {err}", merged.display()))
+        })?;
+        // Best effort: keeps the parent's worktree list consistent.
+        if let Some(repository) = repository {
+            let _ = maho_git::Git::new(repository).run(&["worktree", "prune"]);
         }
-        crate::tree::remove_existing(merged)
-            .map_err(|err| IsoError::other(format!("unable to remove {}: {err}", merged.display())))
+        Ok(())
     }
 }
 

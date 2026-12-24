@@ -210,7 +210,7 @@ pub async fn apply_patch_with_trailers(
         return Err(format!("Memory unchanged.\n{}", errors.join("\n")));
     }
     let _guard = store.writer_lock("memory-apply-patch")?;
-    let snapshot = snapshot_files(&repo, &touched);
+    let snapshot = snapshot_files(&repo, &touched)?;
     let failures = match maho_apply_patch::apply::apply_patch_detailed(&repo, patch).await {
         Ok(result) if result.failures.is_empty() => validate_results(&repo, &touched),
         Ok(result) => result
@@ -305,7 +305,7 @@ pub fn write_files(
     if !errors.is_empty() {
         return Err(format!("Memory unchanged.\n{}", errors.join("\n")));
     }
-    let snapshot = snapshot_files(&repo, &touched);
+    let snapshot = snapshot_files(&repo, &touched)?;
     let mut failures = Vec::new();
     for (path, text) in &resolved {
         let target = repo.join(path);

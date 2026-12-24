@@ -236,8 +236,18 @@ pub fn resolve_external_path(input: &str, cwd: &Path, home: &Path) -> Option<Str
 pub fn is_external_path(input: &str, cwd: &Path, home: &Path) -> bool {
     resolve_external_path(input, cwd, home).is_some()
 }
-const CREDENTIAL_FILES: [&str; 2] = ["auth.json", "auth.json.lock"];
-/// True when `input` opens one of mhc's credential files (`auth.json`, `auth.json.lock`) in `agent_dir`, under any
+/// The files in the agent dir that hold credentials: `auth.json` and what older versions and the move into
+/// `auth.json` (maho-cli `migrations.rs`) leave beside it. Not `settings.json`: its `apiKeys` are moved out at every
+/// start, and agents read and edit the settings for the user.
+const CREDENTIAL_FILES: [&str; 6] = [
+    "auth.json",
+    "auth.json.lock",
+    "legacy-credentials.json",
+    ".legacy-credentials-moving.json",
+    "oauth.json",
+    "oauth.json.migrated",
+];
+/// True when `input` opens one of mhc's credential files ([`CREDENTIAL_FILES`]) in `agent_dir`, under any
 /// name, independent of whether the path is inside the working directory.
 pub fn is_credential_path(input: &str, cwd: &Path, home: &Path, agent_dir: &Path) -> bool {
     let cwd = resolve_without_open(cwd);

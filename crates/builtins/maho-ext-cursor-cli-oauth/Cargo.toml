@@ -25,6 +25,7 @@ nix = { version = "=0.28.0", features = ["signal", "process"] }
 tempfile = "=3.27.0"
 
 [dev-dependencies]
+maho-support = { path = "../../maho-support", features = ["test-env"] }
 tokio = { version = "=1.52.3", features = ["test-util"] }
 maho-ext-host = { path = "../../maho-ext-host" }
 maho-test-support = { path = "../../maho-test-support", features = ["sdk"] }

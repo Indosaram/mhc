@@ -264,12 +264,14 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         .agent_dir
         .clone()
         .unwrap_or_else(maho_core::config::get_agent_dir);
-    let paths = crate::host_daemon_paths::create_host_daemon_paths(
+    let env: HashMap<String, String> = maho_support::utf8_env();
+    let paths = crate::host_daemon_paths::told_host_daemon_paths(
         &launch.socket,
         std::path::Path::new(&agent_dir),
+        env.get(crate::host_daemon_paths::HOST_DAEMON_DIR_ENV)
+            .map(String::as_str),
     );
     crate::host_daemon_paths::create_daemon_directories(&paths).map_err(|error| error.source)?;
-    let env: HashMap<String, String> = std::env::vars().collect();
     let instance_id = env
         .get(crate::protocol_identity::HOST_INSTANCE_ID_ENV)
         .filter(|value| !value.trim().is_empty())
@@ -401,9 +403,8 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
                 command
             }
         };
+        crate::host_spawn_environment::set_host_environment(&mut command, child_env, &[]);
         command
-            .env_clear()
-            .envs(child_env)
             // POSIX stdin is the key pipe: one write, and its write end stays alive until this supervisor exits.
             // The presenter `/bin/sh` wrapper execs the target in place, so stdin reaches it unchanged.
             .stdin(if internal_key.is_some() {
@@ -471,9 +472,8 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
             command.args(&spawnable.args);
             command
         };
+        crate::host_spawn_environment::set_host_environment(&mut command, child_env, &[]);
         command
-            .env_clear()
-            .envs(child_env)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(stderr)
@@ -506,7 +506,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     };
     let (drain_tx, mut drain_rx) = tokio::sync::watch::channel(false);
     let (draining_tx, draining_rx) = tokio::sync::watch::channel(false);
-    // The public entry's identity once publication stat'ed it; release unlinks the entry only while it matches.
+    // The public entry's identity once publication bound it; release unlinks the entry only while it matches.
     let bound = std::sync::Arc::new(std::sync::Mutex::new(None));
     // senpi `createPublicProxy` admission authority: created before the teardown so every shutdown path stops it
     // first and flushes its pending refusals before the internal directory is removed.
@@ -662,15 +662,26 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         let public_endpoint = public_endpoint.clone();
         let launch = &launch;
         let bind_socket = &bind_socket;
+        #[cfg(unix)]
         let bound = bound.clone();
         async move {
             // Publish the public endpoint: an ordinary start binds the public name directly; a successor
             // binds its own generation name and adopts the public one by rename.
             #[cfg(unix)]
-            let listener = {
+            let (listener, identity) = {
+                let publish = |identity| {
+                    *bound
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(identity);
+                };
                 // senpi `prepareSocketPath` + `listen`: a dead entry is cleared, a live listener's is never touched.
                 crate::host_lifecycle_proxy::prepare_socket_path(bind_socket).await?;
-                let listener = crate::host_lifecycle_proxy::listen(bind_socket)?;
+                let (listener, identity, scratch) =
+                    crate::host_socket_bind::listen_owned(bind_socket)?;
+                // Recorded at once: a failure from here on must not leave the public entry behind.
+                if *bind_socket == public_socket {
+                    publish(identity);
+                }
                 // The key record names a listener that exists: published only after the bind succeeded.
                 if let Some(endpoint) = &public_endpoint {
                     endpoint.publish().map_err(std::io::Error::other)?;
@@ -681,14 +692,15 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
                         std::path::Path::new(&public_socket),
                         launch.replace_identity,
                     )?;
+                    publish(identity);
                 }
-                listener
+                ((listener, scratch), Some(identity))
             };
             // win32: the pipe name derives from the logical path AND the public secret; a named pipe has no entry
             // to rename, so a successor generation cannot adopt the public name (senpi `adoptPublicSocket` finds
             // no entry).
             #[cfg(windows)]
-            let listener = {
+            let (listener, identity) = {
                 if launch.bind_socket.is_some() {
                     return Err(std::io::Error::other(format!(
                         "{public_socket}: owned by another socket entry now; refusing to replace it"
@@ -700,16 +712,13 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
                     public_secret.as_deref(),
                 )
                 .map_err(std::io::Error::other)?;
-                (win32_pipe::create_first_instance(&address)?, address)
+                // A pipe has no entry to own.
+                let identity = None::<crate::socket_ownership::SocketFileIdentity>;
+                (
+                    (win32_pipe::create_first_instance(&address)?, address),
+                    identity,
+                )
             };
-            let identity = if launch.bind_socket.is_some() {
-                crate::socket_ownership::stat_socket_identity(std::path::Path::new(&public_socket))?
-            } else {
-                crate::socket_ownership::stat_socket_identity(std::path::Path::new(bind_socket))?
-            };
-            *bound
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = identity;
             // Publish the public entry's ownership token in this supervisor's private directory (senpi
             // `supervisorPublicOwnerFile`). The host reads it before the watchdog removes that directory, so
             // its crash-path shutdown can unlink the public socket only while it still matches this generation.
@@ -744,6 +753,9 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
                 std::process::exit(exit_code);
             }
         };
+    // The scratch keeps the listener recognizable as this process's, so it lives as long as the supervisor serves.
+    #[cfg(unix)]
+    let (listener, bind_scratch) = listener;
     // win32 publication answers the pipe server together with the address it serves.
     #[cfg(windows)]
     let (listener, public_address) = listener;
@@ -937,6 +949,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     // senpi `child.once("exit")`: the supervisor's own verdict for a child that ended by itself.
     let mut child_exit_verdict: Option<crate::host_child_exit::ChildExitVerdict> = None;
     let mut owner_gone = false;
+    let mut proxy_failure = None;
     let mut owner_ticker = tokio::time::interval(std::time::Duration::from_millis(
         crate::host_lifecycle_ticker::tick_interval_ms(policy.idle_exit_ms),
     ));
@@ -957,7 +970,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     // drain starts the grace and loops again, so busy sessions keep running until the child exits.
     loop {
         tokio::select! {
-            result=&mut proxy=>{result?;break;},
+            result=&mut proxy=>{proxy_failure=result.err();break;},
             ()=&mut idle=>break,
             status=teardown.child.wait()=>{
                 // Record BEFORE shutting down (senpi `child.once("exit")` -> `noteChildExit`): a
@@ -1015,11 +1028,17 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     if let Some(mut owner) = owner {
         owner.owner.stop();
     }
-    let (reason, exit_code) = child_end_verdict(signal_code, child_exit_verdict, owner_gone);
+    // A listener that broke for good ends the generation like every other cause: child, entry and records go too.
+    let (reason, exit_code) = match proxy_failure {
+        Some(cause) => (format!("public listener failed: {cause}"), 1),
+        None => child_end_verdict(signal_code, child_exit_verdict, owner_gone),
+    };
     let exit_code =
         crate::host_lifecycle_shutdown::perform_shutdown(&mut teardown, &state, &reason, exit_code)
             .await;
     drop(teardown);
+    #[cfg(unix)]
+    drop(bind_scratch);
     if signal_code.is_some() || exit_code != 0 {
         std::process::exit(exit_code);
     }
@@ -1064,7 +1083,7 @@ struct GenerationTeardown {
     watchers: Vec<Box<dyn FnOnce() + Send>>,
     platform: &'static str,
     public_socket: String,
-    /// The public entry's identity, filled in by startup publication once it stat'ed the bound entry.
+    /// The public entry's identity, filled in by startup publication once this supervisor's socket has the public name.
     bound: std::sync::Arc<std::sync::Mutex<Option<crate::socket_ownership::SocketFileIdentity>>>,
     paths: crate::host_daemon_paths::HostDaemonPaths,
     instance_id: String,
@@ -1261,20 +1280,26 @@ pub fn internal_host_dir_roots() -> Vec<std::path::PathBuf> {
         vec![primary, shorter]
     }
 }
-fn internal_host_dir_root(name: &str) -> std::io::Result<std::path::PathBuf> {
-    let roots = internal_host_dir_roots();
-    for root in &roots {
-        if root.join(name).join("host.sock").as_os_str().len()
-            <= crate::socket_ownership::MAX_SOCKET_PATH_BYTES
-        {
-            return Ok(root.clone());
-        }
-    }
-    Err(std::io::Error::other(format!(
-        "internal_socket_path_too_long: {} exceeds {} bytes and /tmp cannot hold it either; set TMPDIR to a shorter directory",
-        std::env::temp_dir().join(name).join("host.sock").display(),
-        crate::socket_ownership::MAX_SOCKET_PATH_BYTES
-    )))
+/// The first of `roots` where `<root>/<name>/<socket>` is a path a socket can be bound at.
+pub(crate) fn private_socket_dir_root<'a>(
+    roots: &'a [std::path::PathBuf],
+    name: &str,
+    socket: &str,
+) -> std::io::Result<&'a std::path::Path> {
+    roots
+        .iter()
+        .find(|root| {
+            root.join(name).join(socket).as_os_str().len()
+                <= crate::socket_ownership::MAX_SOCKET_PATH_BYTES
+        })
+        .map(std::path::PathBuf::as_path)
+        .ok_or_else(|| {
+            std::io::Error::other(format!(
+                "internal_socket_path_too_long: {} exceeds {} bytes and /tmp cannot hold it either; set TMPDIR to a shorter directory",
+                std::env::temp_dir().join(name).join(socket).display(),
+                crate::socket_ownership::MAX_SOCKET_PATH_BYTES
+            ))
+        })
 }
 /// The private directory a supervisor's internal hop lives in (senpi `createInternalSocketPath`).
 #[derive(Debug, Clone, PartialEq)]
@@ -1303,7 +1328,7 @@ pub fn create_internal_socket_path(
         });
     }
     let name = format!("{INTERNAL_HOST_DIR_PREFIX}{}", random_short_id());
-    let dir = internal_host_dir_root(&name)?.join(&name);
+    let dir = private_socket_dir_root(&internal_host_dir_roots(), &name, "host.sock")?.join(&name);
     crate::host_daemon_paths::create_private_directory(&dir)?;
     let created_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1611,6 +1636,20 @@ pub mod win32_pipe {
             .reject_remote_clients(true)
             .create(address)
     }
+    /// The next client of the pipe `address`. `listener` keeps an instance whatever fails: without one the name would be
+    /// gone, and a client would take this host for dead. A client whose successor instance could not be created stays
+    /// connected and is answered by the next call.
+    pub(crate) async fn accept_instance(
+        listener: &mut NamedPipeServer,
+        address: &str,
+    ) -> std::io::Result<NamedPipeServer> {
+        if let Err(error) = listener.connect().await {
+            *listener = next_instance(address)?;
+            return Err(error);
+        }
+        let next = next_instance(address)?;
+        Ok(std::mem::replace(listener, next))
+    }
     /// Connects to a named pipe, waiting out a busy pipe until `timeout`.
     pub async fn connect(
         address: &str,
@@ -1676,6 +1715,7 @@ pub mod win32_pipe {
         public_clients: Arc<crate::host_client_occupancy::PublicClients>,
     ) -> std::io::Result<()> {
         let mut clients = tokio::task::JoinSet::new();
+        let mut retry = crate::host_lifecycle_proxy::AcceptRetry::default();
         loop {
             if *draining.borrow() {
                 break;
@@ -1684,9 +1724,8 @@ pub mod win32_pipe {
                 biased;
                 changed = draining.changed() => { if changed.is_err() || *draining.borrow() { break; } },
                 result = clients.join_next(), if !clients.is_empty() => { let _ = result; },
-                connected = listener.connect() => {
-                    connected?;
-                    let accepted = std::mem::replace(&mut listener, next_instance(&public_address)?);
+                accepted = async { retry.ready().await; accept_instance(&mut listener, &public_address).await } => {
+                    let Some(accepted) = retry.settle(accepted)? else { continue };
                     if *draining.borrow() { break; }
                     clients.spawn(proxy_client(accepted, public_clients.admit(), options.clone()));
                 },
@@ -1707,6 +1746,28 @@ pub mod win32_pipe {
                 Some(&[3; 32]),
             )
             .unwrap_or_default()
+        }
+        /// A client that connected and left before the accept costs only itself.
+        #[tokio::test]
+        async fn the_pipe_serves_the_next_client_after_one_that_left_early() {
+            let address = pipe_address("left-early");
+            let mut listener = create_first_instance(&address).unwrap();
+            drop(ClientOptions::new().open(&address).unwrap());
+            let scenario = async {
+                // Whether the system reports the lost client as an error or as a closed connection is its own choice.
+                drop(accept_instance(&mut listener, &address).await);
+                let (client, server) = tokio::join!(
+                    connect(&address, std::time::Duration::from_secs(5)),
+                    accept_instance(&mut listener, &address),
+                );
+                client.unwrap().write_all(b"x").await.unwrap();
+                let mut byte = [0];
+                server.unwrap().read_exact(&mut byte).await.unwrap();
+                assert_eq!(&byte, b"x");
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), scenario)
+                .await
+                .unwrap();
         }
         #[tokio::test]
         async fn windows_pipe_advertises_ready_and_stopping_only_after_authentication() {
@@ -1865,9 +1926,14 @@ mod tests {
         let roots = internal_host_dir_roots();
         assert_eq!(roots.first(), Some(&std::env::temp_dir()));
         assert!(roots.contains(&std::path::PathBuf::from("/tmp")));
-        assert!(internal_host_dir_root("senpi-rpc-host-internal-abcd1234").is_ok());
+        assert!(
+            private_socket_dir_root(&roots, "senpi-rpc-host-internal-abcd1234", "host.sock")
+                .is_ok()
+        );
         let long = "x".repeat(120);
-        let error = internal_host_dir_root(&long).unwrap_err().to_string();
+        let error = private_socket_dir_root(&roots, &long, "host.sock")
+            .unwrap_err()
+            .to_string();
         assert!(error.starts_with("internal_socket_path_too_long: "));
         assert!(error.contains("set TMPDIR to a shorter directory"));
     }

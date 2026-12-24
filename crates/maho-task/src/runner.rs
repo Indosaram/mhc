@@ -1,16 +1,17 @@
 //! How a child runs. [`TaskRunner`] is the interface; [`ProcessRunner`] runs the child as a
 //! non-interactive `mhc -p` process of the current executable, with its own session (so a later run
-//! of the same task resumes it), its final answer on stdout redirected to the task's output file
-//! and stderr to its log. Behavior spec: `docs/cleanroom/specs/task.md` §3.
+//! of the same task resumes it), the prompt on stdin, its final answer on stdout redirected to the
+//! task's output file and stderr to its log. Behavior spec: `docs/cleanroom/specs/task.md` §3.
+use crate::manager::terminate;
 use crate::settings::{DEPTH_ENV, PARENT_SESSION_ENV, ROOT_SESSION_ENV, TASK_ID_ENV};
 use maho_config::allowed_providers::ALLOWED_PROVIDERS_SETTING;
 use maho_ext_api::ChildPermissions;
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
-use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
+use std::time::Duration;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -23,6 +24,10 @@ const MAX_COMMAND_LINE: usize = if cfg!(windows) {
 } else {
     128 * 1024 - 1
 };
+
+/// How long a cancelled child has to stop its commands and servers before it is killed. A print-mode
+/// mhc limits its own shutdown to about four seconds.
+const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// Cancellation shared between a run and whoever may stop it.
 #[derive(Clone, Debug)]
@@ -69,6 +74,8 @@ pub struct RunSpec {
     pub exclude_tools: Vec<String>,
     /// Depth of the child (parent depth + 1).
     pub depth: u32,
+    /// Where `prompt` is written for the child to read as its stdin.
+    pub input_path: PathBuf,
     pub output_path: PathBuf,
     pub log_path: PathBuf,
     pub sessions_dir: PathBuf,
@@ -150,11 +157,12 @@ impl ProcessRunner {
         std::env::current_exe().map(Self::new)
     }
 
-    /// How much of [`MAX_COMMAND_LINE`] a launch with `args` uses: what is measured, its size and
-    /// the unit.
-    fn command_line_use(&self, args: &[OsString]) -> (&'static str, usize, &'static str) {
+    /// Refuses a run whose command line is longer than this system takes. A model scope is part of
+    /// the line and an unscoped child would use every model, so nothing is cut or dropped to make
+    /// it fit.
+    fn check_command_line(&self, spec: &RunSpec, args: &[OsString]) -> Result<(), String> {
         let line = self.leading_args.iter().chain(args);
-        if cfg!(windows) {
+        let (what, used, unit) = if cfg!(windows) {
             (
                 "command line",
                 windows_command_line_units(&self.exe, line),
@@ -166,28 +174,24 @@ impl ProcessRunner {
                 line.map(|arg| arg.len()).max().unwrap_or_default(),
                 "bytes",
             )
-        }
-    }
-
-    /// Refuses a run of a scoped child whose command line is longer than this system takes. The
-    /// scope is part of the line and an unscoped child would use every model, so nothing is cut or
-    /// dropped to make it fit.
-    fn check_command_line(&self, spec: &RunSpec, args: &[OsString]) -> Result<(), String> {
-        let Some(scope) = &spec.scoped_models else {
-            return Ok(());
         };
-        let (what, used, unit) = self.command_line_use(args);
         if used <= MAX_COMMAND_LINE {
             return Ok(());
         }
-        Err(format!(
-            "The {what} of this child is {used} {unit}, over the {MAX_COMMAND_LINE} this system allows, so the child was not started. Its model scope ({} models under {ALLOWED_PROVIDERS_SETTING}) is part of the command line and is neither cut nor dropped, because an unscoped child would use every model.",
-            scope.len()
-        ))
+        let mut message = format!(
+            "The {what} of this child is {used} {unit}, over the {MAX_COMMAND_LINE} this system allows, so the child was not started."
+        );
+        message.push_str(&match &spec.scoped_models {
+            Some(scope) => format!(
+                " Its model scope ({} models under {ALLOWED_PROVIDERS_SETTING}) is part of the command line and is neither cut nor dropped, because an unscoped child would use every model.",
+                scope.len()
+            ),
+            None => " Shorten its tool lists or the session's permission rules.".to_owned(),
+        });
+        Err(message)
     }
 
-    /// The child's command-line arguments (after `leading_args`); the last two are `--` and the
-    /// prompt, which a run replaces with `-` (stdin) when the line would be too long.
+    /// The child's command-line arguments (after `leading_args`).
     pub fn args(spec: &RunSpec) -> Vec<OsString> {
         let mut args: Vec<OsString> = vec![
             "-p".into(),
@@ -229,8 +233,6 @@ impl ProcessRunner {
         }
         permissions.exclude_tools = exclude;
         args.extend(permissions.args().into_iter().map(OsString::from));
-        args.push("--".into());
-        args.push(spec.prompt.clone().into());
         args
     }
 }
@@ -272,20 +274,33 @@ fn windows_argument_units(arg: &str) -> usize {
     units
 }
 
+/// Stops a cancelled `child`: it is told to end, and killed when it has not after [`STOP_GRACE`].
+async fn stop(child: &mut tokio::process::Child) -> Option<ExitStatus> {
+    if let Some(pid) = child.id() {
+        // Off the runtime threads: on Windows this waits until the tree is ended.
+        let _ = tokio::task::spawn_blocking(move || terminate(pid)).await;
+    }
+    if let Ok(status) = tokio::time::timeout(STOP_GRACE, child.wait()).await {
+        return status.ok();
+    }
+    let _ = child.start_kill();
+    child.wait().await.ok()
+}
+
+/// Writes `prompt` to `path` and opens it for the child to read.
+fn prompt_input(path: &Path, prompt: &str) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, prompt)?;
+    std::fs::File::open(path)
+}
+
 fn open(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::File::create(path)
-}
-
-/// `prompt` in an unnamed temporary file, ready to be read. Unlike a pipe it is complete before the
-/// child starts, so a parent that exits cannot cut it short.
-fn prompt_file(prompt: &str) -> std::io::Result<std::fs::File> {
-    let mut file = tempfile::tempfile()?;
-    file.write_all(prompt.as_bytes())?;
-    file.rewind()?;
-    Ok(file)
 }
 
 impl TaskRunner for ProcessRunner {
@@ -300,16 +315,15 @@ impl TaskRunner for ProcessRunner {
                 error: Some(error),
                 ..RunOutcome::default()
             };
-            let mut args = Self::args(spec);
-            let long_prompt = self.command_line_use(&args).1 > MAX_COMMAND_LINE;
-            if long_prompt {
-                // `-` makes the child read its prompt from stdin, which has no size limit.
-                args.truncate(args.len() - 2);
-                args.push("-".into());
-            }
+            let args = Self::args(spec);
             if let Err(error) = self.check_command_line(spec, &args) {
                 return failed(error);
             }
+            // Not an argument: those are limited in length, and other users can list them.
+            let stdin = match prompt_input(&spec.input_path, &spec.prompt) {
+                Ok(stdin) => stdin,
+                Err(error) => return failed(format!("cannot write the task input: {error}")),
+            };
             let (stdout, stderr) = match (open(&spec.output_path), open(&spec.log_path)) {
                 (Ok(out), Ok(err)) => (out, err),
                 (Err(error), _) | (_, Err(error)) => {
@@ -319,23 +333,13 @@ impl TaskRunner for ProcessRunner {
             if let Err(error) = std::fs::create_dir_all(&spec.sessions_dir) {
                 return failed(format!("cannot create the task session directory: {error}"));
             }
-            let stdin = if long_prompt {
-                match prompt_file(&spec.prompt) {
-                    Ok(file) => Stdio::from(file),
-                    Err(error) => {
-                        return failed(format!("cannot hand the prompt to the child: {error}"));
-                    }
-                }
-            } else {
-                Stdio::null()
-            };
             let mut command = tokio::process::Command::new(&self.exe);
             command
                 .args(&self.leading_args)
                 .args(&args)
                 .current_dir(&spec.cwd)
                 .envs(spec.child_env())
-                .stdin(stdin)
+                .stdin(Stdio::from(stdin))
                 .stdout(Stdio::from(stdout))
                 .stderr(Stdio::from(stderr))
                 // A background child outlives a parent that exits; its output stays on disk.
@@ -352,14 +356,10 @@ impl TaskRunner for ProcessRunner {
                     Ok(status) => RunOutcome { exit_code: status.code(), ..RunOutcome::default() },
                     Err(error) => failed(format!("waiting for the child failed: {error}")),
                 },
-                () = cancel.cancelled() => {
-                    let _ = child.start_kill();
-                    let status = child.wait().await.ok();
-                    RunOutcome {
-                        exit_code: status.and_then(|status| status.code()),
-                        cancelled: true,
-                        error: None,
-                    }
+                () = cancel.cancelled() => RunOutcome {
+                    exit_code: stop(&mut child).await.and_then(|status| status.code()),
+                    cancelled: true,
+                    error: None,
                 }
             }
         })
@@ -383,6 +383,7 @@ mod tests {
             tools: Some(vec!["read".into(), "grep".into()]),
             exclude_tools: vec!["bash".into()],
             depth: 1,
+            input_path: dir.join("T.input.md"),
             output_path: dir.join("T.md"),
             log_path: dir.join("T.log"),
             sessions_dir: dir.join("sessions"),
@@ -445,9 +446,7 @@ mod tests {
                 "--tools",
                 "read,grep",
                 "--exclude-tools",
-                "bash",
-                "--",
-                "-starts with a dash"
+                "bash"
             ]
         );
     }
@@ -468,7 +467,6 @@ mod tests {
         let args = args(&run);
         let at = args.iter().position(|a| a == "--models").expect("--models");
         assert_eq!(args[at + 1], "a/b,a/c");
-        assert!(at < args.iter().position(|a| a == "--").expect("--"));
     }
 
     /// The scope is part of the command line, which an operating system caps (the whole line on
@@ -492,6 +490,18 @@ mod tests {
             !run.output_path.exists(),
             "no output file for a refused run"
         );
+        run.scoped_models = None;
+        run.exclude_tools = vec!["t".repeat(MAX_COMMAND_LINE + 1)];
+        let outcome = runner
+            .run(&run, CancelToken::default(), Box::new(|_| {}))
+            .await;
+        let error = outcome.error.expect("refused");
+        assert!(!error.contains("cannot start"), "{error}");
+        assert!(
+            !error.contains(ALLOWED_PROVIDERS_SETTING),
+            "an unscoped child has no scope to name: {error}"
+        );
+        run.exclude_tools.clear();
         run.scoped_models = Some(vec!["m".repeat(MAX_COMMAND_LINE / 2 + 1_000)]);
         let outcome = runner
             .run(&run, CancelToken::default(), Box::new(|_| {}))
@@ -502,36 +512,6 @@ mod tests {
                 .is_some_and(|error| error.contains("cannot start")),
             "a scope past half the cap goes on to the spawn"
         );
-    }
-
-    /// Issue #35: a prompt the command line cannot hold reaches the child whole, through stdin.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_prompt_too_long_for_the_command_line_goes_through_stdin() {
-        let dir = tempfile::tempdir().expect("tmp");
-        let mut runner = ProcessRunner::new("/bin/sh");
-        runner.leading_args = ["-c", "for last; do :; done; echo \"$last\"; cat", "sh"]
-            .map(OsString::from)
-            .to_vec();
-        let mut run = spec(dir.path());
-        for (len, by_stdin) in [
-            (MAX_COMMAND_LINE, false),
-            (MAX_COMMAND_LINE + 1, true),
-            (3 * MAX_COMMAND_LINE, true),
-        ] {
-            run.prompt = "p".repeat(len);
-            let outcome = runner
-                .run(&run, CancelToken::default(), Box::new(|_| {}))
-                .await;
-            assert!(outcome.succeeded(), "{len}: {outcome:?}");
-            let output = std::fs::read_to_string(&run.output_path).expect("output");
-            let expected = if by_stdin {
-                format!("-\n{}", run.prompt)
-            } else {
-                format!("{}\n", run.prompt)
-            };
-            assert!(output == expected, "{len}: got {} bytes", output.len());
-        }
     }
 
     /// The Windows line is counted as `std::process::Command` builds it, so a launch is refused
@@ -570,16 +550,13 @@ mod tests {
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        let end = args.iter().position(|a| a == "--").expect("--");
         assert_eq!(
-            &args[end - 4..],
+            &args[args.len() - 4..],
             [
                 "--permission-preset",
                 "read-only",
                 "--permission",
-                "bash=deny,edit:src/*=ask",
-                "--",
-                "-starts with a dash"
+                "bash=deny,edit:src/*=ask"
             ]
         );
     }
@@ -603,19 +580,22 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn script(dir: &std::path::Path, text: &str) -> ProcessRunner {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("child.sh");
+        std::fs::write(&script, text).expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        ProcessRunner::new(script)
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
-    async fn runs_and_cancels_a_child() {
+    async fn runs_a_child() {
         let dir = tempfile::tempdir().expect("tmp");
-        let script = dir.path().join("child.sh");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\nfor last; do :; done\nif [ \"$last\" = sleep ]; then sleep 30; fi\necho \"depth=$MHC_TASK_DEPTH id=$MHC_TASK_ID parent=$MAHO_TASK_PARENT_SESSION last=$last\"\necho log >&2\n",
-        )
-        .expect("script");
-        let mut perms = std::fs::metadata(&script).expect("meta").permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-        std::fs::set_permissions(&script, perms).expect("chmod");
-        let runner = ProcessRunner::new(&script);
+        let runner = script(
+            dir.path(),
+            "#!/bin/sh\necho \"depth=$MHC_TASK_DEPTH id=$MHC_TASK_ID parent=$MAHO_TASK_PARENT_SESSION prompt=$(cat)\"\necho log >&2\n",
+        );
         let mut run = spec(dir.path());
         run.prompt = "hello".into();
         run.parent_session = Some("P".into());
@@ -628,23 +608,176 @@ mod tests {
             .await;
         assert!(outcome.succeeded(), "{outcome:?}");
         let out = std::fs::read_to_string(&run.output_path).expect("out");
-        assert_eq!(out.trim(), "depth=1 id=T parent=P last=hello");
+        assert_eq!(out.trim(), "depth=1 id=T parent=P prompt=hello");
         assert_eq!(
             std::fs::read_to_string(&run.log_path).expect("log").trim(),
             "log"
         );
+    }
 
-        run.prompt = "sleep".into();
-        let cancel = CancelToken::default();
-        let stopper = cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            stopper.cancel();
+    /// Runs `text` as the child, cancels it once it has written to its `ready` pipe, and returns
+    /// how the run ended.
+    #[cfg(unix)]
+    async fn cancel_when_ready(dir: &std::path::Path, text: &str) -> RunOutcome {
+        let ready = dir.join("ready");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&ready)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        // A plain thread: the runtime would wait for a blocking task when the child never opens
+        // the pipe.
+        std::thread::spawn(move || {
+            let _ = ready_tx.send(std::fs::read_to_string(ready));
         });
-        let started = std::time::Instant::now();
-        let outcome = runner.run(&run, cancel, Box::new(|_| {})).await;
+        let runner = script(dir, text);
+        let run = spec(dir);
+        let cancel = CancelToken::default();
+        let outcome = runner.run(&run, cancel.clone(), Box::new(|_| {}));
+        tokio::pin!(outcome);
+        tokio::select! {
+            ended = &mut outcome => panic!("the child ended by itself: {ended:?}"),
+            line = ready_rx => {
+                assert_eq!(line.expect("reader").expect("read"), "ready\n");
+            }
+        }
+        cancel.cancel();
+        outcome.await
+    }
+
+    /// A cancelled child gets the chance to stop what it started.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_child_cleans_up_before_it_ends() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let outcome = cancel_when_ready(
+            dir.path(),
+            "#!/bin/sh\ntrap 'kill \"$job\"; echo stopped > stopped; exit 143' TERM\nsleep 600 &\njob=$!\necho ready > ready\nwait\n",
+        )
+        .await;
         assert!(outcome.cancelled);
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(outcome.exit_code, Some(143));
+        let marker = std::fs::read_to_string(dir.path().join("stopped")).expect("marker");
+        assert_eq!(marker, "stopped\n");
+    }
+
+    /// A child that does not react is ended after [`STOP_GRACE`]; the paused clock skips the wait.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_child_that_does_not_react_still_ends() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let outcome = cancel_when_ready(
+            dir.path(),
+            "#!/bin/sh\ntrap '' TERM\necho ready > ready\nexec sleep 600\n",
+        )
+        .await;
+        assert!(outcome.cancelled);
+        assert_eq!(outcome.exit_code, None, "ended by a signal");
+    }
+
+    /// A runner whose child is this test program, running only [`probe_child`]. The generated
+    /// arguments follow `--`, where the test harness takes them for names of further tests.
+    fn probe_runner() -> ProcessRunner {
+        ProcessRunner {
+            exe: std::env::current_exe().expect("exe"),
+            leading_args: ["--exact", "--nocapture", "runner::tests::probe_child", "--"]
+                .map(OsString::from)
+                .into(),
+        }
+    }
+
+    const STDIN_PROBE: &str = "runner-stdin-probe";
+    #[cfg(windows)]
+    const TREE_PROBE: &str = "runner-tree-probe";
+
+    /// The child side of the tests below; does nothing in a normal test run.
+    #[test]
+    fn probe_child() {
+        let role = std::env::var(TASK_ID_ENV).unwrap_or_default();
+        if role == STDIN_PROBE {
+            let mut received = std::fs::File::create("received.md").expect("file");
+            std::io::copy(&mut std::io::stdin(), &mut received).expect("copy");
+        }
+        #[cfg(windows)]
+        if role == TREE_PROBE {
+            use std::io::Read;
+            let mut port = String::new();
+            std::io::stdin().read_to_string(&mut port).expect("port");
+            let port: u16 = port.trim().parse().expect("port number");
+            let mut connection =
+                std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            // The first child starts one more, which finds itself at the greater depth.
+            let first = std::env::var(DEPTH_ENV).as_deref() == Ok("1");
+            let grandchild = first.then(|| {
+                let input = std::fs::File::open("T.input.md").expect("input");
+                std::process::Command::new(std::env::current_exe().expect("exe"))
+                    .args(["--exact", "--nocapture", "runner::tests::probe_child"])
+                    .env(DEPTH_ENV, "2")
+                    .stdin(input)
+                    .spawn()
+                    .expect("grandchild")
+            });
+            // The test never writes: this ends only with the process.
+            let _ = std::io::copy(&mut connection, &mut std::io::sink());
+            if let Some(mut grandchild) = grandchild {
+                let _ = grandchild.wait();
+            }
+        }
+    }
+
+    /// A prompt longer than any command line reaches the child whole.
+    #[tokio::test]
+    async fn a_long_prompt_reaches_the_child() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut run = spec(dir.path());
+        run.task_id = STDIN_PROBE.into();
+        run.prompt = "/skill:x \u{d55c} \"%PATH%\"\n".repeat(200 * 1024 / 20);
+        assert!(run.prompt.len() > 200 * 1024);
+        let outcome = probe_runner()
+            .run(&run, CancelToken::default(), Box::new(|_| {}))
+            .await;
+        let log = std::fs::read_to_string(&run.log_path).expect("log");
+        assert!(outcome.succeeded(), "{outcome:?}: {log}");
+        let received = std::fs::read_to_string(dir.path().join("received.md")).expect("received");
+        assert!(received == run.prompt, "{} bytes", received.len());
+    }
+
+    /// Cancelling ends what the child started too.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cancelling_ends_the_whole_tree() {
+        use std::io::Read;
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+        let dir = tempfile::tempdir().expect("tmp");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("listen");
+        let mut run = spec(dir.path());
+        run.task_id = TREE_PROBE.into();
+        run.prompt = listener.local_addr().expect("address").port().to_string();
+        let (tree_tx, tree_rx) = tokio::sync::oneshot::channel();
+        // A plain thread: the runtime would wait for a blocking task that never gets a connection.
+        std::thread::spawn(move || {
+            let accept = || listener.accept().expect("accept").0;
+            let _ = tree_tx.send([accept(), accept()]);
+        });
+        let runner = probe_runner();
+        let cancel = CancelToken::default();
+        let outcome = runner.run(&run, cancel.clone(), Box::new(|_| {}));
+        tokio::pin!(outcome);
+        let tree = tokio::select! {
+            ended = &mut outcome => panic!("the child ended by itself: {ended:?}"),
+            tree = tokio::time::timeout(LIMIT, tree_rx) => tree.expect("in time").expect("tree"),
+        };
+        cancel.cancel();
+        assert!(outcome.await.cancelled);
+        for mut connection in tree {
+            connection.set_read_timeout(Some(LIMIT)).expect("limit");
+            // The end of a process closes or resets its connection.
+            match connection.read(&mut [0]) {
+                Ok(read) => assert_eq!(read, 0),
+                Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset),
+            }
+        }
     }
 
     #[tokio::test]

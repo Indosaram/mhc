@@ -7,7 +7,7 @@ use core_graphics::event::{
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
-use core_graphics::sys::CGEventSourceRef;
+use core_graphics::sys::{CGEventRef, CGEventSourceRef};
 use foreign_types::ForeignType;
 use senpi_desktop_core::backend::{Modifiers, MouseButton};
 use senpi_desktop_core::error::{CoreResult, DesktopError};
@@ -67,6 +67,53 @@ pub(crate) fn probe_event(source: &CGEventSource) -> CoreResult<CGEvent> {
     CGEvent::new(source.clone())
         .map(tagged)
         .map_err(|()| DesktopError::input_failed("failed to create a Quartz probe event"))
+}
+
+/// The character the active keyboard layout puts on `code`, with Command held
+/// or with no modifier; `None` for a dead key or a key without one printable
+/// character. Read from an event that is never posted: the text-input-source
+/// API may only be called on the main thread, and input runs on the session's.
+pub(super) fn layout_char(source: &CGEventSource, code: u16, command: bool) -> Option<char> {
+    let event = keyboard_event(source, code, true).ok()?;
+    event.set_flags(if command {
+        CGEventFlags::CGEventFlagCommand
+    } else {
+        CGEventFlags::CGEventFlagNull
+    });
+    let mut units = [0_u16; 4];
+    let mut length = 0_usize;
+    // SAFETY: `event` is live for the call, which writes at most `units.len()`
+    // UTF-16 units into `units` and their count into `length`.
+    unsafe {
+        keyboard_get_unicode_string(
+            event.as_ptr(),
+            units.len(),
+            &raw mut length,
+            units.as_mut_ptr(),
+        );
+    }
+    let mut characters = char::decode_utf16(units.get(..length)?.iter().copied());
+    match (characters.next(), characters.next()) {
+        (Some(Ok(character)), None) if !character.is_control() => Some(character),
+        _ => None,
+    }
+}
+
+/// Reads the active keyboard layout once. Quartz gives other threads no
+/// characters until the main thread of the process has asked for one, and
+/// input runs on the session's thread: call this on the main thread first.
+///
+/// # Errors
+/// Quartz gives no event source, or no character for the space bar, which is
+/// the same key on every layout.
+pub fn read_keyboard_layout() -> CoreResult<()> {
+    const SPACE: u16 = 49;
+    match layout_char(&event_source()?, SPACE, false) {
+        Some(' ') => Ok(()),
+        _ => Err(DesktopError::input_failed(
+            "Quartz gave no character of the keyboard layout",
+        )),
+    }
 }
 
 pub(crate) fn modifier_flags(modifiers: Modifiers) -> CGEventFlags {
@@ -153,6 +200,13 @@ pub(super) const REMOTE_MOUSE_DRAG: u32 = 1;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
+    #[link_name = "CGEventKeyboardGetUnicodeString"]
+    fn keyboard_get_unicode_string(
+        event: CGEventRef,
+        max_length: usize,
+        actual_length: *mut usize,
+        string: *mut u16,
+    );
     #[link_name = "CGEventSourceSetLocalEventsSuppressionInterval"]
     fn set_local_events_suppression_interval(source: CGEventSourceRef, seconds: f64);
     #[link_name = "CGEventSourceSetLocalEventsFilterDuringSuppressionState"]
@@ -174,7 +228,7 @@ unsafe extern "C" {
 
 /// The combined-session event source whose local-event suppression is disabled:
 /// the user's own typing is never swallowed by our posts.
-pub(super) fn event_source() -> CoreResult<CGEventSource> {
+pub(crate) fn event_source() -> CoreResult<CGEventSource> {
     let source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
         .map_err(|()| DesktopError::input_failed("failed to create a Quartz input event source"))?;
     // SAFETY: `source` is a live CGEventSource and both setters accept these

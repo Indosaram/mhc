@@ -84,6 +84,26 @@ fn credential_files_are_detected_even_when_cwd_is_the_agent_dir() {
     let home = Path::new("/home/u");
     assert!(is_credential_path("auth.json", agent, home, agent));
     assert!(is_credential_path("./auth.json.lock", agent, home, agent));
+    let parsers = create_builtin_parser_registry_in(agent, ShellKind::Bash);
+    for name in [
+        "legacy-credentials.json",
+        ".legacy-credentials-moving.json",
+        "oauth.json",
+        "oauth.json.migrated",
+    ] {
+        assert!(is_credential_path(name, agent, home, agent), "{name}");
+        let requests = parsers.parse(
+            "bash",
+            &serde_json::json!({ "command": format!("cat {name}") }),
+            (agent, home),
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.permission == "credential_file"),
+            "{name}"
+        );
+    }
     assert!(is_credential_path(
         "/home/u/.mhc/agent/auth.json",
         Path::new("/work"),

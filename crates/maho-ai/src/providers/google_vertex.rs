@@ -10,6 +10,7 @@ use crate::types::{
     AssistantMessageEventStream, Context, Model, SimpleStreamOptions, StreamOptions,
 };
 use crate::utils::abort::AbortSignal;
+use crate::utils::gcloud::adc_path_in;
 use async_trait::async_trait;
 use std::sync::Arc;
 
@@ -61,8 +62,6 @@ async fn env_value(
     aborted(signal)?;
     Ok(value.filter(|value| !value.is_empty()))
 }
-
-const VERTEX_ADC_PATH: &str = "~/.config/gcloud/application_default_credentials.json";
 
 /// Vertex accepts an explicit API key or Application Default Credentials
 /// (`gcloud auth application-default login`). ADC additionally requires project and location env
@@ -206,12 +205,18 @@ impl ApiKeyAuth for VertexAuth {
         };
         let adc_path = match stored_env("GOOGLE_APPLICATION_CREDENTIALS") {
             Some(path) => Some(path),
-            None => env_value(ctx, "GOOGLE_APPLICATION_CREDENTIALS", signal).await?,
+            None => match env_value(ctx, "GOOGLE_APPLICATION_CREDENTIALS", signal).await? {
+                Some(path) => Some(path),
+                None => adc_path_in(ctx, credential.and_then(|c| c.env.as_ref()))
+                    .await
+                    .map(|path| path.to_string_lossy().into_owned()),
+            },
         };
         aborted(signal)?;
-        let has_credentials = ctx
-            .file_exists(adc_path.as_deref().unwrap_or(VERTEX_ADC_PATH))
-            .await;
+        let has_credentials = match &adc_path {
+            Some(path) => ctx.file_exists(path).await,
+            None => false,
+        };
         aborted(signal)?;
         let project = match stored_env("GOOGLE_CLOUD_PROJECT") {
             Some(project) => Some(project),
@@ -283,6 +288,49 @@ mod tests {
         }
     }
 
+    /// The variables of a gcloud user on every system, and the file gcloud writes for them here.
+    fn gcloud_user() -> (HashMap<String, String>, String) {
+        let vars = HashMap::from([
+            ("HOME".to_owned(), "/home/u".to_owned()),
+            ("APPDATA".to_owned(), "/home/u/AppData/Roaming".to_owned()),
+            ("GOOGLE_CLOUD_PROJECT".to_owned(), "proj".to_owned()),
+        ]);
+        let dir = if cfg!(windows) {
+            "/home/u/AppData/Roaming"
+        } else {
+            "/home/u/.config"
+        };
+        let file = std::path::Path::new(dir)
+            .join("gcloud")
+            .join("application_default_credentials.json");
+        (vars, file.to_string_lossy().into_owned())
+    }
+
+    #[tokio::test]
+    async fn a_stored_gcloud_folder_wins_over_the_environment() {
+        let signal = crate::utils::abort::AbortController::new().signal();
+        let (values, _) = gcloud_user();
+        let file = std::path::Path::new("/stored").join("application_default_credentials.json");
+        let ctx = Env {
+            values,
+            files: vec![file.to_string_lossy().into_owned()],
+        };
+        let credential = ApiKeyCredential {
+            env: Some(crate::types::ProviderEnv::from([
+                ("CLOUDSDK_CONFIG".to_owned(), "/stored".to_owned()),
+                ("GOOGLE_CLOUD_LOCATION".to_owned(), "global".to_owned()),
+            ])),
+            ..Default::default()
+        };
+        assert!(
+            VertexAuth
+                .resolve(&ctx, Some(&credential), &signal)
+                .await
+                .expect("resolve")
+                .is_some()
+        );
+    }
+
     #[tokio::test]
     async fn stored_adc_project_and_location_resolve_with_their_env() {
         let signal = crate::utils::abort::AbortController::new().signal();
@@ -317,13 +365,11 @@ mod tests {
     #[tokio::test]
     async fn adc_is_ambient_only_without_a_stored_credential() {
         let signal = crate::utils::abort::AbortController::new().signal();
+        let (mut values, file) = gcloud_user();
+        values.insert("GOOGLE_CLOUD_LOCATION".into(), "us-central1".into());
         let ctx = Env {
-            values: [
-                ("GOOGLE_CLOUD_PROJECT".into(), "proj".into()),
-                ("GOOGLE_CLOUD_LOCATION".into(), "us-central1".into()),
-            ]
-            .into(),
-            files: vec![VERTEX_ADC_PATH.into()],
+            values,
+            files: vec![file],
         };
         let result = VertexAuth
             .resolve(&ctx, None, &signal)
@@ -355,9 +401,10 @@ mod tests {
     #[tokio::test]
     async fn adc_without_location_is_unconfigured() {
         let signal = crate::utils::abort::AbortController::new().signal();
+        let (values, file) = gcloud_user();
         let ctx = Env {
-            values: [("GOOGLE_CLOUD_PROJECT".to_owned(), "proj".to_owned())].into(),
-            files: vec![VERTEX_ADC_PATH.into()],
+            values,
+            files: vec![file],
         };
         assert!(
             VertexAuth

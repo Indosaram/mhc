@@ -37,14 +37,14 @@ const SEGMENT_RESET: &str = "\x1b[0m\x1b]8;;\x07";
 /// second time just to answer "did this row change?".
 const IMAGE_RAW_MARKER: &str = "\0image";
 const FRAME_BEGIN: &str = "\x1b[?2026h\x1b[?7l";
-const FRAME_END: &str = "\x1b[?7h\x1b[?2026l";
+pub(crate) const FRAME_END: &str = "\x1b[?7h\x1b[?2026l";
 /// Zero-width APC marker: components emit this at the cursor position when focused.
 pub const CURSOR_MARKER: &str = "\x1b_pi:c\x07";
 const FAKE_CURSOR_START: &str = "\x1b[7m";
 const FAKE_CURSOR_END: &str = "\x1b[27m";
 const FAKE_CURSOR_RESET: &str = "\x1b[0m";
 const ENABLE_TERMINAL_COLOR_SCHEME_NOTIFICATIONS: &str = "\x1b[?2031h";
-const DISABLE_TERMINAL_COLOR_SCHEME_NOTIFICATIONS: &str = "\x1b[?2031l";
+pub(crate) const DISABLE_TERMINAL_COLOR_SCHEME_NOTIFICATIONS: &str = "\x1b[?2031l";
 const QUERY_CELL_SIZE: &str = "\x1b[16t";
 const QUERY_TERMINAL_COLOR_SCHEME: &str = "\x1b[?996n";
 
@@ -357,10 +357,7 @@ pub fn render_diagnostic_lines_scanned_for_test() -> Option<u64> {
 /// senpi `defaultDiagnosticLogDirectory`: `~/.senpi/agent`. `os.homedir()` honors `HOME`, read
 /// through [`crate::process_env`] so tests can redirect it per thread.
 fn default_diagnostic_log_directory() -> std::path::PathBuf {
-    crate::process_env::var("HOME")
-        .filter(|home| !home.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(dirs::home_dir)
+    crate::process_env::home_dir()
         .map(|home| home.join(".senpi").join("agent"))
         .unwrap_or_else(|| std::path::PathBuf::from(".senpi/agent"))
 }

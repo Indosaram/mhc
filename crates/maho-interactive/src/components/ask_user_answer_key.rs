@@ -168,5 +168,5 @@ pub fn matches_ask_user_answer_key(
 }
 
 pub fn process_env() -> HashMap<String, String> {
-    std::env::vars().collect()
+    maho_support::utf8_env()
 }

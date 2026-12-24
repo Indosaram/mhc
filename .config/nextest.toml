@@ -9,7 +9,7 @@ final-status-level = "slow"
 # a 4-core Windows runner the process startups alone outran those bounds, while the same tests
 # pass alone every time; they run with the runner to themselves instead of with longer bounds.
 [[profile.default.overrides]]
-filter = "package(maho-cli) & (test(/^memory_recall_entry::real_mount_/) | test(/^session_runtime_worker::supervisor_stdio_concurrent_/))"
+filter = "package(maho-cli) & (test(/^memory_recall_entry::real_mount_/) | test(/^session_runtime_worker::supervisor_stdio_concurrent_/) | test(/^startup::not_utf8::every_host_process_/))"
 threads-required = "num-test-threads"
 
 # These stage a real packaged release: a ~650 MB `mhc`, its manifest, a gzipped asset and a signed

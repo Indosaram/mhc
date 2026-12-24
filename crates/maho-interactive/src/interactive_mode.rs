@@ -328,13 +328,8 @@ enum CopyFlash {
     },
 }
 
-enum PasteOutcome {
-    Image(maho_ai::types::ImageContent),
-    Text(Option<String>),
-}
-
 enum CopyOutcome {
-    Copied(Option<String>),
+    Copied(maho_core::utils::clipboard::TextCopy),
     Empty,
 }
 
@@ -1146,8 +1141,10 @@ pub struct InteractiveMode {
     assistant_segment_seen: BTreeMap<usize, AssistantSegmentSeen>,
     widgets: Vec<(String, Box<dyn Component>, maho_ext_api::WidgetPlacement)>,
     pub terminal_title: Option<String>,
-    /// senpi `ui.terminal.write("\x07")` on ask-user question arrival, written by the host on the next frame.
-    pending_bell: bool,
+    /// Bytes for the terminal itself, written by the host on the next frame: the bell of an arriving question
+    /// (senpi `ui.terminal.write("\x07")`) and OSC 52 copies. While the UI runs, the process-wide stdout
+    /// writer leads to the debug log.
+    pending_terminal_writes: String,
     /// senpi `activeToolExecutions` (insertion-ordered) and `activeToolExecutionTerminalTitle`.
     active_tool_executions: Vec<(String, String)>,
     active_tool_execution_terminal_title: Option<String>,
@@ -1361,6 +1358,10 @@ pub struct InteractiveMode {
     pending_keybindings_edit: Option<(std::path::PathBuf, String)>,
     /// Test override for the `/keybindings` editor command. Production uses `$VISUAL` / `$EDITOR`.
     keybindings_editor_override: Option<String>,
+    /// The clipboard and terminal that copies and pastes go through.
+    clipboard: Arc<dyn maho_core::utils::clipboard_command::ClipboardIo>,
+    /// Opens the page of a browser login.
+    open_browser: crate::components::login_dialog::OpenBrowser,
     /// Right-click paste text, set when the parked clipboard read settles. `None` until then.
     parked_clipboard_text: Option<Option<String>>,
     /// Tree-copy clipboard work is parked; do not start the next editor submission until it settles.
@@ -3335,7 +3336,7 @@ impl InteractiveMode {
             footer: None,
             widgets: Vec::new(),
             terminal_title: None,
-            pending_bell: false,
+            pending_terminal_writes: String::new(),
             markdown_transformers: built_in_markdown_transformers.clone(),
             built_in_markdown_transformers,
             reveal: crate::streaming_reveal::StreamingRevealController::new(smooth, fps, hide),
@@ -3407,6 +3408,10 @@ impl InteractiveMode {
             write_worker: None,
             pending_keybindings_edit: None,
             keybindings_editor_override: None,
+            clipboard: Arc::new(maho_core::utils::clipboard_command::ProcessClipboardIo),
+            open_browser: Rc::new(|url| {
+                maho_core::utils::open_browser::open_browser(url).map_err(|error| error.to_string())
+            }),
             parked_clipboard_text: None,
             clipboard_blocks_submission: false,
             parked_submit_error: None,
@@ -6184,8 +6189,8 @@ impl InteractiveMode {
         Rc::make_mut(&mut *self.pending_images.borrow_mut()).insert(id, image);
     }
 
-    /// senpi's `handleClipboardPaste`: attach a clipboard bitmap behind an atomic marker, else fall
-    /// through to the plain-text clipboard path.
+    /// senpi's `handleClipboardPaste`: insert the paths of copied files, attach a clipboard bitmap
+    /// behind an atomic marker, else fall through to the plain-text clipboard path.
     pub async fn handle_clipboard_paste(&mut self) {
         self.park_clipboard_paste(false);
     }
@@ -6364,9 +6369,11 @@ impl InteractiveMode {
     pub fn take_pending_selection_copy(&mut self) -> bool {
         std::mem::take(&mut self.pending_selection_copy)
     }
-    /// A pending terminal bell (BEL) for the loop that owns the terminal.
-    pub fn take_pending_bell(&mut self) -> bool {
-        std::mem::take(&mut self.pending_bell)
+    /// Sends what waits for the terminal, called by the loop that owns it.
+    pub fn flush_terminal_writes(&mut self, terminal: &mut dyn maho_tui::terminal::Terminal) {
+        if !self.pending_terminal_writes.is_empty() {
+            terminal.write(&std::mem::take(&mut self.pending_terminal_writes));
+        }
     }
     /// senpi: `if (opts?.notifyArrival !== false && settingsManager.getAskUserSettings().bell) terminal.write("\x07")`.
     /// Native questions carry no host `askedAtMs`, so every in-process arrival is new.
@@ -6375,7 +6382,7 @@ impl InteractiveMode {
             .session
             .with_settings_manager(|settings| settings.get_ask_user_settings().bell)
         {
-            self.pending_bell = true;
+            self.pending_terminal_writes.push('\x07');
         }
     }
     /// A `/settings` `tuiMode`/`terminalMouse` change for the host loop (senpi `switchTuiMode`):
@@ -6572,9 +6579,13 @@ impl InteractiveMode {
                     config_path.display()
                 ));
             }
-            KeybindingsEditOutcome::Exited { code } => self.show_error(&format!(
-                "\"{editor_command}\" exited with code {code}; keybindings were not reloaded."
-            )),
+            KeybindingsEditOutcome::Exited { code } => {
+                self.show_error(&crate::external_editor::editor_exit_message(
+                    editor_command,
+                    code,
+                    "keybindings were not reloaded",
+                ))
+            }
             KeybindingsEditOutcome::Invalid { message } => self.show_error(&format!(
                 "Keybindings not reloaded - {} is not valid JSON: {message}",
                 config_path.display()
@@ -6603,12 +6614,8 @@ impl InteractiveMode {
                 return;
             };
             let command = dialog.borrow().external_editor_command().to_owned();
-            match crate::external_editor::edit_in_external_editor(&command, &content).await {
-                Ok(crate::external_editor::ExternalEditorResult::Complete { content }) => {
-                    dialog.borrow_mut().editor_mut().set_text(&content)
-                }
-                Ok(_) => {}
-                Err(error) => self.show_error(&format!("Failed to open external editor: {error}")),
+            if let Some(content) = self.edit_text_externally(&command, &content).await {
+                dialog.borrow_mut().editor_mut().set_text(&content);
             }
             return;
         }
@@ -6635,13 +6642,28 @@ impl InteractiveMode {
                 }
             });
         let content = self.expanded_editor_text();
-        match crate::external_editor::edit_in_external_editor(&command, &content).await {
-            Ok(crate::external_editor::ExternalEditorResult::Complete { content }) => {
-                self.set_active_editor_text(&content)
-            }
-            Ok(_) => {}
-            Err(error) => self.show_error(&format!("Failed to open external editor: {error}")),
+        if let Some(content) = self.edit_text_externally(&command, &content).await {
+            self.set_active_editor_text(&content);
         }
+    }
+
+    /// The text the external editor left, or `None` after telling the user why there is none.
+    async fn edit_text_externally(&mut self, command: &str, content: &str) -> Option<String> {
+        use crate::external_editor::{
+            ExternalEditorResult, edit_in_external_editor, editor_exit_message,
+        };
+        let problem = match edit_in_external_editor(command, content).await {
+            Ok(ExternalEditorResult::Complete { content }) => return Some(content),
+            Ok(ExternalEditorResult::Failed { code }) => {
+                editor_exit_message(command, code, "the message was not changed")
+            }
+            Ok(ExternalEditorResult::LaunchFailed) => {
+                format!("Could not open the external editor \"{command}\".")
+            }
+            Err(error) => format!("Failed to open external editor: {error}"),
+        };
+        self.show_error(&problem);
+        None
     }
 
     /// senpi `defaultEditor.onEscape` with its `compaction_start` override: abort compaction, abort
@@ -6787,6 +6809,24 @@ impl InteractiveMode {
     #[doc(hidden)]
     pub fn arm_keybindings_editor_for_test(&mut self, command: String) {
         self.keybindings_editor_override = Some(command);
+    }
+
+    /// Test seam: copies and pastes use `clipboard` instead of the machine's.
+    #[doc(hidden)]
+    pub fn set_clipboard_for_test(
+        &mut self,
+        clipboard: Arc<dyn maho_core::utils::clipboard_command::ClipboardIo>,
+    ) {
+        self.clipboard = clipboard;
+    }
+
+    /// Test seam: browser logins open their page with `open_browser` instead of the machine's browser.
+    #[doc(hidden)]
+    pub fn set_open_browser_for_test(
+        &mut self,
+        open_browser: crate::components::login_dialog::OpenBrowser,
+    ) {
+        self.open_browser = open_browser;
     }
 
     /// Test seam: queue a tree-copy the way the selector's copy key does.
@@ -7076,7 +7116,8 @@ impl InteractiveMode {
             let config_path =
                 std::path::Path::new(&self.session.agent_dir()).join("keybindings.json");
             let editor_command = self.keybindings_editor_override.clone().or_else(|| {
-                let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+                let env: std::collections::BTreeMap<String, String> =
+                    maho_support::utf8_env().into_iter().collect();
                 crate::keybindings_command::resolve_editor_command(&env)
             });
             let Some(editor_command) = editor_command else {
@@ -8648,21 +8689,27 @@ impl InteractiveMode {
     }
 
     fn park_text_copy(&mut self, text: String, flash: CopyFlash) {
+        let clipboard = self.clipboard.clone();
         self.park_action(
-            async move { crate::interactive_clipboard::copy(&text).await },
+            async move { copy_to_clipboard(&text, clipboard.as_ref()).await },
             move |mode, result| mode.finish_text_copy(result, flash),
         );
     }
 
-    fn finish_text_copy(&mut self, result: Result<Option<String>, String>, flash: CopyFlash) {
+    fn finish_text_copy(
+        &mut self,
+        result: Result<maho_core::utils::clipboard::TextCopy, String>,
+        flash: CopyFlash,
+    ) {
         match result {
-            Ok(sequence) => {
-                if let Some(sequence) = sequence {
-                    maho_tui::process_stdio::stdout_write(&sequence);
+            Ok(copy) => {
+                if let Some(sequence) = copy.osc52() {
+                    self.pending_terminal_writes.push_str(sequence);
                 }
-                match flash {
-                    CopyFlash::Status(message) => self.show_status(message),
-                    CopyFlash::Fullscreen { renderer, now_ms } => {
+                match (copy.notice(), flash) {
+                    (Some(notice), _) => self.show_status(notice.to_owned()),
+                    (None, CopyFlash::Status(message)) => self.show_status(message),
+                    (None, CopyFlash::Fullscreen { renderer, now_ms }) => {
                         renderer.borrow_mut().flash("Copied!", now_ms);
                     }
                 }
@@ -8675,20 +8722,19 @@ impl InteractiveMode {
         let auto_resize = self
             .session
             .with_settings_manager(|settings| settings.get_image_auto_resize());
+        let clipboard = self.clipboard.clone();
         self.park_independent_action(
             async move {
-                if !text_only
-                    && let Some((bytes, mime_type)) =
-                        crate::interactive_clipboard::read_image().await
-                    && let Some(image) =
-                        crate::interactive_clipboard::process_image(&bytes, &mime_type, auto_resize)
-                            .await
-                {
-                    return PasteOutcome::Image(image);
-                }
-                PasteOutcome::Text(crate::interactive_clipboard::read_text().await)
+                crate::interactive_clipboard::read_paste(clipboard.as_ref(), text_only, auto_resize)
+                    .await
             },
-            move |mode, outcome| mode.apply_clipboard_paste(outcome, text_only),
+            move |mode, outcome| match outcome {
+                Ok(pasted) => mode.apply_clipboard_paste(pasted, text_only),
+                Err(error) => mode.show_status(format!(
+                    "Clipboard paste failed: {}",
+                    crate::extension_error_format::sanitize_tui_error_message(&error)
+                )),
+            },
         );
     }
 
@@ -8709,15 +8755,29 @@ impl InteractiveMode {
         );
     }
 
-    fn apply_clipboard_paste(&mut self, outcome: PasteOutcome, text_only: bool) {
-        match outcome {
-            PasteOutcome::Image(image) => {
-                if !text_only {
-                    self.attach_clipboard_image(image);
+    fn apply_clipboard_paste(
+        &mut self,
+        pasted: crate::interactive_clipboard::Pasted,
+        text_only: bool,
+    ) {
+        use crate::interactive_clipboard::Pasted;
+        match pasted {
+            Pasted::Files { paths, image } => {
+                let blocked = self
+                    .session
+                    .with_settings_manager(|settings| settings.get_block_images());
+                match image {
+                    Some(image) if !blocked => {
+                        self.attach_clipboard_image(image);
+                    }
+                    _ => self.insert_clipboard_paths(&paths),
                 }
             }
-            PasteOutcome::Text(None) => {}
-            PasteOutcome::Text(Some(text)) => {
+            Pasted::Image(image) => {
+                self.attach_clipboard_image(image);
+            }
+            Pasted::Text(None) => {}
+            Pasted::Text(Some(text)) => {
                 if text_only {
                     if let Some(editor) = &mut self.custom_editor {
                         editor.insert_text_at_cursor(&text);
@@ -8728,6 +8788,34 @@ impl InteractiveMode {
                 }
             }
         }
+    }
+
+    /// The copied-files half of senpi's `handleClipboardPaste`: one path per line, or quoted
+    /// arguments in bash mode, set apart from the text around the cursor.
+    fn insert_clipboard_paths(&mut self, paths: &[String]) {
+        let editor = &mut self.editor.editor;
+        let paths = if editor.get_text().trim_start().starts_with('!') {
+            let quoted: Vec<String> = paths.iter().map(|path| quote_if_needed(path)).collect();
+            quoted.join(" ")
+        } else {
+            paths.join("\n")
+        };
+        let (line, column) = editor.get_cursor();
+        let lines = editor.get_lines();
+        let (before, after) = lines
+            .get(line)
+            .and_then(|line| line.split_at_checked(column))
+            .unwrap_or_default();
+        let gap = |neighbor: Option<char>| {
+            if neighbor.is_some_and(|character| !character.is_whitespace()) {
+                " "
+            } else {
+                ""
+            }
+        };
+        let leading = gap(before.chars().next_back());
+        let trailing = gap(after.chars().next());
+        editor.insert_text_at_cursor(&format!("{leading}{paths}{trailing}"));
     }
 
     /// Park a clipboard read started by the frame loop (right-click). The text is applied on a later frame.
@@ -8750,12 +8838,13 @@ impl InteractiveMode {
             return false;
         }
         self.clipboard_blocks_submission = true;
+        let clipboard = self.clipboard.clone();
         self.park_action(
             async move {
                 let mut applied = Vec::new();
                 for copy in copies {
                     applied.push(match copy.filter(|text| !text.is_empty()) {
-                        Some(text) => crate::interactive_clipboard::copy(&text)
+                        Some(text) => copy_to_clipboard(&text, clipboard.as_ref())
                             .await
                             .map(CopyOutcome::Copied),
                         None => Ok(CopyOutcome::Empty),
@@ -8767,12 +8856,10 @@ impl InteractiveMode {
                 mode.clipboard_blocks_submission = false;
                 for result in applied {
                     match result {
-                        Ok(CopyOutcome::Copied(sequence)) => {
-                            if let Some(sequence) = sequence {
-                                maho_tui::process_stdio::stdout_write(&sequence);
-                            }
-                            mode.show_status("Copied selected message to clipboard".into());
-                        }
+                        Ok(CopyOutcome::Copied(copy)) => mode.finish_text_copy(
+                            Ok(copy),
+                            CopyFlash::Status("Copied selected message to clipboard".into()),
+                        ),
                         Ok(CopyOutcome::Empty) => {
                             mode.show_error("Selected entry has no text to copy")
                         }
@@ -8959,7 +9046,7 @@ impl InteractiveMode {
             })),
             None,
             Some(filter),
-            std::env::var("HOME").ok(),
+            home_dir(),
         );
         let copies = self.tree_copies.clone();
         selector.on_copy = Some(Box::new(move |text| {
@@ -10158,7 +10245,7 @@ impl InteractiveMode {
                 })),
                 Some(true),
                 self.host_session_file().as_deref(),
-                std::env::var("HOME").ok(),
+                home_dir(),
             )));
             return Ok(true);
         }
@@ -12162,6 +12249,7 @@ impl InteractiveMode {
             Some(&provider.name),
             None,
         );
+        dialog.set_open_browser(self.open_browser.clone());
         if provider.id == "amazon-bedrock" && provider.auth_type == AuthSelectorAuthType::ApiKey {
             dialog.show_details(&[
                 self.theme.fg(
@@ -14071,6 +14159,9 @@ impl InteractiveMode {
                 NotificationStyle::Warning => self.show_warning(&text),
                 NotificationStyle::Info => self.show_status(text),
             },
+            UiRequest::ClipboardSequence(sequence) => {
+                self.pending_terminal_writes.push_str(&sequence);
+            }
             UiRequest::Title(title) => self.terminal_title = Some(title),
             // senpi `themeController.setThemeInstance`: auto-sync stops and the instance is applied.
             UiRequest::ThemeInstance(theme) => {
@@ -14428,7 +14519,7 @@ impl InteractiveMode {
                         .map(|deadline| Box::new(move || deadline()) as Box<dyn Fn() -> u64>),
                     pending_count,
                     theme: self.theme.clone(),
-                    env: std::env::vars().collect(),
+                    env: maho_support::utf8_env(),
                     mouse_capture_active: self.terminal_mouse_mode() != "off",
                     on_option_click: Some(Box::new(move |index| {
                         actions
@@ -14870,7 +14961,7 @@ impl InteractiveMode {
         });
         crate::components::footer::FooterSnapshot {
             cwd: self.host_cwd(),
-            home: std::env::var("HOME").ok(),
+            home: home_dir(),
             branch: self.footer_data.git_branch(),
             session_name: self.host_session_name(),
             cache_read: cache_read as f64,
@@ -16114,7 +16205,22 @@ fn get_built_in_command_conflict_diagnostics(
     }).collect()
 }
 
+/// The user's home folder as text.
+fn home_dir() -> Option<String> {
+    maho_support::home_dir().map(|home| home.to_string_lossy().into_owned())
+}
+
 pub fn get_path_command_argument(text: &str, command: &str) -> Option<String> {
+    path_command_argument(text, command, home_dir().as_deref(), cfg!(windows))
+}
+
+/// [`get_path_command_argument`] for a given home. Without one, `~` stays as typed.
+fn path_command_argument(
+    text: &str,
+    command: &str,
+    home: Option<&str>,
+    windows: bool,
+) -> Option<String> {
     let args = text.strip_prefix(command)?.strip_prefix(' ')?.trim_start();
     let first = args.chars().next()?;
     let path = if matches!(first, '\'' | '"') {
@@ -16123,15 +16229,13 @@ pub fn get_path_command_argument(text: &str, command: &str) -> Option<String> {
     } else {
         args.split_whitespace().next()?
     };
-    if path == "~" {
-        std::env::var("HOME").ok()
-    } else if let Some(relative) = path.strip_prefix("~/") {
-        std::env::var("HOME")
-            .ok()
-            .map(|home| format!("{home}/{relative}"))
-    } else {
-        Some(path.into())
-    }
+    let below_home = path.strip_prefix('~').filter(|rest| {
+        rest.is_empty() || rest.starts_with('/') || (windows && rest.starts_with('\\'))
+    });
+    Some(match (below_home, home) {
+        (Some(rest), Some(home)) => format!("{home}{rest}"),
+        _ => path.into(),
+    })
 }
 
 /// A single `1`-`9` keystroke, which senpi's question chords treat as an option choice.
@@ -16837,6 +16941,19 @@ pub(crate) fn format_debug_log(
     data
 }
 
+async fn copy_to_clipboard(
+    text: &str,
+    clipboard: &dyn maho_core::utils::clipboard_command::ClipboardIo,
+) -> Result<maho_core::utils::clipboard::TextCopy, String> {
+    maho_core::utils::clipboard::copy_text_with(
+        text,
+        &maho_core::utils::clipboard_command::clipboard_env(),
+        maho_tui::native_platform::node_platform(),
+        clipboard,
+    )
+    .await
+}
+
 fn quote_if_needed(value: &str) -> String {
     if !value.is_empty()
         && value
@@ -17089,6 +17206,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn path_arguments_start_at_the_home_folder() {
+        let home = Some(r"C:\Users\me");
+        for (argument, home, windows, expected) in [
+            ("~/x.html", home, true, r"C:\Users\me/x.html"),
+            (r"~\x.jsonl", home, true, r"C:\Users\me\x.jsonl"),
+            ("~", home, true, r"C:\Users\me"),
+            ("'~/a b.html'", Some("/home/me"), false, "/home/me/a b.html"),
+            // Elsewhere a backslash is part of the name.
+            (r"~\x.jsonl", Some("/home/me"), false, r"~\x.jsonl"),
+            ("~x", Some("/home/me"), false, "~x"),
+            ("~/x.html", None, false, "~/x.html"),
+            ("~", None, true, "~"),
+        ] {
+            assert_eq!(
+                path_command_argument(&format!("/export {argument}"), "/export", home, windows)
+                    .as_deref(),
+                Some(expected),
+                "{argument}"
+            );
+        }
+    }
+
+    #[test]
     fn chatgpt_logout_status_warns_only_when_remote_revocation_is_unconfirmed() {
         use maho_ai::auth::types::OAuthRevocationResult;
         let message = "Logged out of ChatGPT Subscription";
@@ -17137,7 +17277,7 @@ mod tests {
             let consumed = InteractiveMode::entry_message_count(&entry);
             eprintln!(
                 "RP2_OWNER {}",
-                serde_json::json!({"tag": "projection", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"entry":entry,"count":consumed,"materialized":session_entry_to_context_messages(&entry)}})
+                serde_json::json!({"tag": "projection", "argv": maho_support::args_lossy().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"entry":entry,"count":consumed,"materialized":session_entry_to_context_messages(&entry)}})
             );
             assert_eq!(consumed, session_entry_to_context_messages(&entry).len());
         }
@@ -17426,7 +17566,7 @@ mod tests {
 
         eprintln!(
             "RP2_OWNER {}",
-            serde_json::json!({"tag": "weak", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"strong":released.strong_count(),"upgrade":released.upgrade().is_some(),"ordered":history.ordered.len(),"calls":*calls.borrow()}})
+            serde_json::json!({"tag": "weak", "argv": maho_support::args_lossy().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"strong":released.strong_count(),"upgrade":released.upgrade().is_some(),"ordered":history.ordered.len(),"calls":*calls.borrow()}})
         );
         assert!(released.upgrade().is_none());
         assert_eq!(history.ordered.len(), 3);

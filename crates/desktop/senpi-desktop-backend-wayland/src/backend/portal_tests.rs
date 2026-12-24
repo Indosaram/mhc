@@ -3,7 +3,7 @@
 //! the no-input-path failure.
 
 use senpi_desktop_core::backend::{Backend, DeliveryMode};
-use senpi_desktop_core::error::{DesktopError, ErrorCode};
+use senpi_desktop_core::error::{DesktopError, ErrorCode, TccPermission};
 use senpi_desktop_core::types::Target;
 
 use super::tests::FR;
@@ -40,11 +40,19 @@ fn without_portal_or_libei_socket_input_is_unavailable_and_refused() {
 
     // When
     let capabilities = backend.capabilities();
+    let gated = backend.permission_denied(TccPermission::Accessibility);
     let typed = backend.type_text(&Target::Desktop, "hello", DeliveryMode::Background);
 
-    // Then
+    // Then: the gate names the missing portal, not a permission to grant
     assert_eq!(capabilities.input_permission, "unavailable");
     assert!(!capabilities.input);
+    assert_eq!(gated.code, ErrorCode::InputFailed);
+    assert!(
+        gated.message.starts_with(INPUT_PATH_REQUIRED)
+            && gated.message.contains("no RemoteDesktop interface"),
+        "{}",
+        gated.message
+    );
     let error = typed.expect_err("input without a path must fail");
     assert_eq!(error.code, ErrorCode::InputFailed);
     assert!(
@@ -104,6 +112,11 @@ fn a_refused_remote_desktop_session_is_permission_denied() {
 
     // Then
     let error = typed.expect_err("a refused session must fail");
+    assert_eq!(
+        backend.permission_denied(TccPermission::Accessibility),
+        error,
+        "later requests are refused for the same reason"
+    );
     assert_eq!(error.code, ErrorCode::PermissionDenied);
     assert!(
         error.message.starts_with("RemoteDesktop permission"),

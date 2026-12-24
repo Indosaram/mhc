@@ -39,7 +39,7 @@
 - **Telemetry is off by default.** No usage data, prompt texts, paths or attribution headers leave your machine unless you explicitly turn telemetry on. When enabled, telemetry sends non-sensitive runtime metrics (tool durations, model names, error codes; never file contents or prompt text). To enable, set `"telemetry": { "enabled": true }` in `~/.omo/omo.jsonc` or `"enableInstallTelemetry": true` in `~/.omo/agent/settings.json`.
 - **GeoIP is never collected.** Even when telemetry is enabled, IP geolocation is permanently suppressed (`$geoip_disable: true`).
 - **People profiling is off by default.** Long-term memory extracts project and primary-user facts, but third-party person profiling (`people/<slug>/`) is disabled unless opted in via `"memory": { "people": { "enabled": true } }` in `~/.omo/omo.jsonc`.
-- **Optional guarded permission preset.** The default preset is `full-access`, as in OmO. Set `"permissionPreset": "guarded"` in `settings.json` (or `--permission-preset guarded`) to let tools operate freely within the project root and mhc-owned directories (`~/.omo/agent`, sessions, memory) while access to external directories, protected credentials (`auth.json`), or system temp roots requires interactive confirmation. In headless mode (`-p`) or subagent tasks, outside-project access is then refused with an override hint.
+- **Optional guarded permission preset.** The default preset is `full-access`, as in OmO. Set `"permissionPreset": "guarded"` in `settings.json` (or `--permission-preset guarded`) to let tools operate freely within the project root and mhc-owned directories (`~/.omo/agent`, sessions, memory) while access to external directories, protected credentials (`auth.json` and the older credential files beside it), or system temp roots requires interactive confirmation. In headless mode (`-p`) or subagent tasks, outside-project access is then refused with an override hint.
 - **Secret environment variable scrubbing.** Commands the model runs (bash, background sessions, monitors and the eval kernel) do not see secret-looking variables such as `GH_TOKEN`, `*_TOKEN`, `*_API_KEY`, `*_SECRET`, `*_AUTH` or `DATABASE_URL`, so `gh` with only `GH_TOKEN` set is not signed in there. Allow one with `"bashEnvPassthrough": ["GH_TOKEN"]` in `settings.json`, or turn scrubbing off with `"bashEnvScrub": false`. If settings cannot be loaded, bash, background and monitor commands are refused.
 - **Optional bash sandbox.** Enable OS-level write confinement for shell commands on Linux (`bwrap`) and macOS (`sandbox-exec`) by setting `"bashSandbox": "auto"` or `"bashSandbox": "required"` (default is `"off"`). It covers bash, background sessions and monitors, not the eval kernel or `!` commands. Windows has no sandbox, so `"required"` refuses every command there.
 - **Desktop control is opt-in.** The model can act on this machine's desktop only after you run `/computer on` in the session.
@@ -89,12 +89,14 @@ Start `mhc` in Windows Terminal or PowerShell. In a Git Bash window use `winpty 
 
 ```bash
 mhc update           # Check and upgrade to the latest release
-mhc update --force   # Bypass version checks and force re-install latest release
+mhc update --force   # Verify the latest release and repair the installed copy (never downgrades)
 mhc update --all     # Update both installed resource packages and native mhc
 ```
 
 - **Session Safety & Rollback**: Running sessions keep the version they started with; new sessions use the new one. Automatic atomic rollback restores the previous version if the new one fails its check.
 - **Automatic Updates**: An interactive session checks for a newer release in the background at every startup and every few minutes while it runs, and installs it, signed releases only. Set `"autoUpdate": false` in `~/.omo/agent/settings.json` to get only an "Update Available" notice instead.
+- **Repair**: Running the installer again repairs a damaged install or a missing `mhc`; close all mhc sessions first.
+- **macOS permissions**: mhc needs its own Full Disk Access grant; see [macOS privacy permissions](docs/configuration.md#macos-privacy-permissions).
 
 ## Quick start
 

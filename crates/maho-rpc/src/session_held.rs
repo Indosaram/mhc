@@ -113,14 +113,9 @@ pub struct HostGenerationProbes<'a, P: ProcessProbes> {
 }
 impl<'a, P: ProcessProbes> HostGenerationProbes<'a, P> {
     pub fn from_process_env(inner: &'a P) -> Self {
-        // `vars()` panics on a non-UTF-8 value; such a variable cannot name a host generation anyway.
         Self {
             inner,
-            env: std::env::vars_os()
-                .filter_map(|(key, value)| {
-                    Some((key.into_string().ok()?, value.into_string().ok()?))
-                })
-                .collect(),
+            env: maho_support::utf8_env(),
         }
     }
 }
@@ -143,6 +138,9 @@ impl<P: ProcessProbes> ProcessProbes for HostGenerationProbes<'_, P> {
     }
     async fn process_start_ms(&self, pid: u32) -> maho_core::schedule::Result<Option<u64>> {
         self.inner.process_start_ms(pid).await
+    }
+    fn boot_id(&self) -> Option<String> {
+        self.inner.boot_id()
     }
 }
 #[async_trait::async_trait]

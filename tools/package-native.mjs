@@ -12,7 +12,7 @@
 // The staged layout is exactly what the native runtime resolves at startup:
 //
 //   <staging>/mhc             the payload CLI binary (runs from R/versions/<version>/ once installed)
-//   <staging>/mhc-launcher    the stable launcher: installers copy it to the install root as `mhc` and updates never replace it
+//   <staging>/mhc-launcher    the stable launcher: installers copy it to the install root as `mhc`; an update replaces it only when the package carries a different one, and puts the old one back when that fails
 //   <staging>/mhc-lsp         the native LSP daemon binary (packaged_runtime_defaults: exe sibling)
 //   <staging>/mhc-ast-grep    the native ast-grep MCP server (AstGrepComponent entry: exe sibling)
 //   <staging>/mhc-git-bash    the git-bash MCP sibling (exe sibling)

@@ -38,7 +38,8 @@
   snapshot trees), `std::sync::Mutex` instead of `parking_lot`.
 - mhc's own, without an upstream original (2026-12-23): a failed or cancelled run keeps its delta as
   a patch (upstream skips capture), patches are never overwritten, and copied trees with a Cargo
-  target directory get fresh `.rs` times. OmO's public changelog entry for the same feature, which
+  target directory get fresh `.rs` times. On Windows without the right to make symlinks, links become
+  junctions or copies. A refused fuse-overlayfs mount falls back to the next backend. OmO's public changelog entry for the same feature, which
   says that it keeps a patch, was seen beforehand; none of its code was used.
 - Not ported: git-dir detaching and submodule handling, nested repositories, AI commit messages, kept-alive
   children, the `worktree` CLI.

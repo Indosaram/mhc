@@ -205,6 +205,7 @@ pub async fn execute_bash_with_operations(
             signal: execution_signal.clone(),
             timeout: None,
             env: options.env,
+            non_utf8_env: crate::env_scrub::non_utf8_env(None),
             session_id: None,
         },
     );

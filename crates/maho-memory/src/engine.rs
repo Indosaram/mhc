@@ -605,6 +605,9 @@ pub struct CommittedFile {
     pub bytes: u64,
     /// `None` when the file is over [`MAX_PROJECTED_FILE_BYTES`].
     pub content: Option<String>,
+    /// The file is not UTF-8: `content` has replacement characters where bytes were lost. It can be
+    /// shown or searched, never stored or sent as the note.
+    pub damaged: bool,
 }
 
 /// The paths a write touched, and the git commit that recorded them.
@@ -1021,10 +1024,10 @@ impl MemoryStore {
             .into_iter()
             .map(|blob| {
                 let bytes = sizes.get(&blob.path).copied().unwrap_or(0);
+                let body = contents.get(&blob.oid);
                 CommittedFile {
-                    content: (bytes <= MAX_PROJECTED_FILE_BYTES)
-                        .then(|| contents.get(&blob.oid).cloned())
-                        .flatten(),
+                    content: body.map(|body| String::from_utf8_lossy(body).into_owned()),
+                    damaged: body.is_some_and(|body| std::str::from_utf8(body).is_err()),
                     path: blob.path,
                     bytes,
                 }
@@ -1278,7 +1281,7 @@ pub fn read_session_file(path: &Path) -> Option<(String, Vec<Value>)> {
 
 /// The identity line `/memory status` and `mhc memory status` print first.
 pub fn status_line(root: &Path, view: &Value, cwd: &Path) -> String {
-    if lane_child(&std::env::vars().collect()) {
+    if lane_child(&maho_support::utf8_env().into_iter().collect()) {
         return "Memory engine: off in a memory lane child".to_owned();
     }
     if !git_available() {
@@ -1439,6 +1442,62 @@ pub fn acquire_lock(path: &Path, purpose: &str, wait: Duration) -> Result<Writer
     }
 }
 
+/// What the working tree has at a path. Only a missing file is [`OnDisk::Absent`]: content that
+/// is not text is somebody's file all the same.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OnDisk {
+    Absent,
+    Text(String),
+    /// Bytes that are not UTF-8.
+    NotText,
+}
+
+impl OnDisk {
+    /// `Err` when the file cannot be read, which says nothing about what it holds.
+    pub(crate) fn read(path: &Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(Self::Text(text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::Absent),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => Ok(Self::NotText),
+            Err(error) => Err(format!("{}: {error}", path.display())),
+        }
+    }
+
+    /// Whether the path holds exactly `text` (`None`: no file).
+    pub(crate) fn is(&self, text: Option<&str>) -> bool {
+        match self {
+            Self::Absent => text.is_none(),
+            Self::Text(own) => text == Some(own),
+            Self::NotText => false,
+        }
+    }
+}
+
+impl From<Option<&str>> for OnDisk {
+    fn from(text: Option<&str>) -> Self {
+        text.map_or(Self::Absent, |text| Self::Text(text.to_owned()))
+    }
+}
+
+/// The text a write to `path` starts from: `None` only when there is no file, `Err` when there is
+/// one that is not text or cannot be read, and so must not be written over.
+pub(crate) fn text_if_there(path: &Path) -> Result<Option<String>, String> {
+    match OnDisk::read(path)? {
+        OnDisk::Absent => Ok(None),
+        OnDisk::Text(text) => Ok(Some(text)),
+        OnDisk::NotText => Err(format!("{}: not UTF-8 text", path.display())),
+    }
+}
+
+/// The bytes of `path`, `None` only when there is no file.
+pub(crate) fn read_if_there(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
 /// Write through a temp file and rename, so a reader sees the old file or the new one.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -1446,8 +1505,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     let temp = path.with_extension(format!("tmp-{}", crate::random_ids::random_id()));
     std::fs::write(&temp, bytes)
-        .and_then(|()| std::fs::rename(&temp, path))
-        .map_err(|error| format!("{}: {error}", path.display()))
+        .and_then(|()| maho_support::rename_over(&temp, path))
+        .map_err(|error| {
+            let _ignored = std::fs::remove_file(&temp);
+            format!("{}: {error}", path.display())
+        })
 }
 
 /// Restore files to the bytes they had (or their absence).
@@ -1470,17 +1532,40 @@ pub fn restore_snapshot(repo: &Path, snapshot: &BTreeMap<String, Option<Vec<u8>>
     }
 }
 
-/// Snapshot the current bytes of `paths`.
-pub fn snapshot_files(repo: &Path, paths: &BTreeSet<String>) -> BTreeMap<String, Option<Vec<u8>>> {
+/// Snapshot the current bytes of `paths`. A file that cannot be read is an error: taken as absent,
+/// [`restore_snapshot`] would delete it.
+pub fn snapshot_files(
+    repo: &Path,
+    paths: &BTreeSet<String>,
+) -> Result<BTreeMap<String, Option<Vec<u8>>>, String> {
     paths
         .iter()
-        .map(|path| (path.clone(), std::fs::read(repo.join(path)).ok()))
+        .map(|path| Ok((path.clone(), read_if_there(&repo.join(path))?)))
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_has_no_snapshot_that_would_delete_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("dir");
+        let paths = BTreeSet::from(["a.md".to_owned()]);
+        assert_eq!(
+            snapshot_files(dir.path(), &paths),
+            Ok(BTreeMap::from([("a.md".to_owned(), None)]))
+        );
+        let file = dir.path().join("a.md");
+        std::fs::write(&file, "mine\n").expect("write");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        // Permissions do not stop root.
+        if std::fs::read(&file).is_err() {
+            snapshot_files(dir.path(), &paths).expect_err("unreadable");
+        }
+    }
 
     #[test]
     fn identities_match_existing_stores() {
@@ -1793,6 +1878,19 @@ mod tests {
         ] {
             assert!(!is_content_path(path), "{path}");
         }
+    }
+
+    #[test]
+    fn an_atomic_write_that_fails_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("state.json");
+        write_atomic(&path, b"one").expect("written");
+        write_atomic(&path, b"two").expect("replaced");
+        assert_eq!(std::fs::read(&path).expect("content"), b"two");
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).expect("folder");
+        write_atomic(&folder, b"x").expect_err("a folder is in the way");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 2);
     }
 
     #[test]

@@ -6,6 +6,8 @@ pub const DEFAULT_HANDOFF_READINESS_MS: u64 = 30_000;
 pub struct SuccessorLaunchOptions {
     pub launch: crate::host_launch::HostLaunch,
     pub env: std::collections::HashMap<String, String>,
+    /// The names the handoff's overrides deleted (`host_spawn_environment::removed_names`).
+    pub removed_env: Vec<String>,
     pub instance_id: String,
     pub generation: u64,
     pub launch_profile_id: String,
@@ -71,15 +73,14 @@ pub async fn start_successor_gated(
         ))
         .collect();
     let env = options.env;
+    let removed_env = options.removed_env;
     let configure = |command: &mut tokio::process::Command| {
+        crate::host_spawn_environment::set_host_environment(command, env, &removed_env);
         command
-            .env_clear()
-            .envs(env)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(stderr);
-        #[cfg(unix)]
-        command.process_group(0);
+        crate::host_ensure::detach_from_terminal(command);
     };
     #[cfg(unix)]
     let spawned = crate::mcp_presenter_bootstrap::spawn_with_presenter_bootstrap(
@@ -124,7 +125,7 @@ pub async fn start_successor_gated(
         let process_start_time = wait_for_start_time(
             pid,
             SUCCESSOR_START_TIME_WAIT_MS,
-            read_start_time_off_runtime,
+            |pid| std::future::ready(crate::host_reservations::read_process_start_time(pid)),
             crate::host_reservations::process_is_live,
         )
         .await
@@ -251,13 +252,6 @@ pub async fn wait_for_start_time<F: std::future::Future<Output = Option<String>>
     Err(std::io::Error::other(format!(
         "spawned daemon pid {pid} had no process start time"
     )))
-}
-/// The start-time read runs on the blocking pool: on Windows it spawns powershell synchronously.
-async fn read_start_time_off_runtime(pid: u32) -> Option<String> {
-    tokio::task::spawn_blocking(move || crate::host_reservations::read_process_start_time(pid))
-        .await
-        .ok()
-        .flatten()
 }
 fn restore_boot_settings(
     paths: &crate::host_daemon_paths::HostDaemonPaths,

@@ -500,7 +500,7 @@ async fn land(
         )
         .await?;
     }
-    tokio::fs::rename(temp, target)
+    crate::session_file_replace::rename_over_async(&temp, target)
         .await
         .map_err(|e| e.to_string())?;
     super::remove(staged).await?;

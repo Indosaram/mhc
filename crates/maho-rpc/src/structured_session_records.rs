@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 /// The engine-socket compact-updates rollout flag (`<brand>_ENGINE_SOCKET_COMPACT_UPDATES`), explicit
 /// `1`/`true` only. Off, no session holds a structured subscription and every destination keeps its bytes.
 pub fn structured_lane_enabled() -> bool {
-    let env: HashMap<String, String> = std::env::vars().collect();
+    let env: HashMap<String, String> = maho_support::utf8_env();
     matches!(
         maho_core::brand::env_value("ENGINE_SOCKET_COMPACT_UPDATES", &env).as_deref(),
         Some("1" | "true")

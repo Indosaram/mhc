@@ -117,7 +117,7 @@ impl SupervisorDrain {
         }
         (self.begin_stopping)();
         supervisor_log("draining into the next generation");
-        let grace_ms = crate::host_lifecycle::resolve_handoff_grace_ms(&std::env::vars().collect());
+        let grace_ms = crate::host_lifecycle::resolve_handoff_grace_ms(&maho_support::utf8_env());
         let this = Arc::clone(self);
         *self
             .grace
@@ -220,7 +220,7 @@ fn on_public_socket_loss(
 /// The decision core of senpi `watchWin32ChildIdentity`: a child whose identity changes or disappears has exited
 /// even when no exit event came. A failed baseline read is UNKNOWN, so the watch then relies on its own
 /// comparisons; an absent identity is only believed once the pid probe agrees the child is gone, and only after
-/// two consecutive confirmations (a loaded runner's timed-out probe means UNKNOWN, never death).
+/// two consecutive confirmations (a probe the system did not answer means UNKNOWN, never death).
 #[derive(Debug, Default)]
 pub struct ChildIdentityWatch {
     baseline: Option<String>,
@@ -245,26 +245,15 @@ impl ChildIdentityWatch {
     }
 }
 /// win32 only: polls the child's start identity every 500 ms until it is gone or `shutting_down` turns true, then
-/// calls `on_gone` once (senpi `watchWin32ChildIdentity`). The probe is a bounded 1 s read run off the runtime.
+/// calls `on_gone` once (senpi `watchWin32ChildIdentity`). senpi bounds its probe because that is a child process; this
+/// one is an in-process read, so it runs right here and no two reads can overlap.
 pub fn watch_win32_child_identity(
     pid: u32,
     shutting_down: impl Fn() -> bool + Send + 'static,
     on_gone: impl FnOnce() + Send + 'static,
 ) -> tokio::task::JoinHandle<()> {
+    let mut watch = ChildIdentityWatch::new(crate::host_reservations::read_process_start_time(pid));
     tokio::spawn(async move {
-        let read = |pid: u32| async move {
-            tokio::time::timeout(
-                std::time::Duration::from_millis(1_000),
-                tokio::task::spawn_blocking(move || {
-                    crate::host_reservations::read_process_start_time(pid)
-                }),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten()
-        };
-        let mut watch = ChildIdentityWatch::new(read(pid).await);
         let mut ticker = tokio::time::interval(std::time::Duration::from_millis(500));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -272,7 +261,7 @@ pub fn watch_win32_child_identity(
             if shutting_down() {
                 return;
             }
-            let current = read(pid).await;
+            let current = crate::host_reservations::read_process_start_time(pid);
             let live = crate::host_reservations::process_is_live(pid);
             if watch.observe(current.as_deref(), live) {
                 on_gone();
@@ -304,6 +293,39 @@ mod tests {
         assert!(!unknown.observe(Some("200"), true));
         assert!(!unknown.observe(None, false));
         assert!(unknown.observe(None, false));
+    }
+    #[test]
+    fn identity_watch_matches_this_process_and_reports_another_start_for_its_pid() {
+        let own = std::process::id();
+        let read = || crate::host_reservations::read_process_start_time(own);
+        let live = crate::host_reservations::process_is_live(own);
+        assert!(read().is_some() && live);
+        let mut same = ChildIdentityWatch::new(read());
+        assert!(!same.observe(read().as_deref(), live));
+        let mut reused = ChildIdentityWatch::new(Some("1".into()));
+        assert!(reused.observe(read().as_deref(), live));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn the_child_watch_reports_an_exited_child_and_never_a_running_one() {
+        let running = watch_win32_child_identity(
+            std::process::id(),
+            || false,
+            || panic!("this process still runs"),
+        );
+        let child = crate::host_reservations::exited_child();
+        let (gone_tx, gone) = tokio::sync::oneshot::channel();
+        watch_win32_child_identity(
+            child.id(),
+            || false,
+            move || {
+                let _ = gone_tx.send(());
+            },
+        )
+        .await
+        .unwrap();
+        gone.await.unwrap();
+        assert!(!running.is_finished());
+        running.abort();
     }
     #[cfg(unix)]
     #[tokio::test]

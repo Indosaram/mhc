@@ -6,6 +6,9 @@
 //! `$/cancel` on its own task, so replies may leave out of order. A writer
 //! task owns the output behind a bounded channel. Queued notifications are
 //! written right after each reply (see [`crate::outbox`]).
+//!
+//! The end of the input means that the client is gone, however it ended:
+//! input it asked for stops, while reads are still answered.
 
 use std::collections::HashMap;
 use std::io;
@@ -13,7 +16,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use senpi_desktop_core::error::DesktopError;
-use senpi_desktop_core::methods::Method;
+use senpi_desktop_core::methods::{Effect, Method};
 use senpi_desktop_core::protocol::{MethodRejection, RequestId, RpcRequest};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -24,6 +27,7 @@ use tokio::task::JoinSet;
 use crate::engine::{Engine, SessionCall};
 use crate::route::Route;
 use crate::rpc::{failure_line, reply_line, Failure};
+use crate::termination::Termination;
 
 /// Reply lines buffered ahead of a slow reader of the output.
 const OUTBOUND_CAPACITY: usize = 256;
@@ -35,26 +39,48 @@ struct Queued {
     cancel: oneshot::Receiver<()>,
 }
 
-/// Cancel handles of the requests of this connection that await a reply.
+/// The cancel handle of a request that awaits a reply.
+struct Cancel {
+    sender: oneshot::Sender<()>,
+    /// Whether the request changes the desktop.
+    acts: bool,
+}
+
+/// The requests of this connection that await a reply.
 #[derive(Clone, Default)]
-struct InFlight(Arc<Mutex<HashMap<RequestId, oneshot::Sender<()>>>>);
+struct InFlight(Arc<Mutex<HashMap<RequestId, Cancel>>>);
 
 impl InFlight {
     /// `None` when `id` is already in flight.
-    fn register(&self, id: &RequestId) -> Option<oneshot::Receiver<()>> {
+    fn register(&self, id: &RequestId, acts: bool) -> Option<oneshot::Receiver<()>> {
         let mut requests = self.0.lock();
         if requests.contains_key(id) {
             return None;
         }
-        let (cancel, cancelled) = oneshot::channel();
-        requests.insert(id.clone(), cancel);
+        let (sender, cancelled) = oneshot::channel();
+        requests.insert(id.clone(), Cancel { sender, acts });
         Some(cancelled)
     }
 
     fn cancel(&self, id: &RequestId) {
         if let Some(cancel) = self.0.lock().remove(id) {
             // A request that is answering right now no longer listens.
-            cancel.send(()).unwrap_or(());
+            cancel.sender.send(()).unwrap_or(());
+        }
+    }
+
+    /// Cancels the requests that change the desktop.
+    fn cancel_acts(&self) {
+        self.cancel_where(|request| request.acts);
+    }
+
+    fn cancel_all(&self) {
+        self.cancel_where(|_| true);
+    }
+
+    fn cancel_where(&self, wanted: impl Fn(&Cancel) -> bool) {
+        for (_, cancel) in self.0.lock().extract_if(|_, request| wanted(request)) {
+            cancel.sender.send(()).unwrap_or(());
         }
     }
 
@@ -63,12 +89,18 @@ impl InFlight {
     }
 }
 
-/// Serves requests from `reader` until it ends, then answers every request
-/// still in flight before returning.
+/// Serves requests from `reader` until it ends or the engine is asked to end.
+/// Input still in flight is then cancelled; reads are answered first unless the
+/// engine was asked to end.
 ///
 /// # Errors
 /// Reading the input or writing the output failed.
-pub async fn serve_connection<R, W>(engine: Arc<Engine>, reader: R, writer: W) -> io::Result<()>
+pub async fn serve_connection<R, W>(
+    engine: Arc<Engine>,
+    reader: R,
+    writer: W,
+    mut termination: Termination,
+) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -77,20 +109,32 @@ where
     let writer = tokio::spawn(write_lines(writer, lines));
     let (queue, queued) = mpsc::unbounded_channel();
     let in_flight = InFlight::default();
-    let dispatcher = tokio::spawn(dispatch(
+    let mut dispatcher = tokio::spawn(dispatch(
         Arc::clone(&engine),
         queued,
         out.clone(),
         in_flight.clone(),
     ));
-    let read = read_requests(&engine, reader, &out, &queue, &in_flight).await;
+    let read = tokio::select! {
+        read = read_requests(&engine, reader, &out, &queue, &in_flight) => read,
+        () = termination.requested() => Ok(()),
+    };
+    in_flight.cancel_acts();
     drop((queue, out));
-    let dispatched = dispatcher.await.map_err(io::Error::other);
-    let written = writer
-        .await
-        .map_err(io::Error::other)
-        .and_then(|written| written);
-    read.and(dispatched).and(written)
+    let dispatched = tokio::select! {
+        dispatched = &mut dispatcher => dispatched,
+        () = termination.requested() => {
+            in_flight.cancel_all();
+            dispatcher.await
+        }
+    };
+    // An engine asked to end does not wait for a client that stopped reading.
+    let written = tokio::select! {
+        biased;
+        written = writer => written.map_err(io::Error::other).and_then(|written| written),
+        () = termination.requested() => Ok(()),
+    };
+    read.and(dispatched.map_err(io::Error::other)).and(written)
 }
 
 async fn read_requests<R: AsyncRead + Unpin>(
@@ -149,7 +193,8 @@ fn handle_line(
         (Route::Immediate(_) | Route::Session(_), None) => None,
         (Route::Immediate(outcome), Some(id)) => Some(reply_line(id, outcome)),
         (Route::Session(call), Some(id)) => {
-            let Some(cancel) = in_flight.register(&id) else {
+            let acts = matches!(call, SessionCall::Op(_)) && method.spec().effect == Effect::Exec;
+            let Some(cancel) = in_flight.register(&id, acts) else {
                 let duplicate =
                     Failure::InvalidRequest("a request with this id is already in flight".into());
                 return Some(failure_line(Some(id), duplicate));

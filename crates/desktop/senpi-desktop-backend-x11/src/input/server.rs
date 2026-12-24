@@ -6,7 +6,7 @@
 use senpi_desktop_core::error::CoreResult;
 use x11rb::protocol::xproto::Window;
 
-use super::keys::Keymap;
+use super::keys::{Keymap, Stroke};
 
 /// A root-coordinate point and the same point in the target window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +46,17 @@ pub enum SentEvent {
 pub trait InputServer {
     fn root(&self) -> Window;
     fn keymap(&self) -> CoreResult<Keymap>;
+    /// The keyboard group (layout) in effect, from 0.
+    fn active_group(&self) -> CoreResult<u8>;
+    /// How many groups the widest key of the keyboard has, at least 1.
+    fn group_count(&self) -> CoreResult<u8>;
+    /// Every keycode of the modifier map with the modifier bit it holds.
+    fn modifier_map(&self) -> CoreResult<Vec<Stroke>>;
+    /// Replaces the keysyms of `code`; in effect once this returns.
+    fn set_keysyms(&self, code: u8, keysyms: &[u32]) -> CoreResult<()>;
+    /// Gives clients time to look up the keys already sent. A client reads the
+    /// keymap when it handles a key, and nothing tells when it has.
+    fn await_key_lookups(&self);
     fn fake(&self, input: FakeInput) -> CoreResult<()>;
     fn send(&self, window: Window, event: SentEvent) -> CoreResult<()>;
     /// Root `(x, y)` in `window`'s coordinates.
@@ -72,5 +83,7 @@ pub trait InputServer {
     fn parent(&self, window: Window) -> CoreResult<Option<Window>>;
     /// Raw `WM_CLASS` bytes (`instance\0class\0`); `None` when absent.
     fn wm_class(&self, window: Window) -> Option<Vec<u8>>;
+    /// Whether `window` has the property `name`, of any type.
+    fn has_property(&self, window: Window, name: &str) -> bool;
     fn flush(&self) -> CoreResult<()>;
 }

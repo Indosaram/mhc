@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Final, Literal, TypedDict, assert_never
 
@@ -55,7 +56,7 @@ BROWSERS: Final[dict[str, BrowserSpec]] = {
 CHROMIUM_PROFILE_DIRS: Final = ["Default", "Profile 1", "Profile 2"]
 
 
-def platform_base(platform: str, kind: BrowserKind) -> Path:
+def platform_base(platform: str, kind: BrowserKind, env: Mapping[str, str] = os.environ) -> Path:
     home = Path.home()
     match platform:
         case "darwin":
@@ -65,11 +66,17 @@ def platform_base(platform: str, kind: BrowserKind) -> Path:
                 case "firefox":
                     return home
                 case "chromium":
-                    return Path(os.environ.get("XDG_CONFIG_HOME", str(home / ".config")))
+                    return Path(env.get("XDG_CONFIG_HOME", str(home / ".config")))
                 case unreachable:
                     assert_never(unreachable)
         case "win32":
-            return Path(os.environ.get("LOCALAPPDATA", str(home / "AppData" / "Local")))
+            match kind:
+                case "firefox":
+                    return Path(env.get("APPDATA", str(home / "AppData" / "Roaming")))
+                case "chromium":
+                    return Path(env.get("LOCALAPPDATA", str(home / "AppData" / "Local")))
+                case unreachable:
+                    assert_never(unreachable)
         case _:
             raise UnsupportedPlatform(f"unsupported platform: {platform!r}")
 

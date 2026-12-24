@@ -235,6 +235,8 @@ pub struct HostCore {
     handover_answering: std::sync::atomic::AtomicUsize,
     /// Woken whenever a `begin_handover` answer was delivered.
     handover_answered: tokio::sync::Notify,
+    /// senpi `MultiSessionHostOptions.sessionOwner: "machine"` ([`Self::with_machine_ownership`]).
+    machine_owned: bool,
 }
 /// senpi `HostCoreGate`'s state: the idle handover, this host's endpoint (a `begin_handover` naming another agent
 /// dir is refused), and the runtime build id `get_protocol_info` reports.
@@ -407,6 +409,7 @@ impl HostCore {
             sessionless_requests: std::sync::atomic::AtomicUsize::new(0),
             handover_answering: std::sync::atomic::AtomicUsize::new(0),
             handover_answered: tokio::sync::Notify::new(),
+            machine_owned: false,
         }
     }
     /// Installs the conditional idle handover (senpi `runSocketHost` `canHandOver`): the operation judges idleness
@@ -427,9 +430,7 @@ impl HostCore {
             crate::host_idle_handover::HostIdleHandoverOptions {
                 identity: Box::new(move || crate::host_idle_handover::HostIdentityView {
                     instance_id: crate::protocol_identity::host_instance_id().to_owned(),
-                    generation: crate::protocol_identity::host_generation(
-                        &std::env::vars().collect(),
-                    ),
+                    generation: crate::protocol_identity::host_generation(&maho_support::utf8_env()),
                     runtime_build_id: Some(identity_build.clone()),
                     engine: Some(maho_core::engine_build_identity::engine_build_identity().clone()),
                 }),
@@ -677,6 +678,12 @@ impl HostCore {
         self.tool_runtime = tool_runtime;
         self
     }
+    /// A machine-owned host (senpi `sessionOwner: "machine"`, the headless engine) keeps every session it opens through a
+    /// client disconnect, unless the open asks for `retain_on_disconnect: false`, and never exits for being empty.
+    pub fn with_machine_ownership(mut self, machine_owned: bool) -> Self {
+        self.machine_owned = machine_owned;
+        self
+    }
     /// Host deployment policy; never derived from client capabilities or project settings (senpi
     /// `MultiSessionHostOptions.mcpPresenterEnforcement`): private MCP forms are enforced and
     /// `mcp_form_presenter_v1` is advertised.
@@ -716,7 +723,7 @@ impl HostCore {
     #[cfg(unix)]
     async fn start_presenter_control(
         self: &std::sync::Arc<Self>,
-    ) -> Option<tempfile_dir::PresenterDir> {
+    ) -> Option<presenter_dir::PresenterDir> {
         let adopted = self
             .presenter_bootstrap
             .lock()
@@ -727,16 +734,23 @@ impl HostCore {
             drop(bootstrap);
             return None;
         }
-        let dir = tempfile_dir::PresenterDir::create()?;
+        let unavailable = |error: std::io::Error| {
+            eprintln!("senpi rpc host: presenter control is unavailable: {error}");
+        };
+        let dir =
+            presenter_dir::PresenterDir::create(&crate::host_lifecycle::internal_host_dir_roots())
+                .map_err(unavailable)
+                .ok()?;
         let control = std::sync::Arc::new(crate::mcp_presenter_control::McpPresenterControl::new(
             std::sync::Arc::new(PresenterWriter {
                 presenters: std::sync::Arc::clone(&self.presenters),
                 fanout: std::sync::Arc::clone(&self.fanout),
             }),
             self.presenters.enable(),
-            &dir.path.join("control.sock").to_string_lossy(),
+            &dir.socket().to_string_lossy(),
         ));
-        if control.listen().await.is_err() {
+        if let Err(error) = control.listen().await {
+            unavailable(error);
             control.dispose();
             return None;
         }
@@ -1661,6 +1675,13 @@ impl HostCore {
             );
             return Ok(());
         }
+        let delegated = self
+            .connection_roles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_delegated(connection);
+        let value =
+            crate::open_retention::with_open_retention(value, delegated, self.machine_owned);
         if crate::multi_session_host_p9::handle_extended_host_command(self, connection, &value)
             .await
             .map_err(|e| e.to_string())?
@@ -1716,7 +1737,7 @@ impl HostCore {
             kind,
             command.session_id.as_deref(),
             attached,
-            || std::env::vars().collect(),
+            maho_support::utf8_env,
         ) {
             crate::session_attachment_gate::AttachmentGate::Pass => {}
             crate::session_attachment_gate::AttachmentGate::Warn(line) => eprintln!("{line}"),
@@ -1825,7 +1846,7 @@ impl HostCore {
             },
             crate::rpc_types::RpcCommandBody::GetProtocolInfo => {
                 // senpi `process.argv.slice(2)`: every CLI argument after the executable.
-                let argv = std::env::args().skip(1).collect::<Vec<_>>();
+                let argv = maho_support::args_lossy().skip(1).collect::<Vec<_>>();
                 let mut data =
                     crate::protocol_identity::host_launch_profile(&argv, &self.options.cwd)
                         .ok()
@@ -1836,7 +1857,7 @@ impl HostCore {
                                 // replace this host (#3560).
                                 crate::protocol_identity::protocol_identity_for(
                                     profile,
-                                    &std::env::vars().collect(),
+                                    &maho_support::utf8_env(),
                                     &std::path::absolute(&self.options.agent_dir)
                                         .unwrap_or_else(|_| self.options.agent_dir.clone())
                                         .to_string_lossy(),
@@ -2024,7 +2045,7 @@ impl HostCore {
                 let kernels =
                     maho_core::memory_report::kernel_registry_read::read_codemode_kernel_rows();
                 let generation =
-                    crate::protocol_identity::host_generation(&std::env::vars().collect());
+                    crate::protocol_identity::host_generation(&maho_support::utf8_env());
                 let instance_id = crate::protocol_identity::host_instance_id();
                 for row in &mut sessions {
                     let memory = session_memory(&kernels, row["sessionId"].as_str().unwrap_or(""));
@@ -3862,7 +3883,7 @@ impl HostCore {
     ) -> tokio::task::JoinHandle<()> {
         let core = std::sync::Arc::clone(self);
         tokio::spawn(async move {
-            let env: HashMap<String, String> = std::env::vars().collect();
+            let env: HashMap<String, String> = maho_support::utf8_env();
             let reader = std::sync::Arc::clone(&core);
             let publisher = std::sync::Arc::clone(&core);
             let memory = move || {
@@ -4784,17 +4805,25 @@ impl crate::mcp_presenter_control::McpPresenterWriter for PresenterWriter {
     }
 }
 #[cfg(unix)]
-mod tempfile_dir {
+mod presenter_dir {
+    use std::path::PathBuf;
+    const PREFIX: &str = "senpi-presenter-";
+    const SOCKET: &str = "control.sock";
     /// senpi `mkdtemp(join(tmpdir(), "senpi-presenter-"))`, removed with the host.
+    #[derive(Debug)]
     pub struct PresenterDir {
-        pub path: std::path::PathBuf,
+        path: PathBuf,
     }
     impl PresenterDir {
-        pub fn create() -> Option<Self> {
-            let path =
-                std::env::temp_dir().join(format!("senpi-presenter-{}", uuid::Uuid::new_v4()));
-            crate::host_daemon_paths::create_private_directory(&path).ok()?;
-            Some(Self { path })
+        /// In the first of `roots` where the control socket's path is short enough to bind.
+        pub fn create(roots: &[PathBuf]) -> std::io::Result<Self> {
+            let name = || format!("{PREFIX}{}", crate::host_socket_bind::random_suffix());
+            let root = crate::host_lifecycle::private_socket_dir_root(roots, &name(), SOCKET)?;
+            let path = crate::host_socket_bind::create_fresh_private_dir(|| root.join(name()))?;
+            Ok(Self { path })
+        }
+        pub fn socket(&self) -> PathBuf {
+            self.path.join(SOCKET)
         }
     }
     impl Drop for PresenterDir {
@@ -4875,6 +4904,46 @@ mod handoff_tests {
         assert_eq!(first.len(), r"\\.\pipe\senpi-presenter-".len() + 36);
         assert_ne!(first, presenter_pipe_path());
         assert!(!first.contains(crate::protocol_identity::host_instance_id()));
+    }
+    /// A macOS per-user temp folder is 49 bytes long and a socket path may have 103.
+    #[cfg(unix)]
+    #[test]
+    fn the_presenter_control_socket_fits_a_macos_temp_folder() {
+        let temp = std::path::PathBuf::from("/var/folders/zz/0123456789abcdefghijklmnopqrstu/T");
+        assert_eq!(temp.as_os_str().len(), 49);
+        let name = format!(
+            "senpi-presenter-{}",
+            crate::host_socket_bind::random_suffix()
+        );
+        assert_eq!(
+            crate::host_lifecycle::private_socket_dir_root(
+                &[temp.clone(), "/tmp".into()],
+                &name,
+                "control.sock"
+            )
+            .unwrap(),
+            temp
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_presenter_folder_is_private_short_and_removed_with_its_host() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let too_deep = root.path().join("x".repeat(90));
+        let dir = presenter_dir::PresenterDir::create(&[too_deep, root.path().to_owned()]).unwrap();
+        let socket = dir.socket();
+        let folder = socket.parent().unwrap();
+        assert_eq!(folder.parent(), Some(root.path()));
+        assert_eq!(
+            std::fs::metadata(folder).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        drop(dir);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+        let nowhere = std::path::PathBuf::from("/").join("x".repeat(120));
+        assert!(presenter_dir::PresenterDir::create(&[nowhere]).is_err());
     }
     fn idle_core() -> std::sync::Arc<HostCore> {
         let create_runtime: HostRuntimeFactory = std::sync::Arc::new(
@@ -6573,6 +6642,35 @@ done"#
         assert!(!core.attachments.lock().unwrap().owns(Some("gone"), "s"));
     }
     #[tokio::test]
+    async fn a_machine_owned_host_keeps_a_session_whose_client_left_unless_the_open_declined() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, mut disposed) = gated_core(temp.path());
+        let core = std::sync::Arc::into_inner(core).expect("the only holder");
+        let core = std::sync::Arc::new(core.with_machine_ownership(true));
+        let mut client = peer(&core, "c");
+        let mut opened = Vec::new();
+        for (id, retain) in [("kept", None), ("declined", Some(false))] {
+            let mut open = serde_json::json!({"id":id,"type":"open_session","cwd":temp.path()});
+            if let Some(retain) = retain {
+                open["retain_on_disconnect"] = retain.into();
+            }
+            core.handle(Some("c"), &open.to_string()).await.unwrap();
+            let reply = reply_to(&mut client, id).await;
+            assert_eq!(reply["success"], true, "{reply}");
+            opened.push(reply["data"]["sessionId"].as_str().unwrap().to_owned());
+        }
+        // What `serve_socket_connection` does once the socket is gone.
+        core.unregister_connection("c");
+        core.release_retained_attachments("c").await;
+        assert!(core.release_connection("c").await.is_empty());
+        assert!(core.has_session(&opened[0]).await);
+        assert!(!core.has_session(&opened[1]).await);
+        tokio::time::timeout(std::time::Duration::from_secs(10), disposed.recv())
+            .await
+            .expect("the declined session ends in time")
+            .expect("the dispose hook ran");
+    }
+    #[tokio::test]
     async fn attachment_commands_refuse_without_a_live_identity_or_an_attachment() {
         let core = idle_core();
         let mut client = peer(&core, "c");
@@ -6762,15 +6860,16 @@ pub struct HostShutdownSignals {
 /// The shutdown triggers a supervised host reads from its own environment: the canonical (or
 /// branded) watchdog binding the supervisor set, and the empty-exit window from the idle policy.
 pub fn host_shutdown_signals_from_env() -> HostShutdownSignals {
-    let env: HashMap<String, String> = std::env::vars().collect();
+    let env: HashMap<String, String> = maho_support::utf8_env();
     let policy = resolve_host_idle_policy(&env, None, None);
     HostShutdownSignals {
         watchdog: crate::host_internal_transport::host_watchdog_binding(),
         empty_exit_ms: Some(policy.empty_exit_ms),
     }
 }
-/// Process cleanup the embedding binary runs on SIGTERM/SIGHUP before the host exits (senpi
-/// `registerShutdownSignals` calls `killTrackedDetachedChildren`, which lives in the CLI crate).
+/// Process cleanup the embedding binary runs before the host exits on a signal or because its supervisor is gone
+/// (senpi `registerShutdownSignals` and `armHostWatchdog` call `killTrackedDetachedChildren`, which lives in the CLI
+/// crate).
 static SIGNAL_CLEANUP: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 pub fn set_host_signal_cleanup(cleanup: fn()) {
     let _ = SIGNAL_CLEANUP.set(cleanup);
@@ -6818,7 +6917,7 @@ async fn run_multi_session_host_inner(
                 {
                     eprintln!("senpi rpc host: readiness observer dropped");
                 }
-                run_stdio_host(core, tokio::io::stdin(), &std::env::vars().collect()).await
+                run_stdio_host(core, tokio::io::stdin(), &maho_support::utf8_env()).await
             }
             Some(_) => Err(std::io::Error::other(
                 "rpc host sockets are not supported on this platform yet",
@@ -6836,7 +6935,7 @@ async fn run_multi_session_host_inner(
                 {
                     eprintln!("senpi rpc host: readiness observer dropped");
                 }
-                run_stdio_host(core, tokio::io::stdin(), &std::env::vars().collect()).await
+                run_stdio_host(core, tokio::io::stdin(), &maho_support::utf8_env()).await
             }
             Some(path) => run_socket_host(core, path.to_owned(), signals, ready).await,
         }
@@ -6934,19 +7033,28 @@ async fn poll_host_commands(commands: &mut Vec<HostCommand>) -> Result<(), Strin
 }
 /// The bound host endpoint: a Unix socket, or the first instance of a Windows named pipe.
 #[cfg(unix)]
-struct HostListener(tokio::net::UnixListener);
+struct HostListener {
+    socket: tokio::net::UnixListener,
+    /// Held only for its Drop, after the socket is closed.
+    _scratch: crate::host_socket_bind::BindScratchGuard,
+}
 #[cfg(unix)]
 type HostStream = tokio::net::UnixStream;
 #[cfg(unix)]
 impl HostListener {
-    fn bind(path: &str, _secret: Option<&[u8]>) -> std::io::Result<Self> {
-        use std::os::unix::fs::PermissionsExt;
-        let listener = tokio::net::UnixListener::bind(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        Ok(Self(listener))
+    fn bind(
+        path: &str,
+        _secret: Option<&[u8]>,
+    ) -> std::io::Result<(Self, Option<crate::socket_ownership::SocketFileIdentity>)> {
+        let (socket, identity, scratch) = crate::host_socket_bind::listen_owned(path)?;
+        let listener = Self {
+            socket,
+            _scratch: scratch,
+        };
+        Ok((listener, Some(identity)))
     }
     async fn accept(&mut self) -> std::io::Result<HostStream> {
-        Ok(self.0.accept().await?.0)
+        Ok(self.socket.accept().await?.0)
     }
 }
 #[cfg(windows)]
@@ -6958,20 +7066,20 @@ struct HostListener {
 type HostStream = tokio::net::windows::named_pipe::NamedPipeServer;
 #[cfg(windows)]
 impl HostListener {
-    /// Listens on the pipe the logical path resolves to (senpi `listen` + `resolveSocketTransportAddress`).
-    fn bind(path: &str, secret: Option<&[u8]>) -> std::io::Result<Self> {
+    /// Listens on the pipe the logical path resolves to (senpi `listen` + `resolveSocketTransportAddress`). A pipe has
+    /// no entry, so there is no identity either.
+    fn bind(
+        path: &str,
+        secret: Option<&[u8]>,
+    ) -> std::io::Result<(Self, Option<crate::socket_ownership::SocketFileIdentity>)> {
         let address =
             crate::socket_transport::resolve_socket_transport_address(path, "win32", secret)
                 .map_err(std::io::Error::other)?;
         let server = crate::host_lifecycle::win32_pipe::create_first_instance(&address)?;
-        Ok(Self { address, server })
+        Ok((Self { address, server }, None))
     }
     async fn accept(&mut self) -> std::io::Result<HostStream> {
-        self.server.connect().await?;
-        let next = tokio::net::windows::named_pipe::ServerOptions::new()
-            .reject_remote_clients(true)
-            .create(&self.address)?;
-        Ok(std::mem::replace(&mut self.server, next))
+        crate::host_lifecycle::win32_pipe::accept_instance(&mut self.server, &self.address).await
     }
 }
 /// The process signals that end a socket host: SIGTERM/SIGHUP on unix (exit codes 143/129), the console
@@ -7024,20 +7132,6 @@ impl HostShutdownSignal {
 fn is_pipe_address(path: &str) -> bool {
     path.to_lowercase().starts_with("\\\\.\\pipe\\")
 }
-/// senpi `resolveSocketPath` for the empty `unix://` form: the default `<agentDir>/rpc/rpc.sock`.
-#[cfg(windows)]
-fn resolve_listen_path(value: &str, agent_dir: &std::path::Path) -> String {
-    let path = crate::host_ensure::normalize_socket_path(value);
-    if path.is_empty() {
-        agent_dir
-            .join("rpc")
-            .join("rpc.sock")
-            .to_string_lossy()
-            .into_owned()
-    } else {
-        path.to_owned()
-    }
-}
 #[cfg(any(unix, windows))]
 async fn run_socket_host(
     core: std::sync::Arc<HostCore>,
@@ -7045,38 +7139,49 @@ async fn run_socket_host(
     signals: HostShutdownSignals,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> std::io::Result<()> {
+    let path = crate::host_socket_bind::resolve_socket_path(&listen, &core.options.agent_dir);
+    // Clears a dead entry, refuses a live one, and creates only the folders that are missing: an existing one belongs to
+    // the user, whose permissions stay.
     #[cfg(unix)]
-    let path = crate::host_ensure::normalize_socket_path(&listen).to_owned();
-    #[cfg(windows)]
-    let path = resolve_listen_path(&listen, &core.options.agent_dir);
-    #[cfg(unix)]
-    let secret: Option<std::sync::Arc<Vec<u8>>> = None;
-    // On Windows the secret handshake is the only boundary: the supervisor hands the child its internal secret
-    // file; a bare host derives one beside its logical path (senpi `ensureSocketSecret`).
-    #[cfg(windows)]
-    let secret: Option<std::sync::Arc<Vec<u8>>> = {
-        let secret_file = match std::env::var(crate::socket_transport::SOCKET_SECRET_FILE_ENV) {
-            Ok(file) if !file.is_empty() => file,
-            _ => {
-                crate::socket_transport::socket_secret_path(&path).map_err(std::io::Error::other)?
-            }
-        };
-        Some(std::sync::Arc::new(
-            crate::socket_transport::ensure_socket_secret(std::path::Path::new(&secret_file))?
-                .to_vec(),
-        ))
-    };
+    crate::host_lifecycle_proxy::prepare_socket_path(&path).await?;
     #[cfg(windows)]
     let pipe_address = is_pipe_address(&path);
     #[cfg(unix)]
     let pipe_address = false;
+    // The logical path's folder holds the secret.
+    #[cfg(windows)]
     if !pipe_address && let Some(parent) = std::path::Path::new(&path).parent() {
-        crate::host_daemon_paths::create_private_directory(parent)?;
+        std::fs::create_dir_all(parent)?;
     }
+    #[cfg(unix)]
+    let secret: Option<std::sync::Arc<Vec<u8>>> = None;
+    // On Windows the secret handshake is the only boundary: the supervisor hands the child its internal secret
+    // file; a bare host derives one beside its logical path (senpi `ensureSocketSecret`) and holds the endpoint's lock
+    // until it listens, so that no gc deletes that secret in between. A supervised host's ensure holds the lock.
+    #[cfg(windows)]
+    let (secret, bare_endpoint_lock) =
+        match std::env::var(crate::socket_transport::SOCKET_SECRET_FILE_ENV) {
+            Ok(file) if !file.is_empty() => (
+                crate::socket_transport::ensure_socket_secret(std::path::Path::new(&file))?
+                    .to_vec(),
+                None,
+            ),
+            _ => {
+                let (secret, lock) =
+                    crate::host_bare_endpoint_registration::claim_bare_socket_secret(&path).await?;
+                (secret, Some(lock))
+            }
+        };
+    #[cfg(windows)]
+    let secret = Some(std::sync::Arc::new(secret));
     let HostShutdownSignals {
         watchdog,
         empty_exit_ms,
     } = signals;
+    let empty_exit_ms = empty_exit_ms.filter(|_| !core.machine_owned);
+    // A host without a supervisor binds its own public socket, so it also keeps that endpoint's registry record.
+    #[cfg(unix)]
+    let bare = watchdog.is_none();
     // senpi `internalHostTransport`: the sealed hop (stdin key), the Windows secret, or the public key filter.
     let transport = std::sync::Arc::new(crate::host_internal_transport::internal_host_transport(
         watchdog,
@@ -7139,7 +7244,7 @@ async fn run_socket_host(
     }
     // The supervisor's signal-free relay, the drain channel every platform shares (senpi#3653).
     let _drain_request_watch = crate::host_stop_intent::host_child_drain_request_file(
-        &std::env::vars().collect(),
+        &maho_support::utf8_env(),
     )
     .map(|file| {
         let relay = drain_tx.clone();
@@ -7251,12 +7356,40 @@ async fn run_socket_host(
     crate::host_startup_beacon::report_startup_milestone(
         crate::host_startup_wire::StartupMilestone::HostRuntime,
     );
-    let mut listener = HostListener::bind(&path, secret.as_deref().map(Vec::as_slice))?;
-    let bound = crate::socket_ownership::stat_socket_identity(std::path::Path::new(&path))?;
+    // The signals are caught before the socket exists, so none can end this host and leave the entry behind; and not
+    // earlier, so that a start still waiting for the endpoint's lock ends at once.
+    let listen = || async {
+        let shutdown_signal = HostShutdownSignal::new()?;
+        let bound = HostListener::bind(&path, secret.as_deref().map(Vec::as_slice))?;
+        std::io::Result::Ok((shutdown_signal, bound))
+    };
+    let registration = crate::host_bare_endpoint_registration::BareEndpointRegistration {
+        agent_dir: core.options.agent_dir.clone(),
+        socket: path.clone(),
+        log: |message| eprintln!("senpi rpc host: {message}"),
+    };
+    #[cfg(unix)]
+    let listening = if bare {
+        crate::host_bare_endpoint_registration::bind_registered_endpoint(registration, listen).await
+    } else {
+        listen().await
+    };
+    #[cfg(windows)]
+    let listening = {
+        // This host took the endpoint's lock for its secret already.
+        if bare_endpoint_lock.is_some() {
+            registration.record();
+        }
+        let listening = listen().await;
+        drop(bare_endpoint_lock);
+        listening
+    };
+    let (mut shutdown_signal, (mut listener, bound)) = listening?;
     // A key record that cannot be published safely ends this host: held connections are refused, never served
     // keyless (senpi `transport.publish(() => shutdown(1))`).
     if transport.publish().is_err() {
         watchdog_task.abort();
+        drop(listener);
         crate::socket_ownership::unlink_owned_socket(
             &path,
             bound,
@@ -7278,14 +7411,15 @@ async fn run_socket_host(
     let mut draining = false;
     let mut empty_since: Option<tokio::time::Instant> = None;
     let mut reason_rx = reason_rx;
-    let mut shutdown_signal = HostShutdownSignal::new()?;
     let mut signal_code = None;
+    let mut accept_retry = crate::host_lifecycle_proxy::AcceptRetry::default();
+    let mut listener_failure = None;
     let mut drain_rx = drain_rx;
     let mut tick = std::time::Duration::from_millis(250);
     // Self-observation, idle eviction and the child reaper run for the host's life (senpi
     // `startHostObservers`, the router's idle sweep, `startHostChildReaper`). This loop keeps
     // the connection-gated empty exit, so the sweep here only evicts.
-    let env: HashMap<String, String> = std::env::vars().collect();
+    let env: HashMap<String, String> = maho_support::utf8_env();
     let (observers_stop, observers_stopped) = tokio::sync::watch::channel(false);
     let observers = core.start_host_observers(observers_stopped.clone());
     let idle_policy = resolve_host_idle_policy(&env, None, Some(f64::INFINITY));
@@ -7307,7 +7441,8 @@ async fn run_socket_host(
     loop {
         tokio::select! {
             biased;
-            changed=reason_rx.changed()=>{if changed.is_err()||reason_rx.borrow().is_some(){break;}},
+            // The supervisor is gone: what the sessions started must not outlive this host.
+            changed=reason_rx.changed()=>{if changed.is_err()||reason_rx.borrow().is_some(){if let Some(cleanup)=SIGNAL_CLEANUP.get(){cleanup();}break;}},
             changed=drain_rx.changed()=>{
                 if changed.is_ok()&&*drain_rx.borrow()&&!draining{
                     draining=true;
@@ -7315,7 +7450,7 @@ async fn run_socket_host(
                     eprintln!("senpi rpc host: draining for a generation handoff");
                     let superseded=endpoint_superseded(&path,&bound,handoff_public_socket.as_deref(),&public_owner);
                     let announced_socket=handoff_public_socket.clone().unwrap_or_else(||path.clone());
-                    let generation=crate::protocol_identity::host_generation(&std::env::vars().collect::<std::collections::HashMap<String,String>>());
+                    let generation=crate::protocol_identity::host_generation(&maho_support::utf8_env());
                     // The announcement is registered before the drain is visible to admitting connections.
                     let announcing=handoff.begin(async{Ok(superseded)},crate::protocol_identity::host_instance_id(),generation,&announced_socket,|message|eprintln!("senpi rpc host: {message}"));
                     draining_flag.store(true,std::sync::atomic::Ordering::SeqCst);
@@ -7325,8 +7460,12 @@ async fn run_socket_host(
                 }
             },
             code=shutdown_signal.recv()=>{if let Some(cleanup)=SIGNAL_CLEANUP.get(){cleanup();}signal_code=Some(code);break;},
-            accepted=listener.accept()=>{
-                let socket=accepted?;
+            accepted=async{accept_retry.ready().await;listener.accept().await}=>{
+                let socket=match accept_retry.settle(accepted){
+                    Ok(Some(socket))=>socket,
+                    Ok(None)=>continue,
+                    Err(error)=>{listener_failure=Some(error);break;}
+                };
                 if draining{drop(socket);continue;}
                 // The sealed hop authenticates before the host registers a connection: one that reached the listener
                 // before the drain began still gets the announcement, then a clean close (senpi `deliverLate`).
@@ -7373,6 +7512,7 @@ async fn run_socket_host(
     core.handover_answered().await;
     #[cfg(unix)]
     drop(presenter_dir);
+    drop(listener);
     // Ownership-checked: only the entry THIS process bound is removed (senpi `unlinkOwnedSocket`).
     crate::socket_ownership::unlink_owned_socket(
         &path,
@@ -7388,12 +7528,12 @@ async fn run_socket_host(
     if let Some(code) = signal_code {
         std::process::exit(code);
     }
-    Ok(())
+    listener_failure.map_or(Ok(()), Err)
 }
 /// senpi `startupRuntimeBuildId`: this process's runtime id over its launch profile, or `None` (logged) when unreadable.
 #[cfg(any(unix, windows))]
 fn startup_runtime_build_id(cwd: &str) -> Option<String> {
-    let argv = std::env::args().skip(1).collect::<Vec<_>>();
+    let argv = maho_support::args_lossy().skip(1).collect::<Vec<_>>();
     let computed = crate::protocol_identity::host_launch_profile(&argv, cwd)
         .map_err(std::io::Error::other)
         .and_then(|profile| {

@@ -6,10 +6,10 @@
 //! (window capture crops the composite), else uses the Screenshot portal.
 
 use image::RgbaImage;
-use senpi_desktop_backend_atspi::{AtSpiAx, AxPermission, WindowIds};
+use senpi_desktop_backend_atspi::{AtSpiAx, AxPermission, SessionLock, WindowIds};
 use senpi_desktop_core::ax::AxBackend;
 use senpi_desktop_core::backend::{Backend, DeliveryMode, PointerEvent};
-use senpi_desktop_core::error::{CoreResult, DesktopError};
+use senpi_desktop_core::error::{CoreResult, DesktopError, TccPermission};
 use senpi_desktop_core::frame::FrameGeometry;
 use senpi_desktop_core::keys::KeyName;
 use senpi_desktop_core::types::{
@@ -39,6 +39,7 @@ pub struct WaylandBackend {
     /// The libei layout the last capture's geometry was derived from; pointer
     /// input through a capture frame is refused once it no longer holds.
     frame_layout: Option<Vec<EisRegion>>,
+    lock: SessionLock,
 }
 
 impl WaylandBackend {
@@ -59,6 +60,7 @@ impl WaylandBackend {
             portal_offered: None,
             capture: PortalCapture::new(DisplaySelector::All),
             frame_layout: None,
+            lock: SessionLock::new(),
         }
     }
 
@@ -73,7 +75,9 @@ impl WaylandBackend {
         Ok(())
     }
 
-    fn prepare_input(&mut self, target: &Target, kind: &str) -> CoreResult<&mut Libei> {
+    /// The libei connection for input to `target`. The first call makes it and
+    /// waits while the compositor asks the user.
+    fn connected(&mut self, target: &Target, kind: &str) -> CoreResult<&mut Libei> {
         Self::window_input_error(target, kind)?;
         if matches!(self.input, Input::Untried) {
             self.input = match Libei::connect() {
@@ -116,7 +120,28 @@ const LAYOUT_CHANGED: &str =
     "the Wayland display layout changed since the last capture, whose pixels were \
      mapped through the old libei layout; capture again before coordinate input";
 
+/// Follows [`remote_desktop::INPUT_PATH_REQUIRED`] when no input path exists.
+const NO_REMOTE_DESKTOP: &str =
+    "This desktop's portal has no RemoteDesktop interface (Hyprland and other wlroots compositors do \
+     not provide it). Pointer and keyboard input are unavailable; screenshots and accessibility \
+     snapshots can still work";
+
 impl Backend for WaylandBackend {
+    /// Input is refused before the first connection only when no path to it
+    /// exists, and afterwards for the reason the connection failed.
+    fn permission_denied(&mut self, _permission: TccPermission) -> DesktopError {
+        match &self.input {
+            Input::Failed(error) => error.clone(),
+            Input::Untried => DesktopError::input_failed(format!(
+                "{}. {NO_REMOTE_DESKTOP}",
+                remote_desktop::INPUT_PATH_REQUIRED
+            )),
+            Input::Connected(_) => {
+                DesktopError::permission_denied("input permission is not granted")
+            }
+        }
+    }
+
     fn capabilities(&mut self) -> DesktopCapabilities {
         let input_permission = self.input_permission();
         let ax_permission = AxPermission::of(self.ax.as_mut().ok());
@@ -171,6 +196,16 @@ impl Backend for WaylandBackend {
         Ok(captured)
     }
 
+    /// Shows the RemoteDesktop dialog now rather than inside the action, so an
+    /// approval of an expired request only connects. A window target never
+    /// asks: Wayland refuses its input, and the action itself says why.
+    fn prepare_input(&mut self, target: &Target) -> CoreResult<()> {
+        match target {
+            Target::Desktop => self.connected(target, "input").map(|_| ()),
+            Target::Window(_) => Ok(()),
+        }
+    }
+
     fn pointer(
         &mut self,
         target: &Target,
@@ -179,7 +214,7 @@ impl Backend for WaylandBackend {
         _mode: DeliveryMode,
     ) -> CoreResult<()> {
         let derived_from = self.frame_layout.clone();
-        let libei = self.prepare_input(target, "pointer input")?;
+        let libei = self.connected(target, "pointer input")?;
         if let Some(layout) = derived_from.filter(|_| *frame != FrameGeometry::identity_global()) {
             if libei.regions()? != layout {
                 return Err(DesktopError::invalid_coordinate_frame(LAYOUT_CHANGED));
@@ -189,8 +224,7 @@ impl Backend for WaylandBackend {
     }
 
     fn type_text(&mut self, target: &Target, text: &str, _mode: DeliveryMode) -> CoreResult<()> {
-        self.prepare_input(target, "keyboard input")?
-            .type_text(text)
+        self.connected(target, "keyboard input")?.type_text(text)
     }
 
     fn clipboard_read(&mut self) -> CoreResult<String> {
@@ -209,7 +243,7 @@ impl Backend for WaylandBackend {
         check_stop: &dyn Fn() -> CoreResult<()>,
         delivered: &mut dyn FnMut(),
     ) -> CoreResult<()> {
-        self.prepare_input(target, "keyboard input")?
+        self.connected(target, "keyboard input")?
             .type_text_interruptible(text, check_stop, delivered)
     }
 
@@ -219,8 +253,7 @@ impl Backend for WaylandBackend {
         keys: &[KeyName],
         _mode: DeliveryMode,
     ) -> CoreResult<()> {
-        self.prepare_input(target, "keyboard input")?
-            .key_chord(keys)
+        self.connected(target, "keyboard input")?.key_chord(keys)
     }
 
     fn raise_window(&mut self, id: &str) -> CoreResult<()> {
@@ -232,6 +265,10 @@ impl Backend for WaylandBackend {
 
     fn ax(&mut self) -> Option<&mut dyn AxBackend> {
         self.ax.as_mut().ok().map(|ax| ax as &mut dyn AxBackend)
+    }
+
+    fn screen_locked(&mut self) -> CoreResult<bool> {
+        self.lock.is_locked()
     }
 
     /// Lifts whatever libei still holds; nothing to do before a connection.

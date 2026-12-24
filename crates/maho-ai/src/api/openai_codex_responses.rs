@@ -35,8 +35,8 @@ use crate::api::simple_options::{
 use crate::models::{clamp_thinking_level, supports_max, supports_xhigh};
 use crate::types::{
     AssistantMessage, AssistantMessageEvent, CacheRetention, Context, ErrorReason, Model,
-    ModelThinkingLevel, ProviderHeaders, ProviderResponse, SimpleStreamOptions, StopReason,
-    StreamOptions, ThinkingLevel, Transport, Usage,
+    ModelThinkingLevel, ProviderEnv, ProviderHeaders, ProviderResponse, SimpleStreamOptions,
+    StopReason, StreamOptions, ThinkingLevel, Transport, Usage,
 };
 use crate::utils::abort::AbortSignal;
 use crate::utils::deferred_tools::split_deferred_tools;
@@ -984,6 +984,7 @@ async fn acquire_web_socket(
     account_id: &str,
     signal: Option<&AbortSignal>,
     connect_timeout_ms: Option<u64>,
+    env: Option<&ProviderEnv>,
 ) -> Result<CodexWebSocketLease, CodexError> {
     let Some(session_id) = session_id else {
         let socket = super::openai_responses::connect_web_socket_typed(
@@ -991,6 +992,7 @@ async fn acquire_web_socket(
             headers,
             signal,
             connect_timeout_ms,
+            env,
         )
         .await
         .map_err(CodexError::from)?;
@@ -1023,6 +1025,7 @@ async fn acquire_web_socket(
                 headers,
                 signal,
                 connect_timeout_ms,
+                env,
             )
             .await
             .map_err(CodexError::from)?;
@@ -1037,10 +1040,15 @@ async fn acquire_web_socket(
         }
     }
 
-    let socket =
-        super::openai_responses::connect_web_socket_typed(url, headers, signal, connect_timeout_ms)
-            .await
-            .map_err(CodexError::from)?;
+    let socket = super::openai_responses::connect_web_socket_typed(
+        url,
+        headers,
+        signal,
+        connect_timeout_ms,
+        env,
+    )
+    .await
+    .map_err(CodexError::from)?;
     let entry = Arc::new(CodexCachedWebSocketConnection::new(socket.clone()));
     websocket_session_cache()
         .entry(session_id.to_owned())
@@ -1244,6 +1252,7 @@ async fn process_web_socket_stream(
         account_id,
         signal.as_ref(),
         websocket_connect_timeout_ms,
+        options.request.env.as_ref(),
     )
     .await?;
     let use_cached_context = matches!(
@@ -2559,6 +2568,7 @@ mod tests {
             &BTreeMap::new(),
             None,
             Some(DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS),
+            None,
         )
         .await
         .expect("connect");
@@ -2574,6 +2584,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_websocket_goes_through_the_proxy_of_the_request() {
+        let (url, server) = serve_codex_socket(vec![
+            json!({"type":"response.completed","response":{"status":"completed"}}).to_string(),
+        ])
+        .await;
+        let origin = url
+            .strip_prefix("ws://")
+            .expect("ws URL")
+            .parse()
+            .expect("server address");
+        let (proxy, head) = crate::utils::connect_proxy::connect_proxy(
+            "HTTP/1.1 200 Connection established",
+            Some(origin),
+        )
+        .await;
+        let env = ProviderEnv::from([("HTTP_PROXY".to_owned(), format!("http://{proxy}"))]);
+        // The name does not resolve, so only the proxy can reach it.
+        let socket = connect_web_socket(
+            "ws://codex.invalid/responses",
+            &BTreeMap::new(),
+            None,
+            Some(DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS),
+            Some(&env),
+        )
+        .await
+        .expect("connect");
+        let (frames, failure) = read_live(socket, "{\"type\":\"response.create\"}").await;
+        server.await.expect("server task");
+        assert_eq!(failure, None);
+        assert_eq!(frames.len(), 1);
+        let head = head.await.expect("request head");
+        assert!(head.starts_with("CONNECT codex.invalid:80 "), "{head}");
+    }
+
+    #[tokio::test]
     async fn live_websocket_stream_reports_close_before_completion() {
         let (url, server) = serve_codex_socket(vec![
             json!({"type":"response.output_text.delta","delta":"hi"}).to_string(),
@@ -2584,6 +2629,7 @@ mod tests {
             &BTreeMap::new(),
             None,
             Some(DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS),
+            None,
         )
         .await
         .expect("connect");

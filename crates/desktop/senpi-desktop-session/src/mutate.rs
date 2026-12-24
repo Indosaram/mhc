@@ -16,6 +16,7 @@ use parking_lot::{Mutex, MutexGuard};
 use senpi_desktop_core::backend::DeliveryMode;
 use senpi_desktop_core::error::{CoreResult, DesktopError, ErrorCode};
 use senpi_desktop_core::protocol_results::AuditEvent;
+use senpi_desktop_core::types::Target;
 use senpi_desktop_safety::{
     gate, FrameContext, FrameId, GateError, LockState, MonotonicClock, MutatingAction,
     PermissionGate, StopPolicy, Supervisor,
@@ -153,6 +154,14 @@ impl Worker {
         if let Err(refused) = self.gate(mutation) {
             return (Err(TransactionError::Primary(refused)), None);
         }
+        if awaits_input_consent(mutation.action) {
+            let target = Target::parse(&mutation.target);
+            // May wait on the user; `stop_observed` below then decides whether
+            // the request is still wanted.
+            if let Err(refused) = guarded(|| self.backend()?.prepare_input(&target)) {
+                return (Err(TransactionError::Primary(refused)), None);
+            }
+        }
         let guard = match Guard::begin(self, mutation.action, mutation.delivery) {
             Ok(guard) => guard,
             Err(error) => return (Err(TransactionError::Primary(error)), None),
@@ -254,6 +263,28 @@ impl Worker {
             }
             other => other.map_err(DesktopError::from),
         }
+    }
+}
+
+/// Whether `action` sends pointer or key input to the target it names, and so
+/// runs [`senpi_desktop_core::backend::Backend::prepare_input`]. Accessibility,
+/// clipboard, and raise requests need no input consent and must not ask for it.
+/// `ax.click` names no input target up front: its window is resolved inside the
+/// action, and Wayland refuses window input before it would ask.
+const fn awaits_input_consent(action: MutatingAction) -> bool {
+    match action {
+        MutatingAction::Click
+        | MutatingAction::MoveMouse
+        | MutatingAction::Drag
+        | MutatingAction::Scroll
+        | MutatingAction::TypeText
+        | MutatingAction::KeyChord => true,
+        MutatingAction::RaiseWindow
+        | MutatingAction::AxPerform
+        | MutatingAction::AxSetValue
+        | MutatingAction::AxFocus
+        | MutatingAction::AxClick
+        | MutatingAction::ClipboardWrite => false,
     }
 }
 

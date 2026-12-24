@@ -20,8 +20,11 @@ pub type RpcStream = tokio::net::UnixStream;
 pub type RpcStream = tokio::net::windows::named_pipe::NamedPipeClient;
 #[cfg(not(any(unix, windows)))]
 pub type RpcStream = ();
+/// An authenticated connection to a Windows endpoint: the pipe name derives from the endpoint's secret and the
+/// secret is sent before anything else. An endpoint whose secret cannot be read is an error, never a connection
+/// without one.
 #[cfg(windows)]
-async fn connect_windows_pipe(
+pub async fn connect_windows_pipe(
     path: &std::path::Path,
     secret_path: Option<&std::path::Path>,
 ) -> std::io::Result<RpcStream> {

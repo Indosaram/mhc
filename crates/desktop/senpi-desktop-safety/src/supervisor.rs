@@ -98,6 +98,9 @@ pub struct SupervisorStatus {
     pub stop_path: ActiveStopPath,
     /// The source of the stop that latched suspension.
     pub stopped_by: Option<StopSource>,
+    /// The global listener runs, but the OS withholds key events from it; it
+    /// is not live until they return (see [`Supervisor::set_withheld`]).
+    pub global_withheld: bool,
     pub global_failure: Option<StopPathFailure>,
 }
 
@@ -119,6 +122,8 @@ impl SupervisorStatus {
 #[derive(Debug, Clone, Copy, Default)]
 struct StopPathState {
     live: bool,
+    /// Never set together with `live`.
+    withheld: bool,
     last_heartbeat_ms: u64,
 }
 
@@ -176,9 +181,20 @@ impl Supervisor {
         let mut paths = self.stop_paths.lock();
         let state = paths.entry(id).or_default();
         state.live = live;
+        state.withheld = false;
         if live {
             state.last_heartbeat_ms = now_ms;
         }
+    }
+
+    /// Record that a running stop path cannot see its trigger because the OS
+    /// withholds key events (macOS secure input). It authorizes no input until
+    /// the next [`Self::set_live`].
+    pub fn set_withheld(&self, id: StopPathId) {
+        let mut paths = self.stop_paths.lock();
+        let state = paths.entry(id).or_default();
+        state.live = false;
+        state.withheld = true;
     }
 
     /// Heartbeat from a stop path, due every [`HEARTBEAT_INTERVAL_MS`].

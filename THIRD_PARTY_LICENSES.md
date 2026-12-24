@@ -11,7 +11,7 @@ This file lists the third-party dependencies and their licenses.
 - [Mozilla Public License 2.0](#MPL-2.0) (11)
 - [ISC License](#ISC) (9)
 - [Boost Software License 1.0](#BSL-1.0) (3)
-- [Community Data License Agreement Permissive 2.0](#CDLA-Permissive-2.0) (3)
+- [Community Data License Agreement Permissive 2.0](#CDLA-Permissive-2.0) (2)
 - [zlib License](#Zlib) (2)
 - [BSD 2-Clause &quot;Simplified&quot; License](#BSD-2-Clause) (1)
 - [Creative Commons Zero v1.0 Universal](#CC0-1.0) (1)
@@ -3066,7 +3066,6 @@ For these and/or other purposes and motivations, and without any expectation of 
 
 Used by:
 - [webpki-root-certs 1.0.9](https://github.com/rustls/webpki-roots)
-- [webpki-roots 0.26.11](https://github.com/rustls/webpki-roots)
 - [webpki-roots 1.0.5](https://github.com/rustls/webpki-roots)
 
 ```

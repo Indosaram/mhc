@@ -286,6 +286,67 @@ fn overlayfs_mounts_a_writable_view_or_reports_unavailable() {
     assert!(!dir.path().join("base/upper").exists());
 }
 
+/// A refused fuse mount leaves nothing mounted: the task runs in the next backend and says why.
+/// The test runs itself again with a `fuse-overlayfs` on `PATH` that only fails.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_fuse_overlay_mount_falls_back_with_the_reason() {
+    const SOURCE: &str = "MHC_TEST_REFUSED_OVERLAY_SOURCE";
+    let Some(source) = std::env::var_os(SOURCE) else {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // The comma ends the `lowerdir` option early, so the kernel mount fails for root as well.
+        let source = dir.path().join("a,b");
+        std::fs::create_dir(&source).expect("mkdir");
+        std::fs::write(source.join("a.txt"), "a\n").expect("write");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).expect("mkdir");
+        std::os::unix::fs::symlink("/bin/false", bin.join("fuse-overlayfs")).expect("symlink");
+        let inherited = std::env::var_os("PATH").expect("PATH");
+        let path =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited)))
+                .expect("PATH");
+        let out = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "a_refused_fuse_overlay_mount_falls_back_with_the_reason",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(SOURCE, &source)
+            .env("PATH", path)
+            .output()
+            .expect("run the test binary");
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    };
+    let source = Path::new(&source);
+    let wt = tempfile::tempdir().expect("wt");
+    let settings = IsolationSettings {
+        backend: BackendChoice::Cow(BackendKind::Overlayfs),
+        ..IsolationSettings::default()
+    };
+    let iso = TaskIsolation::with_settings(wt.path(), Arc::new(move |_| settings.clone()));
+    let ws = iso.prepare_blocking("Fuse", source).expect("prepare");
+    std::fs::write(ws.cwd.join("a.txt"), "b\n").expect("write");
+    let note = iso
+        .finish_blocking(&ws, true)
+        .expect("finish")
+        .expect("note");
+    assert!(
+        note.starts_with("Isolation (copy), fell back: fuse-overlayfs mount failed (exit 1)"),
+        "{note}"
+    );
+    assert!(note.contains("applied 1 changed file "), "{note}");
+    assert_eq!(
+        std::fs::read_to_string(source.join("a.txt")).expect("read"),
+        "b\n"
+    );
+}
+
 /// Lifecycle with `task.isolation.backend: reflink`: the change comes back either from a reflink
 /// clone or, where the filesystem cannot clone, from the worktree fallback that names the reason.
 #[cfg(target_os = "linux")]

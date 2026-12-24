@@ -790,6 +790,45 @@ fn remove_spill(path: &str) {
 
 #[tokio::test]
 #[cfg(unix)]
+async fn a_null_override_removes_a_variable_whether_or_not_its_value_is_utf8() {
+    use maho_support::test_env::{has_not_utf8_variables, report_command};
+    if !has_not_utf8_variables(concat!(
+        module_path!(),
+        "::a_null_override_removes_a_variable_whether_or_not_its_value_is_utf8"
+    )) {
+        return;
+    }
+    let dir = unique_dir("null-override");
+    let env =
+        env_for(&dir).with_shell_env(Some(BTreeMap::from([("TEXT".to_owned(), "t".to_owned())])));
+    let command = format!(
+        "{{ {}; printf %s \"${{TEXT-none}}\"; }} > seen",
+        report_command("DATA", "HOME_IS_NOT_SET")
+    );
+    for (overrides, expected) in [
+        (json!({}), "data|nonet"),
+        (json!({"DATA": null, "TEXT": null}), "none|nonenone"),
+    ] {
+        let result = env
+            .exec(
+                &command,
+                Some(ShellExecOptions {
+                    env: overrides.as_object().cloned(),
+                    ..Default::default()
+                }),
+                &bg_context(),
+            )
+            .await
+            .expect("exec");
+        assert_eq!(result.exit_code, 0);
+        let seen = std::fs::read_to_string(dir.join("seen")).expect("report");
+        assert_eq!(seen, expected);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+#[cfg(unix)]
 async fn applies_string_shell_environment_overrides_when_override_is_missing_empty_or_string() {
     let cases: [(&str, Option<&str>, &str); 3] = [
         ("missing", None, "x:/stale/parent.jsonl"),

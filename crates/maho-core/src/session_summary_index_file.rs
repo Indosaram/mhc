@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Write};
+use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
@@ -242,7 +243,8 @@ pub fn rewrite_index_file(path: &str, entries: &[&IndexEntry]) -> io::Result<()>
     let content: String = std::iter::once(header_line())
         .chain(entries.iter().map(|entry| entry.line.clone()))
         .collect();
-    let written = std::fs::write(&temp, content).and_then(|()| std::fs::rename(&temp, path));
+    let written = std::fs::write(&temp, content)
+        .and_then(|()| maho_support::rename_over(Path::new(&temp), Path::new(path)));
     if written.is_err() {
         let _ = std::fs::remove_file(&temp);
     }

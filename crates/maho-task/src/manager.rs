@@ -12,8 +12,8 @@ use crate::ids::{IdAllocator, name_from_task, unknown_task};
 use crate::isolation::{IsolationOverrides, TaskObserver, WorkspaceIsolation};
 use crate::models::{FallbackPlan, ModelChoice, resolve_without};
 use crate::record::{
-    MODEL_CHAIN_EXHAUSTED, ModelRefusal, OwnerKind, PendingMessage, RefusalReason, StateDir,
-    TaskRecord, TaskStatus, is_task_child, now_ms, reconcile,
+    ChildProcess, MODEL_CHAIN_EXHAUSTED, ModelRefusal, OwnerKind, PendingMessage, RefusalReason,
+    StateDir, TaskRecord, TaskStatus, is_task_child, now_ms, reconcile,
 };
 use crate::runner::{CancelToken, RunOutcome, RunSpec, TaskRunner};
 use crate::settings::TaskSettings;
@@ -38,6 +38,9 @@ pub const DEFAULT_RESUME_PROMPT: &str =
 /// How often a re-attached child (started by an ended process of this session) is checked for
 /// exit. Children started here are awaited without polling.
 const REATTACH_CHECK: Duration = Duration::from_secs(1);
+
+/// The `activity` of a cancelled run whose child has not ended yet.
+const STOPPING: &str = "stopping";
 
 /// Called with the record and its `<task-result>` envelope when a background run settles.
 pub type SettledCallback = Arc<dyn Fn(&TaskRecord, &str) + Send + Sync>;
@@ -277,32 +280,46 @@ pub fn compose_prompt(context: Option<&str>, task: &str) -> String {
     }
 }
 
+/// The changed files of the repository at `cwd`, one `XY path` entry each.
 async fn git_status(cwd: &Path) -> Option<BTreeSet<String>> {
     let mut command = tokio::process::Command::new("git");
     maho_support::clear_repository_env(command.as_std_mut());
     let output = command
-        .args(["status", "--porcelain", "--untracked-files=all"])
+        .args(["status", "--porcelain", "-z", "--untracked-files=all"])
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .output()
         .await
         .ok()?;
-    output.status.success().then(|| {
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(str::to_owned)
-            .collect()
-    })
+    output
+        .status
+        .success()
+        .then(|| status_entries(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// The entries of `git status --porcelain -z`. Its paths are never quoted; a rename or copy is
+/// followed by its old path, which is dropped.
+fn status_entries(output: &str) -> BTreeSet<String> {
+    let mut fields = output.split_terminator('\0');
+    let mut entries = BTreeSet::new();
+    while let Some(entry) = fields.next() {
+        if entry
+            .bytes()
+            .take(2)
+            .any(|code| matches!(code, b'R' | b'C'))
+        {
+            fields.next();
+        }
+        entries.insert(entry.to_owned());
+    }
+    entries
 }
 
 fn changed_files(before: &BTreeSet<String>, after: &BTreeSet<String>) -> Vec<String> {
     after
         .difference(before)
-        .filter_map(|line| line.get(3..))
-        .map(|path| match path.split_once(" -> ") {
-            Some((_, renamed)) => renamed.to_owned(),
-            None => path.to_owned(),
-        })
+        .filter_map(|entry| entry.get(3..))
+        .map(str::to_owned)
         .collect()
 }
 
@@ -921,6 +938,7 @@ impl TaskManager {
             model_refusals: Vec::new(),
             failure_kind: None,
             pid_started_at_ms: None,
+            pid_start: None,
             owner_kind: request.owner_kind,
             cost_usd: None,
             turns: None,
@@ -1130,8 +1148,7 @@ impl TaskManager {
                 // The failed session holds the refused turn: the retry starts a fresh one.
                 record.session_id = uuid::Uuid::new_v4().to_string();
                 record.status = TaskStatus::Queued;
-                record.pid = None;
-                record.pid_started_at_ms = None;
+                record.set_child(None);
                 record.exit_code = None;
                 record.error = None;
                 record.finished_at_ms = None;
@@ -1396,6 +1413,7 @@ impl TaskManager {
             tools: record.tools.clone(),
             exclude_tools: record.exclude_tools.clone(),
             depth: self.options.depth + 1,
+            input_path: state.input_path(&record.id),
             output_path: state.output_path(&record.id),
             log_path: state.log_path(&record.id),
             sessions_dir: state.sessions_dir(),
@@ -1403,8 +1421,8 @@ impl TaskManager {
             parent_session: record.owner_session.clone(),
             permissions: self.child_permissions(record.owner_session.as_deref()),
         };
-        let pid_slot: Arc<Mutex<Option<(u32, u64)>>> = Arc::default();
-        let pid_writer = Arc::clone(&pid_slot);
+        let child_slot: Arc<Mutex<Option<ChildProcess>>> = Arc::default();
+        let child_writer = Arc::clone(&child_slot);
         let task_id = record.id.clone();
         let mut usage = UsageTracker::start(
             &state.sessions_dir(),
@@ -1413,14 +1431,11 @@ impl TaskManager {
         );
         let run = self.options.runner.run(
             &spec,
-            cancel,
+            cancel.clone(),
             Box::new(move |pid| {
-                let spawned_at = now_ms();
-                *lock(&pid_writer) = pid.map(|pid| (pid, spawned_at));
-                let _ = self.update(&task_id, |r| {
-                    r.pid = pid;
-                    r.pid_started_at_ms = pid.map(|_| spawned_at);
-                });
+                let child = pid.map(ChildProcess::started_now);
+                let _ = self.update(&task_id, |r| r.set_child(child.as_ref()));
+                *lock(&child_writer) = child;
             }),
         );
         tokio::pin!(run);
@@ -1431,10 +1446,21 @@ impl TaskManager {
         let first_refresh = tokio::time::Instant::now() + REFRESH_INTERVAL;
         let mut refresh = tokio::time::interval_at(first_refresh, REFRESH_INTERVAL);
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut stopping = false;
         let outcome = loop {
             tokio::select! {
+                // A run that ends at once when cancelled is not reported as stopping first.
+                biased;
                 outcome = &mut run => break outcome,
-                _ = refresh.tick() => {
+                () = cancel.cancelled(), if !stopping => {
+                    // The child gets time to stop what it started. It stays active until then, so
+                    // no second run of its session can start.
+                    stopping = true;
+                    let _ = self.update(&record.id, |stored| {
+                        stored.activity = Some(STOPPING.to_owned());
+                    });
+                }
+                _ = refresh.tick(), if !stopping => {
                     if usage.poll() {
                         let _ = self.update(&record.id, |stored| usage.apply(stored));
                     }
@@ -1444,9 +1470,7 @@ impl TaskManager {
         usage.poll();
         usage.apply(&mut record);
         record.activity = None;
-        let spawned = *lock(&pid_slot);
-        record.pid = spawned.map(|(pid, _)| pid);
-        record.pid_started_at_ms = spawned.map(|(_, at)| at);
+        record.set_child(lock(&child_slot).as_ref());
         drop(permit);
         drop(pools);
         if let (Some(isolation), Some(workspace)) = (&self.options.isolation, &workspace) {
@@ -1767,8 +1791,7 @@ fn prepare_next_run(record: &mut TaskRecord, background: bool) {
     record.status = TaskStatus::Queued;
     record.runs += 1;
     record.background = background;
-    record.pid = None;
-    record.pid_started_at_ms = None;
+    record.set_child(None);
     record.exit_code = None;
     record.error = None;
     record.started_at_ms = now_ms();
@@ -1778,6 +1801,8 @@ fn prepare_next_run(record: &mut TaskRecord, background: bool) {
     record.hook_notes.clear();
 }
 
+/// Tells process `pid` to stop. On Unix a child mhc then stops its own commands and servers; on
+/// Windows the whole tree is ended here, and the call returns when that is done.
 #[cfg(unix)]
 pub(crate) fn terminate(pid: u32) {
     if let Ok(raw) = i32::try_from(pid) {
@@ -2399,10 +2424,127 @@ mod tests {
     #[test]
     fn porcelain_diff() {
         let before: BTreeSet<String> = [" M a.rs".to_owned()].into();
-        let after: BTreeSet<String> = [" M a.rs", "?? b.rs", "R  c.rs -> d.rs"]
-            .map(str::to_owned)
-            .into();
-        assert_eq!(changed_files(&before, &after), ["b.rs", "d.rs"]);
+        let after = status_entries(
+            " M a.rs\0?? b.rs\0R  d.rs\0c.rs\0?? e -> f.rs\0?? \u{d55c}\u{ae00} \u{d30c}\u{c77c}.txt\0",
+        );
+        assert_eq!(
+            changed_files(&before, &after),
+            [
+                "b.rs",
+                "e -> f.rs",
+                "\u{d55c}\u{ae00} \u{d30c}\u{c77c}.txt",
+                "d.rs"
+            ]
+        );
+        assert!(status_entries("").is_empty());
+    }
+
+    #[tokio::test]
+    async fn changed_files_keep_their_real_names() {
+        let dir = tempfile::tempdir().expect("dir");
+        let git = |args: &[&str]| {
+            let mut command = std::process::Command::new("git");
+            maho_support::clear_repository_env(&mut command);
+            let status = command
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join("old name.txt"), "content\n").expect("file");
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "first"]);
+        let before = git_status(dir.path()).await.expect("status");
+        git(&["mv", "old name.txt", "new name.txt"]);
+        let korean = "\u{d55c}\u{ae00} \u{d30c}\u{c77c}.txt";
+        std::fs::write(dir.path().join(korean), "x").expect("file");
+        // Windows allows no `>` in a name.
+        let mut expected = vec![korean, "new name.txt"];
+        if cfg!(unix) {
+            std::fs::write(dir.path().join("a -> b.txt"), "x").expect("file");
+            expected.insert(0, "a -> b.txt");
+        }
+        let after = git_status(dir.path()).await.expect("status");
+        assert_eq!(changed_files(&before, &after), expected);
+    }
+
+    /// Needs a permit of `release` to end after it was cancelled.
+    struct SlowStopRunner {
+        started: tokio::sync::Semaphore,
+        release: tokio::sync::Semaphore,
+    }
+
+    impl TaskRunner for SlowStopRunner {
+        fn run<'a>(
+            &'a self,
+            _spec: &'a RunSpec,
+            cancel: CancelToken,
+            on_start: Box<dyn FnOnce(Option<u32>) + Send + 'a>,
+        ) -> BoxFuture<'a, RunOutcome> {
+            Box::pin(async move {
+                on_start(None);
+                self.started.add_permits(1);
+                cancel.cancelled().await;
+                let _ = self.release.acquire().await;
+                RunOutcome {
+                    cancelled: true,
+                    ..RunOutcome::default()
+                }
+            })
+        }
+    }
+
+    /// A child that takes time to stop shows as stopping at once, and its session cannot be
+    /// resumed before it ended.
+    #[tokio::test]
+    async fn a_cancelled_run_shows_that_it_is_stopping() {
+        const LIMIT: Duration = Duration::from_secs(30);
+        let dir = tempfile::tempdir().expect("tmp");
+        let runner = Arc::new(SlowStopRunner {
+            started: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let manager = TaskManager::new(TaskManagerOptions {
+            state: StateDir::new(dir.path().join("state")),
+            settings: TaskSettings::default(),
+            runner: Arc::clone(&runner) as Arc<dyn TaskRunner>,
+            isolation: None,
+            observers: Vec::new(),
+            hooks: HookChain::default(),
+            depth: 0,
+        });
+        let (stopping_tx, mut stopping_rx) = tokio::sync::mpsc::unbounded_channel();
+        manager.set_change_listener(
+            "test",
+            Some(Arc::new(move |record: &TaskRecord| {
+                if record.activity.as_deref() == Some(STOPPING) {
+                    let _ = stopping_tx.send(record.status);
+                }
+            })),
+        );
+        let id = manager
+            .start(request(dir.path(), "work", true))
+            .expect("start")
+            .id;
+        let _started = tokio::time::timeout(LIMIT, runner.started.acquire())
+            .await
+            .expect("started in time")
+            .expect("permit");
+        manager.cancel(&id);
+        let status = tokio::time::timeout(LIMIT, stopping_rx.recv())
+            .await
+            .expect("shown in time");
+        assert_eq!(status, Some(TaskStatus::Running));
+        assert!(manager.resume(&id, None, true).is_err());
+
+        runner.release.add_permits(1);
+        let record = manager.wait(&id, Some(LIMIT)).await.expect("record");
+        assert_eq!(record.status, TaskStatus::Cancelled);
+        assert_eq!(record.activity, None);
     }
 
     struct CancelBeforeStartRunner {

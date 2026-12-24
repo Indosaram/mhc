@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
+/// The error of a handler that leaves the command unanswered, like a browser that is busy.
+pub const NO_REPLY: &str = "no reply";
+
 /// Answers one command: `(method, params, session)`.
 pub type Handler = Box<dyn FnMut(&str, &Value, Option<&str>) -> Result<Value, String> + Send>;
 
@@ -54,6 +57,7 @@ impl FakeCdp {
             } else {
                 match handler(&method, &params, session.as_deref()) {
                     Ok(result) => json!({"id": id, "result": result}),
+                    Err(error) if error == NO_REPLY => return Ok(()),
                     Err(error) => json!({"id": id, "error": {"code": -32000, "message": error}}),
                 }
             };

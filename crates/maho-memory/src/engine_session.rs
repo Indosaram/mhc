@@ -105,7 +105,7 @@ pub struct Engine {
 }
 
 fn process_env() -> BTreeMap<String, String> {
-    std::env::vars().collect()
+    maho_support::utf8_env().into_iter().collect()
 }
 
 /// The user and assistant text of the session's history: all that the facts, reflection and dream

@@ -13,8 +13,8 @@ use crate::screen_text::{
 };
 use std::collections::VecDeque;
 
-const DEFAULT_COLS: usize = 80;
-const DEFAULT_ROWS: usize = 24;
+pub(crate) const DEFAULT_COLS: usize = 80;
+pub(crate) const DEFAULT_ROWS: usize = 24;
 
 pub struct TerminalScreen {
     parser: vt100::Parser,

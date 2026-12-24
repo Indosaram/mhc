@@ -37,7 +37,14 @@ fn destination(
     Ok(Some(root.join(relative)))
 }
 
-fn write_entry(path: &Path, size: u64, reader: impl Read, total: &mut u64) -> Result<(), String> {
+/// Writes one file and syncs it: a version pointer is published durably, so the package it names must be too.
+fn write_entry(
+    path: &Path,
+    size: u64,
+    mode: u32,
+    reader: impl Read,
+    total: &mut u64,
+) -> Result<(), String> {
     *total = total.checked_add(size).ok_or("archive size overflow")?;
     if *total > MAX_EXPANDED {
         return Err("expanded archive exceeds size limit".into());
@@ -53,19 +60,55 @@ fn write_entry(path: &Path, size: u64, reader: impl Read, total: &mut u64) -> Re
     if written != size {
         return Err(format!("archive entry length mismatch: {}", path.display()));
     }
-    Ok(())
-}
-
-fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777))
+        output
+            .set_permissions(fs::Permissions::from_mode(mode & 0o777))
             .map_err(|e| e.to_string())?;
     }
     #[cfg(not(unix))]
-    let _ = (path, mode);
+    let _ = mode;
+    output
+        .sync_all()
+        .map_err(|e| format!("cannot sync {}: {e}", path.display()))
+}
+
+/// Makes the entries of `directory` durable. Windows journals them and has no such call.
+#[cfg(unix)]
+pub(super) fn sync_directory(directory: &Path) -> Result<(), String> {
+    File::open(directory)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|e| format!("cannot sync {}: {e}", directory.display()))
+}
+
+#[cfg(not(unix))]
+pub(super) fn sync_directory(_directory: &Path) -> Result<(), String> {
     Ok(())
+}
+
+/// Finishes the directories of a package, deepest first: every user can enter them, whatever the umask of
+/// the updater is, and their entries are durable.
+pub(super) fn seal_directories(directory: &Path) -> Result<(), String> {
+    let failed = |e: io::Error| format!("cannot finish {}: {e}", directory.display());
+    for entry in fs::read_dir(directory).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
+        if entry.file_type().map_err(failed)?.is_dir() {
+            seal_directories(&entry.path())?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(directory)
+            .map_err(failed)?
+            .permissions()
+            .mode();
+        if mode & 0o555 != 0o555 {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o755)).map_err(failed)?;
+        }
+    }
+    sync_directory(directory)
 }
 
 pub fn extract(archive: &Path, root: &Path, zipped: bool) -> Result<PathBuf, String> {
@@ -92,8 +135,7 @@ pub fn extract(archive: &Path, root: &Path, zipped: bool) -> Result<PathBuf, Str
             if entry.is_dir() && (kind == 0 || kind == 0o40000) {
                 fs::create_dir_all(&path).map_err(|e| e.to_string())?;
             } else if !entry.is_dir() && (kind == 0 || kind == 0o100000) {
-                write_entry(&path, entry.size(), &mut entry, &mut total)?;
-                set_mode(&path, mode)?;
+                write_entry(&path, entry.size(), mode, &mut entry, &mut total)?;
             } else {
                 return Err("archive contains link or special file".into());
             }
@@ -122,8 +164,7 @@ pub fn extract(archive: &Path, root: &Path, zipped: bool) -> Result<PathBuf, Str
             } else if kind.is_file() {
                 let size = entry.size();
                 let mode = entry.header().mode().map_err(|e| e.to_string())?;
-                write_entry(&path, size, &mut entry, &mut total)?;
-                set_mode(&path, mode)?;
+                write_entry(&path, size, mode, &mut entry, &mut total)?;
             } else {
                 return Err("archive contains link or special file".into());
             }
@@ -136,7 +177,9 @@ pub fn extract(archive: &Path, root: &Path, zipped: bool) -> Result<PathBuf, Str
     if entries.len() != 1 || !entries[0].file_type().map_err(|e| e.to_string())?.is_dir() {
         return Err("archive must contain exactly one package directory".into());
     }
-    Ok(entries[0].path())
+    let package = entries[0].path();
+    seal_directories(&package)?;
+    Ok(package)
 }
 
 #[cfg(test)]
@@ -172,6 +215,32 @@ mod tests {
             "package/../outside",
         ] {
             assert!(destination(root, name, &mut seen, false).is_err(), "{name}");
+        }
+        Ok(())
+    }
+
+    /// The files keep the mode from the archive, and a private umask or directory header does not lock
+    /// other users out.
+    #[cfg(unix)]
+    #[test]
+    fn an_extracted_package_is_readable_by_every_user() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir()?;
+        let package = directory.path().join("package");
+        fs::create_dir_all(package.join("licenses"))?;
+        fs::set_permissions(&package, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(package.join("licenses"), fs::Permissions::from_mode(0o700))?;
+        write_entry(
+            &package.join("mhc"),
+            4,
+            0o100755,
+            b"mhc\n".as_slice(),
+            &mut 0,
+        )?;
+        seal_directories(&package)?;
+        for path in ["", "licenses", "mhc"] {
+            let mode = fs::metadata(package.join(path))?.permissions().mode();
+            assert_eq!(mode & 0o777, 0o755, "{path:?}");
         }
         Ok(())
     }
@@ -245,7 +314,7 @@ mod tests {
     fn oversized_entries_are_rejected_before_writing() -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("oversized");
-        assert!(write_entry(&path, MAX_EXPANDED + 1, io::empty(), &mut 0).is_err());
+        assert!(write_entry(&path, MAX_EXPANDED + 1, 0o644, io::empty(), &mut 0).is_err());
         assert!(!path.exists());
         Ok(())
     }

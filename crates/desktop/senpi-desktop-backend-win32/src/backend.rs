@@ -17,6 +17,7 @@ use crate::ax::Win32Ax;
 use crate::capture::{enable_per_monitor_awareness, Win32Capture};
 use crate::input::{self, Win32Input};
 use crate::integrity::{self, IntegrityRid};
+use crate::session_lock;
 
 pub struct Win32Backend {
     capture: Win32Capture,
@@ -178,6 +179,10 @@ impl Backend for Win32Backend {
     /// Without input nothing was ever pressed, so nothing is held.
     fn release_all(&mut self) -> CoreResult<()> {
         self.input.as_mut().map_or(Ok(()), Win32Input::release_all)
+    }
+
+    fn screen_locked(&mut self) -> CoreResult<bool> {
+        session_lock::screen_locked()
     }
 
     fn cursor_position(&mut self) -> CoreResult<Option<DesktopPoint>> {

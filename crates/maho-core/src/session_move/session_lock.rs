@@ -1,4 +1,6 @@
 //! Per-real-path move queue and cross-process holder admission fence.
+use crate::paths::strip_verbatim_prefix;
+use crate::schedule::runner_lease::{AdmissionLock, admission_lock};
 use crate::session_sidecar_store::serialize_by_key;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -27,7 +29,10 @@ pub fn real_session_path(path: &Path) -> PathBuf {
     let mut base = absolute.as_path();
     loop {
         if let Ok(real) = std::fs::canonicalize(base) {
-            return tail.iter().rev().fold(real, |acc, part| acc.join(part));
+            return tail
+                .iter()
+                .rev()
+                .fold(strip_verbatim_prefix(real), |acc, part| acc.join(part));
         }
         match (base.parent(), base.file_name()) {
             (Some(parent), Some(name)) => {
@@ -49,7 +54,9 @@ pub async fn real_session_path_async(path: &Path) -> PathBuf {
             return tail
                 .iter()
                 .rev()
-                .fold(real, |acc: PathBuf, part| acc.join(part));
+                .fold(strip_verbatim_prefix(real), |acc: PathBuf, part| {
+                    acc.join(part)
+                });
         }
         match (base.parent().map(Path::to_owned), base.file_name()) {
             (Some(parent), Some(name)) => {
@@ -75,6 +82,17 @@ fn lock_key(resolved: &Path) -> String {
 
 pub async fn move_lock_key(file: &Path) -> String {
     lock_key(&ordered_real_path(file).await)
+}
+
+/// A mover must exclude every holder, so it also refuses a drive that cannot lock.
+fn admit_mover(lock: AdmissionLock) -> Result<(), String> {
+    match lock {
+        AdmissionLock::Taken => Ok(()),
+        AdmissionLock::Busy => Err("session move lock busy".to_owned()),
+        AdmissionLock::Unsupported(error) => Err(format!(
+            "cannot move the session: its drive cannot lock files: {error}"
+        )),
+    }
 }
 
 struct AdmissionFence(PathBuf);
@@ -117,8 +135,7 @@ pub async fn with_session_move_lock<T>(
             .map_err(|e| e.to_string())?
             .into_std()
             .await;
-        lock.try_lock()
-            .map_err(|e| format!("session move lock busy: {e}"))?;
+        admit_mover(admission_lock(lock.try_lock()))?;
         let marker = directory.join("move.lock");
         let mut output = tokio::fs::File::create(&marker)
             .await
@@ -172,6 +189,30 @@ mod tests {
             move_lock_key(&missing).await,
             format!("session-move:{}", real_session_path(&missing).display())
         );
+    }
+
+    #[test]
+    fn a_mover_refuses_contention_and_a_drive_without_locks() {
+        use std::fs::TryLockError;
+        assert_eq!(admit_mover(admission_lock(Ok(()))), Ok(()));
+        assert_eq!(
+            admit_mover(admission_lock(Err(TryLockError::WouldBlock))),
+            Err("session move lock busy".to_owned())
+        );
+        let unsupported = std::io::Error::from_raw_os_error(95);
+        let refused = admit_mover(admission_lock(Err(TryLockError::Error(unsupported))))
+            .expect_err("no locks");
+        assert!(refused.contains("cannot lock files"), "{refused}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_real_session_path_has_no_verbatim_prefix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for path in [dir.path().to_owned(), dir.path().join("missing.jsonl")] {
+            let real = real_session_path(&path);
+            assert!(!real.to_string_lossy().starts_with(r"\\?\"), "{real:?}");
+        }
     }
 
     #[tokio::test]

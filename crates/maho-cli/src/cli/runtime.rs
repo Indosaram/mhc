@@ -1,4 +1,8 @@
-use super::{args::Args, startup};
+use super::{
+    args::Args,
+    quit_signals::{Quit, QuitSignals},
+    startup,
+};
 use maho_core::{project_trust::AppMode, session_manager::SessionManager};
 use std::{io::IsTerminal, sync::Arc};
 
@@ -89,7 +93,8 @@ pub fn start_usage_polling(agent_dir: &str, report: Arc<dyn Fn(String) + Send + 
     });
 }
 
-pub async fn run(mut parsed: Args) -> Result<(), String> {
+/// Runs a session. `input_end` is what the end of the standard input means to an RPC session.
+pub async fn run(mut parsed: Args, input_end: maho_rpc::rpc_mode::InputEnd) -> Result<(), String> {
     super::setup::register_builtin_apis();
     let stdin_tty = std::io::stdin().is_terminal();
     let mode = startup::resolve_app_mode(&parsed, stdin_tty, std::io::stdout().is_terminal());
@@ -198,43 +203,13 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                 .as_deref(),
             None,
         );
-        // senpi main.ts:1119-1148 `resolveSessionRuntime`: socket hosts run every session in this
-        // process; stdio hosts (and an explicit `--session-runtime worker`) run one isolated worker
-        // process per session.
-        let core = match super::args::resolve_session_runtime(&parsed) {
-            super::args::SessionRuntime::Worker => {
-                let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-                super::host_runtime::create_worker_host_core(
-                    config,
-                    &cwd_text,
-                    parsed.listen.as_deref(),
-                    executable,
-                )
-            }
-            super::args::SessionRuntime::InProcess => {
-                super::host_runtime::create_host_core(config, &cwd_text, parsed.listen.as_deref())
-                    .map_err(|error| error.to_string())?
-            }
-        };
-        // senpi v2026.10.27-2 main.ts hands `presenterBootstrapFd`/`mcpPresenterEnforcement` to
-        // `runMultiSessionHost`: enforcement is host deployment policy, and descriptor 4 is the
-        // inherited enrollment channel the socket host opens its presenter control with.
-        let core = match std::sync::Arc::try_unwrap(core) {
-            Ok(core) => std::sync::Arc::new(
-                core.with_mcp_presenter_enforcement(parsed.mcp_presenter_enforcement)
-                    .with_presenter_bootstrap_fd(parsed.presenter_bootstrap_fd.map(|fd| fd as i32)),
-            ),
-            Err(core)
-                if parsed.presenter_bootstrap_fd.is_none() && !parsed.mcp_presenter_enforcement =>
-            {
-                core
-            }
-            Err(_) => {
-                return Err(
-                    "the rpc host core is shared before its presenter policy is set".to_owned(),
-                );
-            }
-        };
+        let listen = super::host_runtime::host_listen_address(&parsed, &agent_dir);
+        let core = super::host_runtime::create_configured_host_core(
+            &parsed,
+            config,
+            &cwd_text,
+            listen.as_deref(),
+        )?;
         // senpi main.ts:1361-1363: the host polls subscription limits too, unless offline.
         if !(parsed.offline
             || super::shared_host::is_truthy_env_flag(
@@ -250,7 +225,7 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
             );
         }
         maho_core::timings::print_timings();
-        return super::host_runtime::serve_multi_session_host(core, parsed.listen.clone())
+        return super::host_runtime::serve_multi_session_host(core, listen)
             .await
             .map_err(|error| error.to_string());
     }
@@ -996,15 +971,6 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
         session.set_session_name(name);
     }
     indicator.stop();
-    // senpi main.ts:1230-1236: the obsolete opt-out is reported in every app mode.
-    if super::shared_host::is_truthy_env_flag(
-        maho_core::brand::env_value("DISABLE_SHARED_HOST", &maho_core::config::current_env())
-            .as_deref(),
-    ) {
-        maho_core::output_guard::maho_write_stderr(
-            "DISABLE_SHARED_HOST is obsolete: the shared session host is now off by default. Enable the experimental.sharedHost setting (or set the brand-prefixed ENABLE_SHARED_HOST=1 env flag) to opt in.\n",
-        );
-    }
     if mode == AppMode::Interactive {
         crate::migrations::show_deprecation_warnings(&migrations.deprecation_warnings)
             .map_err(|error| error.to_string())?;
@@ -1044,6 +1010,7 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
             maho_core::output_guard::maho_write_stderr(&line);
         });
     }
+    let mut interactive_quit = None;
     let run = async {
         // `--print-prompt-sizes` is a report-and-exit flag: it composes the prompt with extensions
         // bound in sizes-only mode and prints a JSON measurement, never opening a turn. It is handled
@@ -1096,6 +1063,7 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                     &session,
                     parsed.tool_runtime,
                     tokio::io::stdin(),
+                    input_end,
                     tokio::io::stdout(),
                 )
                 .await
@@ -1108,6 +1076,8 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                 Ok(code)
             }
             AppMode::Print | AppMode::Json => {
+                // Nothing draws here. The closed queue makes a copy write to the terminal itself.
+                drop(widget_requests);
                 session
                     .bind_extensions(maho_core::agent_session::ExtensionBindings {
                         mode: Some(if mode == AppMode::Json {
@@ -1214,6 +1184,7 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                     model_fallback_message.clone(),
                     startup_benchmark,
                     retention_task.take(),
+                    &mut interactive_quit,
                 )
                 .await
                 .map(|()| 0)
@@ -1221,32 +1192,28 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
         }
     };
     // senpi print-mode.ts:55-73 / rpc-mode.ts:150-162: SIGTERM/SIGHUP in print, json and RPC mode
-    // kill tracked detached children, run `session_shutdown` and dispose, then exit 143/129.
+    // kill tracked detached children, run `session_shutdown` and dispose, then exit 143/129. On
+    // Windows the console events do.
     // RPC mode owns its SIGTERM/SIGHUP handling inside `run_rpc_mode` (connection release first) and
     // returns 143/129 as its exit code.
-    #[cfg(unix)]
-    let (result, signal_code) = if matches!(mode, AppMode::Interactive | AppMode::Rpc) {
+    let (result, signalled) = if matches!(mode, AppMode::Interactive | AppMode::Rpc) {
         (run.await, None)
     } else {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut terminate = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
-        let mut hangup = signal(SignalKind::hangup()).map_err(|error| error.to_string())?;
-        let mut interrupt = signal(SignalKind::interrupt()).map_err(|error| error.to_string())?;
+        let mut signals = QuitSignals::listen()?;
+        let mut run = std::pin::pin!(run);
         tokio::select! {
-            result = run => (result, None),
-            _ = terminate.recv() => (Ok(143), Some(143)),
-            _ = hangup.recv() => (Ok(129), Some(129)),
-            _ = interrupt.recv() => (Ok(130), Some(130)),
+            result = &mut run => (result, None),
+            signal = signals.recv() => {
+                // Before `run` is dropped: that kills a running command on this thread, where a slow
+                // kill would stop the timers that limit the cleanup.
+                let quit = Quit::new(signal);
+                quit.end_tracked_children().await;
+                (Ok(signal.exit_code()), Some((signal, quit)))
+            }
         }
     };
-    #[cfg(not(unix))]
-    let (result, signal_code): (Result<i32, String>, Option<i32>) = (run.await, None);
-    #[cfg(unix)]
-    {
-        if signal_code.is_some() {
-            crate::utils::shell::kill_tracked_detached_children();
-        }
-    }
+    let signal = signalled.map(|(signal, _)| signal);
+    let quit = signalled.map(|(_, quit)| quit).or(interactive_quit);
     // senpi `runtime.dispose({ processExit: true })`: the process exits right after, so quit-time handlers
     // share the total quit budget. That budget bounds the handlers, not the teardown waits around
     // them, so the cleanup as a whole is bounded too: the terminal is already restored and the
@@ -1256,6 +1223,7 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
         .unwrap_or(maho_core::settings_manager::DEFAULT_SESSION_SHUTDOWN_QUIT_BUDGET_MS);
     let quit_cleanup_cap =
         std::time::Duration::from_millis(quit_budget_ms).saturating_add(QUIT_TEARDOWN_GRACE);
+    let quit_cleanup_cap = quit.map_or(quit_cleanup_cap, |quit| quit.at_most(quit_cleanup_cap));
     let quit_cleanup = async {
         session.emit_session_shutdown_for_quit(true).await;
         session.dispose().await;
@@ -1269,8 +1237,18 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
     drop(process_lifetime);
     // senpi's endpoint `process.once("exit", unregisterTuiEndpointSync)`: nothing is left registered.
     maho_interactive::session_control_lifecycle::unregister_endpoints_at_exit();
-    if let Some(code) = signal_code {
-        std::process::exit(code);
+    if let Some(signal) = signal {
+        std::process::exit(signal.exit_code());
+    }
+    if quit.is_some_and(|quit| quit.has_deadline()) {
+        // The console is closing: nobody reads an error there, and the runtime's shutdown would wait
+        // for blocking work longer than Windows does.
+        if let Err(error) = &result {
+            maho_core::hidden_stdout_log::append_debug_note(&format!(
+                "the session ended with an error while the console closed: {error}"
+            ));
+        }
+        std::process::exit(i32::from(result.is_err()));
     }
     let exit_code = result?;
     if exit_code != 0 {
@@ -1354,7 +1332,9 @@ pub fn find_local_session_by_exact_id(
     cwd: &str,
     session_dir: Option<&str>,
 ) -> Option<String> {
-    use maho_core::session_discovery::{SessionLookupScope, find_session_by_id_in_scopes};
+    use maho_core::session_discovery::{
+        CwdFilter, SessionLookupScope, find_session_by_id_in_scopes,
+    };
     let options = maho_core::paths::PathInputOptions::default();
     let scopes = match session_dir {
         Some(dir) => vec![SessionLookupScope {
@@ -1367,7 +1347,7 @@ pub fn find_local_session_by_exact_id(
                 dir: std::path::PathBuf::from(maho_core::session_manager::get_default_session_dir(
                     cwd,
                 )),
-                filter_cwd: None,
+                filter_cwd: Some(CwdFilter::own_dir(cwd)),
                 is_shared: false,
             }];
             scopes.extend(
@@ -1375,7 +1355,7 @@ pub fn find_local_session_by_exact_id(
                     .into_iter()
                     .map(|dir| SessionLookupScope {
                         dir: std::path::PathBuf::from(dir),
-                        filter_cwd: Some(cwd.to_owned()),
+                        filter_cwd: Some(CwdFilter::shared_dir(cwd)),
                         is_shared: true,
                     }),
             );
@@ -1392,7 +1372,9 @@ pub fn resolve_session_path(
     cwd: &str,
     session_dir: Option<&str>,
 ) -> ResolvedSession {
-    use maho_core::session_discovery::{SessionLookupScope, find_session_by_id_in_scopes};
+    use maho_core::session_discovery::{
+        CwdFilter, SessionLookupScope, find_session_by_id_in_scopes,
+    };
     if session_arg.contains('/') || session_arg.contains('\\') || session_arg.ends_with(".jsonl") {
         return ResolvedSession::Path(maho_core::paths::resolve_path(
             session_arg,
@@ -1404,20 +1386,20 @@ pub fn resolve_session_path(
     let local_dir = session_dir
         .map(|dir| maho_core::paths::normalize_path(dir, &options))
         .unwrap_or_else(|| maho_core::session_manager::get_default_session_dir(cwd));
-    let filter_cwd = session_dir.is_some()
-        && local_dir != maho_core::session_manager::get_default_session_dir(cwd);
+    let filter = maho_core::session_manager::session_dir_cwd_filter(cwd, &local_dir);
+    let in_own_dir = filter.is_own_dir();
     let mut local_scopes = vec![SessionLookupScope {
         dir: std::path::PathBuf::from(&local_dir),
-        filter_cwd: filter_cwd.then(|| cwd.to_owned()),
+        filter_cwd: Some(filter),
         is_shared: false,
     }];
-    if !filter_cwd {
+    if in_own_dir {
         local_scopes.extend(
             maho_core::shared_session_stores::shared_session_store_dirs(None)
                 .into_iter()
                 .map(|dir| SessionLookupScope {
                     dir: std::path::PathBuf::from(dir),
-                    filter_cwd: Some(cwd.to_owned()),
+                    filter_cwd: Some(CwdFilter::shared_dir(cwd)),
                     is_shared: true,
                 }),
         );
@@ -1669,8 +1651,7 @@ pub fn fork_session(
     {
         return Err(format!("Session already exists with id '{id}'"));
     }
-    let filter_cwd = session_dir.is_some()
-        && local_dir != maho_core::session_manager::get_default_session_dir(cwd);
+    let filter = maho_core::session_manager::session_dir_cwd_filter(cwd, &local_dir);
     let resolved;
     let source_path = if source_path.contains('/')
         || source_path.contains('\\')
@@ -1687,7 +1668,7 @@ pub fn fork_session(
             std::slice::from_ref(&local_dir_path),
             source_path,
             false,
-            filter_cwd.then_some(cwd),
+            Some(&filter),
         )
         .or_else(|| {
             let mut global_dirs = vec![local_dir_path.clone()];

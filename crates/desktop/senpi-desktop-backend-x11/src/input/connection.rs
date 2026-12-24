@@ -1,8 +1,12 @@
 //! `X11InputConnection`: the x11rb `InputServer`, on its own connection
 //! (the capture connection is left untouched), gated on XTEST 2.2.
 
+use std::thread;
+use std::time::Duration;
+
 use senpi_desktop_core::error::{CoreResult, DesktopError};
 use x11rb::connection::Connection;
+use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     AtomEnum, ClientMessageData, ClientMessageEvent, ConnectionExt as _, EventMask, InputFocus,
     Window, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, CLIENT_MESSAGE_EVENT, KEY_PRESS_EVENT,
@@ -12,16 +16,20 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::CURRENT_TIME;
 
-use super::keys::Keymap;
+use super::keys::{Keymap, Stroke};
 use super::server::{FakeInput, InputServer, SentEvent};
 
 /// Bounds the descendant walk of `target_at`; real widget trees are far shallower.
 const MAX_WINDOW_DEPTH: usize = 32;
+/// How long clients get to look up typed keys before their keysyms change.
+const KEY_LOOKUP_DELAY: Duration = Duration::from_millis(100);
 
 pub struct X11InputConnection {
     conn: RustConnection,
     root: Window,
     active_atom: u32,
+    /// Whether the server answers XKB requests; without XKB there is one group.
+    xkb: bool,
 }
 
 impl X11InputConnection {
@@ -43,6 +51,11 @@ impl X11InputConnection {
             .map_err(|error| {
                 DesktopError::input_failed(format!("XTEST extension is unavailable: {error}"))
             })?;
+        let xkb = conn
+            .xkb_use_extension(1, 0)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|reply| reply.supported);
         let active_atom = conn
             .intern_atom(false, b"_NET_ACTIVE_WINDOW")
             .map_err(failed)?
@@ -53,6 +66,7 @@ impl X11InputConnection {
             conn,
             root,
             active_atom,
+            xkb,
         })
     }
 }
@@ -77,6 +91,94 @@ impl InputServer for X11InputConnection {
             keysyms_per_keycode: mapping.keysyms_per_keycode,
             keysyms: mapping.keysyms,
         })
+    }
+
+    fn active_group(&self) -> CoreResult<u8> {
+        if !self.xkb {
+            return Ok(0);
+        }
+        self.conn
+            .xkb_get_state(xkb::ID::USE_CORE_KBD.into())
+            .map_err(failed)?
+            .reply()
+            .map(|reply| reply.group.into())
+            .map_err(failed)
+    }
+
+    fn group_count(&self) -> CoreResult<u8> {
+        if !self.xkb {
+            return Ok(1);
+        }
+        let reply = self
+            .conn
+            .xkb_get_map(
+                xkb::ID::USE_CORE_KBD.into(),
+                xkb::MapPart::KEY_SYMS,
+                xkb::MapPart::default(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                xkb::VMod::default(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+            .map_err(failed)?
+            .reply()
+            .map_err(failed)?;
+        // The low four bits of `groupInfo` are the key's number of groups.
+        let widest = reply
+            .map
+            .syms_rtrn
+            .and_then(|keys| keys.iter().map(|key| key.group_info & 0x0f).max());
+        Ok(widest.unwrap_or(1).max(1))
+    }
+
+    fn modifier_map(&self) -> CoreResult<Vec<Stroke>> {
+        let reply = self
+            .conn
+            .get_modifier_mapping()
+            .map_err(failed)?
+            .reply()
+            .map_err(failed)?;
+        let width = usize::from(reply.keycodes_per_modifier()).max(1);
+        // One row of keycodes per modifier bit, padded with 0.
+        Ok(reply
+            .keycodes
+            .chunks_exact(width)
+            .zip(0..8)
+            .flat_map(|(row, bit)| row.iter().map(move |&code| (code, bit)))
+            .filter(|&(code, _)| code != 0)
+            .map(|(code, bit)| Stroke {
+                code,
+                mask: 1 << bit,
+            })
+            .collect())
+    }
+
+    fn set_keysyms(&self, code: u8, keysyms: &[u32]) -> CoreResult<()> {
+        let width = u8::try_from(keysyms.len()).map_err(failed)?;
+        self.conn
+            .change_keyboard_mapping(1, code, width, keysyms)
+            .map_err(failed)?
+            .check()
+            .map_err(failed)?;
+        // The server tells every client about the change, this one included;
+        // unread events would pile up.
+        while self.conn.poll_for_event().map_err(failed)?.is_some() {}
+        Ok(())
+    }
+
+    fn await_key_lookups(&self) {
+        thread::sleep(KEY_LOOKUP_DELAY);
     }
 
     fn fake(&self, input: FakeInput) -> CoreResult<()> {
@@ -223,6 +325,27 @@ impl InputServer for X11InputConnection {
             .reply()
             .ok()?;
         (!reply.value.is_empty()).then_some(reply.value)
+    }
+
+    fn has_property(&self, window: Window, name: &str) -> bool {
+        let query = || {
+            let atom = self
+                .conn
+                .intern_atom(true, name.as_bytes())
+                .ok()?
+                .reply()
+                .ok()?
+                .atom;
+            if atom == x11rb::NONE {
+                return None;
+            }
+            self.conn
+                .get_property(false, window, atom, AtomEnum::ANY, 0, 0)
+                .ok()?
+                .reply()
+                .ok()
+        };
+        query().is_some_and(|property| property.type_ != x11rb::NONE)
     }
 
     fn flush(&self) -> CoreResult<()> {

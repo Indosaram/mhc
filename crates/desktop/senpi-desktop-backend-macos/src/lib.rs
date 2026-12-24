@@ -19,7 +19,7 @@ mod stop_path;
 
 pub use ax::{is_trusted, MacAx};
 pub use backend::MacosBackend;
-pub use input::{CanaryMode, CanaryResult};
+pub use input::{read_keyboard_layout, CanaryMode, CanaryResult};
 pub use stop_path::{CgEventTapListener, DEFAULT_STOP_CHORD};
 
 pub const BACKEND_NAME: &str = env!("CARGO_PKG_NAME");

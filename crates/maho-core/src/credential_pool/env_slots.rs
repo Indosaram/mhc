@@ -32,6 +32,25 @@ pub fn primary_env_var(provider_id: &str) -> Option<String> {
     )
 }
 
+/// Every name `discover_env_slots` can read, for every provider that has env slots.
+pub fn env_slot_var_names() -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for provider in maho_ai::env_api_keys::api_key_env_providers()
+        .into_iter()
+        .chain(["anthropic-subscription"])
+    {
+        let Some(primary) = primary_env_var(provider) else {
+            continue;
+        };
+        if names.contains(&primary) {
+            continue;
+        }
+        names.extend((2..=MAX_ENV_SLOT_INDEX).map(|index| format!("{primary}_{index}")));
+        names.push(primary);
+    }
+    names
+}
+
 /// Discovers numbered env credential slots; discovery is gap-tolerant.
 pub fn discover_env_slots(
     provider_id: &str,
@@ -92,6 +111,20 @@ mod tests {
         );
         assert_eq!(slots[1].env_var_name, "ANTHROPIC_API_KEY_3");
         assert_eq!(slots[1].key, "third");
+    }
+
+    #[test]
+    fn the_slot_names_are_the_ones_discovery_reads() {
+        let names = env_slot_var_names();
+        for provider in ["huggingface", "anthropic", "anthropic-subscription"] {
+            let every = discover_env_slots(provider, &|_| Some("value".to_owned()));
+            assert_eq!(every.len(), MAX_ENV_SLOT_INDEX, "{provider}");
+            for slot in every {
+                assert!(names.contains(&slot.env_var_name), "{}", slot.env_var_name);
+            }
+        }
+        assert!(!names.contains(&"HF_TOKEN_1".to_owned()));
+        assert!(!names.contains(&"HF_TOKEN_17".to_owned()));
     }
 
     #[test]

@@ -67,7 +67,10 @@ impl Drop for ClosesTap {
 
 pub(crate) fn run() -> Result<(), String> {
     signals::ignore_group_signals();
-    let args: Vec<String> = std::env::args().skip(2).collect();
+    let args: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .skip(2)
+        .collect();
     let spawner = parse_args(&args)?;
     // SAFETY: [FFI] getppid takes no arguments and cannot fail.
     let parent = unsafe { libc::getppid() };

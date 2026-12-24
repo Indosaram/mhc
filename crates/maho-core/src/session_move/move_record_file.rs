@@ -111,7 +111,7 @@ impl<'a> MoveRecordFile<'a> {
         self.locks
             .assert_held(&file)
             .map_err(MoveLedgerError::Failed)?;
-        std::fs::rename(&temp, &file)?;
+        maho_support::rename_over(&temp, &file)?;
         Ok(at)
     }
 

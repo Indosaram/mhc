@@ -87,6 +87,8 @@ pub trait TerminalLaunchBarrier: Send + Sync {
 pub struct TerminalChildLaunch {
     pub barrier: Arc<dyn TerminalLaunchBarrier>,
     pub env: BTreeMap<String, String>,
+    /// The variables whose value is not UTF-8.
+    pub non_utf8_env: Vec<(String, std::ffi::OsString)>,
     pub cwd: PathBuf,
 }
 /// Shared terminal configuration the tool context reads live: resolved settings and how commands start.

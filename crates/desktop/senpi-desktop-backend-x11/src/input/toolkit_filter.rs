@@ -36,6 +36,13 @@ const NEEDLES: [(&str, Toolkit); 7] = [
     ("mozilla", Toolkit::Firefox),
 ];
 
+/// Window properties only GTK sets, for apps whose `WM_CLASS` is their own name.
+pub const GTK_PROPERTIES: [&str; 3] = [
+    "_GTK_APPLICATION_ID",
+    "_GTK_FRAME_EXTENTS",
+    "_GTK_THEME_VARIANT",
+];
+
 /// The filtering toolkit a raw `WM_CLASS` value names, if any.
 pub fn filtering_toolkit(wm_class: &[u8]) -> Option<Toolkit> {
     let class = String::from_utf8_lossy(wm_class).to_ascii_lowercase();
@@ -46,7 +53,7 @@ pub fn filtering_toolkit(wm_class: &[u8]) -> Option<Toolkit> {
 }
 
 /// Why background `kind` input to `window` is refused; names the toolkit and
-/// the `WM_CLASS` it was recognised by.
+/// the window's `WM_CLASS`.
 pub fn background_unavailable(
     window: &str,
     kind: &str,

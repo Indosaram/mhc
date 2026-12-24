@@ -9,13 +9,17 @@ use atspi::proxy::text::TextProxy;
 use atspi::proxy::value::ValueProxy;
 use atspi::{CoordType, InterfaceSet, ObjectRefOwned, Role, StateSet};
 
-use crate::bus::{AtSpiBus, BusResult, Extents, ScreenPoint};
+use crate::bus::{AtSpiBus, BusResult, CallBudget, Extents, ScreenPoint};
 use crate::connection::LiveBus;
 
 type Accessible = AccessibleProxy<'static>;
 
 impl AtSpiBus for LiveBus {
     type Node = ObjectRefOwned;
+
+    fn set_call_budget(&mut self, budget: CallBudget) {
+        self.budget = budget;
+    }
 
     fn applications(&mut self) -> BusResult<Vec<ObjectRefOwned>> {
         LiveBus::applications(self)

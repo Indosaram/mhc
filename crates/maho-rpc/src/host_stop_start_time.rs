@@ -1,12 +1,11 @@
 //! Start-time evidence for a generation-bound host stop (senpi `host-stop-start-time.ts`).
 use std::{fs, path::Path};
 
-/// A stop is an operator action: the budget a loaded Windows host needs for the start-time probe.
-pub const STOP_START_TIME_BUDGET_MS: u64 = 10_000;
+pub use maho_tool_child::group_ownership::process_start_time_ms;
 
-/// Whether this platform can record a process start time at registration. On Windows the CIM probe often
-/// outlives its budget while a host starts, so hosts record `processStartTime: null` and a generation-bound
-/// stop cannot compare start times.
+/// Whether a registration without a start time is expected on this platform. On Windows earlier versions read it
+/// through a PowerShell query that could fail while a host started, and recorded `processStartTime: null`; a
+/// generation-bound stop cannot compare start times with such a record.
 pub fn process_start_time_is_unreadable() -> bool {
     cfg!(windows)
 }
@@ -14,31 +13,6 @@ pub fn process_start_time_is_unreadable() -> bool {
 /// The live start time of `pid` now, or `None` when the process is gone or its start time cannot be read.
 pub fn read_live_start_time(pid: u32) -> Option<String> {
     crate::host_reservations::read_process_start_time(pid)
-}
-
-/// A recorded start time as milliseconds since the epoch. Linux records clock ticks since boot (USER_HZ is 100
-/// on every Linux ABI), darwin records `<sec>.<usec>`; anything else is not comparable.
-pub fn process_start_time_ms(recorded: &str) -> Option<f64> {
-    #[cfg(target_os = "linux")]
-    {
-        let ticks = recorded.trim().parse::<u64>().ok()?;
-        let boot = fs::read_to_string("/proc/stat")
-            .ok()?
-            .lines()
-            .find_map(|line| {
-                line.strip_prefix("btime ")
-                    .and_then(|value| value.trim().parse::<u64>().ok())
-            })?;
-        Some(boot as f64 * 1000. + ticks as f64 * 10.)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        recorded
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .map(|seconds| seconds * 1000.)
-    }
 }
 
 /// Proves, without a recorded start time, that `pid` is still the process that wrote `registration_file`: that
@@ -63,7 +37,6 @@ pub fn started_before_registration(pid: u32, registration_file: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "linux")]
     #[test]
     fn own_process_started_before_a_file_written_now_but_not_before_an_ancient_one() {
         let temp = tempfile::tempdir().unwrap();
@@ -75,6 +48,23 @@ mod tests {
             std::process::id(),
             &temp.path().join("missing")
         ));
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert!(!started_before_registration(std::process::id(), &file));
+    }
+    /// 2026-01-01T00:00:00.1234560Z, as a Windows host records it.
+    #[cfg(windows)]
+    #[test]
+    fn a_filetime_is_an_instant_before_a_later_registration() {
+        let started = process_start_time_ms("134116992001234560").unwrap();
+        // A FILETIME does not fit an f64 exactly; the instant is still good to a fraction of a millisecond.
+        assert!((started - 1_767_225_600_123.456).abs() < 0.01, "{started}");
+        let registered = 1_767_225_601_000.0;
+        assert!(started < registered);
     }
     #[test]
     fn unparseable_start_time_is_not_comparable() {

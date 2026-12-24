@@ -2651,7 +2651,8 @@ fn old_lane_flags(ctx: &ExtensionContext) -> Result<(bool, bool), String> {
         .and_then(Value::as_str);
     let failed = manager.global_settings_load_error().is_some()
         || manager.project_settings_load_error().is_some();
-    let environment: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let environment: std::collections::BTreeMap<String, String> =
+        maho_support::utf8_env().into_iter().collect();
     let settings = maho_ext_anthropic_subscription::settings::load(
         &Value::Object(manager.get_global().clone()),
         &Value::Object(manager.get_project().clone()),

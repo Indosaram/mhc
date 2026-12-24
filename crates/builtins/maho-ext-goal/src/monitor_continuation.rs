@@ -194,7 +194,7 @@ impl MonitorAwareGoalContinuation {
             let usage = crate::turn_usage::collect_assistant_usage(&event.messages);
             let cache = crate::cache_warm::estimate_cache_warm_metrics(
                 context.model.as_ref(),
-                &std::env::vars().collect(),
+                &maho_support::utf8_env().into_iter().collect(),
                 Some((usage.cache_read as f64, usage.cache_write as f64)),
             );
             return self.rearm_monitor_backstop(

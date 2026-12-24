@@ -1,4 +1,6 @@
-use sha2::{Digest, Sha256};
+use crate::host_endpoint_names::{
+    daemon_directory_name, directory_name_of, platform, socket_names_directory,
+};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -13,7 +15,7 @@ pub const ENDPOINT_REGISTRY_VERSION: u32 = 1;
 pub type HostDaemonDirectory = HostDaemonPaths;
 #[derive(Debug, Clone)]
 pub struct HostDaemonPaths {
-    /// The endpoint these paths belong to, exactly as its directory name was derived from; `None` for a reader
+    /// The endpoint these paths belong to, as its caller spelled it; `None` for a reader
     /// that was told the directory but not its socket (senpi `HostDaemonDirectory`).
     pub socket: Option<String>,
     pub flat_dir: PathBuf,
@@ -59,17 +61,56 @@ pub struct HostDaemonStateError {
     #[source]
     pub source: io::Error,
 }
-pub fn daemon_directory_name(socket: &str) -> String {
-    format!("{:x}", Sha256::digest(socket.as_bytes()))[..16].into()
-}
+/// The one directory of an endpoint, the same for every spelling of its socket. A host an earlier build started
+/// keeps the directory that build named by the spelling itself until its last generation ends, so an upgrade never
+/// loses a running host.
 pub fn create_host_daemon_paths(socket: &str, agent_dir: &Path) -> HostDaemonPaths {
+    let socket = crate::host_ensure::normalize_socket_path(socket);
+    let current = host_daemon_directory_paths(
+        &agent_dir
+            .join("rpc-host-daemon")
+            .join(daemon_directory_name(socket, platform())),
+    );
+    let paths = spelled_host_daemon_paths(socket, agent_dir)
+        .filter(|spelled| {
+            crate::host_endpoints::any_generation_live(spelled)
+                && !crate::host_endpoints::any_generation_live(&current)
+        })
+        .unwrap_or(current);
     HostDaemonPaths {
         socket: Some(socket.to_owned()),
-        ..host_daemon_directory_paths(
-            &agent_dir
-                .join("rpc-host-daemon")
-                .join(daemon_directory_name(socket)),
-        )
+        ..paths
+    }
+}
+/// The directory an earlier build named by exactly this spelling, when it exists and is not the endpoint's own.
+pub(crate) fn spelled_host_daemon_paths(socket: &str, agent_dir: &Path) -> Option<HostDaemonPaths> {
+    let socket = crate::host_ensure::normalize_socket_path(socket);
+    let name = directory_name_of(socket);
+    let dir = agent_dir.join("rpc-host-daemon").join(&name);
+    (dir.is_dir() && name != daemon_directory_name(socket, platform()))
+        .then(|| host_daemon_directory_paths(&dir))
+}
+/// The directory its launcher told a supervisor (`HOST_DAEMON_DIR_ENV`) when that is one of this endpoint's under
+/// `agent_dir`: until the supervisor is registered, only the launcher knows which one it chose.
+pub fn told_host_daemon_paths(
+    socket: &str,
+    agent_dir: &Path,
+    told: Option<&str>,
+) -> HostDaemonPaths {
+    let socket = crate::host_ensure::normalize_socket_path(socket);
+    let flat_dir = agent_dir.join("rpc-host-daemon");
+    let told = told.map(Path::new).filter(|dir| {
+        dir.parent() == Some(flat_dir.as_path())
+            && dir.file_name().is_some_and(|name| {
+                socket_names_directory(socket, &name.to_string_lossy(), platform())
+            })
+    });
+    match told {
+        Some(dir) => HostDaemonPaths {
+            socket: Some(socket.to_owned()),
+            ..host_daemon_directory_paths(dir)
+        },
+        None => create_host_daemon_paths(socket, agent_dir),
     }
 }
 pub fn host_daemon_directory_paths(dir: &Path) -> HostDaemonPaths {
@@ -233,20 +274,11 @@ fn names_this_directory(paths: &HostDaemonPaths) -> bool {
         return false;
     };
     let name = paths.dir.file_name().unwrap_or_default().to_string_lossy();
-    let platform = if cfg!(windows) {
-        "win32"
-    } else {
-        std::env::consts::OS
-    };
     record
         .get("socket")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|socket| {
-            // This build names a directory by the socket's own spelling (`daemon_directory_name`), which
-            // `socket_names_directory` does not accept on win32: without it every valid record looks foreign there.
-            !socket.is_empty()
-                && (daemon_directory_name(socket) == name
-                    || crate::host_endpoint_names::socket_names_directory(socket, &name, platform))
+            !socket.is_empty() && socket_names_directory(socket, &name, platform())
         })
 }
 pub fn create_generation_directory(
@@ -396,17 +428,90 @@ mod tests {
         create_daemon_directories(&told).unwrap();
         assert!(told.dir.exists() && !told.endpoint_file.exists());
     }
+    /// A directory an earlier build named by `socket`'s own spelling, holding one generation of `pid`.
+    fn spelled_directory(socket: &str, agent_dir: &Path, pid: u32) -> HostDaemonPaths {
+        let spelled = host_daemon_directory_paths(
+            &agent_dir
+                .join("rpc-host-daemon")
+                .join(directory_name_of(socket)),
+        );
+        let generation = generation_paths(&spelled, "old");
+        create_generation_directory(&generation).expect("generation");
+        fs::write(
+            &generation.pid_file,
+            serde_json::json!({"pid":pid,"processStartTime":null,"socket":socket}).to_string(),
+        )
+        .expect("record");
+        spelled
+    }
     #[test]
-    fn hash_matches_sha256_prefix() {
-        assert_eq!(daemon_directory_name("abc"), "ba7816bf8f01cfea");
-        assert_ne!(daemon_directory_name("ABC"), daemon_directory_name("abc"));
+    fn every_spelling_of_a_socket_has_one_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let plain = temp.path().join("b.sock").to_string_lossy().into_owned();
+        let dir = create_host_daemon_paths(&plain, temp.path()).dir;
+        for spelling in [
+            format!("{}/./b.sock", temp.path().display()),
+            format!("unix://{plain}"),
+        ] {
+            assert_eq!(
+                create_host_daemon_paths(&spelling, temp.path()).dir,
+                dir,
+                "{spelling}"
+            );
+        }
+        let other = temp.path().join("c.sock").to_string_lossy().into_owned();
+        assert_ne!(create_host_daemon_paths(&other, temp.path()).dir, dir);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_behind_a_symlinked_parent_has_the_directory_of_the_real_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(
+            create_host_daemon_paths(&link.join("b.sock").to_string_lossy(), temp.path()).dir,
+            create_host_daemon_paths(&real.join("b.sock").to_string_lossy(), temp.path()).dir
+        );
+    }
+    #[test]
+    fn a_directory_named_by_the_spelling_is_used_only_while_its_host_lives() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = format!("{}/./b.sock", temp.path().display());
+        let current = create_host_daemon_paths(&socket, temp.path());
+        let spelled = spelled_directory(&socket, temp.path(), std::process::id());
+        assert_ne!(spelled.dir, current.dir);
+        assert_eq!(
+            create_host_daemon_paths(&socket, temp.path()).dir,
+            spelled.dir
+        );
+        let told = spelled.dir.to_string_lossy().into_owned();
+        // No process holds pid u32::MAX.
+        spelled_directory(&socket, temp.path(), u32::MAX);
+        assert_eq!(
+            create_host_daemon_paths(&socket, temp.path()).dir,
+            current.dir
+        );
+        // The launcher's choice still counts before the supervisor is registered, but only for this endpoint.
+        assert_eq!(
+            told_host_daemon_paths(&socket, temp.path(), Some(&told)).dir,
+            spelled.dir
+        );
+        let foreign = temp.path().join("rpc-host-daemon/0123456789abcdef");
+        assert_eq!(
+            told_host_daemon_paths(&socket, temp.path(), foreign.to_str()).dir,
+            current.dir
+        );
     }
     #[test]
     fn endpoint_and_generation_paths() {
-        let paths = create_host_daemon_paths("abc", Path::new("/tmp/agent"));
+        let paths = create_host_daemon_paths("/a/b.sock", Path::new("/tmp/agent"));
+        // sha256 of the canonical spelling: `/a/b.sock` itself on POSIX.
+        #[cfg(unix)]
         assert_eq!(
             paths.dir,
-            Path::new("/tmp/agent/rpc-host-daemon/ba7816bf8f01cfea")
+            Path::new("/tmp/agent/rpc-host-daemon/3eb992adeeb12d04")
         );
         let generation = generation_paths(&paths, "id");
         assert_eq!(generation.relative_dir, "generations/id");

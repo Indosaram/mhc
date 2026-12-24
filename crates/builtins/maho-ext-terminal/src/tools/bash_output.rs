@@ -1,6 +1,6 @@
 use super::context::{TerminalToolResult, error_result, noticed_result};
 use super::spawn::describe_exit;
-use crate::output_format::format_terminal_tool_output;
+use crate::output_format::{format_terminal_tool_output, lay_out};
 use crate::runtime_session::{
     DeltaRead, RuntimeError, TerminalRuntimeSession, TerminalScreenSnapshot,
 };
@@ -18,6 +18,10 @@ pub trait BashOutputRuntime {
     fn exit_result(&self) -> Result<Option<PtyExit>, RuntimeError>;
     fn snapshot(&self) -> Result<TerminalScreenSnapshot, RuntimeError>;
     fn read_delta(&self) -> Result<DeltaRead, RuntimeError>;
+    /// Whether the session ended with its terminal still held by a detached process.
+    fn terminal_held(&self) -> bool {
+        false
+    }
 }
 impl BashOutputRuntime for TerminalRuntimeSession {
     fn exited(&self) -> Result<bool, RuntimeError> {
@@ -36,6 +40,9 @@ impl BashOutputRuntime for TerminalRuntimeSession {
     fn read_delta(&self) -> Result<DeltaRead, RuntimeError> {
         TerminalRuntimeSession::read_delta(self)
     }
+    fn terminal_held(&self) -> bool {
+        TerminalRuntimeSession::terminal_held(self)
+    }
 }
 /// bash-output.ts `statusLine`.
 fn status_line(runtime: &impl BashOutputRuntime) -> Result<String, RuntimeError> {
@@ -44,19 +51,27 @@ fn status_line(runtime: &impl BashOutputRuntime) -> Result<String, RuntimeError>
     }
     let exit = runtime.exit_result()?;
     let status = describe_exit(exit.as_ref()).unwrap_or_else(|| "exited".to_owned());
+    let held = if runtime.terminal_held() {
+        "\na detached process still holds the terminal and was not killed"
+    } else {
+        ""
+    };
     Ok(match exit.and_then(|exit| exit.exit_code) {
-        Some(code) => format!("status: {status} exit_code: {code}"),
-        None => format!("status: {status}"),
+        Some(code) => format!("status: {status} exit_code: {code}{held}"),
+        None => format!("status: {status}{held}"),
     })
 }
-/// bash-output.ts `applyFilter`: an invalid pattern leaves the text unfiltered.
-fn apply_filter(text: String, filter: Option<&str>) -> String {
+/// bash-output.ts `applyFilter`: an invalid pattern leaves the text unfiltered. Text from a Windows
+/// pseudo console goes back to earlier lines by counting them, so that is done while all lines are
+/// still there.
+fn apply_filter(text: String, filter: Option<&str>, conpty: bool) -> String {
     let Some(regex) = filter
         .filter(|filter| !filter.is_empty())
         .and_then(safe_reg_exp)
     else {
         return text;
     };
+    let text = if conpty { lay_out(&text) } else { text };
     text.split('\n')
         .filter(|line| regex.is_match(line).unwrap_or(false))
         .collect::<Vec<_>>()
@@ -88,7 +103,7 @@ pub fn execute_bash_output_view<R: BashOutputRuntime>(
         )));
     }
     let delta = runtime.read_delta()?;
-    let formatted = format_terminal_tool_output(&apply_filter(delta.text, filter));
+    let formatted = format_terminal_tool_output(&apply_filter(delta.text, filter, cfg!(windows)));
     let dropped_notice = if delta.dropped_chars > 0 {
         Some(format!("[{} earlier chars dropped]", delta.dropped_chars))
     } else {
@@ -212,6 +227,23 @@ mod tests {
         assert!(!first_text(&result).contains("drop this"));
     }
     #[test]
+    fn a_filter_keeps_matching_lines_when_a_later_line_goes_back() {
+        // What the log holds for "ERROR one\r\nok two\r\n" and "\x1b[2;1HERROR three" on Windows.
+        let mut conpty = crate::conpty_text::ConptyText::new(80, 24);
+        let delta = conpty.feed("ERROR one\r\nok two\r\n") + &conpty.feed("\x1b[2;1HERROR three");
+        assert_eq!(delta, "ERROR one\r\nok two\r\n\x1b[1AERROR three");
+        assert_eq!(
+            format_terminal_tool_output(&apply_filter(delta.clone(), Some("^ERROR"), true)).text,
+            "ERROR one\nERROR three"
+        );
+        let runtime = FakeRuntime::default();
+        runtime.emit(&delta);
+        assert_eq!(
+            first_text(&peek(&runtime, "bash-1", Some("ERROR"), false)),
+            "status: running\nERROR one\nERROR three"
+        );
+    }
+    #[test]
     fn peek_renders_the_screen_view_without_consuming_the_log() {
         let runtime = FakeRuntime::default();
         runtime.emit("pending\n");
@@ -323,9 +355,10 @@ mod tests {
         let expected = if cfg!(windows) { "oldnew" } else { "new" };
         assert_eq!(result.content[0].text.lines().last(), Some(expected));
         assert_eq!(runtime.snapshot()?.visible_grid[0], expected);
-        // ConPTY re-renders the line: the carriage return is gone but the erase-line survives.
+        // On Windows the log holds text and not the stream: erasing after the last character of a line
+        // changes nothing a reader sees, so it is not written.
         let expected_delta = if cfg!(windows) {
-            "oldnew\x1b[K"
+            "oldnew"
         } else {
             "old\rnew\x1b[K"
         };

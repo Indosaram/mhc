@@ -2977,8 +2977,8 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 12061,
-        "sha256": "d1f2072bd2990c58e33a3f251ea68ed4bf6355d949a0874470bec73e2aa7353a",
+        "bytes": 12707,
+        "sha256": "e542561e6479ad2c4123459f8a927c785cf94610dfd4abf75fc6e2691f07bee3",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/SKILL.md"
       },
       {
@@ -3223,8 +3223,8 @@
       },
       {
         "path": "scripts/cookie_crypto.py",
-        "bytes": 2996,
-        "sha256": "bd6db0712562d675053a5bd32ff2e398df822da0086d4131af95cc4056fa5e62",
+        "bytes": 5497,
+        "sha256": "24d90e5eaa84cce58de136da899f5f5d0fafd283588f2f38789579241d62599d",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/scripts/cookie_crypto.py"
       },
       {
@@ -3235,14 +3235,14 @@
       },
       {
         "path": "scripts/cookie_paths.py",
-        "bytes": 3840,
-        "sha256": "5bfbe453b028240c1418ccdf0c82819a66d3e0a619f854b1f038c29b2959c308",
+        "bytes": 4163,
+        "sha256": "336bb6db15dabe02e0bb2b6d346365409e55a948f2abdc873ed735fae4683eb3",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/scripts/cookie_paths.py"
       },
       {
         "path": "scripts/extract_cookies.py",
-        "bytes": 9662,
-        "sha256": "1f22b394752b80db6461cf1afdde2bbd1a26b18231041bc63c5a3b819b26759a",
+        "bytes": 11384,
+        "sha256": "1a67409b5ac3031aa658526aef7562ab10a4a3691d5da29dbc1443ed8aece860",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/scripts/extract_cookies.py"
       }
     ],

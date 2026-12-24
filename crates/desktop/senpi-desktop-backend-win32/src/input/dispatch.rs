@@ -1,7 +1,8 @@
 //! `Win32Input`: routes every input by target and delivery mode, and keeps
 //! the held-state ledger `release_all` replays.
 //!
-//! - `Target::Desktop`: enigo for keys and text, `SendInput` for the pointer.
+//! - `Target::Desktop`: enigo for key chords, `SendInput` for text and the
+//!   pointer.
 //! - `Target::Window` + foreground: the `SetForegroundWindow` focus guard
 //!   around `SendInput`; pointer input first waits for the compositor to
 //!   present the raised window ([`compositor`]).
@@ -9,7 +10,9 @@
 //!   matrix accepts the event, else `BackgroundUnavailable` - never a silent
 //!   fallback to the foreground.
 //!
-//! Every window-targeted input first refuses an elevated window (UIPI).
+//! Every input first refuses an elevated receiver (UIPI): the target window,
+//! or for the desktop the window in front (keys, text) or under the point
+//! (pointer).
 
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 use senpi_desktop_core::backend::{DeliveryMode, PointerEvent};
@@ -96,15 +99,23 @@ impl Win32Input {
         if keys.is_empty() {
             return Err(DesktopError::input_failed("key chord is empty"));
         }
+        let receiver = match target {
+            Target::Desktop => native::foreground(),
+            Target::Window(id) => Some(Window::parse(id)?),
+        };
         let strokes = keys
             .iter()
             .map(|&key| {
-                named_virtual_key(key).map_or_else(|| char_stroke(key), |vk| Ok(Stroke::plain(vk)))
+                named_virtual_key(key)
+                    .map_or_else(|| char_stroke(key, receiver), |vk| Ok(Stroke::plain(vk)))
             })
             .collect::<CoreResult<Vec<_>>>()?;
         let vks = chord_virtual_keys(&strokes);
         match (target, mode) {
-            (Target::Desktop, _) => self.holding(Via::Enigo, &vks, |_| Ok(())),
+            (Target::Desktop, _) => {
+                native::refuse_elevated_front(native::foreground(), self.integrity)?;
+                self.holding(Via::Enigo, &vks, |_| Ok(()))
+            }
             (Target::Window(id), DeliveryMode::Foreground) => self
                 .with_foreground(id, |this, target| {
                     this.holding(Via::SendInput(Some(target)), &vks, |_| Ok(()))
@@ -241,15 +252,17 @@ pub(super) fn to_physical(x: f64, y: f64) -> CoreResult<(i32, i32)> {
     })
 }
 
-fn char_stroke(key: KeyName) -> CoreResult<Stroke> {
+/// The stroke of a character key on the layout of `receiver`, the window the
+/// chord goes to.
+fn char_stroke(key: KeyName, receiver: Option<Window>) -> CoreResult<Stroke> {
     match key {
-        KeyName::Char(character) => native::layout_stroke(character),
+        KeyName::Char(character) => native::layout_stroke(character, receiver),
         named => Err(DesktopError::invalid_key(format!(
             "{named:?} has no Win32 virtual key"
         ))),
     }
 }
 
-pub(super) fn enigo_error(error: impl std::fmt::Display) -> DesktopError {
+fn enigo_error(error: impl std::fmt::Display) -> DesktopError {
     DesktopError::input_failed(format!("Win32 global input failed: {error}"))
 }

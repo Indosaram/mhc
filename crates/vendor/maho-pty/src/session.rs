@@ -1,11 +1,11 @@
 use crate::session_input::PtyInput;
-use crate::session_threads::{spawn_reader, spawn_timeout, TimeoutGuard};
-use crate::signals::{kill_signal, process_group, send_signal, signal_signal};
-use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
+use crate::session_threads::{spawn_reader, spawn_timeout, OutputReader, OutputSource, TimeoutGuard};
+use crate::signals::{ProcessTree, PtySignal};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use std::fmt::{Display, Formatter};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -15,6 +15,8 @@ pub type PtyResult<T> = Result<T, PtyError>;
 pub enum PtyError {
     /// The system gave no pseudo terminal, so the command was not started.
     Unavailable(String),
+    /// The session ended; there is nothing left to write to or to signal.
+    Closed,
     Failed(String),
 }
 
@@ -28,6 +30,7 @@ impl Display for PtyError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unavailable(message) | Self::Failed(message) => message.fmt(formatter),
+            Self::Closed => "pty session is closed".fmt(formatter),
         }
     }
 }
@@ -46,6 +49,8 @@ pub struct PtySessionOptions {
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub env: Vec<(String, String)>,
+    /// Variables whose value is not UTF-8, set before `env`, which wins over them.
+    pub non_utf8_env: Vec<(String, std::ffi::OsString)>,
     /// Variables the child must not inherit from this process (an `undefined` entry in the
     /// upstream env record); a later `env` for the same key sets it again.
     pub env_remove: Vec<String>,
@@ -64,6 +69,7 @@ impl PtySessionOptions {
             args: Vec::new(),
             cwd: None,
             env: Vec::new(),
+            non_utf8_env: Vec::new(),
             env_remove: Vec::new(),
             exact_env: false,
             cols: 80,
@@ -134,22 +140,27 @@ pub struct PtyExit {
 }
 
 pub struct PtySession {
-    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
-    input: Arc<PtyInput>,
+    shared: Arc<Shared>,
     child: Option<Box<dyn Child + Send + Sync>>,
     /// Recorded at spawn: `child` is moved into the waiter by `wait_in_background`.
     pid: Option<u32>,
-    killer: Box<dyn ChildKiller + Send + Sync>,
-    reader_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
     /// The armed deadline. Dropping it stops the deadline thread, so it is cleared as soon as the
-    /// child is reaped or killed; only `Drop` keeps it armed for a child that is still running.
+    /// session ended or was killed; only `Drop` keeps it armed for a child that is still running.
     timeout: Option<TimeoutGuard>,
-    finished: Arc<AtomicBool>,
+    #[cfg(windows)]
+    user_wrote: Arc<AtomicBool>,
+    exit: Option<PtyExit>,
+}
+
+/// What the session shares with its waiter, its deadline and its output reader.
+struct Shared {
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    input: Arc<PtyInput>,
+    reader: Mutex<Option<OutputReader>>,
+    tree: Arc<ProcessTree>,
     cancelled: Arc<AtomicBool>,
     timed_out: Arc<AtomicBool>,
-    user_wrote: Arc<AtomicBool>,
-    process_group: Option<i32>,
-    exit: Option<PtyExit>,
+    terminal_held: AtomicBool,
 }
 
 impl PtySession {
@@ -176,6 +187,9 @@ impl PtySession {
         if opts.exact_env {
             command.env_clear();
         }
+        for (key, value) in &opts.non_utf8_env {
+            command.env(key, value);
+        }
         for (key, value) in &opts.env {
             command.env(key, value);
         }
@@ -183,10 +197,7 @@ impl PtySession {
             command.env_remove(key);
         }
 
-        let reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|error| PtyError::new(error.to_string()))?;
+        let output = OutputSource::open(&*pair.master)?;
         let writer = pair
             .master
             .take_writer()
@@ -196,20 +207,12 @@ impl PtySession {
             .spawn_command(command)
             .map_err(|error| PtyError::new(error.to_string()))?;
         let pid = child.process_id();
-        let killer = child.clone_killer();
-        let timeout_killer = child.clone_killer();
-        #[cfg(unix)]
-        let process_group = process_group(&*pair.master)
-            .filter(|process_group| *process_group != unsafe { libc::getpgrp() })
-            .or_else(|| child.process_id().map(|pid| pid as i32));
-        #[cfg(not(unix))]
-        let process_group = process_group(&*pair.master).or_else(|| child.process_id().map(|pid| pid as i32));
-        let finished = Arc::new(AtomicBool::new(false));
+        let tree = Arc::new(ProcessTree::new(&*pair.master, &*child)?);
         let cancelled = Arc::new(AtomicBool::new(false));
         let timed_out = Arc::new(AtomicBool::new(false));
         let input = Arc::new(PtyInput::new(writer));
+        #[cfg(windows)]
         let user_wrote = Arc::new(AtomicBool::new(false));
-        let mut timeout_guard = None;
 
         // On Windows, portable-pty's ConPTY is created with PSEUDOCONSOLE_INHERIT_CURSOR, so it
         // emits a DSR cursor-position query (ESC[6n) at startup and withholds the child's output
@@ -226,7 +229,7 @@ impl PtySession {
         let mut dsr_answered_initial = false;
         #[cfg(windows)]
         let mut conpty_filter = ConPtyFilter::new();
-        let reader_thread = spawn_reader(reader, move |chunk| {
+        let reader = spawn_reader(output, move |chunk| {
             #[cfg(windows)]
             answer_conpty_cursor_query(
                 chunk,
@@ -252,30 +255,33 @@ impl PtySession {
             }
         });
 
-        if let Some(timeout) = opts.timeout {
-            timeout_guard = Some(spawn_timeout(
-                timeout,
-                Arc::clone(&finished),
-                Arc::clone(&cancelled),
-                Arc::clone(&timed_out),
-                process_group,
-                timeout_killer,
-            ));
-        }
+        let timeout = opts.timeout.map(|timeout| {
+            let (tree, cancelled, timed_out) =
+                (Arc::clone(&tree), Arc::clone(&cancelled), Arc::clone(&timed_out));
+            spawn_timeout(timeout, move || {
+                // A refused kill is still a passed deadline; only a session that already ended is not.
+                if !cancelled.load(Ordering::SeqCst) && tree.signal(PtySignal::Kill) != Err(PtyError::Closed)
+                {
+                    timed_out.store(true, Ordering::SeqCst);
+                }
+            })
+        });
 
         Ok(Self {
-            master: Arc::new(Mutex::new(Some(pair.master))),
-            input,
+            shared: Arc::new(Shared {
+                master: Mutex::new(Some(pair.master)),
+                input,
+                reader: Mutex::new(Some(reader)),
+                tree,
+                cancelled,
+                timed_out,
+                terminal_held: AtomicBool::new(false),
+            }),
             child: Some(child),
             pid,
-            killer,
-            reader_thread: Arc::new(Mutex::new(Some(reader_thread))),
-            timeout: timeout_guard,
-            finished,
-            cancelled,
-            timed_out,
+            timeout,
+            #[cfg(windows)]
             user_wrote,
-            process_group,
             exit: None,
         })
     }
@@ -287,7 +293,9 @@ impl PtySession {
     /// The process group the session's signals target (the PTY's foreground group on Unix, else
     /// the child pid), as resolved at spawn; `None` when the backend exposes neither.
     pub fn process_group(&self) -> Option<u32> {
-        self.process_group
+        self.shared
+            .tree
+            .process_group()
             .filter(|group| *group > 0)
             .map(|group| group as u32)
     }
@@ -297,21 +305,43 @@ impl PtySession {
         self.timeout.is_some()
     }
 
+    #[cfg(all(test, windows))]
+    pub(crate) fn release_deadline(&mut self) {
+        self.timeout = None;
+    }
+
+    /// Reap the shell without ending the session, as the waiter does before it drains the output.
+    #[cfg(test)]
+    pub(crate) fn reap_shell(&mut self) {
+        let mut child = self.child.take().expect("a running shell");
+        child.wait().expect("the exit of the shell");
+        #[cfg(unix)]
+        self.shared.tree.set_reaped();
+    }
+
+    /// Whether the session ended while a detached process still had its terminal open. Such a
+    /// process was not killed: it left the session, and its parent is gone.
+    pub fn terminal_held(&self) -> bool {
+        self.shared.terminal_held.load(Ordering::SeqCst)
+    }
+
     pub fn write(&mut self, bytes: &[u8]) -> PtyResult<()> {
-        if self.finished.load(Ordering::SeqCst) {
-            return Err(PtyError::new("pty session is closed"));
+        if self.shared.tree.is_closed() {
+            return Err(PtyError::Closed);
         }
         // The first consumer write closes the ConPTY cursor-query auto-answer window.
+        #[cfg(windows)]
         self.user_wrote.store(true, Ordering::SeqCst);
-        self.input.send(bytes)
+        self.shared.input.send(bytes)
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> PtyResult<()> {
-        self.master
+        self.shared
+            .master
             .lock()
             .map_err(|_| PtyError::new("pty master lock poisoned"))?
             .as_ref()
-            .ok_or_else(|| PtyError::new("pty session is closed"))?
+            .ok_or(PtyError::Closed)?
             .resize(PtySize {
                 rows,
                 cols,
@@ -321,45 +351,31 @@ impl PtySession {
             .map_err(|error| PtyError::new(error.to_string()))
     }
 
+    /// Send HUP, INT, TERM or KILL, with or without the SIG prefix.
+    ///
+    /// Windows has no signals: INT is typed into the console as Ctrl+C, and every other one, TERM
+    /// included, ends the processes at once without a chance to clean up.
     pub fn signal(&mut self, signal: &str) -> PtyResult<()> {
-        self.signal_number(signal_signal(signal)?)
-    }
-
-    pub fn kill(&mut self) -> PtyResult<()> {
-        self.cancelled.store(true, Ordering::SeqCst);
-        let result = self.kill_process_tree();
-        self.timeout = None;
-        result
-    }
-
-    fn kill_process_tree(&mut self) -> PtyResult<()> {
-        match self.signal_number(kill_signal()) {
-            Ok(()) => Ok(()),
-            Err(error) if error.to_string().contains("No such process") => Ok(()),
-            #[cfg(windows)]
-            Err(error)
-                if error.to_string().contains("os error 6")
-                    || error.to_string().contains("os error 5")
-                    || error.to_string().contains("os error 2")
-                    || error.to_string().contains("Access is denied") =>
-            {
-                Ok(())
-            }
-            Err(_) => match self.killer.kill().map_err(PtyError::from) {
-                Ok(()) => Ok(()),
-                Err(error) if error.to_string().contains("No such process") => Ok(()),
-                #[cfg(windows)]
-                Err(error)
-                    if error.to_string().contains("os error 6")
-                        || error.to_string().contains("os error 5")
-                        || error.to_string().contains("os error 2")
-                        || error.to_string().contains("Access is denied") =>
-                {
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            },
+        let signal = PtySignal::parse(signal)?;
+        #[cfg(windows)]
+        if signal == PtySignal::Interrupt {
+            return self.shared.input.send(b"\x03");
         }
+        self.shared.tree.signal(signal)
+    }
+
+    /// End the command with everything it started. An error means that something was not killed; a
+    /// session that already ended needs no kill.
+    pub fn kill(&mut self) -> PtyResult<()> {
+        self.shared.cancelled.store(true, Ordering::SeqCst);
+        let result = self.shared.tree.signal(PtySignal::Kill);
+        if matches!(result, Ok(()) | Err(PtyError::Closed)) {
+            self.timeout = None;
+            return Ok(());
+        }
+        // Still running, so the deadline stays in force.
+        self.shared.cancelled.store(false, Ordering::SeqCst);
+        result
     }
 
     pub fn wait(&mut self) -> PtyResult<PtyExit> {
@@ -367,19 +383,8 @@ impl PtySession {
             self.timeout = None;
             return Ok(exit.clone());
         }
-        let mut child = self
-            .child
-            .take()
-            .ok_or_else(|| PtyError::new("pty session is closed"))?;
-        let status = child.wait()?;
-        self.finished.store(true, Ordering::SeqCst);
-        self.timeout = None;
-        drain_output(&self.input, &self.master, &self.reader_thread);
-        let exit = PtyExit {
-            exit_code: Some(status.exit_code() as i32),
-            cancelled: self.cancelled.load(Ordering::SeqCst) || self.timed_out.load(Ordering::SeqCst),
-            timed_out: self.timed_out.load(Ordering::SeqCst),
-        };
+        let child = self.child.take().ok_or(PtyError::Closed)?;
+        let exit = self.shared.run_to_end(child, self.timeout.take())?;
         self.exit = Some(exit.clone());
         Ok(exit)
     }
@@ -389,46 +394,11 @@ impl PtySession {
             let exit = exit.clone();
             return Ok(std::thread::spawn(move || Ok(exit)));
         }
-        let mut child = self
-            .child
-            .take()
-            .ok_or_else(|| PtyError::new("pty session is closed"))?;
-        let finished = Arc::clone(&self.finished);
-        let cancelled = Arc::clone(&self.cancelled);
-        let timed_out = Arc::clone(&self.timed_out);
-        let input = Arc::clone(&self.input);
-        let master = Arc::clone(&self.master);
-        let reader_thread = Arc::clone(&self.reader_thread);
-        // The waiter owns the deadline while the child runs, and releases it once the child is
-        // reaped; an unreaped child keeps it armed so the deadline can still end the command.
+        let child = self.child.take().ok_or(PtyError::Closed)?;
+        let shared = Arc::clone(&self.shared);
+        // The waiter owns the deadline while the session runs.
         let timeout = self.timeout.take();
-
-        Ok(std::thread::spawn(move || {
-            let status = match child.wait() {
-                Ok(status) => status,
-                Err(error) => {
-                    if let Some(timeout) = timeout {
-                        timeout.detach();
-                    }
-                    return Err(PtyError::from(error));
-                }
-            };
-            finished.store(true, Ordering::SeqCst);
-            drop(timeout);
-            drain_output(&input, &master, &reader_thread);
-            Ok(PtyExit {
-                exit_code: Some(status.exit_code() as i32),
-                cancelled: cancelled.load(Ordering::SeqCst) || timed_out.load(Ordering::SeqCst),
-                timed_out: timed_out.load(Ordering::SeqCst),
-            })
-        }))
-    }
-
-    fn signal_number(&mut self, signal: i32) -> PtyResult<()> {
-        if self.finished.load(Ordering::SeqCst) {
-            return Err(PtyError::new("pty session is closed"));
-        }
-        send_signal(self.process_group, signal, &mut *self.killer)
+        Ok(std::thread::spawn(move || shared.run_to_end(child, timeout)))
     }
 }
 
@@ -443,32 +413,66 @@ impl Drop for PtySession {
     }
 }
 
-fn drain_output(
-    input: &PtyInput,
-    master: &Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
-    reader_thread: &Arc<Mutex<Option<JoinHandle<()>>>>,
-) {
-    // POSIX reaches EOF/EIO when the child closes the slave. Drain before dropping
-    // portable-pty's writer: its Drop writes newline/EOT, which must not be echoed
-    // into the raw output stream after the child has exited.
+impl Shared {
+    /// Wait for the shell, deliver its last output and end the session. Until then the deadline and
+    /// signals still work: a process of the command can outlive the shell.
+    fn run_to_end(
+        &self,
+        mut child: Box<dyn Child + Send + Sync>,
+        timeout: Option<TimeoutGuard>,
+    ) -> PtyResult<PtyExit> {
+        let status = match child.wait() {
+            Ok(status) => status,
+            Err(error) => {
+                // An unreaped child keeps the deadline, which can still end the command.
+                if let Some(timeout) = timeout {
+                    timeout.detach();
+                }
+                return Err(PtyError::from(error));
+            }
+        };
+        self.drain_output();
+        self.tree.close();
+        // Waits for a deadline that is firing right now, so `timed_out` is final afterwards.
+        drop(timeout);
+        let timed_out = self.timed_out.load(Ordering::SeqCst);
+        Ok(PtyExit {
+            exit_code: Some(status.exit_code() as i32),
+            cancelled: self.cancelled.load(Ordering::SeqCst) || timed_out,
+            timed_out,
+        })
+    }
+
+    /// POSIX ends the output when every process closed the terminal, which one that left the session
+    /// may never do, so the wait is bounded. It comes before dropping portable-pty's writer: its Drop
+    /// writes newline/EOT, which must not be echoed into the raw output stream.
     #[cfg(unix)]
-    {
-        let reader_thread = reader_thread.lock().ok().and_then(|mut guard| guard.take());
-        if let Some(reader_thread) = reader_thread {
-            let _ = reader_thread.join();
+    fn drain_output(&self) {
+        self.tree.set_reaped();
+        if let Some(reader) = lock(&self.reader).take() {
+            let terminal_closed = reader.finish(&self.tree);
+            self.terminal_held.store(!terminal_closed, Ordering::SeqCst);
+        }
+        self.input.close();
+        lock(&self.master).take();
+    }
+
+    /// The ConPTY output pipe never ends just because the shell exited. Closing the pseudo console
+    /// ends it and every process still attached to it, so no process can hold this terminal.
+    #[cfg(windows)]
+    fn drain_output(&self) {
+        // Nothing to report when it fails: the leftovers then end with the session.
+        let _ = self.tree.keep_leftovers();
+        self.input.close();
+        lock(&self.master).take();
+        if let Some(reader) = lock(&self.reader).take() {
+            reader.finish();
         }
     }
-    input.close();
-    // Drop the PTY master before joining the reader thread. On Windows the ConPTY output pipe
-    // never reaches EOF just because the child exited; only closing the pseudo console unblocks the
-    // pending read. On POSIX closing the master here is harmless early cleanup.
-    if let Ok(mut guard) = master.lock() {
-        guard.take();
-    }
-    let reader_thread = reader_thread.lock().ok().and_then(|mut guard| guard.take());
-    if let Some(reader_thread) = reader_thread {
-        let _ = reader_thread.join();
-    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Answer ConPTY's startup DSR cursor-position query so the child's withheld output is released.

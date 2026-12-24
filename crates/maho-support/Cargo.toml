@@ -11,6 +11,8 @@ license = "MIT"
 http = ["dep:reqwest", "dep:rustls", "dep:rustls-native-certs", "dep:webpki-roots"]
 # Bounded HTTPS downloads, digest checks and archive extraction for on-demand program installs.
 download = ["http", "dep:sha2", "dep:zip", "dep:tar", "dep:flate2"]
+# For tests of other crates: runs a test again with variables that are not UTF-8.
+test-env = []
 
 [dependencies]
 serde_json = { workspace = true, features = ["preserve_order"] }

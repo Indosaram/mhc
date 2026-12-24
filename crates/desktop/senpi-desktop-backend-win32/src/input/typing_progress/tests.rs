@@ -36,6 +36,34 @@ fn mixed_newlines_send_one_enter_and_count_consumed_scalars() {
 }
 
 #[test]
+fn tab_and_enter_are_keys_of_their_own() {
+    let mut sent = Vec::new();
+    let mut delivered = 0;
+    run_text_steps(
+        "a\tb\r\nc",
+        &|| Ok(()),
+        |unit| {
+            sent.push(unit);
+            Ok(())
+        },
+        &mut || delivered += 1,
+    )
+    .unwrap();
+
+    assert_eq!(
+        sent,
+        [
+            TextUnit::Char('a'),
+            TextUnit::Tab,
+            TextUnit::Char('b'),
+            TextUnit::Enter,
+            TextUnit::Char('c'),
+        ]
+    );
+    assert_eq!(delivered, 6);
+}
+
+#[test]
 fn stop_after_crlf_preserves_the_delivered_prefix() {
     let delivered = Cell::new(0);
     let mut sent = Vec::new();
@@ -68,7 +96,7 @@ fn failed_enter_does_not_count_either_crlf_scalar() {
         "a\r\nb",
         &|| Ok(()),
         |unit| match unit {
-            TextUnit::Char(_) => Ok(()),
+            TextUnit::Char(_) | TextUnit::Tab => Ok(()),
             TextUnit::Enter => Err(DesktopError::input_failed("test failure")),
         },
         &mut || delivered += 1,

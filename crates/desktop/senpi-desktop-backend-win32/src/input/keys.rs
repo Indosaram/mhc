@@ -3,6 +3,8 @@
 //! bits of a posted key message. No Windows imports, so the table is tested
 //! on every host; the Windows tests pin each code to `windows-sys`.
 
+use std::ffi::c_void;
+
 use senpi_desktop_core::backend::Modifiers;
 use senpi_desktop_core::keys::KeyName;
 
@@ -36,13 +38,13 @@ pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_SYSKEYDOWN: u32 = 0x0104;
 pub const WM_SYSKEYUP: u32 = 0x0105;
 
-/// `VkKeyScanW` shift-state bits.
+/// `VkKeyScanExW` shift-state bits.
 const SHIFT_STATE_SHIFT: u8 = 1;
 const SHIFT_STATE_CTRL: u8 = 2;
 const SHIFT_STATE_ALT: u8 = 4;
 
 /// The virtual key of every named key; `None` for [`KeyName::Char`], whose
-/// key depends on the active keyboard layout (`VkKeyScanW`).
+/// key depends on the active keyboard layout (`VkKeyScanExW`).
 pub const fn named_virtual_key(key: KeyName) -> Option<u16> {
     let vk = match key {
         KeyName::Ctrl => VK_CONTROL,
@@ -96,8 +98,29 @@ pub const fn named_virtual_key(key: KeyName) -> Option<u16> {
     Some(vk)
 }
 
+/// The keyboard layout a chord to `thread` is looked up on. `layout_of` is
+/// `GetKeyboardLayout`: it returns null for a thread whose layout Win32 does
+/// not know, as is reported of console windows, and takes 0 for the calling
+/// thread, whose layout is the fallback.
+pub fn chord_layout(thread: Option<u32>, layout_of: impl Fn(u32) -> *mut c_void) -> *mut c_void {
+    thread
+        .map(&layout_of)
+        .filter(|layout| !layout.is_null())
+        .unwrap_or_else(|| layout_of(0))
+}
+
+/// The virtual key of an ASCII letter or digit, which is its uppercase ASCII
+/// code on every layout; `None` for characters that move between layouts.
+pub const fn latin_fallback(character: char) -> Option<u16> {
+    if character.is_ascii_alphanumeric() {
+        Some(character.to_ascii_uppercase() as u16)
+    } else {
+        None
+    }
+}
+
 /// One key as the layout produces it: the virtual key plus the modifiers the
-/// layout needs held for it (`VkKeyScanW`'s high byte).
+/// layout needs held for it (`VkKeyScanExW`'s high byte).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stroke {
     pub vk: u16,
@@ -109,7 +132,7 @@ impl Stroke {
         Self { vk, shift_state: 0 }
     }
 
-    /// Splits a `VkKeyScanW` result into key and shift state; `None` for its
+    /// Splits a `VkKeyScanExW` result into key and shift state; `None` for its
     /// "not on this layout" value (-1).
     pub const fn from_scan(scan: i16) -> Option<Self> {
         if scan == -1 {

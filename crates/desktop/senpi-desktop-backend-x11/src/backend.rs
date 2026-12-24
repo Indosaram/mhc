@@ -3,7 +3,7 @@
 //! capabilities measured from what actually connected.
 
 use image::RgbaImage;
-use senpi_desktop_backend_atspi::{AtSpiAx, AxPermission, WindowIds};
+use senpi_desktop_backend_atspi::{AtSpiAx, AxPermission, SessionLock, WindowIds};
 use senpi_desktop_core::ax::AxBackend;
 use senpi_desktop_core::backend::{Backend, DeliveryMode, PointerEvent};
 use senpi_desktop_core::error::{CoreResult, DesktopError};
@@ -22,6 +22,7 @@ pub struct X11Backend<S = X11Connection, I = X11InputConnection> {
     /// Why input is unavailable (no XTEST) when it is.
     input: Result<X11Input<I>, DesktopError>,
     ax: Option<AtSpiAx>,
+    lock: SessionLock,
     display_server: Option<String>,
     focus_restore_owner: Option<String>,
     pointer_restore_owner: Option<DesktopPoint>,
@@ -41,6 +42,7 @@ impl X11Backend<X11Connection, X11InputConnection> {
             // X11 windows are XIDs, which AT-SPI cannot name: owners are
             // joined to them by pid, title and geometry.
             ax: AtSpiAx::new(WindowIds::Native).ok(),
+            lock: SessionLock::new(),
             display_server: std::env::var("DISPLAY").ok(),
             focus_restore_owner: None,
             pointer_restore_owner: None,
@@ -59,6 +61,7 @@ impl<S: XServer, I: InputServer> X11Backend<S, I> {
             capture,
             input,
             ax: None,
+            lock: SessionLock::new(),
             display_server,
             focus_restore_owner: None,
             pointer_restore_owner: None,
@@ -214,6 +217,10 @@ impl<S: XServer + Send, I: InputServer + Send> Backend for X11Backend<S, I> {
     /// Without input nothing was ever pressed, so nothing is held.
     fn release_all(&mut self) -> CoreResult<()> {
         self.input.as_mut().map_or(Ok(()), X11Input::release_all)
+    }
+
+    fn screen_locked(&mut self) -> CoreResult<bool> {
+        self.lock.is_locked()
     }
 
     fn cursor_position(&mut self) -> CoreResult<Option<DesktopPoint>> {

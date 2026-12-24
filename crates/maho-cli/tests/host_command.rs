@@ -200,3 +200,63 @@ fn request_options_carry_the_key_root_and_enforcement_to_the_runner() {
     let root = options.key_root.expect("key root");
     assert!(root.is_absolute() && root.ends_with("keys"));
 }
+
+/// A host is one host under every spelling of its socket: a stop through a symlinked parent reaches the host that
+/// was registered under the real path.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stop_through_another_spelling_reaches_the_registered_host() {
+    use maho_rpc::{host_daemon_paths, host_daemon_registration, host_reservations};
+    use std::os::unix::process::ExitStatusExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let real = temp.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = temp.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let socket = real.join("h.sock").to_string_lossy().into_owned();
+    // Stands for the host: `cat` runs until its input closes.
+    let mut host = tokio::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = host.id().unwrap();
+    let paths = host_daemon_paths::create_host_daemon_paths(&socket, temp.path());
+    host_daemon_paths::create_daemon_directories(&paths).unwrap();
+    host_daemon_registration::write_host_registration(
+        &paths,
+        &host_daemon_registration::HostRegistration {
+            pid,
+            process_start_time: host_reservations::read_process_start_time(pid),
+            socket,
+            instance_id: "one".into(),
+            generation: 0.,
+            launch_profile_id: "profile".into(),
+            build: None,
+        },
+    )
+    .unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+        .args(["host", "stop", "--force", "--json", "--socket"])
+        .arg(link.join("h.sock"))
+        .env("HOME", temp.path())
+        .env("USERPROFILE", temp.path())
+        .env("OMO_CODING_AGENT_DIR", temp.path())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), host.wait())
+        .await
+        .expect("the registered host was signalled")
+        .unwrap();
+    assert_eq!(status.signal(), Some(15), "SIGTERM");
+}

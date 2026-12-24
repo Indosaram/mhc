@@ -70,6 +70,8 @@ pub struct OwnGroupOptions {
     pub cwd: Option<PathBuf>,
     /// The command's environment; the current process environment when absent.
     pub env: Option<HashMap<String, String>>,
+    /// Variables whose value is not UTF-8, given beside `env`, which wins.
+    pub non_utf8_env: Vec<(String, std::ffi::OsString)>,
     pub stdio: [StdioKind; 3],
 }
 
@@ -78,6 +80,7 @@ impl Default for OwnGroupOptions {
         Self {
             cwd: None,
             env: None,
+            non_utf8_env: Vec::new(),
             stdio: [StdioKind::Ignore, StdioKind::Pipe, StdioKind::Pipe],
         }
     }
@@ -250,7 +253,15 @@ pub async fn launch_own_group(launch: OwnGroupLaunch) -> Result<GatedChild, Laun
         command.current_dir(cwd);
     }
     if let Some(env) = &options.env {
-        command.env_clear().envs(env);
+        command
+            .env_clear()
+            .envs(
+                options
+                    .non_utf8_env
+                    .iter()
+                    .map(|(name, value)| (name, value)),
+            )
+            .envs(env);
     }
     command
         .stdin(caller_stdio[0].stdio())
@@ -610,5 +621,46 @@ mod tests {
             .await
             .expect("exit in time");
         assert_eq!((outcome.exit_code, outcome.enoent), (Some(127), true));
+    }
+
+    #[tokio::test]
+    async fn an_own_group_command_gets_the_values_that_are_not_utf8_beside_its_environment() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seen = dir.path().join("seen");
+        let mut rig = rig(&[]);
+        let mut launch = launch_for(
+            &rig.gate,
+            &format!("printf '%s|%s' \"$DATA\" \"$BOTH\" > '{}'", seen.display()),
+            None,
+        );
+        launch.options = Some(OwnGroupOptions {
+            env: Some(HashMap::from([
+                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+                ("BOTH".to_owned(), "text".to_owned()),
+            ])),
+            non_utf8_env: ["DATA", "BOTH"]
+                .map(|name| {
+                    (
+                        name.to_owned(),
+                        std::ffi::OsString::from_vec(b"/d/caf\xe9".to_vec()),
+                    )
+                })
+                .into(),
+            ..Default::default()
+        });
+        let launching = tokio::spawn(launch_own_group(launch));
+        let launch_id = rig.next_launch_id().await;
+        rig.ack(&launch_id);
+        let child = tokio::time::timeout(BOUND, launching)
+            .await
+            .expect("launch in time")
+            .expect("join")
+            .expect("launch");
+        let outcome = tokio::time::timeout(BOUND, child.exited())
+            .await
+            .expect("exit in time");
+        assert_eq!(outcome.exit_code, Some(0));
+        assert_eq!(std::fs::read(&seen).expect("output"), b"/d/caf\xe9|text");
     }
 }

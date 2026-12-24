@@ -1,6 +1,7 @@
 //! Test payload substituted for `mhc` in a packaged release. `probeVersion` is what `--version`
 //! prints. `probeFailInstalled` exits 73 only after the file lives under `versions/<v>/`, so staging
-//! can succeed and the updater's post-install check rolls back.
+//! can succeed and the updater's post-install check rolls back. `probeFailNamed` does the same for the
+//! program of that name, without its extension.
 
 use std::path::Path;
 
@@ -41,10 +42,14 @@ fn run() -> Result<i32, String> {
         .and_then(Path::parent)
         .and_then(Path::file_name)
         .is_some_and(|name| name == "versions");
-    if fail_installed && in_versions {
+    let fail_named = manifest
+        .get("probeFailNamed")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|name| executable.file_stem().is_some_and(|stem| stem == name));
+    if fail_named || (fail_installed && in_versions) {
         return Ok(73);
     }
-    let mut args = std::env::args().skip(1);
+    let mut args = maho_support::args_lossy().skip(1);
     if args.next().as_deref() == Some("--version") && args.next().is_none() {
         println!("{version}");
     }

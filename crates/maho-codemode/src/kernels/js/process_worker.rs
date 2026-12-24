@@ -38,12 +38,18 @@ pub async fn spawn_process_worker(
         );
     }
     super::worker_host::scrub_host_env(&mut env, options.env_passthrough);
+    // An environment the caller gives is complete.
+    let non_utf8_env = match options.inherited_env {
+        Some(_) => Vec::new(),
+        None => maho_process_env::env_scrub::non_utf8_env(options.env_passthrough),
+    };
     let token = uuid::Uuid::new_v4().simple().to_string();
     let mut process = SubprocessProcess::spawn_with_frame_token(
         "bun",
         &[entry.to_string_lossy().into_owned()],
         options.cwd,
         &env,
+        &non_utf8_env,
         Some(token.clone()),
     )?;
     process.send_token(&token).await?;

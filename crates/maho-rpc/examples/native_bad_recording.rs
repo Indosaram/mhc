@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(unix)]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let path = std::env::args()
+    let path = maho_support::args_lossy()
         .nth(1)
         .ok_or("usage: native_bad_recording <output.jsonl>")?;
     let temp = tempfile::tempdir()?;

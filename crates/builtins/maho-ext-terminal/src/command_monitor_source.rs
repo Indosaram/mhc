@@ -25,6 +25,8 @@ pub struct CommandMonitor {
     filter: Option<fancy_regex::Regex>,
     lines: crate::monitor_line_buffer::MonitorLineBuffer,
     settled: bool,
+    /// The output is text made from a Windows pseudo console, which can hold cursor moves.
+    conpty: bool,
 }
 impl CommandMonitor {
     pub fn new(snapshot: MonitorSnapshotEntry, filter: Option<fancy_regex::Regex>) -> Self {
@@ -39,6 +41,7 @@ impl CommandMonitor {
             filter,
             lines: Default::default(),
             settled: false,
+            conpty: cfg!(windows),
         }
     }
     pub fn with_wakes_per_hour(mut self, wakes_per_hour: Option<f64>) -> Self {
@@ -96,7 +99,14 @@ impl CommandMonitor {
             return vec![];
         }
         let mut events = vec![];
-        for line in self.lines.append(chunk) {
+        let mut lines = self.lines.append(chunk);
+        if self.conpty {
+            lines = lines
+                .iter()
+                .flat_map(|line| crate::output_format::lay_out_line(line))
+                .collect();
+        }
+        for line in lines {
             if self
                 .filter
                 .as_ref()
@@ -245,6 +255,40 @@ mod tests {
     }
     fn flood(monitor: &mut CommandMonitor, now: f64, lines: usize) -> Vec<MonitorEvent> {
         monitor.consume(&"ready\n".repeat(lines), now, &guard())
+    }
+    /// Every matching line of a stream from a Windows pseudo console, fed in these chunks.
+    fn conpty_lines(filter: &str, chunks: &[&str]) -> Vec<String> {
+        let mut monitor = monitor();
+        monitor.conpty = true;
+        monitor.filter = Some(fancy_regex::Regex::new(filter).unwrap());
+        let mut conpty = crate::conpty_text::ConptyText::new(80, 24);
+        chunks
+            .iter()
+            .flat_map(|chunk| monitor.consume(&conpty.feed(chunk), 10.0, &guard()))
+            .filter_map(|event| match event {
+                MonitorEvent::Line { line, .. } => Some(line),
+                MonitorEvent::Summary { .. } => None,
+            })
+            .collect()
+    }
+    #[test]
+    fn the_filter_sees_a_conpty_line_without_its_cursor_moves() {
+        assert_eq!(
+            conpty_lines(
+                "^ERROR",
+                &[
+                    "ERROR one\r\nok two\r\n",
+                    "\x1b[2;1HERROR three\x1b[K\r\nwait\x1b[1;1HERROR four\r\n",
+                ]
+            ),
+            ["ERROR one", "ERROR three", "ERROR four"]
+        );
+        assert_eq!(conpty_lines("^$", &["one\r\n\r\ntwo\r\n"]), [""]);
+    }
+    #[test]
+    fn a_conpty_line_ends_as_soon_as_the_cursor_moves_below_it() {
+        // "ready" and three line breaks can arrive as one move with nothing after it.
+        assert_eq!(conpty_lines("^ready$", &["ready\x1b[4;1H"]), ["ready"]);
     }
     #[test]
     fn busy_watch_is_not_muted_by_a_line_count() {

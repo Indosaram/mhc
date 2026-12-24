@@ -1762,7 +1762,7 @@ async fn handle_session_command_with_sink(
         RpcCommandBody::GetProtocolInfo=>{
             // Classic connection-handler `get_protocol_info`: the same identity as the multi host, `mode:"classic"`.
             let env=maho_core::config::current_env();
-            let argv=std::env::args().skip(1).collect::<Vec<_>>();
+            let argv=maho_support::args_lossy().skip(1).collect::<Vec<_>>();
             let cwd=std::env::current_dir().map(|cwd|cwd.to_string_lossy().into_owned()).unwrap_or_default();
             let mut data=crate::protocol_identity::host_launch_profile(&argv,&cwd).ok().map_or_else(||serde_json::json!({}),|profile|crate::protocol_identity::protocol_identity(profile,&env));
             // senpi v2026.10.27-2: the classic binding answers get_snapshot, the UI-answer ledger and backward `tail` pages too.
@@ -3361,7 +3361,7 @@ impl RpcConnectionHandler {
 }
 
 /// A bare in-memory session for tests outside this module.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) mod test_support {
     pub(crate) fn session() -> super::AgentSession {
         super::new_session_tests::session()

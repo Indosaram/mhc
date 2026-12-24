@@ -123,56 +123,43 @@ pub fn get_tool_path_in(
         Tool::Fd => &["fd", "fdfind"],
         Tool::Rg => &["rg"],
     };
-    let path = env.get("PATH")?;
-    let separator = if platform == "win32" { ';' } else { ':' };
-    for name in names {
-        let mut candidates = vec![(*name).to_owned()];
-        if platform == "win32" {
-            for extension in env
-                .get("PATHEXT")
-                .map_or(".COM;.EXE;.BAT;.CMD", String::as_str)
-                .split(';')
-                .filter(|extension| !extension.is_empty())
-            {
-                candidates.push(format!("{name}{}", extension.to_lowercase()));
-            }
-        }
-        for directory in path
-            .split(separator)
-            .filter(|directory| !directory.is_empty())
-        {
-            for candidate in &candidates {
-                if let Ok(metadata) = std::fs::metadata(Path::new(directory).join(candidate))
-                    && metadata.is_file()
-                {
-                    #[cfg(unix)]
-                    let executable = {
-                        use std::os::unix::fs::PermissionsExt;
-                        metadata.permissions().mode() & 0o111 != 0
-                    };
-                    #[cfg(not(unix))]
-                    let executable = false;
-                    if platform == "win32" || executable {
-                        return Some((*name).to_owned());
-                    }
-                }
-            }
-        }
-    }
-    None
+    let windows = platform == "win32";
+    let search = maho_support::ProgramSearch {
+        env: &|name: &str| env.get(name).map(std::ffi::OsString::from),
+        cwd: &std::env::current_dir().unwrap_or_default(),
+        windows,
+    };
+    names.iter().find_map(|name| {
+        let found = maho_support::find_program(name, &search)?;
+        // Windows starts a `.cmd` or `.bat` program only by its full path.
+        Some(if windows {
+            found.to_string_lossy().into_owned()
+        } else {
+            (*name).to_owned()
+        })
+    })
+}
+/// The names Node and the npm packages use for a Rust `OS` and `ARCH` (`process.platform`, `process.arch`).
+pub fn node_target<'a>(os: &'a str, arch: &'a str) -> (&'a str, &'a str) {
+    let platform = match os {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+    let arch = match arch {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    (platform, arch)
 }
 pub fn get_tool_path(tool: Tool) -> Option<String> {
+    let (platform, _) = node_target(std::env::consts::OS, std::env::consts::ARCH);
     get_tool_path_in(
         tool,
         Path::new(&crate::config::get_bin_dir()),
-        &std::env::vars().collect(),
-        if cfg!(windows) {
-            "win32"
-        } else if cfg!(target_os = "macos") {
-            "darwin"
-        } else {
-            std::env::consts::OS
-        },
+        &maho_support::utf8_env().into_iter().collect(),
+        platform,
     )
 }
 /// One HTTP request the tool installer makes (senpi `fetchWithRetry(url, init, { timeoutMs })`).
@@ -435,22 +422,11 @@ pub struct ToolStatus {
     pub message: String,
 }
 pub async fn ensure_tool(tool: Tool, on_status: impl FnMut(ToolStatus)) -> Option<String> {
-    let platform = if cfg!(windows) {
-        "win32"
-    } else if cfg!(target_os = "macos") {
-        "darwin"
-    } else {
-        std::env::consts::OS
-    };
-    let architecture = if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else {
-        "x64"
-    };
+    let (platform, architecture) = node_target(std::env::consts::OS, std::env::consts::ARCH);
     ensure_tool_in(
         tool,
         Path::new(&crate::config::get_bin_dir()),
-        &std::env::vars().collect(),
+        &maho_support::utf8_env().into_iter().collect(),
         platform,
         architecture,
         on_status,

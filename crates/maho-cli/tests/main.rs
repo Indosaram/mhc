@@ -82,6 +82,9 @@ pub mod internal_process;
 pub mod kill_guard_command;
 #[path = "lane38_process_boundary_probe.rs"]
 pub mod lane38_process_boundary_probe;
+#[cfg(unix)]
+#[path = "launcher.rs"]
+pub mod launcher;
 #[path = "list_models.rs"]
 pub mod list_models;
 #[path = "management_http.rs"]
@@ -124,6 +127,8 @@ pub mod release_scripts;
 pub mod rpc_entry;
 #[path = "rpc_fast_mode.rs"]
 pub mod rpc_fast_mode;
+#[path = "session_gateway.rs"]
+pub mod session_gateway;
 #[path = "session_role_policy.rs"]
 pub mod session_role_policy;
 #[path = "session_runtime_worker.rs"]
@@ -146,6 +151,9 @@ pub mod syntax_highlight;
 pub mod system_certificates;
 #[path = "telemetry_default.rs"]
 pub mod telemetry_default;
+#[cfg(unix)]
+#[path = "terminal_handoff.rs"]
+pub mod terminal_handoff;
 #[path = "tool_result_images.rs"]
 pub mod tool_result_images;
 #[path = "tool_search.rs"]

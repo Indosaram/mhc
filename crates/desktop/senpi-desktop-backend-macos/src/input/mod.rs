@@ -31,8 +31,9 @@ use held::{Held, KeyRoute};
 
 pub(crate) use self::canary::CANARY_STOP_REASON;
 pub use self::canary::{CanaryMode, CanaryResult};
-pub(crate) use self::cgevent::{modifier_flags, mouse_event, probe_event};
-pub(crate) use self::keys::{key_code, update_modifier};
+pub use self::cgevent::read_keyboard_layout;
+pub(crate) use self::cgevent::{event_source, modifier_flags, mouse_event, probe_event};
+pub(crate) use self::keys::{active_layout, key_code, update_modifier, LayoutChar};
 pub(crate) use self::release::post_helper_release;
 pub(crate) use self::user_monitor::UserInputWatch;
 
@@ -53,7 +54,7 @@ unsafe impl Send for MacInput {}
 impl MacInput {
     pub(crate) fn new(canary: CanaryMode) -> CoreResult<Self> {
         Ok(Self {
-            source: cgevent::event_source()?,
+            source: event_source()?,
             held: Held::default(),
             canary: canary::CanaryState::new(canary),
             last_activated: None,

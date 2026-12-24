@@ -144,6 +144,23 @@ fn the_us_group_refuses_an_accent_it_cannot_type_and_sends_nothing() {
 }
 
 #[test]
+fn a_character_missing_from_the_layout_stops_the_text_before_its_first_key() {
+    let _env = env_lock();
+    let mut session = session(EisConfig {
+        keymap: FR,
+        group: 0,
+    });
+
+    let refused = type_text(&mut session, "h\u{D55C}");
+    let typed = type_text(&mut session, "é");
+
+    assert_eq!(refused, Err(ErrorCode::InputFailed));
+    assert_eq!(typed, Ok(()));
+    let log = session.eis.wait_for(|log| log.bursts >= 1);
+    assert_eq!(typed_keysyms("fr", &log.events), ["eacute"]);
+}
+
+#[test]
 fn a_click_moves_then_presses_and_releases_the_button() {
     let _env = env_lock();
     let mut session = session(EisConfig {

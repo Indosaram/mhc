@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
 
-use maho_process_env::env_scrub::scrub_secrets;
+use maho_process_env::env_scrub::{is_secret_key, scrub_secrets};
 use maho_rpc_proto::machine_op::wire::OpOutcome;
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, killpg};
@@ -91,6 +91,12 @@ where
     }
 }
 
+fn is_inherited(name: &str, passthrough: &[String]) -> bool {
+    INHERITED_ENV.contains(&name)
+        || name.starts_with(INHERITED_ENV_PREFIX)
+        || passthrough.iter().any(|allowed| allowed == name)
+}
+
 /// The environment of a `bash.exec` command. It starts empty: of the hand's own (`host`)
 /// environment only the allowlisted names and the names in `passthrough` (`--allow-env`) are
 /// inherited. The request's `env_overlay` is added on top, and secret-looking names are scrubbed
@@ -102,11 +108,7 @@ fn command_env(
 ) -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> = host
         .into_iter()
-        .filter(|(name, _)| {
-            INHERITED_ENV.contains(&name.as_str())
-                || name.starts_with(INHERITED_ENV_PREFIX)
-                || passthrough.contains(name)
-        })
+        .filter(|(name, _)| is_inherited(name, passthrough))
         .collect();
     env.extend(env_overlay.clone());
     scrub_secrets(&mut env, passthrough);
@@ -121,10 +123,11 @@ pub(crate) async fn run(
     env_overlay: &BTreeMap<String, String>,
     passthrough: &[String],
 ) -> OpOutcome {
-    // A variable that is not valid unicode is never inherited, instead of panicking the op.
-    let host_env = std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)));
-    let env = command_env(host_env, env_overlay, passthrough);
+    let env = command_env(maho_support::utf8_env(), env_overlay, passthrough);
+    // The same rule for the variables whose value is not UTF-8, which `env` cannot hold.
+    let non_utf8_env = maho_support::non_utf8_env(|name| {
+        is_inherited(name, passthrough) && !is_secret_key(name, passthrough)
+    });
 
     let mut cmd = Command::new("bash");
     cmd.process_group(0)
@@ -132,6 +135,7 @@ pub(crate) async fn run(
         .arg(command)
         .current_dir(cwd)
         .env_clear()
+        .envs(non_utf8_env)
         .envs(&env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -238,6 +242,25 @@ mod tests {
             Some("lane-ok")
         );
         assert!(!env.contains_key("OPENAI_API_KEY"));
+    }
+
+    #[tokio::test]
+    async fn a_value_that_is_not_utf8_reaches_the_command_unless_its_name_is_scrubbed() {
+        use maho_support::test_env::{has_not_utf8_variables, report_command};
+        if !has_not_utf8_variables(concat!(
+            module_path!(),
+            "::a_value_that_is_not_utf8_reaches_the_command_unless_its_name_is_scrubbed"
+        )) {
+            return;
+        }
+        for (allowed, expected) in [
+            (&[][..], "none|none"),
+            (&["DATA".to_owned()][..], "data|none"),
+        ] {
+            let command = report_command("DATA", "DB_PASSWORD");
+            let outcome = run(&command, Path::new("/"), &BTreeMap::new(), allowed).await;
+            assert_eq!(outcome.response.expect("bash ran")["stdout"], expected);
+        }
     }
 
     #[tokio::test]

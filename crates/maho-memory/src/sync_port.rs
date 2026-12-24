@@ -24,8 +24,8 @@ use serde_json::Value;
 use crate::adoption::{conflict_path, is_union_path, union_text};
 use crate::banks::{Banks, DEFAULT_BANK, Scoping, bank_scope, identity_bank};
 use crate::engine::{
-    EngineConfig, MAX_PROJECTED_FILE_BYTES, MemoryStore, is_content_path, now_iso, safe_form,
-    write_atomic,
+    EngineConfig, MAX_PROJECTED_FILE_BYTES, MemoryStore, OnDisk, is_content_path, now_iso,
+    read_if_there, safe_form, text_if_there, write_atomic,
 };
 use crate::store::{Store, sha256_hex};
 
@@ -461,17 +461,20 @@ fn journal_path(store: &MemoryStore) -> PathBuf {
     store.paths.runtime.join(STATE_DIR).join(JOURNAL_FILE)
 }
 
-/// The sync state of `store`; an unreadable file reads as no state (the next export is full).
-pub fn read_state(store: &MemoryStore) -> Option<SyncState> {
-    let text = std::fs::read_to_string(state_path(store)).ok()?;
-    match serde_json::from_str(&text) {
-        Ok(state) => Some(state),
+/// The sync state of `store`; a malformed file reads as no state (the next export is full), one that
+/// cannot be read is an error, since the next write would replace it.
+pub fn read_state(store: &MemoryStore) -> Result<Option<SyncState>, String> {
+    let Some(bytes) = read_if_there(&state_path(store))? else {
+        return Ok(None);
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(state) => Ok(Some(state)),
         Err(error) => {
             crate::engine::warn(&format!(
                 "memory sync: {} is unreadable ({error}); the next export is a full one",
                 state_path(store).display()
             ));
-            None
+            Ok(None)
         }
     }
 }
@@ -564,17 +567,16 @@ fn bank_record_path(store: &MemoryStore) -> PathBuf {
     store.paths.runtime.join(STATE_DIR).join(BANK_FILE)
 }
 
-fn read_bank_record(store: &MemoryStore) -> BankRecord {
-    std::fs::read_to_string(bank_record_path(store))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+fn read_bank_record(store: &MemoryStore) -> Result<BankRecord, String> {
+    Ok(read_if_there(&bank_record_path(store))?
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default())
 }
 
 /// Add the bank a session of `store` writes to (`bank_scope(scoping, cwd).bank`) to the banks the
 /// sync port reads and writes, so a memory stays synced whichever directory wrote it.
 pub fn record_bank(store: &MemoryStore, scoping: Scoping, cwd: &Path) -> Result<(), String> {
-    let mut record = read_bank_record(store);
+    let mut record = read_bank_record(store)?;
     let before = record.clone();
     let bank = bank_scope(scoping, cwd).bank;
     if scoping == Scoping::Global || bank == DEFAULT_BANK {
@@ -593,7 +595,7 @@ pub fn record_bank(store: &MemoryStore, scoping: Scoping, cwd: &Path) -> Result<
 /// recorded, else the bank named by the identity. Empty when its sessions only wrote the shared
 /// default bank. An identity whose name does not form a bank name is refused.
 pub fn banks_of(store: &MemoryStore) -> Result<Vec<String>, String> {
-    let record = read_bank_record(store);
+    let record = read_bank_record(store)?;
     let named = identity_bank(&store.identity);
     if record.banks.is_empty() {
         if record.global {
@@ -760,7 +762,7 @@ pub fn export(
     let store = existing_store(&ctx.root, identity)?;
     let _writer = store.writer_lock("memory-sync-export")?;
     recover(&store)?;
-    let mut state = read_state(&store).unwrap_or_default();
+    let mut state = read_state(&store)?.unwrap_or_default();
     let full = since != Some(state.cursor(&ctx.machine).as_str());
     let mut out = ExportOutput {
         identity_key: identity.to_owned(),
@@ -792,6 +794,7 @@ pub fn export(
         }
         let content = match &file.content {
             None => Current::Oversize,
+            Some(_) if file.damaged => Current::NotText,
             Some(text) if looks_like_secret(text) => Current::Secret,
             Some(text) => Current::Content(text.clone()),
         };
@@ -942,6 +945,7 @@ enum Current {
     Content(String),
     Secret,
     Oversize,
+    NotText,
     Malformed,
     /// Copied by `mhc memory import` from a file of another identity, which syncs on its own.
     Imported,
@@ -982,6 +986,12 @@ fn collect_changes(
             Current::Secret => {
                 out.refused
                     .push(Refusal::new(kind, &key, "looks like a secret"));
+                continue;
+            }
+            Current::NotText => {
+                let reason = "not UTF-8 text; save the file as UTF-8 to sync it";
+                crate::engine::warn(&format!("memory sync: {key} is not sent: {reason}"));
+                out.skipped.push(Refusal::new(kind, &key, reason));
                 continue;
             }
             Current::Oversize => {
@@ -1248,11 +1258,11 @@ struct Journal {
 /// file then counts as an uncommitted edit, which nothing overwrites or exports.
 fn recover(store: &MemoryStore) -> Result<Vec<String>, String> {
     let path = journal_path(store);
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Some(bytes) = read_if_there(&path)? else {
         return Ok(Vec::new());
     };
     let mut restored = Vec::new();
-    if let Ok(journal) = serde_json::from_str::<Journal>(&text) {
+    if let Ok(journal) = serde_json::from_slice::<Journal>(&bytes) {
         let trailer = format!("{NONCE_TRAILER} {}", journal.nonce);
         // `--grep` matches a substring; a commit counts only with the exact trailer line.
         let committed = store
@@ -1267,10 +1277,12 @@ fn recover(store: &MemoryStore) -> Result<Vec<String>, String> {
             let mut stuck = 0usize;
             for (file, (before, after)) in &journal.files {
                 let target = store.paths.repo.join(file);
+                let Ok(on_disk) = OnDisk::read(&target) else {
+                    stuck += 1;
+                    continue;
+                };
                 // A file whose new bytes are already committed is not this apply's to undo.
-                if std::fs::read_to_string(&target).ok() != *after
-                    || there.text(store, file) == *after
-                {
+                if !on_disk.is(after.as_deref()) || there.text(store, file) == *after {
                     continue;
                 }
                 let undone = match before {
@@ -1341,13 +1353,13 @@ enum FileAction {
 
 /// How a file row lands on a store whose committed (or already pending) text is `local` and
 /// whose working-tree text is `on_disk`.
-fn file_action(row: &SyncRow, local: Option<&str>, on_disk: Option<&str>) -> FileAction {
+fn file_action(row: &SyncRow, local: Option<&str>, on_disk: &OnDisk) -> FileAction {
     if row.deleted {
         return match local {
             None => FileAction::Keep("unchanged", true),
             Some(text)
                 if sha256_hex(text) == row.content_sha256
-                    && (on_disk == local || on_disk.is_none()) =>
+                    && (on_disk.is(local) || on_disk.is(None)) =>
             {
                 FileAction::Remove
             }
@@ -1356,8 +1368,8 @@ fn file_action(row: &SyncRow, local: Option<&str>, on_disk: Option<&str>) -> Fil
     }
     let peer = row.content.as_str();
     // An uncommitted edit belongs to a live session: never overwrite it.
-    if on_disk != local {
-        return if on_disk == Some(peer) {
+    if !on_disk.is(local) {
+        return if on_disk.is(Some(peer)) {
             // Only what `HEAD` holds is synced: this commits it.
             FileAction::Write(peer.to_owned(), "written")
         } else {
@@ -1423,7 +1435,7 @@ pub fn apply(ctx: &SyncContext, identity: &str, rows: ParsedRows) -> Result<Appl
     let store = existing_store(&ctx.root, identity)?;
     let _writer = store.writer_lock("memory-sync-apply")?;
     let recovered = recover(&store)?;
-    let mut state = read_state(&store).unwrap_or_default();
+    let mut state = read_state(&store)?.unwrap_or_default();
     let mut out = ApplyOutput {
         identity_key: identity.to_owned(),
         machine: ctx.machine.clone(),
@@ -1483,7 +1495,11 @@ pub fn apply(ctx: &SyncContext, identity: &str, rows: ParsedRows) -> Result<Appl
                 return Err("a file of the memory store cannot be written".to_owned());
             }
             out.refused.extend(refused.iter().map(|row| {
-                Refusal::new(RowKind::File, &row.key, "the file cannot be written here")
+                Refusal::new(
+                    RowKind::File,
+                    &row.key,
+                    "the file cannot be read or written here",
+                )
             }));
             group = rest;
         }
@@ -1600,8 +1616,8 @@ fn apply_group(
                 (RowKind::File, _) => {
                     local.as_deref().map(sha256_hex) == row.parent_sha256
                         && (pending.contains_key(&row.key)
-                            || std::fs::read_to_string(store.paths.repo.join(&row.key)).ok()
-                                == local)
+                            || OnDisk::read(&store.paths.repo.join(&row.key))
+                                .is_ok_and(|on_disk| on_disk.is(local.as_deref())))
                 }
                 (RowKind::Recall, Some(Ok(banks))) => {
                     recall_holding(banks, &row)?.0 == row.parent_sha256
@@ -1657,23 +1673,24 @@ fn apply_group(
         match row.kind {
             RowKind::File => {
                 let on_disk = match pending.get(&row.key) {
-                    Some(text) => text.clone(),
-                    None => std::fs::read_to_string(store.paths.repo.join(&row.key)).ok(),
+                    Some(text) => OnDisk::from(text.as_deref()),
+                    None => OnDisk::read(&store.paths.repo.join(&row.key))
+                        .map_err(|error| blocked(&row.key, &error))?,
                 };
                 let mut stage = |path: &str, text: Option<String>| {
                     if !before.contains_key(path) {
-                        before.insert(
-                            path.to_owned(),
-                            std::fs::read_to_string(store.paths.repo.join(path)).ok(),
-                        );
+                        let found = text_if_there(&store.paths.repo.join(path))
+                            .map_err(|error| blocked(path, &error))?;
+                        before.insert(path.to_owned(), found);
                     }
                     pending.insert(path.to_owned(), text);
+                    Ok::<(), ApplyError>(())
                 };
                 let holds = local.as_deref().map(sha256_hex);
-                match file_action(&row, local.as_deref(), on_disk.as_deref()) {
+                match file_action(&row, local.as_deref(), &on_disk) {
                     FileAction::Write(text, name) => {
                         let holds = Some(sha256_hex(&text));
-                        stage(&row.key, Some(text));
+                        stage(&row.key, Some(text))?;
                         // Its own text kept beside it has nothing left to resolve.
                         let (taken, open): (Vec<Beside>, Vec<Beside>) =
                             std::mem::take(&mut state.beside)
@@ -1688,7 +1705,7 @@ fn apply_group(
                                 });
                         state.beside = open;
                         for beside in taken {
-                            stage(&beside.path, None);
+                            stage(&beside.path, None)?;
                         }
                         known_updates.push((
                             RowKind::File,
@@ -1699,7 +1716,7 @@ fn apply_group(
                         out.outcomes.push(outcome(name, holds, true));
                     }
                     FileAction::Remove => {
-                        stage(&row.key, None);
+                        stage(&row.key, None)?;
                         known_updates.push((
                             RowKind::File,
                             row.key.clone(),
@@ -1721,10 +1738,10 @@ fn apply_group(
                                     &row.key,
                                     &date,
                                     &machine_name,
-                                    &row.content,
+                                    row.content.as_bytes(),
                                 )
                             });
-                        stage(&path, Some(row.content.clone()));
+                        stage(&path, Some(row.content.clone()))?;
                         applied += 1;
                         out.conflicts.push(path.clone());
                         if !state.conflicts.contains(&path) {
@@ -1889,9 +1906,15 @@ fn write_pending(
     }
 }
 
+/// The rows of `path` are refused: its file cannot be read, so it must not be written over.
+fn blocked(path: &str, error: &str) -> ApplyError {
+    crate::engine::warn(&format!("memory sync: {error}"));
+    ApplyError::Blocked(vec![path.to_owned()])
+}
+
 /// Why a group of rows was not applied; nothing of its files is left.
 enum ApplyError {
-    /// These paths cannot be written. The other rows can still land.
+    /// These paths cannot be read or written. The other rows can still land.
     Blocked(Vec<String>),
     Other(String),
 }
@@ -2021,7 +2044,10 @@ pub fn identities(ctx: &SyncContext, view: &Value) -> Result<IdentitiesOutput, S
 /// The sync lines of `mhc memory status` and `/memfs status`: last apply, last conflict and the
 /// conflict copies still in the repository.
 pub fn status_lines(store: &MemoryStore) -> Vec<String> {
-    let record = read_bank_record(store);
+    let (record, state) = match (read_bank_record(store), read_state(store)) {
+        (Ok(record), Ok(state)) => (record, state),
+        (Err(error), _) | (_, Err(error)) => return vec![format!("Sync: {error}")],
+    };
     let mut lines = Vec::new();
     if record.global {
         lines.push(
@@ -2033,7 +2059,7 @@ pub fn status_lines(store: &MemoryStore) -> Vec<String> {
             .to_owned(),
         );
     }
-    let Some(state) = read_state(store) else {
+    let Some(state) = state else {
         lines.push("Sync: not synced yet".to_owned());
         return lines;
     };

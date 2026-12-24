@@ -1,6 +1,7 @@
 //! Port of senpi `terminal/orphan-reaper.ts`: confirm that a pid left by a crashed generation is
 //! still that watcher before killing it on respawn. A pid alone is never trusted.
 use crate::process_identity::{ChildProcessIdentity, process_boot_at_ms, same_boot};
+use maho_support::process_probe::ProcessProbe;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -89,26 +90,14 @@ pub const DEFAULT_KILL_GRACE_MS: u64 = 1_000;
 #[cfg(any(target_os = "macos", test))]
 const LSTART_LENGTH: usize = 24;
 
-/// EPERM: the pid exists but belongs to someone else - alive, and certainly not ours to kill.
+/// A pid that belongs to someone else is alive, and certainly not ours to kill; one the system does
+/// not answer for also counts as alive.
 pub fn is_process_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        !matches!(
-            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None),
-            Err(nix::errno::Errno::ESRCH)
-        )
-    }
-    #[cfg(windows)]
-    {
-        maho_pty::process_alive(pid)
-    }
+    maho_support::process_probe::probe(pid) != ProcessProbe::Dead
 }
 
 #[cfg(target_os = "linux")]
 async fn read_linux_evidence(pid: u32) -> std::io::Result<Option<ProcessEvidence>> {
-    let started = maho_tool_child::group_ownership::read_process_start_time(pid)
-        .await
-        .and_then(|identity| maho_tool_child::group_ownership::process_start_time_ms(&identity));
     let environ = std::fs::read(format!("/proc/{pid}/environ"))?;
     let cmdline = std::fs::read(format!("/proc/{pid}/cmdline"))?;
     let argv = String::from_utf8_lossy(&cmdline)
@@ -117,11 +106,15 @@ async fn read_linux_evidence(pid: u32) -> std::io::Result<Option<ProcessEvidence
         .collect::<Vec<_>>()
         .join(" ");
     Ok(Some(ProcessEvidence {
-        started_at_ms: started,
+        started_at_ms: crate::process_identity::read_os_started_at_ms(pid),
         argv: Some(argv),
         environ: Some(String::from_utf8_lossy(&environ).into_owned()),
     }))
 }
+
+/// macOS keeps `ps` here, whatever PATH says.
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_PS: &str = "/bin/ps";
 
 /// `ps -o lstart=,command= -p <pid>`. `lstart` is printed in the local zone, but an identity
 /// records an epoch instant and `process_start_time_ms` reads the text as UTC, so the child runs
@@ -129,7 +122,7 @@ async fn read_linux_evidence(pid: u32) -> std::io::Result<Option<ProcessEvidence
 /// The C locale keeps the month and weekday names English.
 #[cfg(any(target_os = "macos", test))]
 fn darwin_ps_command(pid: u32) -> std::process::Command {
-    let mut command = std::process::Command::new("ps");
+    let mut command = std::process::Command::new(DARWIN_PS);
     command
         .args(["-o", "lstart=,command=", "-p", &pid.to_string()])
         .env("LC_ALL", "C")
@@ -409,7 +402,7 @@ mod tests {
     #[test]
     fn darwin_ps_prints_the_start_in_utc_in_the_c_locale() {
         let command = darwin_ps_command(4242);
-        assert_eq!(command.get_program(), "ps");
+        assert_eq!(command.get_program(), "/bin/ps");
         let args: Vec<String> = command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -474,21 +467,21 @@ mod tests {
         }
     }
 
-    /// The macOS identity records libproc's `<sec>.<usec>` start and the reaper reads the same
+    /// The macOS identity records the process start in milliseconds and the reaper reads the same
     /// instant back as `ps` `lstart`, floored to the second: they agree whatever the load. The wall
     /// clock read after a spawn that stalled for ten seconds does not.
     #[tokio::test]
-    async fn darwin_confirms_the_libproc_start_where_a_stalled_wall_clock_is_rejected() {
+    async fn darwin_confirms_the_system_start_where_a_stalled_wall_clock_is_rejected() {
         let probe = probes(
             Platform::Darwin,
             true,
             parse_darwin_evidence("Tue Nov 14 22:15:00 2023 sh -c sleep 9"),
         );
-        let libproc_start = crate::process_identity::darwin_started_at_ms("1700000100.700000");
+        let system_start = START + 700.0;
         let stalled_wall_clock = START + 10_700.0;
         let mut identity = runtime(&["sh", "-c", "sleep 9"]);
         for (recorded, verdict) in [
-            (libproc_start.unwrap(), OwnerVerdict::Confirmed),
+            (system_start, OwnerVerdict::Confirmed),
             (stalled_wall_clock, OwnerVerdict::Unverifiable),
         ] {
             identity.started_at_ms = recorded;

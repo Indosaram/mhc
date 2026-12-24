@@ -3,10 +3,11 @@
 //! task beats the `Global` heartbeat every `HEARTBEAT_INTERVAL_MS` while the
 //! session is open; a closed session takes the path down.
 
+use std::fmt;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
+use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut, Shortcut};
 use ashpd::desktop::Session;
 use futures::StreamExt;
 use parking_lot::{Condvar, Mutex};
@@ -24,14 +25,57 @@ use crate::portal::{portal_runtime, CLOSE_TIMEOUT};
 /// `stopReason` when the portal is missing, refuses, or never answers;
 /// Wayland input then needs `computer.allowHostRelayOnlyStop=true`.
 pub const UNAVAILABLE: &str = "portal-global-shortcuts-unavailable";
+/// `stopReason` when the portal accepted the shortcut but no key triggers it.
+/// KDE answers so after the user declined the key once. Hyprland never names a
+/// trigger, because it ignores the preferred one and leaves the key to the
+/// user's own config, so a key there cannot be confirmed either.
+pub const UNASSIGNED: &str = "portal-shortcut-unassigned";
 /// A compositor may show a one-time consent dialog for the binding.
 const BIND_TIMEOUT: Duration = Duration::from_secs(30);
 const DESCRIPTION: &str = "Stop senpi desktop input";
 
-fn unavailable() -> StopPathError {
+fn unavailable(reason: &str) -> StopPathError {
     StopPathError::Unavailable {
-        reason: UNAVAILABLE.to_owned(),
+        reason: reason.to_owned(),
     }
+}
+
+/// Why the portal session does not guard input.
+#[derive(Debug)]
+enum BindError {
+    Portal(ashpd::Error),
+    Unassigned,
+}
+
+impl BindError {
+    const fn reason(&self) -> &'static str {
+        match self {
+            Self::Portal(_) => UNAVAILABLE,
+            Self::Unassigned => UNASSIGNED,
+        }
+    }
+}
+
+impl From<ashpd::Error> for BindError {
+    fn from(error: ashpd::Error) -> Self {
+        Self::Portal(error)
+    }
+}
+
+impl fmt::Display for BindError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Portal(error) => write!(f, "{error}"),
+            Self::Unassigned => f.write_str("no key is assigned to the stop shortcut"),
+        }
+    }
+}
+
+/// Whether the bind response names a key for the stop shortcut.
+fn stop_key_assigned(bound: &[Shortcut]) -> bool {
+    bound.iter().any(|shortcut| {
+        shortcut.id() == STOP_SHORTCUT_ID && !shortcut.trigger_description().trim().is_empty()
+    })
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -87,7 +131,7 @@ impl GlobalShortcutsListener {
     /// the portal runtime: `start` is safe from any thread, including the
     /// engine's own tokio workers.
     fn arm(&mut self, sup: Arc<Supervisor>, trigger: String) -> Result<(), StopPathError> {
-        let runtime = portal_runtime().map_err(|_| unavailable())?;
+        let runtime = portal_runtime().map_err(|_| unavailable(UNAVAILABLE))?;
         let (shutdown, shutdown_rx) = watch::channel(false);
         let shared = Arc::new(Shared {
             sup,
@@ -104,12 +148,12 @@ impl GlobalShortcutsListener {
             }
             Ok(Err(error)) => {
                 eprintln!("senpi-desktop-backend-wayland: GlobalShortcuts: {error}");
-                Err(unavailable())
+                Err(unavailable(error.reason()))
             }
             Err(_) => {
                 task.abort();
                 shared.set_live(false);
-                Err(unavailable())
+                Err(unavailable(UNAVAILABLE))
             }
         }
     }
@@ -159,7 +203,7 @@ impl Drop for GlobalShortcutsListener {
     }
 }
 
-type Ready = mpsc::SyncSender<Result<(), ashpd::Error>>;
+type Ready = mpsc::SyncSender<Result<(), BindError>>;
 
 /// The session's whole life: subscribe to `Activated` first so no signal is
 /// missed, open the session, bind, report, then serve until closed.
@@ -171,25 +215,29 @@ async fn run(
 ) {
     let portal = match GlobalShortcuts::new().await {
         Ok(portal) => portal,
-        Err(error) => return report(ready, Err(error)),
+        Err(error) => return report(ready, Err(error.into())),
     };
     let activated = match portal.receive_activated().await {
         Ok(stream) => stream,
-        Err(error) => return report(ready, Err(error)),
+        Err(error) => return report(ready, Err(error.into())),
     };
     let session = match portal.create_session().await {
         Ok(session) => session,
-        Err(error) => return report(ready, Err(error)),
+        Err(error) => return report(ready, Err(error.into())),
     };
     let shortcut =
         NewShortcut::new(STOP_SHORTCUT_ID, DESCRIPTION).preferred_trigger(trigger.as_str());
     let bound = async {
         let closed = session_closed(&portal, &session).await?;
-        portal
+        let bound = portal
             .bind_shortcuts(&session, &[shortcut], None)
             .await?
             .response()?;
-        Ok(closed)
+        if stop_key_assigned(bound.shortcuts()) {
+            Ok(closed)
+        } else {
+            Err(BindError::Unassigned)
+        }
     }
     .await;
     let closed = match bound {
@@ -243,7 +291,7 @@ async fn session_closed(
     Ok(zbus::MessageStream::for_match_rule(rule, portal.connection(), None).await?)
 }
 
-fn report(ready: Ready, outcome: Result<(), ashpd::Error>) {
+fn report(ready: Ready, outcome: Result<(), BindError>) {
     if ready.send(outcome).is_err() {
         eprintln!(
             "senpi-desktop-backend-wayland: GlobalShortcuts bind finished after start gave up"

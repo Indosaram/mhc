@@ -1,2 +1,7 @@
 # clippy::unwrap_used is denied workspace-wide for opted-in crates, but allowed in tests.
 allow-unwrap-in-tests = true
+
+disallowed-methods = [
+    { path = "std::env::vars", reason = "it panics when a variable is not UTF-8; use maho_support::utf8_env or std::env::vars_os" },
+    { path = "std::env::args", reason = "it panics when an argument is not UTF-8; use maho_support::utf8_args, args_lossy or std::env::args_os" },
+]

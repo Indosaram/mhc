@@ -98,7 +98,7 @@ fn resolve_stored_reference(
     });
     // `{ ...process.env, ...credential.env }` when the credential carries env, else the process env.
     let env = env.map(|overlay| {
-        let mut merged: HashMap<String, String> = std::env::vars().collect();
+        let mut merged: HashMap<String, String> = maho_support::utf8_env();
         merged.extend(overlay);
         merged
     });

@@ -443,10 +443,7 @@ fn unix_program_name_is_spawned_unchanged() {
 #[test]
 fn print_forwarded_arguments() {
     println!();
-    for argument in std::env::args()
-        .skip_while(|arg| arg != "--nocapture")
-        .skip(1)
-    {
+    for argument in args_lossy().skip_while(|arg| arg != "--nocapture").skip(1) {
         println!("argument: {argument}");
     }
 }
@@ -791,6 +788,36 @@ fn utf8_vars_skips_pairs_that_are_not_utf8() {
     ]);
     assert_eq!(vars.len(), 1);
     assert_eq!(vars["GOOD"], "한글");
+}
+
+#[cfg(unix)]
+#[test]
+fn utf8_vars_keeps_the_utf8_folders_of_a_path() {
+    use std::os::unix::ffi::OsStringExt;
+    let path = |bytes: &[u8]| {
+        utf8_vars([(OsString::from("PATH"), OsString::from_vec(bytes.to_vec()))]).remove("PATH")
+    };
+    assert_eq!(
+        path(b"/usr/bin:/opt/\xff/bin:/bin").as_deref(),
+        Some("/usr/bin:/bin")
+    );
+    // Not an empty PATH, which means the current folder.
+    assert_eq!(path(b"/opt/\xff/bin"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn utf8_args_name_the_argument_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStringExt;
+    let good = || OsString::from("한글");
+    assert_eq!(
+        utf8_args_from([good(), good()]),
+        Ok(vec!["한글".to_owned(), "한글".to_owned()])
+    );
+    assert_eq!(
+        utf8_args_from([good(), OsString::from_vec(b"a\xffb".to_vec())]),
+        Err("Argument 2 is not valid UTF-8: a\u{FFFD}b".to_owned())
+    );
 }
 
 #[test]

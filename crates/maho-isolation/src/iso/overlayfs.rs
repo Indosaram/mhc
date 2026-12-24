@@ -284,16 +284,22 @@ mod imp {
                     "fuse-overlayfs not found on PATH; install it to enable overlay isolation",
                 ));
             }
-            Err(err) => return Err(IsoError::other(format!("spawn fuse-overlayfs: {err}"))),
+            Err(err) => {
+                return Err(IsoError::unavailable(format!(
+                    "spawn fuse-overlayfs: {err}"
+                )));
+            }
         };
         if output.status.success() {
             return Ok(());
         }
-        Err(command_failed(
+        // Nothing is mounted, so another backend can still be used.
+        let failure = command_failed(
             "fuse-overlayfs mount failed",
             output.status.code().unwrap_or(-1),
             &output.stderr,
-        ))
+        );
+        Err(IsoError::unavailable(failure.message()))
     }
 
     fn fuse_umount(merged: &Path) -> IsoResult<()> {

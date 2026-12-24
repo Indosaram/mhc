@@ -7,7 +7,9 @@
 //! different file: a predecessor's teardown must be able to finish its own short mutation while a
 //! successor's launcher holds the long ensure lock.
 
-use crate::host_ensure_lock::{host_ensure_lock_options, host_ensure_lock_target};
+use crate::host_ensure_lock::{
+    create_host_lock_folder, host_ensure_lock_options, host_ensure_lock_target,
+};
 use crate::ownership_safe_lock::{LockError, LockRetries, acquire_ownership_safe_lock};
 use crate::socket_ownership::{
     SocketFileIdentity, adopt_public_socket, shield_socket_during_close, unlink_owned_socket,
@@ -90,9 +92,7 @@ async fn with_endpoint_fence<T>(
     run: impl std::future::Future<Output = io::Result<T>>,
 ) -> io::Result<T> {
     let fence = fence_lock_file(socket, platform);
-    if let Some(parent) = fence.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    create_host_lock_folder(&fence)?;
     let immediate = LockRetries {
         retries: 0,
         min_timeout: Duration::from_millis(1),
@@ -130,9 +130,7 @@ fn write_endpoint_owner(
     token: &EndpointOwnerToken,
 ) -> io::Result<()> {
     let path = owner_file(socket, platform);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    create_host_lock_folder(&path)?;
     let staged = path.with_file_name(format!(
         "{}.{}.tmp",
         path.file_name().unwrap_or_default().to_string_lossy(),

@@ -1525,6 +1525,13 @@
         "y": {
           "type": "number",
           "format": "double"
+        },
+        "frameId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "When present it must name the target's latest capture frame, otherwise\nthe call fails `InvalidCoordinateFrame`."
         }
       },
       "required": [
@@ -1532,7 +1539,7 @@
         "x",
         "y"
       ],
-      "description": "`ax.elementAt`: hit-test at global logical desktop coordinates.",
+      "description": "`ax.elementAt`: hit-test at one point. With `frameId` the point is a pixel\nof that capture of `target`; without it, global logical desktop coordinates.",
       "additionalProperties": false
     },
     "AxRefParams": {

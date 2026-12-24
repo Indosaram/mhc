@@ -82,17 +82,19 @@ pub(super) fn post_text(id: &str, own: IntegrityRid, text: &str) -> CoreResult<(
     refusal(id, root, EventKind::TextInput).map_or(Ok(()), Err)?;
     let window = root.keyboard_focus();
     refusal(id, window, EventKind::TextInput).map_or(Ok(()), Err)?;
+    let post_char = |character: char| {
+        let mut units = [0; 2];
+        character
+            .encode_utf16(&mut units)
+            .iter()
+            .try_for_each(|unit| post(window, WM_CHAR, usize::from(*unit), 1))
+    };
     text_units(text).try_for_each(|unit| match unit {
         TextUnit::Enter => {
             post_key(window, VK_RETURN, true, false)?;
             post_key(window, VK_RETURN, false, false)
         }
-        TextUnit::Char(character) => {
-            let mut units = [0; 2];
-            character
-                .encode_utf16(&mut units)
-                .iter()
-                .try_for_each(|unit| post(window, WM_CHAR, usize::from(*unit), 1))
-        }
+        TextUnit::Tab => post_char('\t'),
+        TextUnit::Char(character) => post_char(character),
     })
 }

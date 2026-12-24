@@ -77,6 +77,7 @@ struct Announced {
     global_live: bool,
     host_relay_live: bool,
     stop_path: ActiveStopPath,
+    global_withheld: bool,
     global_failure: Option<StopPathFailure>,
 }
 
@@ -87,6 +88,7 @@ impl From<SupervisorStatus> for Announced {
             global_live: status.global_live,
             host_relay_live: status.host_relay_live,
             stop_path: status.stop_path,
+            global_withheld: status.global_withheld,
             global_failure: status.global_failure,
         }
     }
@@ -244,6 +246,9 @@ impl StopPaths {
         } else {
             match status.stop_path {
                 ActiveStopPath::Global => None,
+                _ if status.global_withheld => {
+                    Some(StopPathReason::SecureInputActive.as_str().to_owned())
+                }
                 ActiveStopPath::HostRelay | ActiveStopPath::None => Some(
                     state
                         .global_failure_reason

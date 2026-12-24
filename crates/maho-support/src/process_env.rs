@@ -27,6 +27,15 @@ pub fn delete(key: &str) {
         .insert(key.to_owned(), None);
 }
 
+/// Whether `key` was deleted here and not set again.
+pub(crate) fn is_deleted(key: &str) -> bool {
+    OVERLAY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|(name, value)| value.is_none() && crate::env::same_name(name, key))
+}
+
 /// `process.env[key]` after the recorded writes.
 pub fn var(key: &str) -> Option<String> {
     match OVERLAY
@@ -59,7 +68,7 @@ pub fn apply(env: &mut BTreeMap<String, String>) {
 
 /// The whole `process.env` after the recorded writes.
 pub fn vars() -> BTreeMap<String, String> {
-    let mut env = std::env::vars().collect();
+    let mut env = crate::utf8_env().into_iter().collect();
     apply(&mut env);
     env
 }
@@ -70,9 +79,9 @@ mod tests {
 
     #[test]
     fn writes_and_deletes_reach_child_environments() {
-        let inherited = std::env::vars()
-            .map(|(key, _)| key)
-            .next()
+        let inherited = crate::utf8_env()
+            .into_keys()
+            .min()
             .expect("an inherited variable");
         set("MAHO_PROCESS_ENV_OVERLAY_TEST", "1");
         delete(&inherited);

@@ -65,7 +65,8 @@ async fn early_spawn_failure_reaps_child_and_removes_its_registration() {
         socket,
         &launch,
         maho_rpc::host_ensure::HostStartOptions {
-            env: std::env::vars().collect(),
+            env: maho_support::utf8_env(),
+            removed_env: Vec::new(),
             settings,
             launch_profile_id: "profile".into(),
             timeout: std::time::Duration::from_secs(2),
@@ -73,7 +74,10 @@ async fn early_spawn_failure_reaps_child_and_removes_its_registration() {
         },
     )
     .await;
-    assert!(result.is_err());
+    let error = result.err().unwrap().to_string();
+    let log = prepared.paths.stderr_log.to_string_lossy().into_owned();
+    assert!(error.starts_with("RPC socket host exited before ready"));
+    assert!(error.ends_with(&format!("; see {log}")), "{error}");
     assert!(!prepared.paths.pointer_file.exists());
     assert!(
         !prepared
@@ -222,6 +226,7 @@ async fn host_runner_reuse_reports_identity_without_recording_spawn_environment(
         },
         start: maho_rpc::host_ensure::HostStartOptions {
             env: Default::default(),
+            removed_env: Vec::new(),
             settings: maho_rpc::host_daemon_state::HostDaemonSettings {
                 socket: socket.into(),
                 capabilities: vec![],

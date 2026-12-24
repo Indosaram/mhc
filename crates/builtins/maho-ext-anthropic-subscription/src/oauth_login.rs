@@ -52,7 +52,7 @@ impl AnthropicSubscriptionOAuth {
             ClaudeCliLoginContext {
                 agent_dir: maho_core::config::get_agent_dir().into(),
                 cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-                environment: std::env::vars().collect(),
+                environment: maho_support::utf8_env().into_iter().collect(),
                 resolve,
             },
         )

@@ -6,6 +6,19 @@
 //! accepted risk. Host-side credential use (providers, MCP servers) is unaffected.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
+
+/// What a command is told about the session that starts it. An inherited value is another session's.
+pub const SESSION_ENV: [&str; 8] = [
+    "PI_SESSION_ID",
+    "PI_SESSION_FILE",
+    "PI_SESSION_CWD",
+    "PI_GOAL_STORE_FILE",
+    "PI_PROVIDER",
+    "PI_MODEL",
+    "PI_REASONING_LEVEL",
+    "OMO_BROWSER_ENGINE",
+];
 
 const SUFFIXES: [&str; 11] = [
     "_TOKEN",
@@ -61,6 +74,15 @@ pub fn is_secret_key(key: &str, passthrough: &[String]) -> bool {
 /// Remove secret-looking variables from `env`, keeping the `passthrough` names.
 pub fn scrub_secrets(env: &mut BTreeMap<String, String>, passthrough: &[String]) {
     env.retain(|key, _| !is_secret_key(key, passthrough));
+}
+
+/// The inherited variables whose value is not UTF-8, by the rule of [`scrub_secrets`]; `None` scrubs
+/// nothing. A text map cannot hold them, so the command gets them beside its map.
+pub fn non_utf8_env(passthrough: Option<&[String]>) -> Vec<(String, OsString)> {
+    maho_support::non_utf8_env(|name| {
+        !SESSION_ENV.contains(&name)
+            && passthrough.is_none_or(|passthrough| !is_secret_key(name, passthrough))
+    })
 }
 
 #[cfg(test)]

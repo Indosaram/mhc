@@ -28,6 +28,18 @@ impl Drop for ProbeEnvCleanup {
 }
 
 async fn probe(passthrough: Option<Vec<String>>) -> String {
+    evaluate(passthrough, "[String(process.env.NPM_TOKEN), String(process.env.KEEP_VAR), String(process.env.MAHO_PROBE_HOST_TOKEN)].join('|')").await
+}
+
+async fn evaluate(passthrough: Option<Vec<String>>, code: &str) -> String {
+    evaluate_with(passthrough, None, code).await
+}
+
+async fn evaluate_with(
+    passthrough: Option<Vec<String>>,
+    inherited_env: Option<maho_codemode::kernels::session_env::InheritedEnvironment>,
+    code: &str,
+) -> String {
     let _lock = PROBE_LOCK.lock().await;
     let _cleanup = ProbeEnvCleanup;
     maho_ext_api::process_env::set("MAHO_PROBE_HOST_TOKEN", "host-secret");
@@ -47,7 +59,7 @@ async fn probe(passthrough: Option<Vec<String>>) -> String {
             ("NPM_TOKEN".into(), "overlay-secret".into()),
             ("KEEP_VAR".into(), "kept".into()),
         ])),
-        inherited_env: None,
+        inherited_env,
         kill_guard: false,
         executor: Arc::new(Executor),
         list_tools: None,
@@ -60,7 +72,7 @@ async fn probe(passthrough: Option<Vec<String>>) -> String {
         Duration::from_secs(15),
         kernel.run_eval(EvalKernelRunInput {
             cell_id: "probe".into(),
-            code: "[String(process.env.NPM_TOKEN), String(process.env.KEEP_VAR), String(process.env.MAHO_PROBE_HOST_TOKEN)].join('|')".into(),
+            code: code.into(),
             ..Default::default()
         }),
     )
@@ -114,5 +126,32 @@ async fn passthrough_keeps_a_host_env_secret_in_the_eval_child() {
     assert_eq!(
         repr, "\"undefined|kept|host-secret\"",
         "unexpected probe output"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_value_that_is_not_utf8_reaches_the_eval_child_unless_its_name_is_scrubbed() {
+    if !maho_support::test_env::has_not_utf8_variables(concat!(
+        module_path!(),
+        "::a_value_that_is_not_utf8_reaches_the_eval_child_unless_its_name_is_scrubbed"
+    )) {
+        return;
+    }
+    let types = "[typeof process.env.DATA, typeof process.env.DB_PASSWORD].join('|')";
+    assert_eq!(
+        evaluate(Some(Vec::new()), types).await,
+        "\"string|undefined\""
+    );
+    let given: maho_codemode::kernels::session_env::InheritedEnvironment =
+        Arc::new(|| maho_ext_api::process_env::vars().into_iter().collect());
+    assert_eq!(
+        evaluate_with(Some(Vec::new()), Some(given), types).await,
+        "\"undefined|undefined\""
+    );
+    maho_ext_api::process_env::delete("DATA");
+    assert_eq!(
+        evaluate(Some(Vec::new()), types).await,
+        "\"undefined|undefined\""
     );
 }

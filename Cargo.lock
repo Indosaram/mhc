@@ -2202,7 +2202,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots 1.0.5",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -2993,10 +2993,12 @@ dependencies = [
  "http",
  "idna",
  "indexmap",
+ "ipnet",
  "js-sys",
  "maho-chord",
  "maho-support",
  "maho-test-support",
+ "percent-encoding",
  "pretty_assertions",
  "prost",
  "prost-build",
@@ -3004,7 +3006,6 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "ring",
- "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",
@@ -3023,7 +3024,6 @@ dependencies = [
  "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "webpki-roots 1.0.5",
  "zstd",
 ]
 
@@ -3219,6 +3219,7 @@ dependencies = [
  "notify",
  "percent-encoding",
  "photon-rs",
+ "portable-pty",
  "rcgen",
  "regex",
  "reqwest 0.12.28",
@@ -3234,6 +3235,7 @@ dependencies = [
  "tokio-rustls",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
  "winsafe",
  "zip",
 ]
@@ -3255,6 +3257,7 @@ dependencies = [
  "maho-ext-host",
  "maho-interactive",
  "maho-process-env",
+ "maho-support",
  "maho-tools",
  "maho-tui",
  "regex",
@@ -3455,6 +3458,7 @@ dependencies = [
  "async-trait",
  "maho-agent",
  "maho-ai",
+ "maho-support",
  "maho-tools",
  "maho-tui",
  "serde",
@@ -3517,11 +3521,13 @@ dependencies = [
  "maho-core",
  "maho-ext-api",
  "maho-ext-host",
+ "maho-support",
  "maho-tui",
  "percent-encoding",
  "regex",
  "reqwest 0.12.28",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -3571,6 +3577,7 @@ dependencies = [
  "maho-ext-anthropic-subscription",
  "maho-ext-api",
  "maho-ext-host",
+ "maho-support",
  "maho-test-support",
  "reqwest 0.12.28",
  "serde_json",
@@ -3668,6 +3675,7 @@ dependencies = [
  "maho-ext-api",
  "maho-ext-host",
  "maho-ext-todotools",
+ "maho-support",
  "maho-test-support",
  "maho-tui",
  "regex",
@@ -3778,6 +3786,7 @@ dependencies = [
  "maho-ext-api",
  "maho-ext-ask-user",
  "maho-ext-host",
+ "maho-support",
  "maho-test-support",
  "maho-tools",
  "nix 0.28.0",
@@ -3831,6 +3840,7 @@ dependencies = [
  "libc",
  "maho-ai",
  "maho-ext-api",
+ "maho-support",
  "serde_json",
  "tempfile",
  "tokio",
@@ -3881,6 +3891,7 @@ dependencies = [
  "maho-core",
  "maho-ext-api",
  "maho-ext-host",
+ "maho-support",
  "maho-test-support",
  "maho-tui",
  "regex",
@@ -4511,6 +4522,7 @@ dependencies = [
  "maho-config",
  "maho-ext-api",
  "maho-lsp",
+ "maho-support",
  "maho-tools",
  "serde_json",
  "tempfile",
@@ -4525,6 +4537,7 @@ dependencies = [
  "maho-config",
  "maho-ext-api",
  "maho-git",
+ "maho-support",
  "notify",
  "rusqlite",
  "serde",
@@ -4551,6 +4564,7 @@ version = "0.0.0"
 dependencies = [
  "maho-agent",
  "maho-ext-api",
+ "maho-support",
  "serde_json",
  "tempfile",
  "tokio",
@@ -4593,6 +4607,7 @@ dependencies = [
  "maho-ext-ask-user",
  "maho-ext-host",
  "maho-rpc",
+ "maho-support",
  "maho-test-support",
  "maho-tools",
  "maho-tui",
@@ -4620,9 +4635,8 @@ dependencies = [
  "maho-config",
  "maho-core",
  "maho-git",
+ "maho-support",
  "maho-task",
- "maho-tool-child",
- "nix 0.28.0",
  "serde",
  "serde_json",
  "similar",
@@ -4745,6 +4759,7 @@ dependencies = [
 name = "maho-process-env"
 version = "0.0.0"
 dependencies = [
+ "maho-support",
  "windows-sys 0.61.2",
 ]
 
@@ -4752,7 +4767,9 @@ dependencies = [
 name = "maho-pty"
 version = "0.0.0"
 dependencies = [
+ "filedescriptor",
  "libc",
+ "maho-support",
  "portable-pty",
 ]
 
@@ -4780,6 +4797,7 @@ dependencies = [
  "maho-ext-host",
  "maho-machine-ops",
  "maho-rpc-proto",
+ "maho-support",
  "maho-test-support",
  "maho-tool-child",
  "maho-tools",
@@ -5047,7 +5065,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
- "webpki-roots 1.0.5",
+ "webpki-roots",
  "windows-sys 0.61.2",
  "zip",
 ]
@@ -5183,6 +5201,7 @@ dependencies = [
  "icu_segmenter",
  "indexmap",
  "jiff",
+ "maho-support",
  "maho-test-support",
  "objc2",
  "objc2-app-kit",
@@ -5195,6 +5214,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tiff",
+ "unicode-normalization",
  "unicode-segmentation",
  "unicode-width",
  "windows-sys 0.61.2",
@@ -5386,6 +5406,7 @@ version = "0.0.0"
 dependencies = [
  "maho-process-env",
  "maho-rpc-proto",
+ "maho-support",
  "nix 0.28.0",
  "serde",
  "serde_json",
@@ -6964,7 +6985,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams 0.4.2",
  "web-sys",
- "webpki-roots 1.0.5",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -8013,12 +8034,8 @@ checksum = "d25a406cddcc431a75d3d9afc6a7c0f7428d4891dd973e4d54c56b46127bf857"
 dependencies = [
  "futures-util",
  "log",
- "rustls",
- "rustls-pki-types",
  "tokio",
- "tokio-rustls",
  "tungstenite",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -8248,8 +8265,6 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.3",
- "rustls",
- "rustls-pki-types",
  "sha1",
  "thiserror 2.0.20",
  "utf-8",
@@ -8781,15 +8796,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b96554aa2acc8ccdb7e1c9a58a7a68dd5d13bccc69cd124cb09406db612a1c9b"
 dependencies = [
  "rustls-pki-types",
-]
-
-[[package]]
-name = "webpki-roots"
-version = "0.26.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
-dependencies = [
- "webpki-roots 1.0.5",
 ]
 
 [[package]]

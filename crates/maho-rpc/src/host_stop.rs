@@ -22,8 +22,12 @@ pub fn terminate_generation(pid: u32) -> std::io::Result<bool> {
     if pid == 0 {
         return Ok(false);
     }
+    use std::os::windows::process::CommandExt;
+    /// A detached host has no console of its own to lend: without this a window would flash up.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let status = std::process::Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -105,6 +109,12 @@ pub async fn stop_host(
 /// Ends a running generation. `drain` is always permitted - it ends no work - while a hard stop requires either an
 /// empty host or `force`, so an operator never silently kills another client's sessions.
 pub async fn stop_host_with(options: StopHostOptions) -> std::io::Result<StopHostOutcome> {
+    stop_host_waiting(options, crate::host_ensure_lock::host_lock_wait_ms()).await
+}
+async fn stop_host_waiting(
+    options: StopHostOptions,
+    lock_wait_ms: u64,
+) -> std::io::Result<StopHostOutcome> {
     // A binding names the generation a HARD stop may signal; a drain targets its own instance and must not hold the lock.
     if options.expected_generation.is_some() && options.drain {
         return Err(std::io::Error::new(
@@ -121,19 +131,8 @@ pub async fn stop_host_with(options: StopHostOptions) -> std::io::Result<StopHos
         .agent_dir
         .clone()
         .unwrap_or_else(|| maho_core::config::get_agent_dir().into());
-    let paths = crate::host_daemon_paths::create_host_daemon_paths(&options.socket, &agent_dir);
-    crate::host_daemon_paths::create_daemon_directories(&paths).map_err(|error| error.source)?;
-    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
-    let lock_wait = crate::host_startup_policy::startup_envelope(Some(
-        crate::host_stalled_evidence::child_stalled_stop_max_ms(&env),
-    ))
-    .lock_wait;
-    let retries = crate::ownership_safe_lock::LockRetries {
-        retries: u32::try_from(lock_wait / 100).unwrap_or(300),
-        ..Default::default()
-    };
-    let mut lock =
-        crate::ownership_safe_lock::acquire_ownership_safe_lock(&paths.lock_file, retries)
+    let (_, mut lock) =
+        crate::host_ensure_lock::lock_host_endpoint(&options.socket, &agent_dir, lock_wait_ms)
             .await
             .map_err(std::io::Error::other)?;
     let result = stop_host_locked(options).await;
@@ -195,11 +194,7 @@ fn rechecked_target(
         // a live process that started before it wrote this registration, and, when the host answered, the confirmed instance.
         if current
             .as_ref()
-            .and_then(|current| current.socket.as_deref())
-            .is_some_and(|recorded| {
-                crate::host_ensure::normalize_socket_path(recorded)
-                    != crate::host_ensure::normalize_socket_path(socket)
-            })
+            .is_some_and(|current| !current.is_for(socket))
         {
             return Ok(Err(None));
         }
@@ -441,6 +436,58 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("cannot be combined with drain"));
+    }
+    /// An ensure holds the endpoint from its preflight until the new host is registered and answers; a stop bound to
+    /// what an operator saw before that, and a gc, both find the endpoint busy instead of acting on it.
+    #[tokio::test]
+    async fn a_bound_stop_and_a_gc_are_busy_while_a_start_registers_its_host() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("h.sock").to_string_lossy().into_owned();
+        let (paths, mut starting) =
+            crate::host_ensure_lock::lock_host_endpoint(&socket, temp.path(), 0)
+                .await
+                .unwrap();
+        // The new host's record exists, but the start has not finished.
+        crate::host_daemon_registration::write_host_registration(
+            &paths,
+            &crate::host_daemon_registration::HostRegistration {
+                pid: u32::MAX,
+                process_start_time: Some("1".into()),
+                socket: socket.clone(),
+                instance_id: "new".into(),
+                generation: 0.,
+                launch_profile_id: String::new(),
+                build: None,
+            },
+        )
+        .unwrap();
+        let bound = || StopHostOptions {
+            socket: format!("{}/./h.sock", temp.path().display()),
+            agent_dir: Some(temp.path().into()),
+            expected_generation: Some(crate::host_stop_generation::HostStopGeneration {
+                instance_id: "old".into(),
+                generation: 0,
+                pid: 1,
+                process_start_time: None,
+            }),
+            ..Default::default()
+        };
+        let busy = stop_host_waiting(bound(), 0).await.unwrap_err();
+        assert!(busy.to_string().contains("lock wait exceeded"), "{busy}");
+        assert!(matches!(
+            crate::host_gc::gc_endpoint(&socket, &paths.dir, None)
+                .await
+                .unwrap(),
+            crate::host_gc::Judged::Kept("locked")
+        ));
+        assert!(paths.endpoint_file.exists() && paths.pointer_file.exists());
+        starting.release().unwrap();
+        assert_eq!(
+            stop_host_waiting(bound(), 0).await.unwrap(),
+            StopHostOutcome::Refuse {
+                reason: "stale_generation"
+            }
+        );
     }
     #[test]
     fn an_endpoint_nobody_registered_is_stale_for_a_bound_stop() {

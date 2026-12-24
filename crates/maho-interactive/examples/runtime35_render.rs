@@ -7,7 +7,7 @@ use maho_interactive::{
 use maho_tui::tui::Component;
 
 fn main() {
-    let width = std::env::args()
+    let width = maho_support::args_lossy()
         .nth(1)
         .map(|value| value.parse::<usize>().expect("width"))
         .unwrap_or(80);

@@ -1,4 +1,15 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::LazyLock;
+
+/// The exact names the provider lookup and the numbered slots read, so that a daemon and a direct process
+/// see the same credentials (senpi#3531).
+static PROVIDER_CREDENTIAL_ENV_NAMES: LazyLock<HashSet<String>> = LazyLock::new(|| {
+    maho_ai::env_api_keys::provider_credential_env_names()
+        .into_iter()
+        .map(str::to_owned)
+        .chain(maho_core::credential_pool::env_slots::env_slot_var_names())
+        .collect()
+});
 
 const TRANSIENT_DAEMON_ENV_NAMES: &[&str] = &[
     "PI_SESSION_ID",
@@ -97,10 +108,22 @@ pub fn daemon_env_is_allowed(name: &str, platform: &str) -> bool {
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "NO_PROXY",
+        // senpi lists the three names above only. `ALL_PROXY` is where a SOCKS proxy is set, and curl reads
+        // `http_proxy` in lower case only.
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "all_proxy",
+        // The certificates that TLS clients trust.
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS",
         "BSK_HOME",
         "BSK_BIN",
     ]
     .contains(&name)
+        || PROVIDER_CREDENTIAL_ENV_NAMES.contains(name)
         || [
             "LC_",
             "XDG_",
@@ -156,6 +179,8 @@ pub fn daemon_env_keys(
     spec_env: &BTreeMap<String, String>,
     platform: &str,
 ) -> Vec<String> {
+    // On Windows `https_proxy` and `HTTPS_PROXY` are one variable.
+    let mut seen = HashSet::new();
     process_env
         .keys()
         .filter(|name| daemon_env_is_allowed(name, platform))
@@ -164,6 +189,7 @@ pub fn daemon_env_keys(
                 .keys()
                 .filter(|name| daemon_env_is_allowed(name, platform)),
         )
+        .filter(|name| platform != "win32" || seen.insert(name.to_uppercase()))
         .cloned()
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -219,6 +245,62 @@ mod tests {
         assert!(daemon_env_is_allowed("Path", "win32"));
         assert!(daemon_env_is_allowed("SystemRoot", "win32"));
         assert!(!daemon_env_is_allowed("SystemRoot", "linux"));
+    }
+    #[test]
+    fn proxy_and_certificate_settings_pass_in_every_spelling() {
+        for name in ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"] {
+            for platform in ["linux", "darwin", "win32"] {
+                assert!(daemon_env_is_allowed(name, platform), "{name} {platform}");
+                assert!(
+                    daemon_env_is_allowed(&name.to_lowercase(), platform),
+                    "{name} in lower case, {platform}"
+                );
+            }
+        }
+        for name in ["SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS"] {
+            assert!(daemon_env_is_allowed(name, "linux"), "{name}");
+        }
+        assert!(!daemon_env_is_allowed("ftp_proxy", "linux"));
+    }
+    #[test]
+    fn one_windows_variable_is_named_once() {
+        let process = BTreeMap::from([("HTTPS_PROXY".into(), Some("a".into()))]);
+        let spec = BTreeMap::from([("https_proxy".into(), "b".into())]);
+        assert_eq!(
+            daemon_env_keys(&process, &spec, "win32"),
+            vec!["HTTPS_PROXY"]
+        );
+        assert_eq!(
+            daemon_env_keys(&process, &spec, "linux"),
+            vec!["HTTPS_PROXY", "https_proxy"]
+        );
+    }
+    #[test]
+    fn every_provider_credential_name_passes() {
+        for provider in maho_ai::env_api_keys::api_key_env_providers() {
+            for name in maho_ai::env_api_keys::get_api_key_env_vars(provider)
+                .into_iter()
+                .flatten()
+            {
+                assert!(daemon_env_is_allowed(name, "linux"), "{provider}: {name}");
+                assert!(daemon_env_is_allowed(name, "win32"), "{provider}: {name}");
+            }
+        }
+        for name in [
+            "HF_TOKEN",
+            "HF_TOKEN_2",
+            "COPILOT_GITHUB_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN_2",
+            "GROQ_API_KEY_16",
+            "TOGETHER_API_KEY_2",
+            "GCLOUD_PROJECT",
+        ] {
+            assert!(daemon_env_is_allowed(name, "linux"), "{name}");
+        }
+        for name in ["GH_TOKEN", "HF_TOKEN_17", "CLAUDE_CODE_OAUTH_TOKEN_FILE"] {
+            assert!(!daemon_env_is_allowed(name, "linux"), "{name}");
+        }
     }
     #[test]
     fn exact_provider_and_credential_patterns() {

@@ -26,6 +26,8 @@ string, and trusting it would resolve memory into whatever directory the process
 
 A relative override resolves against the process working directory.
 
+An override that is not UTF-8 is used as it is, never read as unset.
+
 ## Identity paths
 
 `build_identity_paths(root, id)` produces every path the runtime needs, all derived from one `root`:

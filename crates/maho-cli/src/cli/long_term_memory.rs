@@ -135,10 +135,12 @@ pub fn data_dir() -> PathBuf {
 
 /// The legacy Markdown store: `$MAHO_MEMORY_HOME`, else `~/.omo/memory`.
 pub fn legacy_root() -> PathBuf {
-    default_root(
-        non_empty_env("MAHO_MEMORY_HOME").as_deref(),
-        &maho_core::config::home_dir_path(),
-    )
+    maho_memory::identity_layout::non_text_memory_root().unwrap_or_else(|| {
+        default_root(
+            non_empty_env("MAHO_MEMORY_HOME").as_deref(),
+            &maho_core::config::home_dir_path(),
+        )
+    })
 }
 
 fn scoping() -> Scoping {
@@ -281,7 +283,8 @@ impl SyncArgs {
 fn run_sync_command(command: &str, rest: &[String], cwd: &Path) -> Result<i32, String> {
     use maho_memory::sync_port;
     let args = SyncArgs::parse(command, rest)?;
-    let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let env: std::collections::BTreeMap<String, String> =
+        maho_support::utf8_env().into_iter().collect();
     let root = maho_memory::identity_layout::resolve_memory_root(&env, cwd);
     let ctx = sync_port::SyncContext {
         machine: sync_port::machine_id(&root)?,
@@ -369,7 +372,8 @@ pub fn run_memory_command(args: &[String]) -> Result<i32, String> {
         }
         Some("status") => {
             let view = maho_memory::engine::load_engine_view(&cwd, &maho_config::process_env());
-            let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+            let env: std::collections::BTreeMap<String, String> =
+                maho_support::utf8_env().into_iter().collect();
             let root = maho_memory::identity_layout::resolve_memory_root(&env, &cwd);
             print(&maho_memory::engine::status_line(&root, &view, &cwd));
             let store = maho_memory::engine::MemoryStore::new(

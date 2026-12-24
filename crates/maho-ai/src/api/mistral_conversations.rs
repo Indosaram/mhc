@@ -1151,7 +1151,9 @@ async fn drive(
     )
     .await
     .map_err(|_| MistralError::Message("Request was aborted".into()))?
-    .map_err(|error| MistralError::Message(error.to_string()))?;
+    .map_err(|error| {
+        MistralError::Message(crate::utils::http_client::describe_request_error(&error))
+    })?;
 
     options
         .request

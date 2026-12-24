@@ -10,6 +10,7 @@ license = "MIT"
 maho-config = { path = "../maho-config" }
 maho-core = { path = "../maho-core" }
 maho-git = { path = "../maho-git" }
+maho-support = { path = "../maho-support" }
 maho-task = { path = "../maho-task" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
@@ -18,10 +19,6 @@ tokio = { workspace = true, features = ["rt"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-nix = { version = "=0.28.0", features = ["signal"] }
-
-[target.'cfg(not(unix))'.dependencies]
-maho-tool-child = { path = "../maho-tool-child" }
 
 [target.'cfg(windows)'.dependencies]
 # pi-iso block clone (FSCTL_DUPLICATE_EXTENTS_TO_FILE) and ProjFS backends.

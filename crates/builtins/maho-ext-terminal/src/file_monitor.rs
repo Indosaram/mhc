@@ -1,4 +1,5 @@
 use crate::{monitor_registry::MonitorEvent, terminal_manifest_model::FileEvent};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// Symlink hop budget for `realpath_without_open` (upstream `MAX_SYMLINK_HOPS`).
@@ -132,6 +133,19 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     maho_core::paths::strip_verbatim_prefix(path)
 }
 
+/// Whether `resolved` is the file `name` inside `parent`. With `ignore_case` only the name may differ
+/// in case; the parent stays exact.
+fn names_target(resolved: &Path, parent: &Path, name: &OsStr, ignore_case: bool) -> bool {
+    let lowercase = |name: &OsStr| name.to_str().map(str::to_lowercase);
+    resolved == parent.join(name)
+        || (ignore_case
+            && resolved.parent() == Some(parent)
+            && resolved
+                .file_name()
+                .and_then(lowercase)
+                .is_some_and(|stored| Some(stored) == lowercase(name)))
+}
+
 /// Upstream `FileMonitorRecord` (file-monitor-record.ts); registration, the check pass and settle
 /// are its methods here.
 pub type FileMonitor = crate::file_monitor_record::FileMonitorRecord;
@@ -183,15 +197,27 @@ impl FileMonitor {
         }
         // Target identity: the resolved target must be exactly the approved parent plus the watched
         // basename, so a symlink or a swap during approval is refused instead of silently watched.
+        // Only Windows resolves the name to its stored case; the Unix walker keeps the typed one.
         let resolved_target = realpath_without_open(&path);
         let expected_parent = approved_parent.as_deref().unwrap_or(&parent);
-        if resolved_target != expected_parent.join(path.file_name().unwrap_or_default()) {
+        if !names_target(
+            &resolved_target,
+            expected_parent,
+            path.file_name().unwrap_or_default(),
+            cfg!(windows),
+        ) {
             return Err(std::io::Error::other(format!(
                 "Cannot watch file: target identity changed: {}",
                 path.display()
             )));
         }
+        // The typed name is checked first: a link to a sibling that differs only in case is refused.
         let checkpoint = crate::durable_file::file_checkpoint(&path)?;
+        // Native events carry the stored name.
+        let path = match resolved_target.file_name() {
+            Some(stored) => path.with_file_name(stored),
+            None => path,
+        };
         Ok(crate::file_monitor_record::new_file_record(
             crate::file_monitor_record::NewFileRecordInput {
                 id,
@@ -242,6 +268,50 @@ impl FileMonitor {
             description: self.description.clone(),
             summary: summary.to_owned(),
         })
+    }
+}
+#[cfg(test)]
+mod name_case_tests {
+    use super::*;
+    #[test]
+    fn only_the_file_name_may_differ_in_case() {
+        let parent = Path::new("dir").join("Sub");
+        let matches = |resolved: &Path, name: &str, ignore_case| {
+            names_target(resolved, &parent, OsStr::new(name), ignore_case)
+        };
+        assert!(matches(&parent.join("Log.txt"), "Log.txt", false));
+        assert!(!matches(&parent.join("Log.txt"), "log.txt", false));
+        assert!(matches(&parent.join("Log.txt"), "log.txt", true));
+        assert!(matches(
+            &parent.join("\u{c4}rger.txt"),
+            "\u{e4}RGER.txt",
+            true
+        ));
+        assert!(!matches(&parent.join("other.txt"), "log.txt", true));
+        let recased = Path::new("dir").join("sub").join("Log.txt");
+        assert!(!matches(&recased, "log.txt", true));
+        assert!(!matches(&recased, "Log.txt", true));
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn a_file_typed_in_another_case_is_watched() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let stored = dir.path().join("Log.txt");
+        std::fs::write(&stored, b"before")?;
+        let typed = dir.path().join("log.txt");
+        let mut watch = FileMonitor::register(
+            "watch_1".to_owned(),
+            "modified".to_owned(),
+            &typed,
+            FileEvent::Modify,
+            None,
+        )?;
+        let kept = if cfg!(windows) { &stored } else { &typed };
+        assert_eq!(&watch.path, kept);
+        assert!(watch.checkpoint.present);
+        std::fs::write(&stored, b"after!")?;
+        assert_eq!(watch.check()?.len(), 2);
+        Ok(())
     }
 }
 #[cfg(all(test, unix))]

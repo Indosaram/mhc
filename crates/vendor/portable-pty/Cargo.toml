@@ -16,7 +16,10 @@
 #   to an environment the caller cleared, and an empty Windows environment block is terminated.
 #   Windows program lookup also handles PATHEXT, relative paths and batch files.
 # - src/win/psuedocon.rs: ConPTY comes from kernel32 only; conpty.dll is never sideloaded.
-# - src/win/mod.rs: process termination and the exit waiter check and own their handles.
+# - src/win/mod.rs: process termination and the exit waiter check and own their handles; a refused
+#   termination of a live process is an error.
+# - src/win/{psuedocon,procthreadattr,mod}.rs: a child is created inside its own job object, which
+#   ends its whole process tree.
 
 [package]
 edition = "2018"
@@ -123,6 +126,7 @@ features = [
     "fileapi",
     "namedpipeapi",
     "synchapi",
+    "jobapi2",
 ]
 
 [target."cfg(windows)".dependencies.winreg]

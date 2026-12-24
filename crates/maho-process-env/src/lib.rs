@@ -26,5 +26,12 @@ pub fn apply(current: &HashMap<String, String>, next: &HashMap<String, String>) 
     }
 }
 
+/// `delete process.env[name]` for each name, whatever its value is; [`apply`] sees only values that are UTF-8.
+pub fn remove<'a>(names: impl IntoIterator<Item = &'a str>) {
+    for name in names {
+        std::env::remove_var(name);
+    }
+}
+
 pub mod env_scrub;
 pub mod std_handles;

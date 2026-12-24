@@ -7,6 +7,7 @@ use maho_format::lsp::{LspAnswer, LspFormat, NoLsp};
 use maho_format::paths::{collect_paths, resolve};
 use maho_format::run::{Host, RunOutcome, SharedRuns, line_delta};
 use maho_format::settings::{Mode, Settings};
+use maho_support::ProgramSearch;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -610,6 +611,131 @@ async fn given_a_formatter_only_in_node_modules_bin_when_formatting_then_only_a_
             assert!(report.blocks.is_empty(), "{report:?}");
         }
     }
+}
+
+/// M-41: npm writes `prettier` (a sh script), `prettier.cmd` and `prettier.ps1` into
+/// `node_modules/.bin`; Windows can start only the `.cmd`, and Bun's `.exe`.
+#[test]
+fn given_npm_wrappers_when_resolving_with_windows_rules_then_only_a_startable_file_is_used() {
+    let project = Project::new();
+    let nested = project.cwd().join("packages/app");
+    std::fs::create_dir_all(&nested).expect("mkdir");
+    let local = |name: &str| project.cwd().join("node_modules/.bin").join(name);
+    let global = project.bin.path().join("prettier.cmd");
+    let host = project.host();
+    let resolve = |trusted: bool| {
+        let search = ProgramSearch {
+            env: &|_| None,
+            cwd: &nested,
+            windows: true,
+        };
+        host.resolve_binary_with("prettier", trusted, &search)
+    };
+
+    write(&local("prettier"), "");
+    write(&local("prettier.ps1"), "");
+    assert_eq!(resolve(true), None);
+    write(&global, "");
+    assert_eq!(resolve(true), Some(global.clone()));
+    write(&local("prettier.cmd"), "");
+    assert_eq!(resolve(true), Some(local("prettier.cmd")));
+    assert_eq!(resolve(false), Some(global));
+    write(&local("prettier.exe"), "");
+    assert_eq!(resolve(true), Some(local("prettier.exe")));
+}
+
+/// M-41: without a fixed search path, `PATH` and `PATHEXT` of the given environment decide.
+#[test]
+fn given_a_windows_environment_when_resolving_then_its_path_and_pathext_are_used() {
+    let bin = tempfile::tempdir().expect("tempdir");
+    for name in ["biome", "biome.cmd", "biome.exe"] {
+        write(&bin.path().join(name), "");
+    }
+    let env = |name: &str| match name {
+        "Path" => Some(bin.path().as_os_str().to_owned()),
+        "PATHEXT" => Some(".CMD;.EXE".into()),
+        _ => None,
+    };
+    let search = ProgramSearch {
+        env: &env,
+        cwd: Path::new("project"),
+        windows: true,
+    };
+    assert_eq!(
+        Host::default().resolve_binary_with("biome", false, &search),
+        Some(bin.path().join("biome.cmd"))
+    );
+}
+
+/// M-41 on the real system: the project's `prettier.cmd` runs, from a path with spaces, on a file
+/// whose name `cmd.exe` would read as commands and variables if it were not escaped.
+#[cfg(windows)]
+#[tokio::test]
+async fn given_an_npm_prettier_when_a_file_name_holds_cmd_syntax_then_that_file_is_formatted() {
+    let parent = tempfile::tempdir().expect("tempdir");
+    let cwd = parent.path().join("a b");
+    let bin = cwd.join("node_modules/.bin");
+    write(&bin.join("prettier"), "#!/bin/sh\nexit 1\n");
+    write(
+        &bin.join("prettier.cmd"),
+        "@echo off\r\nif not \"%~1\"==\"--write\" exit /b 1\r\necho one>>\"%~2\"\r\necho two>>\"%~2\"\r\n",
+    );
+    write(&cwd.join(".prettierrc"), "{}");
+    let name = "x & mkdir pwned & 100% %OS%.ts";
+    write(&cwd.join(name), "x\n");
+    let host = Arc::new(Host::new(Some(Vec::new()), None));
+    let request = FormatRequest {
+        tool_name: "write".to_owned(),
+        input: json!({"path": name}),
+        details: None,
+        cwd: cwd.clone(),
+        session_id: "s1".to_owned(),
+        settings: Some(patient()),
+        project_trusted: true,
+    };
+    let report = engine(Arc::clone(&host)).process(&request).await;
+    assert!(single_block(&report).contains("+2/-0"), "{report:?}");
+    let text = std::fs::read_to_string(cwd.join(name)).expect("read");
+    assert_eq!(text, "x\none\r\ntwo\r\n");
+    assert!(!cwd.join("pwned").exists());
+}
+
+/// M-41: npm formatters run behind a wrapper. Ending the run ends the formatter as well, so it
+/// cannot write the file after it was restored. The end of the pipe is the event that says so.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_a_formatter_behind_a_wrapper_when_its_run_ends_early_then_the_formatter_ends_too() {
+    use std::io::Read;
+    let project = Project::new();
+    let pipe = project.cwd().join("pipe");
+    fifo(&pipe);
+    let body = format!(
+        "(echo started; exec sleep 600) > '{}' &\nwait",
+        pipe.display()
+    );
+    project.tool("gofmt", &body);
+    let (started_tx, started) = tokio::sync::oneshot::channel();
+    let (ended_tx, ended) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut reader = std::fs::File::open(pipe).expect("open the pipe");
+        let mut first = [0];
+        reader.read_exact(&mut first).expect("the formatter runs");
+        started_tx.send(()).expect("report the start");
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).expect("read to the end");
+        ended_tx.send(()).expect("report the end");
+    });
+    let host = project.host();
+    let program = project.bin.path().join("gofmt");
+    let bound = Duration::from_secs(60);
+    tokio::select! {
+        exit = host.run(&program, &[], project.cwd(), bound) => panic!("ended early: {exit:?}"),
+        started = started => started.expect("started"),
+    }
+    tokio::time::timeout(bound, ended)
+        .await
+        .expect("the formatter outlived its wrapper")
+        .expect("ended");
 }
 
 /// Writes `text` to `path` and gives the file `modified` as its modification time.

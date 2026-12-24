@@ -376,7 +376,7 @@ mod tests {
         assert!(samples[0] > initial && samples.iter().all(|c| *c == samples[0]));
         eprintln!(
             "RP2_OWNER {}",
-            serde_json::json!({"tag": "mode-drain", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"initial":initial,"samples":samples}})
+            serde_json::json!({"tag": "mode-drain", "argv": maho_support::args_lossy().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"initial":initial,"samples":samples}})
         );
 
         let (surface, _actions) = InteractiveControlSurface::new(Box::new(|| false));
@@ -390,7 +390,7 @@ mod tests {
         }
         eprintln!(
             "RP2_OWNER {}",
-            serde_json::json!({"tag": "drain", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"counts":counts,"pending":surface.pending_question_ids(),"answeredVisible":surface.pending_question("a").is_some()}})
+            serde_json::json!({"tag": "drain", "argv": maho_support::args_lossy().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"counts":counts,"pending":surface.pending_question_ids(),"answeredVisible":surface.pending_question("a").is_some()}})
         );
         assert_eq!(surface.published.read().projections, 2);
         assert_eq!(surface.pending_question_ids(), ["b"]);
@@ -429,7 +429,7 @@ mod tests {
         assert_eq!(surface.pending_question_ids(), ["a", "b"]);
         eprintln!(
             "RP2_OWNER {}",
-            serde_json::json!({"tag": "new-question", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"ids":surface.pending_question_ids(),"wire":surface.pending_question("a")}})
+            serde_json::json!({"tag": "new-question", "argv": maho_support::args_lossy().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"ids":surface.pending_question_ids(),"wire":surface.pending_question("a")}})
         );
         assert_eq!(surface.pending_question("a").unwrap()[0]["id"], "new");
         assert!(surface.answer_question("a", response()));
@@ -441,7 +441,7 @@ mod tests {
             };
             eprintln!(
                 "RP2_OWNER {}",
-                serde_json::json!({"tag": "incarnation", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": (!reply.is_closed())})
+                serde_json::json!({"tag": "incarnation", "argv": maho_support::args_lossy().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": (!reply.is_closed())})
             );
             assert_eq!(!reply.is_closed(), expected);
         }

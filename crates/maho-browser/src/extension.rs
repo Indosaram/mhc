@@ -14,13 +14,15 @@ use crate::computer::{
     ComputerBackend, DAEMON_STARTUP_TIMEOUT, DesktopDaemon, DesktopTarget, PageComputer, Point,
     SandboxRequest, default_python, install_daemon_script,
 };
+use crate::interrupt::{self, Calls, DesktopUse, Warn};
 use crate::launch::{self, LaunchFeatures};
-use crate::native_desktop::{self, ComputerConfig, NativeDesktop};
+use crate::native_desktop::{self, CommandReply, ComputerConfig, NativeDesktop, StopHandle};
 use crate::page::{SnapshotOptions, WaitUntil};
 use base64::Engine as _;
 use maho_ext_api::{
-    AutocompleteItem, EventKind, EventResult, Extension, ExtensionApi, NotificationType, ToolCall,
-    ToolContent, ToolDefinition, ToolError, ToolExecutionMode, ToolResult,
+    AbortSignal, AutocompleteItem, EventKind, EventResult, Extension, ExtensionApi,
+    ExtensionContext, NotificationType, ToolCall, ToolContent, ToolContext, ToolDefinition,
+    ToolError, ToolExecutionMode, ToolResult,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -31,6 +33,8 @@ use std::time::Duration;
 /// Tools this extension registers.
 pub const TOOL_NAMES: &[&str] = &["browser", "computer"];
 
+/// Reason of an action ended by the end of the session.
+const SESSION_ENDED: &str = "The session ended while this action was running.";
 /// Snapshot text above this size is cut (the tree stays usable through `selector`/`ref`).
 const SNAPSHOT_LIMIT: usize = 60_000;
 /// `evaluate` results above this size are cut.
@@ -38,7 +42,7 @@ const VALUE_LIMIT: usize = 30_000;
 
 const BROWSER_DESCRIPTION: &str = "Drive a Chromium browser (headless by default) over the DevTools protocol.\n\nTypical loop: `open` a URL, `snapshot` to read the page as an accessibility tree whose interactive elements carry refs like `[ref=e12]`, then act on a ref (or a CSS selector) with `click`, `fill`, `select`, `hover`, `press`, `type` or `scroll`, and `snapshot` again to see the result. Refs come from the latest snapshot; after the page changes, take a new one. Pass `snapshot: true` on an action to get the fresh tree back in the same call.\n\nActions: open (start the browser if needed, open or reuse tab `name`, navigate to `url`), goto, back, forward, reload, snapshot, click, fill (replace a field's value), type (key-by-key into the focused element, or into `target` after focusing it), press (key or chord like `Enter`, `Control+a`), select (pick <select> options by value or label), hover, scroll (`dx`/`dy` pixels, default one screen down), screenshot (viewport, `full_page`, or one `target`; returned as an image and optionally saved to `path`), evaluate (JavaScript expression in the page; promises are awaited; the JSON value is returned), wait (for `target` to be visible, `text` to appear, or `timeout` seconds), tabs (list tabs), close (one tab, or `all: true` to close the browser).\n\nTabs are named (default `main`). JavaScript dialogs are accepted unless `dialogs: \"dismiss\"`. The browser stays open across calls until `close` or the end of the session.";
 
-const COMPUTER_DESCRIPTION: &str = "Coordinate-level control of a screen: take a screenshot, then click, move, drag, scroll, type or press keys at pixel positions read from it.\n\nBackends: `browser` (the viewport of a browser tab opened with the browser tool; coordinates are CSS pixels of the screenshot), `native` (this machine's desktop through mhc's bundled desktop engine; only after the user runs /computer on) and `desktop` (a Cua sandbox, or the host desktop once the user ran /computer on, through a Python daemon; needs Python 3.12/3.13 with `pip install cua`). The default is `browser` when a browser tab is open, else `native` when computer use is on, else `desktop`.\n\nActions: screenshot, click (`button`, `clicks` 1-3, `modifiers` held during the click), double_click, move, drag (`path` of at least two points), scroll (`dx`/`dy` at `x`,`y`), type (`text`), key (`keys`: a chord like `ctrl+s` or a list of chords), and for the desktop backend sandbox_start (`mode` local|cloud, `os`, `runtime`, `kind`, `version`, `region`; cloud reads CUA_API_KEY), sandbox_stop, sandbox_list, status.\n\nThe native backend also has: windows, displays, capabilities, status (stop state), ax_snapshot (`max_depth`), ax_query (`query`: {role, title, value, limit}), ax_element_at (`x`,`y`), clipboard_read, clipboard_write (`value`), raise_window (`window`), ax_click (`ref`), ax_set_value (`ref`, `value`) and close (ends the engine session; computer use stays on). Pass `window` (an id from `windows`) to target one window instead of the whole desktop; coordinates are pixels of the latest screenshot of the same target. If the user stopped computer input, input actions fail until the user resumes; tools cannot resume it. Prefer the browser tool's refs for web pages; use this when the page or app has no usable accessibility tree (canvas, custom widgets, native apps).";
+const COMPUTER_DESCRIPTION: &str = "Coordinate-level control of a screen: take a screenshot, then click, move, drag, scroll, type or press keys at pixel positions read from it.\n\nBackends: `browser` (the viewport of a browser tab opened with the browser tool; coordinates are CSS pixels of the screenshot), `native` (this machine's desktop through mhc's bundled desktop engine; only after the user runs /computer on) and `desktop` (a Cua sandbox, or the host desktop once the user ran /computer on, through a Python daemon; needs Python 3.12/3.13 with `pip install cua`). The default is `browser` when a browser tab is open, else `native` when computer use is on, else `desktop`.\n\nActions: screenshot, click (`button`, `clicks` 1-3, `modifiers` held during the click), double_click, move, drag (`path` of at least two points), scroll (`dx`/`dy` at `x`,`y`), type (`text`), key (`keys`: a chord like `ctrl+s` or a list of chords), and for the desktop backend sandbox_start (`mode` local|cloud, `os`, `runtime`, `kind`, `version`, `region`; cloud reads CUA_API_KEY), sandbox_stop, sandbox_list, status.\n\nThe native backend also has: windows, displays, capabilities, status (stop state), ax_snapshot (`max_depth`), ax_query (`query`: {role, title, value, limit}), ax_element_at (`x`,`y`: pixels of the latest screenshot of the same target, or logical desktop points when there is none yet; element bounds in results are always logical desktop points), clipboard_read, clipboard_write (`value`), raise_window (`window`), ax_click (`ref`), ax_set_value (`ref`, `value`) and close (ends the engine session; computer use stays on). Pass `window` (an id from `windows`) to target one window instead of the whole desktop; coordinates are pixels of the latest screenshot of the same target. Input to a `window` is delivered in the background; when an error asks for it, pass `delivery: foreground` to click, double_click, move, drag, scroll, type, key or ax_click, which brings the window to the front for that action. If the user stopped computer input, input actions fail until the user resumes; tools cannot resume it. Prefer the browser tool's refs for web pages; use this when the page or app has no usable accessibility tree (canvas, custom widgets, native apps).";
 
 /// Host settings for the tools.
 #[derive(Clone, Debug)]
@@ -106,6 +110,8 @@ pub struct Session {
     browser: Option<Browser>,
     desktop: Option<DesktopDaemon>,
     native: NativeDesktop,
+    /// The running tool calls, which can be aborted while one of them holds this session.
+    calls: Calls,
 }
 
 impl Session {
@@ -116,6 +122,7 @@ impl Session {
             cwd: cwd.to_path_buf(),
             browser: None,
             desktop: None,
+            calls: Calls::default(),
         }
     }
 
@@ -212,6 +219,8 @@ impl Session {
     }
 
     fn desktop_or_start(&mut self) -> Result<&mut DesktopDaemon, String> {
+        // Such as the one that was ended to stop an action.
+        self.desktop.take_if(DesktopDaemon::has_exited);
         if self.desktop.is_none() {
             let script = install_daemon_script(&self.settings.daemon_dir)?;
             self.desktop = Some(DesktopDaemon::start(
@@ -603,7 +612,11 @@ fn page_action(
                 .or_else(|| params.get("code"))
                 .and_then(Value::as_str)
                 .ok_or("`evaluate` needs `expression`")?;
-            let value = page.evaluate(expression)?;
+            let evaluated = page.evaluate(expression);
+            if evaluated.is_err() && interrupt::is_aborted() {
+                page.stop_script();
+            }
+            let value = evaluated?;
             let rendered = match &value {
                 Value::String(text) => text.clone(),
                 other => serde_json::to_string_pretty(other).unwrap_or_default(),
@@ -811,6 +824,13 @@ pub fn run_computer(session: &mut Session, params: &Value) -> Result<Output, Str
         }
         .to_owned()
     });
+    if backend != "native"
+        && params
+            .get("delivery")
+            .is_some_and(|delivery| !delivery.is_null())
+    {
+        return Err("`delivery` works only with backend: \"native\"".into());
+    }
     if backend == "desktop" {
         session.desktop_guard(&action, params, backend_named)?;
     }
@@ -976,11 +996,12 @@ fn computer_schema() -> Value {
             "action": {"type": "string", "enum": ["screenshot", "click", "double_click", "move", "drag", "scroll", "type", "key", "sandbox_start", "sandbox_stop", "sandbox_list", "status", "windows", "displays", "capabilities", "ax_snapshot", "ax_query", "ax_element_at", "clipboard_read", "clipboard_write", "raise_window", "ax_click", "ax_set_value", "close"]},
             "backend": {"type": "string", "enum": ["browser", "native", "desktop"], "description": "default: browser when a browser tab is open, else native when computer use is on, else desktop"},
             "window": {"type": "string", "description": "native: window id (from windows) to target instead of the whole desktop"},
+            "delivery": {"type": "string", "enum": ["background", "foreground"], "description": "native: background (default), or foreground to bring the window to the front for this action"},
             "ref": {"type": "string", "description": "native: accessibility element ref for ax_click/ax_set_value"},
             "value": {"type": "string", "description": "native: text for ax_set_value or clipboard_write"},
             "query": {"type": "object", "description": "native ax_query filter", "properties": {"role": {"type": "string"}, "title": {"type": "string"}, "value": {"type": "string"}, "limit": {"type": "integer"}}},
             "max_depth": {"type": "integer", "description": "native ax_snapshot depth limit"},
-            "timeout": {"type": "number", "description": "native: per-request timeout in seconds"},
+            "timeout": {"type": "number", "description": "native: per-request timeout in seconds (default 60, more for long text; at most 300)"},
             "name": {"type": "string", "description": "browser tab (default 'main')"},
             "x": {"type": "number"},
             "y": {"type": "number"},
@@ -1006,23 +1027,48 @@ fn computer_schema() -> Value {
 
 type Runner = fn(&mut Session, &Value) -> Result<Output, String>;
 
+/// Runs one action on a blocking thread. It ends when `signal` is aborted; `warn` hears when it may
+/// go on all the same.
 async fn run_blocking(
     session: Arc<Mutex<Session>>,
+    calls: &Calls,
     params: Value,
     runner: Runner,
+    signal: &AbortSignal,
+    warn: &Warn,
 ) -> Result<ToolResult, ToolError> {
+    let call = calls.begin();
     let job = move || {
         let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
+        // The call may have been aborted while it waited for the session.
+        interrupt::check()?;
         runner(&mut session, &params).map(Output::into_result)
     };
-    let outcome = match tokio::runtime::Handle::try_current() {
-        Ok(handle) => handle
-            .spawn_blocking(job)
-            .await
-            .unwrap_or_else(|error| Err(format!("browser task failed: {error}"))),
-        Err(_) => job(),
-    };
-    outcome.map_err(ToolError::Message)
+    call.run(signal, warn, job)
+        .await?
+        .map_err(ToolError::Message)
+}
+
+/// Warns the user of the call with this `context`, also after the call.
+fn user_warning(context: Option<&dyn ToolContext>) -> Warn {
+    let context = context
+        .and_then(ToolContext::as_any)
+        .and_then(|any| any.downcast_ref::<ExtensionContext>());
+    let ui = context
+        .filter(|context| context.has_ui)
+        .map(|context| Arc::clone(&context.ui));
+    Arc::new(move |message: &str| match &ui {
+        Some(ui) => ui.notify(message, NotificationType::Warning),
+        None => maho_ext_api::diagnostic(message),
+    })
+}
+
+fn calls_of(session: &Mutex<Session>) -> Calls {
+    session
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .calls
+        .clone()
 }
 
 fn define(
@@ -1033,6 +1079,7 @@ fn define(
     parameters: Value,
     runner: Runner,
 ) -> ToolDefinition {
+    let calls = calls_of(session);
     let session = Arc::clone(session);
     let mut definition = ToolDefinition::new(
         name,
@@ -1040,8 +1087,11 @@ fn define(
         parameters,
         Arc::new(move |call: ToolCall<'_>| {
             let session = Arc::clone(&session);
-            let params = call.params.clone();
-            Box::pin(run_blocking(session, params, runner))
+            let calls = calls.clone();
+            Box::pin(async move {
+                let warn = user_warning(call.context);
+                run_blocking(session, &calls, call.params, runner, &call.signal, &warn).await
+            })
         }),
     );
     label.clone_into(&mut definition.label);
@@ -1107,17 +1157,25 @@ pub fn tool_definitions(session: &Arc<Mutex<Session>>) -> Vec<ToolDefinition> {
     ];
     if cua_adapter {
         let shared = Arc::clone(session);
+        let calls = calls_of(session);
         let mut actions = ToolDefinition::new(
             "computer_actions",
             COMPUTER_ACTIONS_DESCRIPTION,
             computer_actions_schema(),
             Arc::new(move |call: ToolCall<'_>| {
-                Box::pin(native_desktop::run_cua(
-                    Arc::clone(&shared),
-                    native_of,
-                    call.params.clone(),
-                    call.signal.clone(),
-                ))
+                let (shared, calls) = (Arc::clone(&shared), calls.clone());
+                Box::pin(async move {
+                    let warn = user_warning(call.context);
+                    native_desktop::run_cua(
+                        shared,
+                        native_of,
+                        call.params,
+                        call.signal,
+                        &calls,
+                        &warn,
+                    )
+                    .await
+                })
             }),
         );
         "Computer actions".clone_into(&mut actions.label);
@@ -1143,16 +1201,46 @@ fn computer_completions(prefix: &str) -> Vec<AutocompleteItem> {
         .collect()
 }
 
-/// `/computer on|off|status|stop|resume`, on hosts the desktop engine supports.
-fn register_computer_command(api: &mut ExtensionApi, session: &Arc<Mutex<Session>>) {
-    if !session
+/// Runs one `/computer` command given when `stops_seen` stops had been made. `stop` does not wait
+/// for the session, which a running action holds, and `off` ends that action first.
+fn run_computer_command(
+    session: &Mutex<Session>,
+    stop: &StopHandle,
+    calls: &Calls,
+    stops_seen: u64,
+    args: &str,
+    session_dir: Option<&Path>,
+) -> CommandReply {
+    match args.trim() {
+        "stop" => {
+            let reply = stop.stop();
+            // The engine stops its own action; the daemon does not hear of the stop.
+            calls.abort_desktop(&[DesktopUse::Daemon], native_desktop::USER_STOPPED);
+            return reply;
+        }
+        "off" => calls.abort_desktop(
+            &[DesktopUse::Engine, DesktopUse::Daemon],
+            native_desktop::TURNED_OFF,
+        ),
+        _ => {}
+    }
+    session
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .native
-        .host_supported()
-    {
-        return;
-    }
+        .command_after(stops_seen, args, session_dir)
+}
+
+/// `/computer on|off|status|stop|resume`, on hosts the desktop engine supports.
+fn register_computer_command(api: &mut ExtensionApi, session: &Arc<Mutex<Session>>) {
+    let stop = {
+        let session = session.lock().unwrap_or_else(PoisonError::into_inner);
+        if !session.native.host_supported() {
+            return;
+        }
+        session.native.stop_handle()
+    };
+    let calls = calls_of(session);
     let session = Arc::clone(session);
     api.register_command_with_completions(
         "computer",
@@ -1160,25 +1248,31 @@ fn register_computer_command(api: &mut ExtensionApi, session: &Arc<Mutex<Session
         Some("on|off|status|stop|resume".into()),
         Arc::new(move |args, ctx| {
             let session = Arc::clone(&session);
+            let stop = stop.clone();
+            let calls = calls.clone();
+            let stops_seen = stop.stops();
             let args = args.to_owned();
             let session_dir = ctx.session_manager.get_session_dir();
             Box::pin(async move {
                 let job = move || {
-                    session
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .native
-                        .command(&args, session_dir.as_deref())
+                    run_computer_command(
+                        &session,
+                        &stop,
+                        &calls,
+                        stops_seen,
+                        &args,
+                        session_dir.as_deref(),
+                    )
                 };
                 let reply = match tokio::runtime::Handle::try_current() {
                     Ok(handle) => handle.spawn_blocking(job).await.unwrap_or_else(|error| {
-                        native_desktop::CommandReply::Warning(format!("/computer failed: {error}"))
+                        CommandReply::Warning(format!("/computer failed: {error}"))
                     }),
                     Err(_) => job(),
                 };
                 let kind = match &reply {
-                    native_desktop::CommandReply::Info(_) => NotificationType::Info,
-                    native_desktop::CommandReply::Warning(_) => NotificationType::Warning,
+                    CommandReply::Info(_) => NotificationType::Info,
+                    CommandReply::Warning(_) => NotificationType::Warning,
                 };
                 ctx.ui.notify(reply.text(), kind);
                 if !ctx.has_ui {
@@ -1194,6 +1288,16 @@ fn register_computer_command(api: &mut ExtensionApi, session: &Arc<Mutex<Session
     );
 }
 
+/// Closes the browser and the desktop connections. A running action holds the session until it ends,
+/// so it is ended first.
+fn end_session(session: &Mutex<Session>, calls: &Calls) {
+    calls.abort_all(SESSION_ENDED);
+    session
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .close_all();
+}
+
 impl Extension for BrowserExtension {
     fn register(&self, api: &mut ExtensionApi) {
         let session = Arc::new(Mutex::new(Session::new(self.clone(), &api.cwd)));
@@ -1204,17 +1308,14 @@ impl Extension for BrowserExtension {
         }
         register_computer_command(api, &session);
         crate::skill_bridge::register(api);
+        let calls = calls_of(&session);
         api.on(
             EventKind::SessionShutdown,
             Arc::new(move |_event, _ctx| {
                 let session = Arc::clone(&session);
+                let calls = calls.clone();
                 Box::pin(async move {
-                    let close = move || {
-                        session
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .close_all()
-                    };
+                    let close = move || end_session(&session, &calls);
                     match tokio::runtime::Handle::try_current() {
                         Ok(handle) => {
                             let _ = handle.spawn_blocking(close).await;
@@ -1415,6 +1516,200 @@ done
         assert_eq!(clicks().len(), 2);
     }
 
+    /// What an action on its own thread did: its outcome and the warnings to the user.
+    type Ended = (Result<ToolResult, ToolError>, Vec<String>);
+
+    const WAIT: Duration = Duration::from_secs(30);
+
+    fn start(
+        session: &Arc<Mutex<Session>>,
+        runner: Runner,
+        params: Value,
+        signal: &AbortSignal,
+    ) -> std::sync::mpsc::Receiver<Ended> {
+        let (sender, ended) = std::sync::mpsc::channel();
+        let (session, signal) = (Arc::clone(session), signal.clone());
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("runtime");
+            let warnings = Arc::new(Mutex::new(Vec::new()));
+            let warned = Arc::clone(&warnings);
+            let warn: Warn = Arc::new(move |message: &str| {
+                warned
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(message.to_owned());
+            });
+            let calls = calls_of(&session);
+            let outcome = runtime.block_on(run_blocking(
+                session, &calls, params, runner, &signal, &warn,
+            ));
+            let warnings =
+                std::mem::take(&mut *warnings.lock().unwrap_or_else(PoisonError::into_inner));
+            let _ = sender.send((outcome, warnings));
+        });
+        ended
+    }
+
+    #[test]
+    fn a_cancelled_native_action_is_stopped_in_the_engine() {
+        // Given an engine that runs a click until it is told to give it up
+        let mut native = native_desktop::tests::fixture(json!({}), &["hold-click"]);
+        native_desktop::tests::turn_on(&mut native);
+        let (desktop, engine) = native.split();
+        let mut session = session();
+        session.native = desktop;
+        let session = Arc::new(Mutex::new(session));
+        let signal = AbortSignal::default();
+        let click = json!({"action": "click", "x": 1, "y": 1, "backend": "native"});
+        let ended = start(&session, run_computer, click, &signal);
+        engine.wait_for("click");
+        // When the user presses Esc
+        signal.abort();
+        // Then the engine is told, and the call ends once the engine answers again
+        let (outcome, warnings) = ended.recv_timeout(WAIT).expect("the action ends");
+        assert!(matches!(outcome, Err(ToolError::Aborted)), "{outcome:?}");
+        assert_eq!(warnings, Vec::<String>::new());
+        engine.wait_for("$/cancel");
+        engine.wait_for("displays");
+    }
+
+    #[test]
+    fn an_action_is_stopped_although_the_agent_drops_the_call() {
+        // Given a click that the engine runs until it is told to give it up
+        let mut native = native_desktop::tests::fixture(json!({}), &["hold-click"]);
+        native_desktop::tests::turn_on(&mut native);
+        let (desktop, engine) = native.split();
+        let mut session = session();
+        session.native = desktop;
+        let calls = session.calls.clone();
+        let session = Arc::new(Mutex::new(session));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let warn: Warn = Arc::new(|message: &str| panic!("{message}"));
+        let signal = AbortSignal::default();
+        let click = json!({"action": "click", "x": 1, "y": 1, "backend": "native"});
+        let mut call = Box::pin(run_blocking(
+            session,
+            &calls,
+            click,
+            run_computer,
+            &signal,
+            &warn,
+        ));
+        runtime.block_on(std::future::poll_fn(|context| {
+            assert!(call.as_mut().poll(context).is_pending());
+            std::task::Poll::Ready(())
+        }));
+        engine.wait_for("click");
+        // When the agent drops the call, as it does at once when its signal is aborted
+        drop(call);
+        // Then the engine is told all the same
+        engine.wait_for("$/cancel");
+        engine.wait_for("displays");
+    }
+
+    #[test]
+    fn computer_off_and_the_end_of_the_session_end_the_running_action() {
+        for ends_session in [false, true] {
+            // Given an action that the engine runs until it is told to give it up
+            let mut native = native_desktop::tests::fixture(json!({}), &["hold-click"]);
+            native_desktop::tests::turn_on(&mut native);
+            let (desktop, engine) = native.split();
+            let mut session = session();
+            session.native = desktop;
+            let stop = session.native.stop_handle();
+            let calls = session.calls.clone();
+            let session = Arc::new(Mutex::new(session));
+            let click = json!({"action": "click", "x": 1, "y": 1, "backend": "native"});
+            let ended = start(&session, run_computer, click, &AbortSignal::default());
+            engine.wait_for("click");
+            // When computer use is turned off, or the session ends
+            let shared = Arc::clone(&session);
+            let (closed, closes) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                if ends_session {
+                    end_session(&shared, &calls);
+                } else {
+                    run_computer_command(&shared, &stop, &calls, stop.stops(), "off", None);
+                }
+                let _ = closed.send(());
+            });
+            // Then the action is cancelled before the engine session is closed
+            closes.recv_timeout(WAIT).expect("the engine is closed");
+            let (outcome, _) = ended.recv_timeout(WAIT).expect("the action ends");
+            let reason = if ends_session {
+                SESSION_ENDED
+            } else {
+                native_desktop::TURNED_OFF
+            };
+            assert!(
+                matches!(&outcome, Err(ToolError::Message(message)) if message == reason),
+                "{outcome:?}"
+            );
+            engine.wait_for("$/cancel");
+            engine.wait_for("session.close");
+        }
+    }
+
+    /// Says through the FIFO `$0.fifo` that a request arrived, and never answers it.
+    #[cfg(unix)]
+    const SILENT_DAEMON: &str = r#"
+printf '%s\n' '{"type":"ready","version":"fake","cuaAvailable":true}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" > "$0.fifo"
+done
+"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_daemon_action_ends_the_daemon_or_admits_that_it_may_go_on() {
+        for (params, stops) in [
+            (json!({"action": "type", "text": "a"}), true),
+            (json!({"action": "sandbox_start"}), false),
+        ] {
+            // Given a daemon that does not answer, and an action it received
+            let dir = tempfile::tempdir().expect("tempdir");
+            let script = dir.path().join("daemon.sh");
+            std::fs::write(&script, SILENT_DAEMON).expect("fake daemon");
+            let fifo = dir.path().join("daemon.sh.fifo");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            assert!(made.expect("mkfifo runs").success());
+            let mut native = native_desktop::tests::fixture(json!({}), &[]);
+            native_desktop::tests::turn_on(&mut native);
+            let (desktop, _engine) = native.split();
+            let mut session = session();
+            session.native = desktop;
+            let daemon = DesktopDaemon::start("sh", &script, DAEMON_STARTUP_TIMEOUT)
+                .unwrap_or_else(|error| panic!("{error}"));
+            session.desktop = Some(daemon);
+            let session = Arc::new(Mutex::new(session));
+            let signal = AbortSignal::default();
+            let mut params = params;
+            params["backend"] = json!("desktop");
+            let ended = start(&session, run_computer, params.clone(), &signal);
+            std::fs::read_to_string(&fifo).expect("the daemon got the request");
+            // When the call is cancelled
+            signal.abort();
+            // Then the action is stopped, or the user is told that it may not be
+            let (outcome, warnings) = ended.recv_timeout(WAIT).expect("the action ends");
+            assert_eq!(
+                matches!(outcome, Err(ToolError::Aborted)),
+                stops,
+                "{params}: {outcome:?}"
+            );
+            assert_eq!(warnings.is_empty(), stops, "{params}: {warnings:?}");
+            let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
+            let exited = session.desktop.as_mut().map(DesktopDaemon::has_exited);
+            assert_eq!(exited, Some(stops), "{params}");
+        }
+    }
+
     #[test]
     fn clip_marks_truncation() {
         assert_eq!(clip("short", 10), "short");
@@ -1432,6 +1727,24 @@ done
         assert_eq!(actions, Some(18));
         let computer = computer_schema();
         assert_eq!(computer.pointer("/required/0"), Some(&json!("action")));
+        assert_eq!(
+            computer.pointer("/properties/delivery/enum"),
+            Some(&json!(["background", "foreground"]))
+        );
+    }
+
+    #[test]
+    fn delivery_is_refused_by_the_other_backends() {
+        let mut session = session();
+        for backend in ["browser", "desktop"] {
+            let refused = run_computer(
+                &mut session,
+                &json!({"action": "click", "x": 1, "y": 1, "backend": backend, "delivery": "foreground"}),
+            )
+            .err()
+            .unwrap_or_default();
+            assert!(refused.contains("`delivery`"), "{backend}: {refused}");
+        }
     }
 
     #[test]
@@ -1492,6 +1805,37 @@ done
         .unwrap_or_default();
         // Then the call is refused and names the setting
         assert!(error.contains("computer.enabled"), "{error}");
+    }
+
+    #[test]
+    fn computer_stop_answers_while_an_action_holds_the_session() {
+        // Given an action that holds the session, and a /computer resume given before the stop
+        let session = native_session(json!({}));
+        let running = session.lock().unwrap_or_else(PoisonError::into_inner);
+        let stop = running.native.stop_handle();
+        let stops_seen = stop.stops();
+        // When the user runs /computer stop
+        let (sender, replies) = std::sync::mpsc::channel();
+        let shared = Arc::clone(&session);
+        let handle = stop.clone();
+        std::thread::spawn(move || {
+            let calls = Calls::default();
+            let reply =
+                run_computer_command(&shared, &handle, &calls, handle.stops(), " stop ", None);
+            let _ = sender.send(reply);
+        });
+        // Then it answers although the action has not ended
+        let reply = replies
+            .recv_timeout(Duration::from_secs(10))
+            .expect("/computer stop answers during the action");
+        assert!(matches!(reply, CommandReply::Info(_)), "{reply:?}");
+        // And the older resume, which had to wait for the action, does not lift the newer stop
+        drop(running);
+        let calls = Calls::default();
+        let resume = run_computer_command(&session, &stop, &calls, stops_seen, "resume", None);
+        assert!(matches!(resume, CommandReply::Warning(_)), "{resume:?}");
+        let resume = run_computer_command(&session, &stop, &calls, stop.stops(), "resume", None);
+        assert!(matches!(resume, CommandReply::Info(_)), "{resume:?}");
     }
 
     #[test]

@@ -36,6 +36,8 @@ pub trait NativePlatformHelper: NativeClipboard {
     fn enable_virtual_terminal_input(&self) -> Option<bool> {
         None
     }
+    /// Undo [`Self::enable_virtual_terminal_input`]; called after raw mode is off.
+    fn restore_console_input(&self) {}
     /// Put the console output into UTF-8 and ANSI-processing mode (Windows only).
     fn enable_virtual_terminal_output(&self) -> Option<bool> {
         None

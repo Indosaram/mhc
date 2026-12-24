@@ -5,7 +5,7 @@ mod panicky;
 
 use std::sync::Arc;
 
-pub(crate) use panicky::{Panics, Watches};
+pub(crate) use panicky::{Consents, Panics, Watches};
 use parking_lot::Mutex;
 use senpi_desktop_backend_fake::{FakeBackend, FakeScenario, Faults, RecordingSink, SinkOp};
 use senpi_desktop_core::backend::{Backend, DeliveryMode, Modifiers, MouseButton, PointerEvent};
@@ -33,6 +33,7 @@ pub(crate) struct Harness {
     pub(crate) faults: Faults,
     pub(crate) panics: Panics,
     pub(crate) watches: Watches,
+    pub(crate) consents: Consents,
     pub(crate) clock: Arc<FakeClock>,
     pub(crate) supervisor: Arc<Supervisor>,
     pub(crate) audits: Arc<Mutex<Vec<AuditEvent>>>,
@@ -45,6 +46,7 @@ struct Factory {
     built: Built,
     panics: Panics,
     watches: Watches,
+    consents: Consents,
 }
 
 impl BackendFactory for Factory {
@@ -55,6 +57,7 @@ impl BackendFactory for Factory {
             inner: backend,
             panics: self.panics.clone(),
             watches: self.watches.clone(),
+            consents: self.consents.clone(),
         }))
     }
 }
@@ -79,11 +82,13 @@ pub(crate) fn harness(overlay: &Value) -> Harness {
     };
     let panics = Panics::default();
     let watches = Watches::default();
+    let consents = Consents::default();
     let factory = Factory {
         scenario,
         built: Arc::clone(&built),
         panics: panics.clone(),
         watches: watches.clone(),
+        consents: consents.clone(),
     };
     let capabilities = Arc::new(Mutex::new(DesktopCapabilities::unavailable()));
     let mut worker = Worker::new(Box::new(factory), capabilities, safety);
@@ -95,6 +100,7 @@ pub(crate) fn harness(overlay: &Value) -> Harness {
         faults,
         panics,
         watches,
+        consents,
         clock,
         supervisor,
         audits,

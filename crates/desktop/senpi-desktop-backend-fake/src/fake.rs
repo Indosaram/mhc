@@ -1,5 +1,7 @@
 //! `FakeBackend` state and the gates every scripted call passes through.
 
+use std::cell::Cell;
+
 use image::Rgba;
 use senpi_desktop_core::backend::DeliveryMode;
 use senpi_desktop_core::error::{CoreResult, DesktopError, ErrorCode};
@@ -33,6 +35,7 @@ pub struct FakeBackend {
     pub(crate) ax_owner_unknown: bool,
     pub(crate) sink: RecordingSink,
     faults: Faults,
+    announce: Cell<Option<FakeMethod>>,
 }
 
 impl FakeBackend {
@@ -57,6 +60,7 @@ impl FakeBackend {
             resize_window: scenario.resize_window,
             sink: RecordingSink::default(),
             faults,
+            announce: Cell::new(scenario.announce),
         }
     }
 
@@ -88,7 +92,12 @@ impl FakeBackend {
         self.faults.take_write(write)
     }
 
+    /// The scripted announcement and delay of a call that begins.
     fn delay(&self, method: FakeMethod) {
+        if self.announce.get() == Some(method) {
+            self.announce.set(None);
+            eprintln!("fake backend: {method:?} began");
+        }
         if let Some(delay) = self.delays.for_method(method) {
             std::thread::sleep(delay);
         }

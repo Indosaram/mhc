@@ -23,12 +23,60 @@ pub trait ProcessProbes: Sync {
     fn pid_alive(&self, pid: u32) -> Result<bool>;
     fn delivery_group_alive(&self, pid: u32) -> Result<bool>;
     async fn process_start_ms(&self, pid: u32) -> Result<Option<u64>>;
+    /// Names the running boot where the system has such a name (Linux `boot_id`).
+    fn boot_id(&self) -> Option<String> {
+        None
+    }
 }
+pub(crate) const PROCESS_START_TOLERANCE_MS: u64 = 3_000;
+pub(crate) const BOOT_INSTANT_TOLERANCE_MS: u64 = 120_000;
+
 pub fn same_process_start(left: u64, right: u64) -> bool {
-    left.abs_diff(right) <= 3_000
+    left.abs_diff(right) <= PROCESS_START_TOLERANCE_MS
 }
-pub(crate) fn same_boot(left: u64, right: u64) -> bool {
-    left.abs_diff(right) <= 120_000
+
+/// The boot a record was written in, or the one running now. The instant moves when the wall clock is
+/// set; the id does not, but older records do not hold it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Boot<'a> {
+    pub(crate) at_ms: u64,
+    pub(crate) id: Option<&'a str>,
+}
+impl Boot<'_> {
+    pub(crate) fn is_same(&self, other: &Boot<'_>) -> bool {
+        match (self.id, other.id) {
+            (Some(left), Some(right)) => left == right,
+            _ => self.at_ms.abs_diff(other.at_ms) <= BOOT_INSTANT_TOLERANCE_MS,
+        }
+    }
+}
+
+/// Whether a recorded process start and the start read now belong to one process. The caller has
+/// already found the pid alive. On Linux a start is the boot instant plus the time since boot, so both
+/// move together when the clock is set; when the boot id proves that it is one boot, an equal distance
+/// from boot to start is the same process too.
+pub(crate) fn same_process(
+    recorded: (Boot<'_>, u64),
+    observed: (Boot<'_>, u64),
+    start_tolerance_ms: u64,
+) -> bool {
+    let ((recorded_boot, recorded_start), (observed_boot, observed_start)) = (recorded, observed);
+    if !recorded_boot.is_same(&observed_boot) {
+        return false;
+    }
+    if recorded_start.abs_diff(observed_start) <= start_tolerance_ms {
+        return true;
+    }
+    if recorded_boot.id.is_none() || observed_boot.id.is_none() {
+        return false;
+    }
+    match (
+        recorded_start.checked_sub(recorded_boot.at_ms),
+        observed_start.checked_sub(observed_boot.at_ms),
+    ) {
+        (Some(recorded), Some(observed)) => same_process_start(recorded, observed),
+        _ => false,
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,6 +95,16 @@ pub(crate) struct Holder {
     pub(crate) pid: u32,
     pub(crate) boot_at_ms: u64,
     pub(crate) process_started_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) boot_id: Option<String>,
+}
+impl Holder {
+    fn boot(&self) -> Boot<'_> {
+        Boot {
+            at_ms: self.boot_at_ms,
+            id: self.boot_id.as_deref(),
+        }
+    }
 }
 
 pub(crate) fn native_identity() -> std::result::Result<(u64, u64), String> {
@@ -101,7 +159,7 @@ pub(crate) fn native_identity() -> std::result::Result<(u64, u64), String> {
             {
                 // In process, never a `powershell`/WMI probe: that fork ran on every session open before the
                 // first write and took up to a minute on a loaded machine. Boot is wall clock minus uptime
-                // (`same_boot` tolerates the jitter); start is this process's creation FILETIME.
+                // (`Boot::is_same` tolerates the jitter); start is this process's creation FILETIME.
                 const FILETIME_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
                 let now = u64::try_from(
                     std::time::SystemTime::now()
@@ -242,6 +300,7 @@ pub(crate) fn hold_session_file_with_endpoint(
             pid: std::process::id(),
             boot_at_ms: boot,
             process_started_at_ms: start,
+            boot_id: crate::kernel_process_identity::linux_boot_id(),
         },
         now,
         endpoint,
@@ -265,9 +324,7 @@ fn hold_session_file_with_identity(
         .read(true)
         .write(true)
         .open(directory.join("move-admission"))?;
-    admission
-        .try_lock_shared()
-        .map_err(|error| ScheduleError::Invalid(format!("session is being moved: {error}")))?;
+    admit_holder(admission_lock(admission.try_lock_shared()))?;
     let path = directory.join(format!("{}.json", identity.pid));
     let mut records = holder_records()
         .lock()
@@ -278,6 +335,9 @@ fn hold_session_file_with_identity(
         None => {
             ensure_dir(&directory)?;
             let mut record_json = serde_json::json!({"pid":identity.pid,"bootAtMs":identity.boot_at_ms,"processStartedAtMs":identity.process_started_at_ms,"cwd":cwd,"token":uuid::Uuid::new_v4().to_string()});
+            if let Some(boot_id) = &identity.boot_id {
+                record_json["bootId"] = boot_id.as_str().into();
+            }
             if let (Some(endpoint), Some(object)) = (endpoint, record_json.as_object_mut()) {
                 for (key, value) in [
                     ("host_instance", &endpoint.host_instance),
@@ -333,26 +393,44 @@ fn hold_session_file_with_identity(
     Ok(hold)
 }
 
-pub(crate) fn native_pid_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        let Ok(pid) = i32::try_from(pid) else {
-            return false;
-        };
-        match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) {
-            Ok(()) | Err(nix::errno::Errno::EPERM) => true,
-            Err(nix::errno::Errno::ESRCH) => false,
-            Err(_) => true,
+/// Whether `pid` may still own what it recorded: only a proven exit says no.
+pub fn native_pid_alive(pid: u32) -> bool {
+    may_be_alive(&maho_support::process_probe::probe(pid))
+}
+pub fn may_be_alive(probed: &maho_support::process_probe::ProcessProbe) -> bool {
+    *probed != maho_support::process_probe::ProcessProbe::Dead
+}
+
+/// The answer to a non-blocking request for a session's move-admission lock.
+pub(crate) enum AdmissionLock {
+    Taken,
+    /// Another process holds the lock in the other mode.
+    Busy,
+    /// The file system cannot lock at all, for example NFS without a lock daemon.
+    Unsupported(std::io::Error),
+}
+pub(crate) fn admission_lock(result: std::result::Result<(), fs::TryLockError>) -> AdmissionLock {
+    match result {
+        Ok(()) => AdmissionLock::Taken,
+        Err(fs::TryLockError::WouldBlock) => AdmissionLock::Busy,
+        Err(fs::TryLockError::Error(error)) => AdmissionLock::Unsupported(error),
+    }
+}
+/// A session on a drive that cannot lock still opens: a mover refuses such a drive, and the caller
+/// checks the move marker next.
+fn admit_holder(lock: AdmissionLock) -> Result<()> {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    match lock {
+        AdmissionLock::Taken => Ok(()),
+        AdmissionLock::Busy => Err(ScheduleError::Invalid("session is being moved".into())),
+        AdmissionLock::Unsupported(error) => {
+            LOGGED.call_once(|| {
+                crate::hidden_stdout_log::append_debug_note(&format!(
+                    "session move lock is not available on this drive: {error}"
+                ));
+            });
+            Ok(())
         }
-    }
-    #[cfg(windows)]
-    {
-        std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{exit 0}} else {{exit 1}}")]).status().map_or(true, |status| status.success())
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = pid;
-        true
     }
 }
 
@@ -442,26 +520,34 @@ pub(crate) async fn reclaim_lock_state(
             });
         }
     };
-    if !same_boot(holder.boot_at_ms, probes.boot_at_ms()) {
+    let boot_id = probes.boot_id();
+    let boot = Boot {
+        at_ms: probes.boot_at_ms(),
+        id: boot_id.as_deref(),
+    };
+    if !holder.boot().is_same(&boot) {
         return Ok(LockState::Stale(raw));
     }
+    let is_holder = |start: u64| {
+        same_process(
+            (holder.boot(), holder.process_started_at_ms),
+            (boot, start),
+            PROCESS_START_TOLERANCE_MS,
+        )
+    };
     let own = probes.own_identity();
     if holder.pid == own.pid {
-        return Ok(
-            if same_process_start(holder.process_started_at_ms, own.process_started_at_ms) {
-                LockState::Held(Some(holder), false)
-            } else {
-                LockState::Stale(raw)
-            },
-        );
+        return Ok(if is_holder(own.process_started_at_ms) {
+            LockState::Held(Some(holder), false)
+        } else {
+            LockState::Stale(raw)
+        });
     }
     if !probes.pid_alive(holder.pid)? {
         return Ok(LockState::Stale(raw));
     }
     match probes.process_start_ms(holder.pid).await? {
-        Some(observed) if !same_process_start(holder.process_started_at_ms, observed) => {
-            Ok(LockState::Stale(raw))
-        }
+        Some(observed) if !is_holder(observed) => Ok(LockState::Stale(raw)),
         None => Ok(LockState::Held(Some(holder), true)),
         Some(_) => Ok(LockState::Held(Some(holder), false)),
     }
@@ -492,8 +578,11 @@ pub fn write_runner_lease(
 ) -> Result<()> {
     ensure_dir(&runners_dir(dir))?;
     let owner = probes.own_identity();
-    let value = serde_json::json!({"pid":owner.pid,"processStartedAtMs":owner.process_started_at_ms,
+    let mut value = serde_json::json!({"pid":owner.pid,"processStartedAtMs":owner.process_started_at_ms,
         "bootAtMs":probes.boot_at_ms(),"beatAt":probes.now(),"startedAt":started_at,"watch":watch,"exec":exec});
+    if let Some(boot_id) = probes.boot_id() {
+        value["bootId"] = boot_id.into();
+    }
     write_atomic(
         &runners_dir(dir).join(format!("{}.json", owner.pid)),
         &serde_json::to_string(&value)?,
@@ -585,10 +674,19 @@ async fn orphaned_delivery(raw: &str, age: u64, probes: &dyn ProcessProbes) -> R
     let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
         return Ok(None);
     };
-    if !value["bootAtMs"]
-        .as_u64()
-        .is_some_and(|boot| same_boot(boot, probes.boot_at_ms()))
-    {
+    let Some(boot_at_ms) = value["bootAtMs"].as_u64() else {
+        return Ok(None);
+    };
+    let recorded_boot = Boot {
+        at_ms: boot_at_ms,
+        id: value["bootId"].as_str(),
+    };
+    let boot_id = probes.boot_id();
+    let boot = Boot {
+        at_ms: probes.boot_at_ms(),
+        id: boot_id.as_deref(),
+    };
+    if !recorded_boot.is_same(&boot) {
         return Ok(None);
     }
     let pid = value["deliveryPid"]
@@ -619,7 +717,13 @@ async fn orphaned_delivery(raw: &str, age: u64, probes: &dyn ProcessProbes) -> R
     Ok(probes
         .process_start_ms(pid)
         .await?
-        .filter(|observed| same_process_start(start, *observed))
+        .filter(|observed| {
+            same_process(
+                (recorded_boot, start),
+                (boot, *observed),
+                PROCESS_START_TOLERANCE_MS,
+            )
+        })
         .map(|_| pid))
 }
 pub async fn acquire_session_delivery_lock(
@@ -633,8 +737,11 @@ pub async fn acquire_session_delivery_lock(
         .join("sessions")
         .join(format!("{}.lock", encode_session_id(session_id)));
     let owner = probes.own_identity();
-    let identity = serde_json::json!({"pid":owner.pid,"bootAtMs":probes.boot_at_ms(),
+    let mut identity = serde_json::json!({"pid":owner.pid,"bootAtMs":probes.boot_at_ms(),
         "processStartedAtMs":owner.process_started_at_ms,"gated":gated,"maxDeliveryMs":max_delivery_ms});
+    if let Some(boot_id) = probes.boot_id() {
+        identity["bootId"] = boot_id.into();
+    }
     let mine = serde_json::to_string(&identity)?;
     for _ in 0..3 {
         match publish_exclusive(&path, &mine) {
@@ -720,7 +827,148 @@ mod holder_tests {
             pid: 101,
             boot_at_ms: 100_000,
             process_started_at_ms: 1_000_000,
+            boot_id: None,
         }
+    }
+
+    const MINUTES_10: u64 = 600_000;
+
+    fn boot(at_ms: u64, id: Option<&str>) -> Boot<'_> {
+        Boot { at_ms, id }
+    }
+    fn same(recorded: (Boot<'_>, u64), observed: (Boot<'_>, u64)) -> bool {
+        same_process(recorded, observed, PROCESS_START_TOLERANCE_MS)
+    }
+
+    #[test]
+    fn a_clock_step_keeps_the_process_and_a_reused_pid_or_a_reboot_does_not() {
+        let recorded = (boot(100_000, Some("a")), 1_000_000);
+        let stepped = |id| boot(100_000 + MINUTES_10, id);
+        // The clock was set: boot and start moved together.
+        assert!(same(recorded, (stepped(Some("a")), 1_000_000 + MINUTES_10)));
+        assert!(same(
+            (stepped(Some("a")), 1_000_000 + MINUTES_10),
+            (boot(100_000, Some("a")), 1_000_000 + 999)
+        ));
+        // Another process now has the pid, before and after a clock step.
+        assert!(!same(recorded, (boot(100_000, Some("a")), 1_010_000)));
+        assert!(!same(
+            recorded,
+            (stepped(Some("a")), 1_010_000 + MINUTES_10)
+        ));
+        // Another boot, even with the same instants or the same distance between them.
+        assert!(!same(recorded, (boot(100_000, Some("b")), 1_000_000)));
+        assert!(!same(
+            recorded,
+            (stepped(Some("b")), 1_000_000 + MINUTES_10)
+        ));
+        // A record without the id keeps the old rule.
+        let old = (boot(100_000, None), 1_000_000);
+        assert!(same(old, (boot(100_500, Some("a")), 1_000_500)));
+        assert!(!same(old, (stepped(Some("a")), 1_000_000 + MINUTES_10)));
+        // A start before the boot has no distance to compare.
+        assert!(!same(
+            (boot(100_000, Some("a")), 50_000),
+            (stepped(Some("a")), 50_000 + MINUTES_10)
+        ));
+    }
+
+    /// Another process that reads the holder record of pid 101 after the clock was set.
+    struct SteppedProbes {
+        alive: bool,
+        start: Option<u64>,
+        boot_id: &'static str,
+    }
+    #[async_trait::async_trait]
+    impl ProcessProbes for SteppedProbes {
+        fn own_identity(&self) -> RunnerIdentity {
+            RunnerIdentity {
+                pid: 202,
+                process_started_at_ms: 5_000_000,
+            }
+        }
+        fn boot_at_ms(&self) -> u64 {
+            100_000 + MINUTES_10
+        }
+        fn now(&self) -> u64 {
+            2_000_000
+        }
+        fn pid_alive(&self, _: u32) -> Result<bool> {
+            Ok(self.alive)
+        }
+        fn delivery_group_alive(&self, _: u32) -> Result<bool> {
+            Ok(false)
+        }
+        async fn process_start_ms(&self, _: u32) -> Result<Option<u64>> {
+            Ok(self.start)
+        }
+        fn boot_id(&self) -> Option<String> {
+            Some(self.boot_id.to_owned())
+        }
+    }
+    impl crate::session_holder_records::SessionHolderProbes for SteppedProbes {}
+
+    #[tokio::test]
+    async fn a_holder_survives_a_clock_step_until_its_process_ends() -> Result<()> {
+        let moved = Some(1_000_000 + MINUTES_10);
+        for (alive, start, boot_id, expected) in [
+            (true, moved, "a", vec![101]),
+            // Unknown holder state keeps the lock.
+            (true, None, "a", vec![101]),
+            (true, Some(1_010_000 + MINUTES_10), "a", vec![]),
+            (true, moved, "b", vec![]),
+            (false, moved, "a", vec![]),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let file = dir.path().join("session.jsonl");
+            let identity = Holder {
+                boot_id: Some("a".to_owned()),
+                ..identity()
+            };
+            let _hold =
+                hold_session_file_with_identity(&file, "s", "/work", false, identity, 0, None)?;
+            let probes = SteppedProbes {
+                alive,
+                start,
+                boot_id,
+            };
+            assert_eq!(
+                live_session_holder_pids(&file, "s", &probes).await?,
+                expected,
+                "alive {alive}, start {start:?}, boot {boot_id}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_proven_exit_ends_a_lease() {
+        use maho_support::process_probe::ProcessProbe;
+        assert!(may_be_alive(&ProcessProbe::Unknown));
+        assert!(may_be_alive(&ProcessProbe::Alive {
+            start: None,
+            started_ms: None,
+        }));
+        assert!(!may_be_alive(&ProcessProbe::Dead));
+    }
+
+    #[test]
+    fn a_drive_without_locks_admits_a_holder_and_contention_does_not() {
+        // ENOLCK and ENOTSUP on Linux, and ENOTSUP on macOS.
+        for code in [37, 95, 45] {
+            let error = std::io::Error::from_raw_os_error(code);
+            let lock = admission_lock(Err(fs::TryLockError::Error(error)));
+            assert!(
+                matches!(&lock, AdmissionLock::Unsupported(error) if error.raw_os_error() == Some(code))
+            );
+            assert!(admit_holder(lock).is_ok());
+        }
+        assert!(admit_holder(admission_lock(Ok(()))).is_ok());
+        let busy = admit_holder(admission_lock(Err(fs::TryLockError::WouldBlock)));
+        assert_eq!(
+            busy.expect_err("busy").to_string(),
+            "session is being moved"
+        );
     }
 
     #[tokio::test]

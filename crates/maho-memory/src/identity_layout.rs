@@ -67,8 +67,18 @@ pub fn resolve_memory_root(env: &BTreeMap<String, String>, cwd: &Path) -> PathBu
         Some(override_path) if !override_path.trim().is_empty() => {
             resolve_from(cwd, Path::new(override_path.trim()))
         }
-        _ => default_memory_root(),
+        _ => non_text_memory_root().map_or_else(default_memory_root, |override_path| {
+            resolve_from(cwd, &override_path)
+        }),
     }
+}
+
+/// The override when it is not UTF-8. An environment map of strings has no such value, and reading
+/// it as unset would silently use the default store.
+pub fn non_text_memory_root() -> Option<PathBuf> {
+    std::env::var_os(MEMORY_ROOT_ENV_VAR)
+        .filter(|value| value.to_str().is_none())
+        .map(PathBuf::from)
 }
 
 pub fn build_identity_paths(memory_root: &Path, id: &str) -> MemoryIdentityPaths {

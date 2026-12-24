@@ -157,7 +157,7 @@ pub(crate) async fn handle_extended_host_command(
         kind,
         Some(&session_id),
         attached,
-        || std::env::vars().collect(),
+        maho_support::utf8_env,
     ) {
         crate::session_attachment_gate::AttachmentGate::Pass => {}
         crate::session_attachment_gate::AttachmentGate::Warn(line) => eprintln!("{line}"),

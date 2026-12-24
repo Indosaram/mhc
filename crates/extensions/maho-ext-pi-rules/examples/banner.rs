@@ -7,7 +7,8 @@ use maho_interactive::theme::{
     theme_json::{ColorValue, ThemeJson},
 };
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let width = std::env::args()
+    let width = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
         .nth(1)
         .map_or(Ok(80), |value| value.parse::<usize>())?;
     let colors = [

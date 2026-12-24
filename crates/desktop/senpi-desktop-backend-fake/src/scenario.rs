@@ -39,6 +39,9 @@ pub struct FakeScenario {
     /// AX writes left unanswered at load time, in order, as if
     /// `Faults::cannot_complete_next` had been called.
     pub ax_cannot_complete: Vec<AxWrite>,
+    /// The first call of this method is reported on stderr when it begins, so
+    /// a test that drives another process knows that the call is under way.
+    pub announce: Option<FakeMethod>,
 }
 
 impl Default for FakeScenario {
@@ -55,6 +58,7 @@ impl Default for FakeScenario {
             resize_window: None,
             fail_next: Vec::new(),
             ax_cannot_complete: Vec::new(),
+            announce: None,
         }
     }
 }
@@ -210,6 +214,8 @@ struct RawScenario {
     fail_next: Vec<ScriptedFailure>,
     #[serde(default)]
     ax_cannot_complete: Vec<AxWrite>,
+    #[serde(default)]
+    announce: Option<FakeMethod>,
 }
 
 impl TryFrom<RawScenario> for FakeScenario {
@@ -239,6 +245,7 @@ impl TryFrom<RawScenario> for FakeScenario {
             resize_window: raw.resize_window,
             fail_next: raw.fail_next,
             ax_cannot_complete: raw.ax_cannot_complete,
+            announce: raw.announce,
         })
     }
 }

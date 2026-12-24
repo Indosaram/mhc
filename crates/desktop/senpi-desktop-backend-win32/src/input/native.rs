@@ -12,17 +12,17 @@ use windows_sys::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    MapVirtualKeyW, VkKeyScanW, MAPVK_VK_TO_VSC,
+    GetKeyboardLayout, MapVirtualKeyW, VkKeyScanExW, MAPVK_VK_TO_VSC,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ChildWindowFromPointEx, EnumChildWindows, GetAncestor, GetClassLongW, GetClassNameW,
     GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsChild,
-    IsWindow, SetCursorPos, SetForegroundWindow, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE,
-    CWP_SKIPTRANSPARENT, GA_ROOT, GA_ROOTOWNER, GCL_STYLE, GUITHREADINFO,
+    IsWindow, SetCursorPos, SetForegroundWindow, WindowFromPoint, CWP_SKIPDISABLED,
+    CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GA_ROOTOWNER, GCL_STYLE, GUITHREADINFO,
 };
 
 use super::char_sink;
-use super::keys::Stroke;
+use super::keys::{chord_layout, latin_fallback, Stroke};
 use crate::delivery;
 use crate::integrity::{process_elevated, IntegrityRid};
 
@@ -57,11 +57,16 @@ impl Window {
     /// As [`Self::parse`], plus `PermissionDenied` for an elevated window.
     pub(super) fn target(id: &str, own: IntegrityRid) -> CoreResult<Self> {
         let window = Self::parse(id)?;
-        let elevated = window
-            .process_id()
-            .and_then(|pid| process_elevated(pid, own));
-        delivery::uipi_check(id, elevated)?;
+        window.refuse_elevated(own)?;
         Ok(window)
+    }
+
+    /// # Errors
+    /// `PermissionDenied` when the window's process runs above `own`. A
+    /// process that cannot be examined is let through.
+    pub(super) fn refuse_elevated(self, own: IntegrityRid) -> CoreResult<()> {
+        let elevated = self.process_id().and_then(|pid| process_elevated(pid, own));
+        delivery::uipi_check(&self.address().to_string(), elevated)
     }
 
     pub(super) const fn address(self) -> usize {
@@ -235,11 +240,7 @@ impl Window {
 
     /// The thread's focus window when it is this window or a descendant.
     fn focus_descendant(self) -> Option<Self> {
-        // SAFETY: [FFI] the HWND is opaque; a stale one yields thread id 0.
-        let thread = unsafe { GetWindowThreadProcessId(self.hwnd(), std::ptr::null_mut()) };
-        if thread == 0 {
-            return None;
-        }
+        let thread = self.thread_id()?;
         let size = u32::try_from(std::mem::size_of::<GUITHREADINFO>()).unwrap_or(u32::MAX);
         // SAFETY: [Uninit] GUITHREADINFO is plain integers and HWNDs, for which
         // all-zero is a valid value; `cbSize` is set before the call reads it.
@@ -254,6 +255,12 @@ impl Window {
         // SAFETY: [FFI] both HWNDs are opaque values; `IsChild` only reports
         // whether the second descends from the first.
         (focus == self || unsafe { IsChild(self.hwnd(), focus.hwnd()) } != 0).then_some(focus)
+    }
+
+    fn thread_id(self) -> Option<u32> {
+        // SAFETY: [FFI] the HWND is opaque; a stale one yields thread id 0.
+        let thread = unsafe { GetWindowThreadProcessId(self.hwnd(), std::ptr::null_mut()) };
+        (thread != 0).then_some(thread)
     }
 
     pub(super) fn process_id(self) -> Option<u32> {
@@ -271,6 +278,21 @@ pub(super) fn foreground() -> Option<Window> {
     Window::from_hwnd(unsafe { GetForegroundWindow() })
 }
 
+/// Refuses desktop keys and text while `front`, the window in front, is
+/// elevated.
+///
+/// # Errors
+/// As [`Window::refuse_elevated`].
+pub(super) fn refuse_elevated_front(front: Option<Window>, own: IntegrityRid) -> CoreResult<()> {
+    front.map_or(Ok(()), |window| window.refuse_elevated(own))
+}
+
+/// The top-level window under a physical virtual-desktop point, if any.
+pub(super) fn root_at((x, y): (i32, i32)) -> Option<Window> {
+    // SAFETY: [FFI] the point is passed by value; no window reads as null.
+    Window::from_hwnd(unsafe { WindowFromPoint(POINT { x, y }) }).map(Window::root)
+}
+
 /// The foreground window's id (the HWND value) and owning process.
 pub(crate) fn foreground_window_id() -> Option<(String, Option<u32>)> {
     foreground().map(|window| (window.address().to_string(), window.process_id()))
@@ -282,24 +304,33 @@ pub(super) fn set_foreground(window: Window) -> bool {
     unsafe { SetForegroundWindow(window.hwnd()) != 0 }
 }
 
-/// How the active keyboard layout types `character`.
+/// How the keyboard layout of `receiver`'s thread types `character` in a
+/// chord. An ASCII letter or digit a layout lacks (Cyrillic, Greek) is pressed
+/// as its own virtual key, the key Windows shortcuts are defined on.
 ///
 /// # Errors
-/// `InvalidKey` when the character needs two UTF-16 units or is absent from
-/// the active layout.
-pub(super) fn layout_stroke(character: char) -> CoreResult<Stroke> {
+/// `InvalidKey` when the character needs two UTF-16 units, or is absent from
+/// the layout and not an ASCII letter or digit.
+pub(super) fn layout_stroke(character: char, receiver: Option<Window>) -> CoreResult<Stroke> {
     let mut units = [0u16; 2];
     let [unit] = character.encode_utf16(&mut units) else {
         return Err(DesktopError::invalid_key(format!(
             "{character:?} has no Win32 virtual key"
         )));
     };
-    // SAFETY: [FFI] a scalar lookup in the active layout.
-    Stroke::from_scan(unsafe { VkKeyScanW(*unit) }).ok_or_else(|| {
-        DesktopError::invalid_key(format!(
-            "{character:?} is absent from the active keyboard layout"
-        ))
-    })
+    let layout = chord_layout(receiver.and_then(Window::thread_id), |thread| {
+        // SAFETY: [FFI] a scalar lookup; Win32 validates the thread id.
+        unsafe { GetKeyboardLayout(thread) }
+    });
+    // SAFETY: [FFI] a scalar lookup; the layout is an opaque value Win32 owns.
+    let scan = unsafe { VkKeyScanExW(*unit, layout) };
+    Stroke::from_scan(scan)
+        .or_else(|| latin_fallback(character).map(Stroke::plain))
+        .ok_or_else(|| {
+            DesktopError::invalid_key(format!(
+                "{character:?} is absent from the active keyboard layout"
+            ))
+        })
 }
 
 /// The hardware scan code of `vk` on the active layout.

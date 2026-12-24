@@ -66,9 +66,14 @@ async fn subprocess_exit_keeps_exit_code() {
     // Given a real Bun subprocess that exits before producing a result.
     let cwd = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let env = maho_ext_api::process_env::vars().into_iter().collect();
-    let mut process =
-        SubprocessProcess::spawn("bun", &["-e".into(), "process.exit(23)".into()], cwd, &env)
-            .expect("Bun subprocess");
+    let mut process = SubprocessProcess::spawn(
+        "bun",
+        &["-e".into(), "process.exit(23)".into()],
+        cwd,
+        &env,
+        &[],
+    )
+    .expect("Bun subprocess");
     // When the channel closes, await the exact closure with a bounded deadline.
     let error = tokio::time::timeout(std::time::Duration::from_secs(5), process.next_message())
         .await

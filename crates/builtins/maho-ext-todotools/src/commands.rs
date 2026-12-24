@@ -14,8 +14,10 @@ pub struct TodoCommandMutation {
     pub removed: bool,
 }
 pub const TODO_COMMAND_USAGE: &str = "Usage: /todo <verb> [args]\n  /todo                              Show current todos\n  /todo edit                         Edit todos as Markdown in an overlay\n  /todo copy                         Copy todos as Markdown to clipboard\n  /todo export [<path>]              Write todos to file (default: TODO.md)\n  /todo import [<path>]              Replace todos from file (default: TODO.md)\n  /todo append [<phase>] <task...>   Append a task; phase fuzzy-matched or created\n  /todo start  <task>                Mark task in_progress (fuzzy match)\n  /todo done   [<task|phase>]        Mark task/phase/all completed\n  /todo drop   [<task|phase>]        Mark task/phase/all abandoned\n  /todo rm     [<task|phase>]        Remove task/phase/all";
-pub type CopyTodoMarkdown =
-    std::sync::Arc<dyn Fn(String) -> maho_ext_api::ExtensionFuture<'static, ()> + Send + Sync>;
+/// Copies the text; `Some` is what to say instead of claiming that it is on the clipboard.
+pub type CopyTodoMarkdown = std::sync::Arc<
+    dyn Fn(String) -> maho_ext_api::ExtensionFuture<'static, Option<String>> + Send + Sync,
+>;
 pub fn register_todo_command(
     api: &mut maho_ext_api::ExtensionApi,
     actions: std::sync::Arc<dyn maho_ext_api::ExtensionActions>,
@@ -60,9 +62,12 @@ pub fn register_todo_command(
                             ctx.ui.notify("No todos to copy.", Warning);
                         } else {
                             match copy_markdown(phases_to_markdown(&current_phases)).await {
-                                Ok(()) => ctx
-                                    .ui
-                                    .notify("Copied todos as Markdown to clipboard.", Info),
+                                Ok(notice) => ctx.ui.notify(
+                                    notice
+                                        .as_deref()
+                                        .unwrap_or("Copied todos as Markdown to clipboard."),
+                                    Info,
+                                ),
                                 Err(error) => ctx.ui.notify(&error.to_string(), Error),
                             }
                         }

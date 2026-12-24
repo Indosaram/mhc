@@ -539,7 +539,7 @@ fn write_blob_file(dir: &str, id: &str, text: &str) -> bool {
         return false;
     };
     if std::fs::write(&temp_path, serialized).is_err()
-        || std::fs::rename(&temp_path, &final_path).is_err()
+        || maho_support::rename_over(&temp_path, &final_path).is_err()
     {
         let _ = std::fs::remove_file(&temp_path);
         return false;

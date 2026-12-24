@@ -115,29 +115,16 @@ fn write_optional_run(path: &Path, run: Option<&ReservedRun>) -> Result<(), Rese
 
 /// Write through a temp file and rename, so a crash mid-write leaves the previous file intact.
 ///
-/// The temp name carries a random suffix: two writers racing on the same reservation must not share a
-/// temp path, or one truncates the other's half-written file and the rename publishes garbage.
-/// `sync_all` before the rename is what makes the rename a real boundary — without it the new name can be
-/// visible while its contents are still not on disk, and a power loss restores an empty file.
+/// The shared helper gives each writer its own temp name, syncs the content before the rename and
+/// retries the rename while a scanner holds the file on Windows.
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), ReservationStateError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let temp_name = format!(
-        "{}.tmp-{}",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("run"),
-        crate::random_ids::random_id()
-    );
-    let temp_path = path.with_file_name(temp_name);
-    let mut file = std::fs::File::create(&temp_path)?;
-    serde_json::to_writer_pretty(&mut file, value)
+    let mut bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    use std::io::Write;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    std::fs::rename(&temp_path, path)?;
+    bytes.push(b'\n');
+    maho_support::write_atomically(path, &bytes)?;
     Ok(())
 }
 
@@ -463,21 +450,24 @@ mod tests {
     fn a_write_leaves_no_temp_file_behind() {
         let dir = tempdir("notemp");
         let paths = ReservationPaths::under(&dir);
-        write_state(
-            &paths,
-            &ReservationState {
-                active: Some(run("r1")),
-                pending: None,
-            },
-        )
-        .unwrap();
-        let leftovers: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name().to_string_lossy().to_string())
-            .filter(|name| name.contains(".tmp-"))
-            .collect();
-        assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+        let state = ReservationState {
+            active: Some(run("r1")),
+            pending: None,
+        };
+        let files = || -> Vec<_> {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().to_string())
+                .collect()
+        };
+        write_state(&paths, &state).unwrap();
+        assert_eq!(files(), ["active.lock"]);
+        // Nor does one that fails, here because a folder is in the way.
+        std::fs::remove_file(&paths.active).unwrap();
+        std::fs::create_dir(&paths.active).unwrap();
+        write_state(&paths, &state).unwrap_err();
+        assert_eq!(files(), ["active.lock"]);
         std::fs::remove_dir_all(&dir).ok();
     }
 

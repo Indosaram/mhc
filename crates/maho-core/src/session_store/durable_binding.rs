@@ -144,7 +144,7 @@ async fn replace_atomically(path: &Path, contents: &str) -> std::io::Result<Opti
             return Err(err);
         }
     };
-    if let Err(err) = tokio::fs::rename(&temp, path).await {
+    if let Err(err) = crate::session_file_replace::rename_over_async(&temp, path).await {
         let _ = tokio::fs::remove_file(&temp).await;
         return Err(err);
     }

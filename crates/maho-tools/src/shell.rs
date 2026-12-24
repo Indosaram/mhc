@@ -3,7 +3,7 @@
 //! tools, hooks, terminal tools and the CLI shutdown paths must share one registry.
 
 use base64::Engine;
-use maho_agent::shell_lookup::{configured_bash, find_system_unix_bash, find_system_windows_bash};
+use maho_agent::shell_lookup::{configured_bash, find_system_unix_bash};
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -27,7 +27,9 @@ pub struct ShellConfig {
     pub kind: Option<ShellKind>,
 }
 
-pub use maho_agent::shell_lookup::{GIT_BASH_PATH_ENV, MSYS_LOGIN_SHELL_ENV};
+pub use maho_agent::shell_lookup::{
+    GIT_BASH_PATH_ENV, MSYS_LOGIN_SHELL_ENV, find_system_windows_bash, is_wsl_launcher,
+};
 
 fn is_legacy_wsl_bash_path(path: &str) -> bool {
     let normalized = path.replace('/', "\\").to_lowercase();
@@ -248,19 +250,34 @@ pub fn prune_tracked_detached_children() {
 
 pub fn kill_tracked_detached_children() {
     prune_tracked_detached_children();
-    let mut tracked = tracked();
-    for entry in tracked.values() {
+    take_each_tracked(&TRACKED, |entry| {
         #[cfg(unix)]
         kill_tracked_detached_group(entry);
         #[cfg(not(unix))]
         if let Ok(pid) = u32::try_from(entry.pid) {
             kill_windows_process_tree(
                 pid,
-                &windows_taskkill_candidates(&std::env::vars().collect()),
+                &windows_taskkill_candidates(&maho_support::utf8_env().into_iter().collect()),
             );
         }
+    });
+}
+
+/// Takes the tracked children out one by one until none is left. The lock is free during `kill`,
+/// which can take seconds on Windows while the runtime thread records that another child ended.
+/// Each child stays tracked until its turn: one that ends before is not killed, as its pid may
+/// belong to another process by then, and one that is added meanwhile still gets its turn.
+fn take_each_tracked(
+    tracked: &Mutex<BTreeMap<i32, TrackedDetachedChild>>,
+    mut kill: impl FnMut(&TrackedDetachedChild),
+) {
+    let next = || {
+        let mut tracked = tracked.lock().unwrap_or_else(PoisonError::into_inner);
+        tracked.pop_first().map(|(_, entry)| entry)
+    };
+    while let Some(entry) = next() {
+        kill(&entry);
     }
-    tracked.clear();
 }
 
 /// Kill a tracked group on unix. A stale leader pid is never signalled directly.
@@ -355,7 +372,34 @@ pub fn kill_process_tree(pid: i32) {
     if let Ok(pid) = u32::try_from(pid) {
         kill_windows_process_tree(
             pid,
-            &windows_taskkill_candidates(&std::env::vars().collect()),
+            &windows_taskkill_candidates(&maho_support::utf8_env().into_iter().collect()),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn children_that_end_or_start_during_a_kill_are_not_blocked_nor_mixed_up() {
+        let child = |pid| TrackedDetachedChild {
+            pid,
+            pgid: pid,
+            leader_exited: false,
+        };
+        let tracked = Mutex::new(BTreeMap::from([(1, child(1)), (2, child(2))]));
+        let mut killed = Vec::new();
+        take_each_tracked(&tracked, |entry| {
+            if entry.pid == 1 {
+                // The kill of 1 still runs while 2 ends and 3 starts.
+                let mut tracked = tracked.try_lock().expect("a kill does not hold the lock");
+                tracked.remove(&2);
+                tracked.insert(3, child(3));
+            }
+            killed.push(entry.pid);
+        });
+        assert_eq!(killed, [1, 3]);
+        assert!(tracked.lock().expect("lock").is_empty());
     }
 }

@@ -108,10 +108,7 @@ impl Libei {
                         .has_capability(reis::event::DeviceCapability::Keyboard)
             })
             .ok_or_else(|| missing("keyboard"))?;
-        let strokes = text
-            .chars()
-            .map(|character| keymap::char_stroke(keyboard.layout.as_ref(), character))
-            .collect::<CoreResult<Vec<_>>>()?;
+        let strokes = keymap::text_strokes(keyboard.layout.as_ref(), text)?;
         start(&[Some(keyboard)], &mut self.sequence);
         let mut burst = Burst::new(&mut self.held_keys, &mut self.held_buttons);
         let result = strokes.iter().try_for_each(|stroke| {

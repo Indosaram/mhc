@@ -252,8 +252,8 @@ An mhc decision, not an upstream one; it replaces the earlier "edges carry no da
   between markers drawn for that dispatch, as data and not instructions. Every direct dependency is
   listed with its result file path.
 - At most 12 KiB of output is inlined per prompt, shared fairly; a cut output names its file.
-  Headings and paths come on top. A prompt the command line cannot hold reaches the child through
-  stdin (`mhc -p ... -`), so its size never stops a node from starting.
+  Headings and paths come on top. The prompt reaches the child through stdin (`task.md`), so its
+  size never stops a node from starting.
 - `{{id}}` naming a node that is not a declared dependency is rejected by `start`, `amend` and a
   `retry` with a new `prompt`. Any other `{{...}}` text is the author's and stays as written.
 - `start` looks for an identical stored definition before it validates, so a run accepted before

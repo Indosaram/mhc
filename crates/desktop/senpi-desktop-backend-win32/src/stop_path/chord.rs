@@ -1,11 +1,12 @@
 //! The configured stop chord as `RegisterHotKey` takes it: the `MOD_*` flags
-//! of the chord's modifiers plus one layout-independent virtual key. Pure,
-//! so the mapping is tested on every host.
+//! of the chord's modifiers plus one layout-independent virtual key, and the
+//! matcher the keyboard-hook fallback finds it with. Pure, so both are tested
+//! on every host.
 
 use senpi_desktop_core::keys::{parse_key, KeyName};
 use senpi_desktop_safety::{Chord, StopPathError};
 
-use crate::input::keys::named_virtual_key;
+use crate::input::keys::{latin_fallback, named_virtual_key};
 
 /// Windows spelling of the default stop chord (`computer.stopHotkey`).
 pub const DEFAULT_STOP_CHORD: &str = "ctrl+alt+shift+escape";
@@ -59,14 +60,40 @@ impl Hotkey {
     }
 }
 
-/// Letters and digits share their ASCII code with their virtual key on every
-/// layout; other characters move between layouts and are refused.
+/// Finds presses of one chord in the key events a keyboard hook sees, with the
+/// rules of `RegisterHotKey`: exactly the chord's modifiers are down when its
+/// key goes down, and auto-repeat does not count (`MOD_NOREPEAT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChordWatch {
+    hotkey: Hotkey,
+    held: bool,
+}
+
+impl ChordWatch {
+    #[must_use]
+    pub const fn new(hotkey: Hotkey) -> Self {
+        Self {
+            hotkey,
+            held: false,
+        }
+    }
+
+    /// Whether this transition of `vk` presses the chord while `modifiers`
+    /// (`MOD_*` flags) are down. Any other key event ends the hold, so a
+    /// release the hook never saw (a secure desktop, an elevated window in
+    /// front) cannot hide the next press.
+    pub fn pressed(&mut self, vk: u32, down: bool, modifiers: u32) -> bool {
+        let chord = down && vk == self.hotkey.vk && modifiers == self.hotkey.modifiers;
+        let repeat = std::mem::replace(&mut self.held, chord);
+        chord && !repeat
+    }
+}
+
+/// Letters and digits have the same virtual key on every layout; other
+/// characters move between layouts and are refused.
 fn trigger_virtual_key(key: KeyName) -> Option<u32> {
     match key {
-        KeyName::Char(character) if character.is_ascii_alphanumeric() => {
-            Some(u32::from(character.to_ascii_uppercase()))
-        }
-        KeyName::Char(_) => None,
+        KeyName::Char(character) => latin_fallback(character).map(u32::from),
         named => named_virtual_key(named).map(u32::from),
     }
 }
@@ -74,7 +101,7 @@ fn trigger_virtual_key(key: KeyName) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::keys::{VK_ESCAPE, VK_F1};
+    use crate::input::keys::{VK_CONTROL, VK_ESCAPE, VK_F1};
 
     fn parse(chord: &str) -> Result<Hotkey, StopPathError> {
         Hotkey::parse(&Chord::parse(chord).unwrap())
@@ -102,6 +129,49 @@ mod tests {
                 vk: u32::from(VK_F1)
             })
         );
+    }
+
+    const ESCAPE: u32 = VK_ESCAPE as u32;
+    const ALL: u32 = MOD_CONTROL | MOD_ALT | MOD_SHIFT;
+
+    fn watch() -> ChordWatch {
+        ChordWatch::new(parse(DEFAULT_STOP_CHORD).expect("the default chord is valid"))
+    }
+
+    #[test]
+    fn the_watch_reports_a_held_chord_once_and_again_after_its_release() {
+        let mut watch = watch();
+        assert!(watch.pressed(ESCAPE, true, ALL));
+        assert!(!watch.pressed(ESCAPE, true, ALL), "auto-repeat");
+        assert!(!watch.pressed(ESCAPE, false, ALL));
+        assert!(watch.pressed(ESCAPE, true, ALL));
+    }
+
+    #[test]
+    fn the_watch_needs_exactly_the_chord() {
+        let mut watch = watch();
+        for (vk, down, modifiers) in [
+            (ESCAPE, true, 0),
+            (ESCAPE, true, MOD_CONTROL | MOD_SHIFT),
+            (ESCAPE, true, ALL | MOD_WIN),
+            (ESCAPE, false, ALL),
+            (u32::from(VK_F1), true, ALL),
+        ] {
+            assert!(
+                !watch.pressed(vk, down, modifiers),
+                "{vk} {down} {modifiers}"
+            );
+        }
+        assert!(watch.pressed(ESCAPE, true, ALL));
+    }
+
+    #[test]
+    fn a_release_the_watch_never_saw_does_not_hide_the_next_press() {
+        let mut watch = watch();
+        assert!(watch.pressed(ESCAPE, true, ALL));
+        // The releases went to a secure desktop; the user presses it again.
+        assert!(!watch.pressed(u32::from(VK_CONTROL), true, 0));
+        assert!(watch.pressed(ESCAPE, true, ALL));
     }
 
     #[test]

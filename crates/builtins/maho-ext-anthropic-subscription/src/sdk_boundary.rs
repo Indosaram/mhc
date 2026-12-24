@@ -226,6 +226,7 @@ impl SdkQueryHandle {
         process
             .args(arguments(options))
             .env_clear()
+            .envs(crate::claude_cli_environment::non_utf8_environment())
             .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -891,6 +892,7 @@ pub async fn get_session_messages(
         ])
         .current_dir(&cwd)
         .env_clear()
+        .envs(crate::claude_cli_environment::non_utf8_environment())
         .envs(environment)
         .stdin(Stdio::null())
         .stderr(Stdio::null())

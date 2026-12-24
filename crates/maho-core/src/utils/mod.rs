@@ -1,6 +1,10 @@
+pub mod clipboard;
+pub mod clipboard_command;
+pub mod clipboard_image;
 pub mod exif_orientation;
 pub mod image_convert;
 pub mod image_process;
+pub mod open_browser;
 pub mod shell;
 pub mod tool_result_images;
 

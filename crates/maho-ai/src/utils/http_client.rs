@@ -135,6 +135,84 @@ impl HttpResponse {
     }
 }
 
+/// The message of a request that got no response. reqwest names only the URL of the request; when the
+/// connection failed and a proxy was to open it, the user has to look at the proxy.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn describe_request_error(error: &reqwest::Error) -> String {
+    describe_request_error_with(error, None)
+}
+
+/// [`describe_request_error`] for a client whose proxy comes from the environment of the request.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn describe_request_error_with(
+    error: &reqwest::Error,
+    env: Option<&crate::types::ProviderEnv>,
+) -> String {
+    match failed_proxy(error, env) {
+        Some(proxy) => format!("{error} through the proxy {proxy}"),
+        None => error.to_string(),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn describe_request_error(error: &reqwest::Error) -> String {
+    error.to_string()
+}
+
+/// The proxy a failed connection was to go through, without its credentials, and the reason.
+#[cfg(not(target_arch = "wasm32"))]
+fn failed_proxy(error: &reqwest::Error, env: Option<&crate::types::ProviderEnv>) -> Option<String> {
+    use super::node_http_proxy::{
+        PROXY_NOT_LISTENING, proxy_name, resolve_http_proxy_url_for_target,
+    };
+    let url = error.url().filter(|_| error.is_connect())?;
+    let proxy = resolve_http_proxy_url_for_target(url.as_str(), env).ok()??;
+    let mut cause: &(dyn std::error::Error + 'static) = error;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    let refused = cause
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused);
+    let reason = match cause.to_string() {
+        _ if refused => PROXY_NOT_LISTENING.to_owned(),
+        // All hyper-util says for any answer other than 200 and 407.
+        reason if reason == "tunnel error: unsuccessful" => {
+            "the proxy did not open the connection to the server".to_owned()
+        }
+        reason => reason,
+    };
+    Some(format!("{}: {reason}", proxy_name(&proxy)))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod request_error_tests {
+    #[tokio::test]
+    async fn the_proxy_of_the_request_environment_is_named() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let proxy = listener.local_addr().expect("address");
+        drop(listener);
+        let env = crate::types::ProviderEnv::from([(
+            "HTTPS_PROXY".to_owned(),
+            format!("http://user:secret@{proxy}"),
+        )]);
+        let error = super::client_builder()
+            .proxy(reqwest::Proxy::all(format!("http://{proxy}")).expect("proxy URL"))
+            .build()
+            .expect("client")
+            .get("https://model.invalid/")
+            .send()
+            .await
+            .expect_err("nothing listens");
+        assert!(
+            super::describe_request_error_with(&error, Some(&env)).ends_with(&format!(
+                "through the proxy http://{proxy}: {}",
+                super::super::node_http_proxy::PROXY_NOT_LISTENING
+            ))
+        );
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn send_http_request(
     builder: reqwest::RequestBuilder,

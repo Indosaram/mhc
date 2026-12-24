@@ -42,11 +42,9 @@ pub const INTERNAL_ENV: [&str; 9] = [
     LAUNCH_SHIM_COMMAND_LINE_ENV,
 ];
 
-/// The current process environment as a map (`process.env`); names or values that are not UTF-8 are skipped.
+/// The current process environment as a map (`process.env`), read by [`maho_support::utf8_env`].
 pub fn process_env() -> ProcessEnv {
-    std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-        .collect()
+    maho_support::utf8_env()
 }
 
 /// The one sanitizer for the environment of a command a user (or user code) asked for: none of the internal variables,
@@ -82,10 +80,7 @@ pub fn scrub_tool_child_env(env: &mut ProcessEnv) {
 /// `scrubToolChildEnv(process.env)`: removes every internal variable from the real process environment.
 /// Like every process-environment write it must only run while the process is single-threaded (`maho_process_env`).
 pub fn scrub_process_env() {
-    let current = process_env();
-    let mut next = current.clone();
-    scrub_tool_child_env(&mut next);
-    maho_process_env::apply(&current, &next);
+    maho_process_env::remove(INTERNAL_ENV);
 }
 
 static REENTRY: Mutex<Option<String>> = Mutex::new(None);

@@ -17,7 +17,7 @@ pub fn refuse_if_stalled(
     socket: &str,
     protocol: Option<&HostProtocolInfo>,
 ) -> Result<(), HostEnsureRefusedError> {
-    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let env: std::collections::HashMap<String, String> = maho_support::utf8_env();
     let generation = crate::host_daemon_paths::generation_paths(paths, instance_id);
     let stalled = crate::host_stalled_evidence::host_loop_stalled(
         &generation,

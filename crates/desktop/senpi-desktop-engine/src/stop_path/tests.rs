@@ -101,6 +101,52 @@ fn successful_start_clears_the_previous_global_failure() {
 }
 
 #[test]
+fn withheld_keys_are_reported_and_announced_until_they_return() {
+    // Given: a listener that starts while the OS withholds key events
+    struct Withheld;
+    impl StopPathListener for Withheld {
+        fn start(&mut self, _: &Chord, sup: Arc<Supervisor>) -> Result<(), StopPathError> {
+            sup.set_withheld(senpi_desktop_safety::StopPathId::Global);
+            Ok(())
+        }
+        fn is_live(&self) -> bool {
+            false
+        }
+        fn restart(&mut self) {}
+    }
+    let supervisor = Arc::new(Supervisor::new(Arc::new(FakeClock::new(0))));
+    let paths = StopPaths::new(
+        supervisor.clone(),
+        &BackendSelection::Platform,
+        ResumeToken::new("test".into()),
+    );
+    paths.state.lock().global = Some(Box::new(Withheld));
+
+    // When
+    let status = paths.start(&Chord::parse("ctrl+alt+shift+escape").unwrap());
+
+    // Then: the stop chord is reported as unavailable, with the cause
+    assert!(!status.global_live);
+    assert_eq!(status.stop_path, StopPathKind::HostRelay);
+    assert_eq!(status.reason.as_deref(), Some("secure-input-active"));
+    assert_eq!(
+        paths.report().stop_reason.as_deref(),
+        Some("secure-input-active")
+    );
+    assert!(paths.transition().is_some());
+    assert!(paths.transition().is_none());
+
+    // When: the keys return
+    supervisor.set_live(senpi_desktop_safety::StopPathId::Global, true);
+
+    // Then: the change is announced and no reason is left
+    let announced = paths.transition().expect("the listener went live");
+    assert!(announced.global_live);
+    assert_eq!(announced.reason, None);
+    assert_eq!(paths.report().stop_reason, None);
+}
+
+#[test]
 fn report_reports_heartbeat_stale_for_stale_global_and_allowed_relay() {
     struct Live;
     impl StopPathListener for Live {
