@@ -116,6 +116,48 @@ impl InputWait {
     }
 }
 
+/// senpi `registerSignalHandlers`: SIGTERM/SIGHUP shut down gracefully (terminal restore, then the
+/// caller's `session_shutdown`). SIGINT is one of them because tokio never puts its default action
+/// back once a listener existed, so without this an outside `kill -INT` would do nothing.
+#[cfg(unix)]
+struct QuitSignals {
+    terminate: tokio::signal::unix::Signal,
+    hangup: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+}
+#[cfg(unix)]
+impl QuitSignals {
+    fn listen() -> Result<Self, String> {
+        use tokio::signal::unix::{SignalKind, signal};
+        let listen = |kind: SignalKind| signal(kind).map_err(|error| error.to_string());
+        Ok(Self {
+            terminate: listen(SignalKind::terminate())?,
+            hangup: listen(SignalKind::hangup())?,
+            interrupt: listen(SignalKind::interrupt())?,
+        })
+    }
+
+    fn poll_quit(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        if self.terminate.poll_recv(context).is_ready()
+            || self.hangup.poll_recv(context).is_ready()
+            || self.interrupt.poll_recv(context).is_ready()
+        {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    }
+
+    /// Forgets the Ctrl+C presses of a hand-off, which were meant for the program that had the
+    /// terminal. Call it once the terminal is in raw mode again, where the key sends no signal.
+    async fn discard_interrupts(&mut self) {
+        // Yielding runs the signal driver, so a press caught just now has reached the listener.
+        tokio::task::yield_now().await;
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        while self.interrupt.poll_recv(&mut context).is_ready() {}
+    }
+}
+
 /// Poll both native-renderer snapshot futures once. `None` when either is not ready: the runner
 /// lock is not free, so the frame keeps the installed snapshot instead of awaiting it.
 fn native_snapshots_if_lock_free<T, U>(
@@ -295,17 +337,8 @@ pub async fn run(
     maho_tui::tui::Component::focusable_set(&mut mode, true);
     let input = Rc::new(RefCell::new(Vec::<String>::new()));
     let captured = input.clone();
-    // senpi `registerSignalHandlers`: SIGTERM/SIGHUP shut down gracefully (terminal restore, then
-    // the caller's `session_shutdown`).
     #[cfg(unix)]
-    let mut signals = {
-        use tokio::signal::unix::{SignalKind, signal};
-        let install = |kind: SignalKind| signal(kind).map_err(|error| error.to_string());
-        (
-            install(SignalKind::terminate())?,
-            install(SignalKind::hangup())?,
-        )
-    };
+    let mut signals = QuitSignals::listen()?;
     // senpi `run()`: the version check and tmux probe start asynchronously; their notices land in
     // the transcript when they resolve.
     tokio::spawn(async move {
@@ -507,8 +540,7 @@ pub async fn run(
             #[cfg(unix)]
             {
                 let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-                let (terminate, hangup) = &mut signals;
-                if terminate.poll_recv(&mut context).is_ready() || hangup.poll_recv(&mut context).is_ready() {
+                if signals.poll_quit(&mut context).is_ready() {
                     crate::utils::shell::kill_tracked_detached_children();
                     mode.shutdown_requested = true;
                     break;
@@ -603,6 +635,11 @@ pub async fn run(
             if let Some(request) = mode.take_terminal_request() {
                 // senpi `handleCtrlZ` / `handleOpenExternalEditor`: release the terminal (and the
                 // stderr takeover), run the step, then restart and force a full redraw.
+                // Outside raw mode Ctrl+C reaches this process as well as the editor. Unix always
+                // listens for it (`signals`); Windows ends the process unless a listener exists,
+                // and this one lives until the terminal is started again.
+                #[cfg(windows)]
+                let ctrl_c = tokio::signal::windows::ctrl_c().map_err(|error| error.to_string())?;
                 mode.pause_question_mouse_capture(&mut screen, &mut terminal);
                 screen.base_mut().begin_stop(&mut terminal);
                 screen.before_terminal_stop(&mut terminal, mouse_enabled);
@@ -612,7 +649,15 @@ pub async fn run(
                 maho_interactive::interactive_stderr_guard::restore_interactive_stderr();
                 match request {
                     maho_interactive::interactive_mode::TerminalRequest::ExternalEditor => mode.open_external_editor().await,
-                    maho_interactive::interactive_mode::TerminalRequest::Suspend => suspend_process()?,
+                    #[cfg(unix)]
+                    maho_interactive::interactive_mode::TerminalRequest::Suspend => {
+                        if let Err(error) = suspend_process().await {
+                            mode.show_warning(&format!("Could not suspend: {error}"));
+                        }
+                    }
+                    // The mode answers the key itself where a process cannot be suspended.
+                    #[cfg(not(unix))]
+                    maho_interactive::interactive_mode::TerminalRequest::Suspend => {}
                 }
                 maho_interactive::interactive_stderr_guard::take_over_interactive_stderr();
                 screen.base_mut().reset_for_stop();
@@ -620,6 +665,10 @@ pub async fn run(
                 screen.before_terminal_start(&mut terminal, mouse_enabled, maho_tui::tui_alt_screen::prefers_button_motion_mouse());
                 let captured = input.clone();
                 terminal.start(Box::new(move |chunk| captured.borrow_mut().push(chunk.into())), Box::new(|| {}));
+                #[cfg(unix)]
+                signals.discard_interrupts().await;
+                #[cfg(windows)]
+                drop(ctrl_c);
                 screen.base_mut().after_terminal_start(&mut terminal);
                 mode.resume_question_mouse_capture(&mut screen, &mut terminal);
                 screen.base_mut().invalidate();
@@ -787,7 +836,6 @@ pub async fn run(
             #[cfg(unix)]
             let pumped = match &input_wait {
                 Some(input) => {
-                    let (terminate, hangup) = &mut signals;
                     let signalled = tokio::select! {
                         biased;
                         () = parked_wake.notify.notified() => false,
@@ -795,13 +843,7 @@ pub async fn run(
                             widget_request = Some(request);
                             false
                         }
-                        signalled = std::future::poll_fn(|context| {
-                            if terminate.poll_recv(context).is_ready() || hangup.poll_recv(context).is_ready() {
-                                std::task::Poll::Ready(true)
-                            } else {
-                                std::task::Poll::Pending
-                            }
-                        }) => signalled,
+                        () = std::future::poll_fn(|context| signals.poll_quit(context)) => true,
                         () = input.wait(terminal.input_wait_ms(wait_ms)) => false,
                     };
                     if signalled {
@@ -1213,19 +1255,25 @@ fn route_terminal_input(
     None
 }
 
-/// senpi `handleCtrlZ`: stop the whole process group with `SIGTSTP`. The kernel stops this process
-/// before `kill` returns, so returning here means `SIGCONT` (`fg`) resumed it.
+/// How long a suspend waits for `SIGCONT` while the process runs. The kernel drops the stop of an
+/// orphaned process group (nothing could resume it), and then no `SIGCONT` ever comes.
 #[cfg(unix)]
-fn suspend_process() -> Result<(), String> {
-    nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(0),
-        nix::sys::signal::Signal::SIGTSTP,
-    )
-    .map_err(|error| error.to_string())
-}
+const SUSPEND_REFUSED_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
-#[cfg(not(unix))]
-fn suspend_process() -> Result<(), String> {
+/// senpi `handleCtrlZ`: stop the whole process group with `SIGTSTP`, and return once `SIGCONT`
+/// (`fg`) resumed it. Another thread may take the stop signal after `kill` returned here, so only
+/// the `SIGCONT` tells that the stop is over and the terminal may be used again.
+#[cfg(unix)]
+async fn suspend_process() -> Result<(), String> {
+    use nix::sys::signal::Signal;
+    use tokio::signal::unix::{SignalKind, signal};
+    // Registered right before the stop, so an earlier SIGCONT does not count.
+    let mut resumed =
+        signal(SignalKind::from_raw(Signal::SIGCONT as i32)).map_err(|error| error.to_string())?;
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(0), Signal::SIGTSTP)
+        .map_err(|error| error.to_string())?;
+    // A stop longer than the limit ends the wait on resume, by the signal or by the timer.
+    let _ = tokio::time::timeout(SUSPEND_REFUSED_AFTER, resumed.recv()).await;
     Ok(())
 }
 

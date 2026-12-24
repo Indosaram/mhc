@@ -6299,6 +6299,60 @@ async fn suspend_and_external_editor_keys_request_a_terminal_hand_off() {
 }
 
 #[tokio::test]
+async fn a_failed_external_editor_is_shown_and_keeps_the_message() {
+    let directory = tempfile::tempdir().expect("directory");
+    let missing = directory
+        .path()
+        .join("missing")
+        .to_string_lossy()
+        .into_owned();
+    let failing = if cfg!(windows) {
+        let script = directory.path().join("ed.cmd");
+        std::fs::write(&script, "@exit /b 3\r\n").expect("script");
+        script.to_string_lossy().into_owned()
+    } else {
+        let script = directory.path().join("ed.sh");
+        std::fs::write(&script, "echo lost > \"$1\"\nexit 3\n").expect("script");
+        format!("/bin/sh {}", script.display())
+    };
+    let cases = [
+        (
+            missing.clone(),
+            format!("Could not open the external editor \"{missing}\"."),
+        ),
+        (
+            failing.clone(),
+            format!("\"{failing}\" exited with code 3; the message was not changed."),
+        ),
+    ];
+    for (command, expected) in cases {
+        let (mut mode, _directory, session) =
+            native_mode_with_session_and_provider_retaining_session(
+                None,
+                |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+                "faux",
+                "faux-1",
+                false,
+            );
+        session
+            .with_settings_manager_mut(|settings| {
+                settings.set(
+                    maho_core::settings_manager::SettingsScope::Global,
+                    &[("externalEditor".into(), serde_json::json!(command))]
+                        .into_iter()
+                        .collect(),
+                )
+            })
+            .expect("editor setting");
+        mode.editor.editor.set_text("my draft");
+        mode.open_external_editor().await;
+        assert_eq!(mode.editor.editor.get_text(), "my draft");
+        let frame = maho_tui::tui::Component::render(&mut mode, 1_000).join("\n");
+        assert!(frame.contains(&expected), "{expected}\n{frame}");
+    }
+}
+
+#[tokio::test]
 async fn configured_resume_shortcut_opens_session_selector() {
     use maho_tui::tui::Component;
     let (mut mode, directory) = native_mode();

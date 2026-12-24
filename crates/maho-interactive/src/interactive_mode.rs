@@ -6575,9 +6575,13 @@ impl InteractiveMode {
                     config_path.display()
                 ));
             }
-            KeybindingsEditOutcome::Exited { code } => self.show_error(&format!(
-                "\"{editor_command}\" exited with code {code}; keybindings were not reloaded."
-            )),
+            KeybindingsEditOutcome::Exited { code } => {
+                self.show_error(&crate::external_editor::editor_exit_message(
+                    editor_command,
+                    code,
+                    "keybindings were not reloaded",
+                ))
+            }
             KeybindingsEditOutcome::Invalid { message } => self.show_error(&format!(
                 "Keybindings not reloaded - {} is not valid JSON: {message}",
                 config_path.display()
@@ -6606,12 +6610,8 @@ impl InteractiveMode {
                 return;
             };
             let command = dialog.borrow().external_editor_command().to_owned();
-            match crate::external_editor::edit_in_external_editor(&command, &content).await {
-                Ok(crate::external_editor::ExternalEditorResult::Complete { content }) => {
-                    dialog.borrow_mut().editor_mut().set_text(&content)
-                }
-                Ok(_) => {}
-                Err(error) => self.show_error(&format!("Failed to open external editor: {error}")),
+            if let Some(content) = self.edit_text_externally(&command, &content).await {
+                dialog.borrow_mut().editor_mut().set_text(&content);
             }
             return;
         }
@@ -6638,13 +6638,28 @@ impl InteractiveMode {
                 }
             });
         let content = self.expanded_editor_text();
-        match crate::external_editor::edit_in_external_editor(&command, &content).await {
-            Ok(crate::external_editor::ExternalEditorResult::Complete { content }) => {
-                self.set_active_editor_text(&content)
-            }
-            Ok(_) => {}
-            Err(error) => self.show_error(&format!("Failed to open external editor: {error}")),
+        if let Some(content) = self.edit_text_externally(&command, &content).await {
+            self.set_active_editor_text(&content);
         }
+    }
+
+    /// The text the external editor left, or `None` after telling the user why there is none.
+    async fn edit_text_externally(&mut self, command: &str, content: &str) -> Option<String> {
+        use crate::external_editor::{
+            ExternalEditorResult, edit_in_external_editor, editor_exit_message,
+        };
+        let problem = match edit_in_external_editor(command, content).await {
+            Ok(ExternalEditorResult::Complete { content }) => return Some(content),
+            Ok(ExternalEditorResult::Failed { code }) => {
+                editor_exit_message(command, code, "the message was not changed")
+            }
+            Ok(ExternalEditorResult::LaunchFailed) => {
+                format!("Could not open the external editor \"{command}\".")
+            }
+            Err(error) => format!("Failed to open external editor: {error}"),
+        };
+        self.show_error(&problem);
+        None
     }
 
     /// senpi `defaultEditor.onEscape` with its `compaction_start` override: abort compaction, abort

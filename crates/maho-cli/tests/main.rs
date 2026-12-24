@@ -151,6 +151,9 @@ pub mod syntax_highlight;
 pub mod system_certificates;
 #[path = "telemetry_default.rs"]
 pub mod telemetry_default;
+#[cfg(unix)]
+#[path = "terminal_handoff.rs"]
+pub mod terminal_handoff;
 #[path = "tool_result_images.rs"]
 pub mod tool_result_images;
 #[path = "tool_search.rs"]
