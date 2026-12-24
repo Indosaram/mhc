@@ -138,6 +138,20 @@ fn get_proxy_for_url(target: &Url, env: Option<&ProviderEnv>) -> String {
     proxy
 }
 
+/// The reason a proxy fails when its address refuses the connection.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const PROXY_NOT_LISTENING: &str = "nothing accepts connections at this address";
+
+/// `proxy` as a message shows it: without the credentials.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn proxy_name(proxy: &Url) -> String {
+    let host = proxy.host_str().unwrap_or_default();
+    match proxy.port_or_known_default() {
+        Some(port) => format!("{}://{host}:{port}", proxy.scheme()),
+        None => format!("{}://{host}", proxy.scheme()),
+    }
+}
+
 pub const UNSUPPORTED_PROXY_PROTOCOL_MESSAGE: &str =
     "Unsupported proxy protocol. Use an http, https, socks5 or socks5h proxy URL.";
 

@@ -48,13 +48,10 @@ url = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 h2 = "=0.4.19"
-# dial.rs: the CONNECT handshake, the one reqwest uses.
-hyper-util = { version = "=0.1.20", features = ["client-legacy", "client-proxy", "http1", "tokio"] }
 maho-support = { path = "../maho-support", features = ["http"] }
 percent-encoding.workspace = true
 rustls-pki-types = "=1.14.0"
 tokio-rustls = "=0.26.4"
-tower-service = "=0.3.3"
 # "socks" reaches every reqwest 0.12 client of mhc.
 reqwest = { workspace = true, features = ["json", "rustls-tls", "stream", "http2", "socks"] }
 ring = "=0.17.14"

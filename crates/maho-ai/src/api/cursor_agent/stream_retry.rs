@@ -6,6 +6,8 @@ use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorStreamRetryCause {
+    /// The connection was never opened.
+    Connect,
     Stall,
     Transport,
     CleanEnd,

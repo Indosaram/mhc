@@ -1350,7 +1350,7 @@ async fn drive(
         .body(payload)
         .send()
         .await
-        .map_err(|error| failure_from(error.to_string()))?;
+        .map_err(|error| failure_from(crate::utils::http_client::describe_request_error(&error)))?;
 
     let status = response.status().as_u16();
     let request_id = response

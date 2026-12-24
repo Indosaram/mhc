@@ -48,7 +48,7 @@ use crate::utils::abort::AbortSignal;
 use crate::utils::block_symbols::StreamingBlockState;
 use crate::utils::cursor_context_limit::record_cursor_context_limit;
 use crate::utils::diagnostics::now_ms;
-use crate::utils::dial::{DialError, connect};
+use crate::utils::dial::connect;
 use crate::utils::event_stream::AssistantMessageEventStream;
 use crate::utils::headers::provider_headers_to_record;
 use crate::utils::json_parse::{parse_json_with_repair, parse_streaming_json};
@@ -125,6 +125,8 @@ pub const CURSOR_CLIENT_VERSION: &str = "cli-2026.07.23-e383d2b";
 const EXEC_HEARTBEAT_INTERVAL_MS: u64 = 3000;
 /// Maximum inbound silence before a Cursor turn without turnEnded is failed.
 pub const CURSOR_STREAM_HEALTH_FAIL_THRESHOLD_MS: u64 = 30_000;
+/// Retries of a connection that never opened. Later ones are left to the session, which shows them.
+const CURSOR_MAX_CONNECT_RETRIES: u32 = 3;
 /// Deprecated: heartbeats and checkpoints count as inbound liveness without a separate deadline.
 pub const CURSOR_STREAM_HEALTH_HEARTBEAT_ONLY_THRESHOLD_MS: u64 =
     CURSOR_STREAM_HEALTH_FAIL_THRESHOLD_MS * 3;
@@ -3414,21 +3416,15 @@ async fn open_h2(
     let stream = connect(&target, &[b"h2"], env)
         .await
         .map_err(|error| StreamFailure {
+            retryable: error.may_pass().then_some(CursorStreamRetryCause::Connect),
             message: error.to_string(),
-            // Another attempt reads the same address and the same proxy setting.
-            retryable: match error {
-                DialError::NoAddress | DialError::ProxySetting(_) => None,
-                DialError::Proxy { .. } | DialError::Io(_) => {
-                    Some(CursorStreamRetryCause::Transport)
-                }
-            },
         })?;
     let (send_request, connection) =
         h2::client::handshake(stream)
             .await
             .map_err(|error| StreamFailure {
                 message: error.to_string(),
-                retryable: Some(CursorStreamRetryCause::Transport),
+                retryable: Some(CursorStreamRetryCause::Connect),
             })?;
     let task = tokio::spawn(async move {
         let _ = connection.await;
@@ -6222,7 +6218,7 @@ async fn run_attempt(ctx: &mut AttemptContext<'_>) -> Result<AttemptOutcome, Str
         () = tokio::time::sleep(Duration::from_millis(health_fail_threshold_ms)) => {
             return Err(StreamFailure {
                 message: format!("Cursor connection timed out after {health_fail_threshold_ms}ms"),
-                retryable: Some(CursorStreamRetryCause::Transport),
+                retryable: Some(CursorStreamRetryCause::Connect),
             });
         }
         opened = open_run(&base_url, request, ctx.options.base.request.env.as_ref()) => opened?,
@@ -6435,6 +6431,8 @@ async fn run_stream(
     };
     let mut attempt = 0u32;
     let mut stream_retries = 0u32;
+    // In a row. A turn that cannot connect shows nothing, so the user hears of it soon.
+    let mut connect_failures = 0u32;
     let mut force_resume_action = false;
 
     loop {
@@ -6499,8 +6497,13 @@ async fn run_stream(
                     .signal
                     .as_ref()
                     .is_some_and(AbortSignal::aborted);
+                connect_failures = match failure.retryable {
+                    Some(CursorStreamRetryCause::Connect) => connect_failures + 1,
+                    _ => 0,
+                };
                 let should_retry = failure.retryable.is_some()
                     && !aborted
+                    && connect_failures <= CURSOR_MAX_CONNECT_RETRIES
                     && stream_retries < options.stream_stall_max_retries.unwrap_or(10);
                 if should_retry {
                     force_resume_action = force_resume_action || pinned.requested_model.is_some();
@@ -6534,6 +6537,9 @@ async fn run_stream(
                 }
 
                 let mut message = failure.message;
+                if connect_failures > 1 {
+                    message.push_str(&format!(" ({connect_failures} attempts)"));
+                }
                 let zero_token_resource_exhausted =
                     is_zero_token_resource_exhausted(&message, usage_state.saw_token_delta);
                 if zero_token_resource_exhausted

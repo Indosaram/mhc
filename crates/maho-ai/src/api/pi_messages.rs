@@ -882,7 +882,7 @@ async fn drive(
         },
         None => crate::utils::http_client::send_http_request(request).await,
     }
-    .map_err(|error| PiMessagesError::Message(error.to_string()))?;
+    .map_err(|error| PiMessagesError::Message(crate::utils::http_client::describe_request_error(&error)))?;
 
     options
         .request

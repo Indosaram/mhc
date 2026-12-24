@@ -2619,13 +2619,16 @@ async fn send_request(
             message: format!("Request timed out after {timeout_ms}ms"),
             timeout: true,
         }),
-        Ok(Err(error)) => {
-            let timeout = matches!(&error, crate::utils::gzip_request_body::GzipRequestError::Http(error) if error.is_timeout());
+        Ok(Err(crate::utils::gzip_request_body::GzipRequestError::Http(error))) => {
             Err(AnthropicStreamError::Network {
-                message: error.to_string(),
-                timeout,
+                message: crate::utils::http_client::describe_request_error(&error),
+                timeout: error.is_timeout(),
             })
         }
+        Ok(Err(error)) => Err(AnthropicStreamError::Network {
+            message: error.to_string(),
+            timeout: false,
+        }),
         Ok(Ok(response)) => Ok(response),
     }
 }

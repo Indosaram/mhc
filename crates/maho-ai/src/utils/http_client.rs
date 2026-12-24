@@ -135,6 +135,47 @@ impl HttpResponse {
     }
 }
 
+/// The message of a request that got no response. reqwest names only the URL of the request; when the
+/// connection failed and a proxy was to open it, the user has to look at the proxy.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn describe_request_error(error: &reqwest::Error) -> String {
+    match failed_proxy(error) {
+        Some(proxy) => format!("{error} through the proxy {proxy}"),
+        None => error.to_string(),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn describe_request_error(error: &reqwest::Error) -> String {
+    error.to_string()
+}
+
+/// The proxy a failed connection was to go through, without its credentials, and the reason.
+#[cfg(not(target_arch = "wasm32"))]
+fn failed_proxy(error: &reqwest::Error) -> Option<String> {
+    use super::node_http_proxy::{
+        PROXY_NOT_LISTENING, proxy_name, resolve_http_proxy_url_for_target,
+    };
+    let url = error.url().filter(|_| error.is_connect())?;
+    let proxy = resolve_http_proxy_url_for_target(url.as_str(), None).ok()??;
+    let mut cause: &(dyn std::error::Error + 'static) = error;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    let refused = cause
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused);
+    let reason = match cause.to_string() {
+        _ if refused => PROXY_NOT_LISTENING.to_owned(),
+        // All hyper-util says for any answer other than 200 and 407.
+        reason if reason == "tunnel error: unsuccessful" => {
+            "the proxy did not open the connection to the server".to_owned()
+        }
+        reason => reason,
+    };
+    Some(format!("{}: {reason}", proxy_name(&proxy)))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn send_http_request(
     builder: reqwest::RequestBuilder,

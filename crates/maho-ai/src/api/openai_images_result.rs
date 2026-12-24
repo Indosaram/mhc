@@ -105,7 +105,7 @@ async fn hydrate_image_url(
         },
         None => request.await,
     }
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| crate::utils::http_client::describe_request_error(&error))?;
     if !response.status().is_success() {
         return Err(format!(
             "OpenAI image hydration failed with HTTP {}",

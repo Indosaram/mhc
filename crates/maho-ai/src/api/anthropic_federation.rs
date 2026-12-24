@@ -116,7 +116,12 @@ pub(super) async fn token(
                 .json(&body),
         )
         .await
-        .map_err(|error| format!("Anthropic token exchange: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "Anthropic token exchange: {}",
+                crate::utils::http_client::describe_request_error(&error)
+            )
+        })?;
         let status = response.status();
         if !status.is_success() {
             return Err(format!(

@@ -179,7 +179,7 @@ async fn send_builder_text(
     builder: reqwest::RequestBuilder,
 ) -> Result<(reqwest::StatusCode, reqwest::header::HeaderMap, String), RequestError> {
     let response = builder.send().await.map_err(|e| RequestError {
-        message: e.to_string(),
+        message: crate::utils::http_client::describe_request_error(&e),
         status: None,
         headers: None,
     })?;

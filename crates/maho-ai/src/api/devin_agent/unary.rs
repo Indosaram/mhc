@@ -73,7 +73,7 @@ where
     .map_err(|error| DevinUnaryError {
         rpc: rpc_name(input.path),
         status: 0,
-        detail: error.to_string(),
+        detail: crate::utils::http_client::describe_request_error(&error),
     })?;
     let status = response.status().as_u16();
     let payload = response.bytes().await.map_err(|error| DevinUnaryError {

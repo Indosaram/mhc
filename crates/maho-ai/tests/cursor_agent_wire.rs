@@ -11,7 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use h2::server;
 use prost::Message as _;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, oneshot};
 
@@ -920,6 +920,79 @@ async fn the_run_goes_through_the_proxy_of_the_request() {
     assert_eq!(message.stop_reason, StopReason::Stop);
     let head = head.await.expect("request head");
     assert!(head.starts_with("CONNECT cursor.invalid:80 "), "{head}");
+}
+
+fn options_through(proxy: std::net::SocketAddr) -> CursorAgentOptions {
+    let mut base = options_with_key("test-token");
+    base.request.env = Some(ProviderEnv::from([(
+        "HTTPS_PROXY".to_owned(),
+        format!("http://user:secret@{proxy}"),
+    )]));
+    CursorAgentOptions {
+        base,
+        stream_stall_retry_delay_ms: Some(0),
+        ..CursorAgentOptions::default()
+    }
+}
+
+/// `connect_proxy` serves one connection, so a second attempt would report a proxy that is gone.
+#[tokio::test]
+async fn a_proxy_that_refuses_ends_the_turn_at_once() {
+    let (proxy, _head) = connect_proxy("HTTP/1.1 403 Forbidden", None).await;
+    for reason in [
+        "the proxy refused the connection (403 Forbidden)",
+        "nothing accepts connections at this address",
+    ] {
+        let (_events, message) = collect(
+            "https://cursor.invalid",
+            options_through(proxy),
+            hello_context(),
+        )
+        .await;
+        assert_eq!(message.stop_reason, StopReason::Error);
+        assert_eq!(
+            message.error_message,
+            Some(format!(
+                "Connection to cursor.invalid:443 through the proxy http://{proxy} failed: {reason}"
+            ))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_proxy_with_a_passing_fault_is_asked_again_a_few_times() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let proxy = listener.local_addr().expect("addr");
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = asked.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut client, _) = listener.accept().await.expect("accept");
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(client.read_u8().await.expect("request head"));
+            }
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            client
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                .await
+                .expect("answer");
+        }
+    });
+    let (_events, message) = collect(
+        "https://cursor.invalid",
+        options_through(proxy),
+        hello_context(),
+    )
+    .await;
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 4);
+    assert_eq!(
+        message.error_message,
+        Some(format!(
+            "Connection to cursor.invalid:443 through the proxy http://{proxy} failed: the proxy answered 502 \
+             Bad Gateway (4 attempts)"
+        ))
+    );
 }
 
 /// Accepts one connection, reports its first byte, and never answers.
