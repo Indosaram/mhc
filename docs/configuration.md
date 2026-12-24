@@ -198,6 +198,8 @@ When none exists it stops; set one of them, or `MAHO_CODING_AGENT_DIR`.
 - Tool paths and permission patterns accept `/c/x` and `/tmp` (`%TEMP%`), and `~\` as well as `~/`.
 - `cmd.exe` and PowerShell command lines are not parsed, so an allow rule for a specific command does
   not apply to them and mhc asks. Deny rules still apply.
+- A hook's `command` runs in Git Bash, or in `cmd.exe` with a warning when there is none. `commandWindows`
+  always runs in `cmd.exe`.
 - An MCP server can use `"command": "npx"` directly, without `cmd /c`. Arguments of a `.cmd` program
   cannot contain line breaks.
 
@@ -220,13 +222,27 @@ Acting on this machine's desktop, with the `native` or the `desktop` backend, ne
 the session. Cua sandboxes do not. The `computer` permission rules for reading and for acting cover
 both. The daemon script and oversized screenshots are stored in `<agent dir>/computer-use`.
 
+`/computer stop` interrupts the running action at once. The stop chord (`computer.stop_hotkey`) works
+in every window, but some Linux desktops give mhc no global key: GNOME before 48 has no portal for it.
+Input then stays blocked, and `/computer on` says so. To accept stopping only with `/computer stop`,
+set `computer.allow_host_relay_only_stop` to `true` and start a new session.
+
 ### Network certificates
 
 Provider requests trust the bundled root certificates and the operating system's store, which is read
 once, at the first HTTPS connection.
 `SSL_CERT_FILE` (PEM) or `SSL_CERT_DIR` replaces the system store; `NODE_EXTRA_CA_CERTS` is not read.
-The Cursor and OpenAI WebSocket connections still trust only the bundled roots, so they fail behind a
-proxy that re-signs TLS traffic.
+
+### Network proxy
+
+mhc uses the proxy from the environment (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`), then
+the `httpProxy` setting of the user's settings.json, then the manual system proxy on Windows and
+macOS. With the system proxy, localhost goes direct; `NO_PROXY=*` turns it off. `NO_PROXY` accepts host
+names and networks such as `10.0.0.0/8`. `socks5://` resolves names on this machine, `socks5h://` at the
+proxy. A change needs a restart.
+
+Not supported: automatic configuration (PAC), NTLM and Kerberos login, and the system's exception for
+names without a dot; add those hosts to `NO_PROXY`.
 
 ## Memory engine
 
@@ -327,9 +343,20 @@ one that is set wins. The table uses the canonical spelling shown by `mhc --help
 | `OMO_DISABLE_POSTHOG` | `1`/`true`/`yes` explicitly disables OmO PostHog telemetry event dispatch. |
 | `OMO_SEND_ANONYMOUS_TELEMETRY` | `0`/`false`/`no` opts out of anonymous telemetry collection. |
 | `OMO_CODING_AGENT_DIR` | Legacy / compatibility alias for `MAHO_CODING_AGENT_DIR` to override the agent directory. |
+| `MAHO_MACOS_INHERIT_TCC` | macOS, installed `mhc` only. `1` (exactly) makes mhc use the privacy permissions of the terminal app that started it instead of its own. Only this spelling is read. |
 | `PI_SHARE_VIEWER_URL` | Base URL for `/share`. |
 | `<PROVIDER>_API_KEY` | Provider credentials: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `AWS_*` for Bedrock, `AZURE_OPENAI_*`, ... `mhc --help` lists all of them. |
 
 Credentials for a built-in provider resolve in this order: `--api-key` (runtime override), the
 stored credential in `auth.json` (a value may be a `!command` that prints the key), then the
 provider's environment variable. Custom providers in `models.json` carry their own `apiKey`.
+
+### macOS privacy permissions
+
+mhc asks macOS for permissions under its own name, so a permission given to Terminal or iTerm does not
+apply to it. If a command run by mhc cannot read a protected folder such as `~/Library/Mail`, open
+System Settings > Privacy & Security > Full Disk Access and add `~/.local/share/mhc/mhc` (the `mhc` in
+your install folder). Its path stays the same across updates.
+
+To use the terminal's permissions instead, start mhc with `MAHO_MACOS_INHERIT_TCC=1`; computer use then
+needs its permissions on the terminal app as well.

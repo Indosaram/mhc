@@ -250,9 +250,9 @@ run via `MHC_RELEASE_RUN`, `.macos-signed.sha256` inside the run directory avoid
 notarization when the tarball's SHA-256 still matches, and automatically re-signs if a new
 unsigned tarball was dropped in (for instance after building macOS manually over a relay).
 
-Because `mhc` keeps the stable root launcher across updates, pre-existing macOS installs keep
-their earlier launcher at `~/.local/share/mhc/mhc` until copied once from the signed package
-(`cp ~/.local/share/mhc/versions/<version>/mhc-launcher ~/.local/share/mhc/mhc`).
+Updates and installers replace the root launcher when the package carries a different one, and put the
+old one back when the new one fails its check. `mhc update` on the latest version and a session start
+with `autoUpdate` on do the same, so an older launcher needs no manual copy.
 
 ### Archive minisign signing and GitHub Release
 

@@ -80,12 +80,14 @@ mhc 支持原生自更新，自动下载完整自包含发布包，校验 SHA256
 
 ```bash
 mhc update           # 检查并升级至最新发布版本
-mhc update --force   # 忽略当前版本，强制重新下载并安装最新发布版本
+mhc update --force   # 校验最新发布版本并修复已安装的副本（绝不降级）
 mhc update --all     # 顺序更新已安装的资源包及 mhc 原生程序
 ```
 
 - **会话安全与回滚**：正在运行的会话继续使用其启动时的版本，新会话使用新版本；新版本未通过检查时自动原子回滚至原有版本。
 - **自动更新**：交互终端每次启动时以及运行期间每隔几分钟在后台检查新版本，发现新版本即自动安装（仅限已签名的发布包），不阻塞界面加载与输入。在 `~/.omo/agent/settings.json` 中设置 `"autoUpdate": false` 可改为仅显示 "Update Available" 提示。
+- **修复**：重新运行安装脚本可修复损坏的安装或缺失的 `mhc`；请先关闭所有 mhc 会话。
+- **macOS 权限**：mhc 需要单独授予“完全磁盘访问权限”，见 [macOS privacy permissions](docs/configuration.md#macos-privacy-permissions)。
 
 ## 快速开始
 

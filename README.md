@@ -89,12 +89,14 @@ Start `mhc` in Windows Terminal or PowerShell. In a Git Bash window use `winpty 
 
 ```bash
 mhc update           # Check and upgrade to the latest release
-mhc update --force   # Bypass version checks and force re-install latest release
+mhc update --force   # Verify the latest release and repair the installed copy (never downgrades)
 mhc update --all     # Update both installed resource packages and native mhc
 ```
 
 - **Session Safety & Rollback**: Running sessions keep the version they started with; new sessions use the new one. Automatic atomic rollback restores the previous version if the new one fails its check.
 - **Automatic Updates**: An interactive session checks for a newer release in the background at every startup and every few minutes while it runs, and installs it, signed releases only. Set `"autoUpdate": false` in `~/.omo/agent/settings.json` to get only an "Update Available" notice instead.
+- **Repair**: Running the installer again repairs a damaged install or a missing `mhc`; close all mhc sessions first.
+- **macOS permissions**: mhc needs its own Full Disk Access grant; see [macOS privacy permissions](docs/configuration.md#macos-privacy-permissions).
 
 ## Quick start
 

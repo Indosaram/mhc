@@ -9,7 +9,8 @@ mhc [options] [--] [@files...] [messages...]
 ```
 
 With no prompt `mhc` opens the interactive TUI. `@path` attaches a file or image to the first
-message; every other positional argument is a message.
+message; every other positional argument is a message. Text files and piped stdin may be UTF-8, UTF-16
+with a BOM or CP949; other text is read with replaced characters and a warning.
 
 ## Subcommands
 
@@ -17,7 +18,7 @@ message; every other positional argument is a message.
 | --- | --- |
 | `mhc install <source> [-l]` | Install an extension package (`npm:`, `git:`, URL or local path) and add it to settings. `-l` writes project settings (`.omo/settings.json`). |
 | `mhc remove <source> [-l]` / `mhc uninstall` | Remove a package and its source from settings. |
-| `mhc update [source\|self\|mhc]` | Update mhc, extensions or model catalogs (`--self`, `--extensions`, `--models`, `--all`). |
+| `mhc update [source\|self\|mhc]` | Update mhc, extensions or model catalogs (`--self`, `--extensions`, `--models`, `--all`). `--force` verifies the latest release and repairs the installed copy; it never downgrades. |
 | `mhc list` | List installed packages from settings. |
 | `mhc config [-l]` | TUI to enable/disable package resources; Tab switches global/project scope. |
 | `mhc auth check --provider <p>` | Check provider readiness (`--json`, `--credentials`, `--no-refresh`). |
@@ -62,7 +63,7 @@ untrusted until a decision is saved, `--approve` is passed or `defaultProjectTru
 | MCP | `--mcp-config <file>` (MCP servers for this session only, from one JSON file; see [Session MCP servers](#session-mcp-servers)) |
 | Prompt | `--system-prompt <text>`, `--append-system-prompt <text\|file>` (repeatable), `--no-context-files` / `-nc` (skip `AGENTS.md` / `CLAUDE.md`) |
 | Resources | `--extension` / `-e <path>`, `--no-extensions` / `-ne`, `--skill <path>`, `--no-skills` / `-ns`, `--prompt-template <path>`, `--no-prompt-templates` / `-np`, `--theme <path>`, `--use-theme <name>`, `--no-themes` |
-| RPC host | `--multi-session`, `--listen <stdio://\|unix://path>`, `--session-runtime in-process\|worker` |
+| RPC host | `--headless` (serves `<agent dir>/rpc/headless.sock` until it is stopped, or the `--listen` address), `--multi-session`, `--listen <stdio://\|unix://path>`, `--session-runtime in-process\|worker` |
 | Misc | `--verbose`, `--list-tips`, `--version` / `-v`, `--help` / `-h` |
 | Delegation | `--no-omo-task` (no `task`, `workflow`, `workpool` or `team_*` tools for the session), `--no-omo-task-usage-hint` (skip the hidden once-per-session guidance for those tools) |
 
