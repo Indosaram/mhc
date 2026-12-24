@@ -909,6 +909,387 @@ fn rethrows_unexpected_raw_mode_restoration_failures() {
     assert_eq!(stop_with_raw_mode_error(&error), Err(error));
 }
 
+// ---- leaving the terminal as it was found ----
+
+/// The raw-mode switches go into the same list as the writes, so the order between them shows.
+fn terminal_logging_raw_mode(writes: &Writes) -> ProcessTerminal {
+    let mut io = ScriptedIo::new(writes);
+    let log = Rc::clone(writes);
+    io.raw_mode = Some(Box::new(move |raw| {
+        log.borrow_mut().push(format!("<raw={raw}>"));
+        Ok(())
+    }));
+    terminal_with(io, &Arc::new(ManualClock::default()), None)
+}
+
+/// Writes `enter`, starts a terminal, draws `frame` (the renderer's order), panics in the owner and returns every write after the frame.
+fn writes_after_a_panic(enter: &str, frame: &str) -> String {
+    let writes: Writes = Rc::default();
+    let mut terminal = terminal_logging_raw_mode(&writes);
+    terminal.write(enter);
+    terminal.start(Box::new(|_| {}), Box::new(|| {}));
+    terminal.write(frame);
+    writes.borrow_mut().clear();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _owned = terminal;
+        panic!("render loop failed");
+    }));
+    assert!(unwound.is_err());
+    assert!(!stdin_error_dispatcher_installed_for_tests());
+    writes.borrow().concat()
+}
+
+#[test]
+fn a_panic_in_fullscreen_resets_every_mode_and_leaves_the_alternate_screen() {
+    with_env(&[], || {
+        assert_eq!(
+            writes_after_a_panic(
+                "\x1b[?1049h\x1b[?7l\x1b[?1000h\x1b[2J\x1b[H\x1b[?25l",
+                "frame"
+            ),
+            concat!(
+                "\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2031l",
+                "\x1b[?2004l\x1b[<u",
+                "\x1b[0m\x1b[?7h\x1b[?2026l\x1b[?1049l\x1b[?25h",
+                "<raw=false>",
+            )
+        );
+    });
+}
+
+#[test]
+fn a_panic_on_the_main_screen_keeps_the_cursor_there_and_drops_the_rest_of_the_frame() {
+    with_env(&[("TMUX", Some("/tmp/tmux,1,0"))], || {
+        assert_eq!(
+            writes_after_a_panic("", "\x1b[?2026h\x1b[?7lframe\x1b[?7h\x1b[?2026l"),
+            concat!(
+                "\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2031l",
+                "\x1b[?2004l\x1b[<u\x1b[>4;0m",
+                "\x1b[0m\x1b[?7h\x1b[?2026l\r\n\x1b[J\x1b[?25h",
+                "<raw=false>",
+            )
+        );
+    });
+}
+
+#[test]
+fn a_normal_stop_writes_only_its_own_reset_and_drop_adds_nothing() {
+    with_env(&[], || {
+        let writes: Writes = Rc::default();
+        let mut terminal = terminal_logging_raw_mode(&writes);
+        terminal.write("\x1b[?1049h\x1b[?25l");
+        terminal.start(Box::new(|_| {}), Box::new(|| {}));
+        writes.borrow_mut().clear();
+        terminal.stop().expect("stop");
+        // The renderer leaves the alternate screen after the terminal stopped.
+        terminal.write("\x1b[?2026h\x1b[?1049l\x1b[?25h\x1b[?2026l");
+        drop(terminal);
+        assert_eq!(
+            writes.borrow().concat(),
+            "\x1b[?2004l\x1b[<u<raw=false>\x1b[?2026h\x1b[?1049l\x1b[?25h\x1b[?2026l"
+        );
+    });
+}
+
+type ConsoleLog = Arc<Mutex<Vec<String>>>;
+
+struct LoggingConsole(ConsoleLog);
+
+impl LoggingConsole {
+    fn log(&self, event: &str) {
+        self.0.lock().expect("console log").push(event.to_string());
+    }
+}
+
+impl crate::native_platform::NativeClipboard for LoggingConsole {
+    fn get_text(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn get_image(&self) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+}
+
+impl NativePlatformHelper for LoggingConsole {
+    fn enable_virtual_terminal_input(&self) -> Option<bool> {
+        self.log("input on");
+        Some(true)
+    }
+    fn restore_console_input(&self) {
+        self.log("input restored");
+    }
+    fn enable_virtual_terminal_output(&self) -> Option<bool> {
+        self.log("output on");
+        Some(true)
+    }
+    fn restore_console_output(&self) {
+        self.log("output restored");
+    }
+}
+
+/// Logs raw-mode and screen switches into the same list as the console helper's calls.
+struct ConsoleIo {
+    log: ConsoleLog,
+    raw: bool,
+    leave_raw: Result<(), TerminalError>,
+}
+
+impl TerminalIo for ConsoleIo {
+    fn write(&mut self, data: &str) {
+        for (sequence, event) in [
+            (ENTER_ALT_SCREEN, "alternate screen opened"),
+            (EXIT_ALT_SCREEN, "alternate screen closed"),
+        ] {
+            if data.contains(sequence) {
+                self.log.lock().expect("console log").push(event.into());
+            }
+        }
+    }
+    fn is_raw(&self) -> bool {
+        self.raw
+    }
+    fn set_raw_mode(&mut self, raw: bool) -> Result<(), TerminalError> {
+        self.log
+            .lock()
+            .expect("console log")
+            .push(format!("raw={raw}"));
+        if raw { Ok(()) } else { self.leave_raw.clone() }
+    }
+    fn size(&self) -> Option<(u16, u16)> {
+        Some((80, 24))
+    }
+    fn read_input(&mut self, _timeout_ms: u64) -> Result<Option<Vec<u8>>, TerminalError> {
+        Ok(None)
+    }
+    fn refresh_dimensions(&mut self) {}
+}
+
+fn terminal_on_console(
+    log: &ConsoleLog,
+    raw: bool,
+    leave_raw: Result<(), TerminalError>,
+) -> ProcessTerminal {
+    ProcessTerminal::new(ProcessTerminalOptions {
+        io: Some(Box::new(ConsoleIo {
+            log: Arc::clone(log),
+            raw,
+            leave_raw,
+        })),
+        clock: Some(Arc::new(ManualClock::default())),
+        native_platform: Some(Arc::new(LoggingConsole(Arc::clone(log)))),
+        ..ProcessTerminalOptions::default()
+    })
+}
+
+fn started_terminal_on_console(
+    log: &ConsoleLog,
+    leave_raw: Result<(), TerminalError>,
+) -> ProcessTerminal {
+    let mut terminal = terminal_on_console(log, false, leave_raw);
+    terminal.start(Box::new(|_| {}), Box::new(|| {}));
+    terminal
+}
+
+/// The fullscreen order: the renderer enters the alternate screen, then the terminal starts.
+fn fullscreen_terminal_on_console(log: &ConsoleLog) -> ProcessTerminal {
+    let mut terminal = terminal_on_console(log, false, Ok(()));
+    terminal.write(ENTER_ALT_SCREEN);
+    terminal.start(Box::new(|_| {}), Box::new(|| {}));
+    terminal
+}
+
+const CONSOLE_ROUND_TRIP: [&str; 6] = [
+    "output on",
+    "raw=true",
+    "input on",
+    "raw=false",
+    "input restored",
+    "output restored",
+];
+
+#[test]
+fn the_console_modes_are_restored_once_after_raw_mode_is_off() {
+    with_env(&[], || {
+        let stopped = ConsoleLog::default();
+        let mut terminal = started_terminal_on_console(&stopped, Ok(()));
+        terminal.stop().expect("stop");
+        drop(terminal);
+        assert_eq!(*stopped.lock().expect("console log"), CONSOLE_ROUND_TRIP);
+
+        let abandoned = ConsoleLog::default();
+        drop(started_terminal_on_console(&abandoned, Ok(())));
+        assert_eq!(*abandoned.lock().expect("console log"), CONSOLE_ROUND_TRIP);
+    });
+}
+
+#[test]
+fn a_failed_raw_mode_switch_does_not_keep_the_other_console_modes() {
+    with_env(&[], || {
+        let log = ConsoleLog::default();
+        let error = err("unexpected setRawMode failure");
+        let mut terminal = started_terminal_on_console(&log, Err(error.clone()));
+        assert_eq!(terminal.stop(), Err(error));
+        assert_eq!(*log.lock().expect("console log"), CONSOLE_ROUND_TRIP);
+    });
+}
+
+/// Without VT output the console prints `?1049h` and `?1049l` instead of obeying them. The renderer
+/// sends them before `start` and after `stop`, on exit and at every editor or suspend hand-off.
+#[test]
+fn the_console_output_is_on_from_before_the_alternate_screen_opens_until_it_is_closed() {
+    with_env(&[], || {
+        let round_trip = [
+            "output on",
+            "alternate screen opened",
+            "raw=true",
+            "input on",
+            "raw=false",
+            "input restored",
+            "alternate screen closed",
+            "output restored",
+        ];
+        let log = ConsoleLog::default();
+        let mut terminal = fullscreen_terminal_on_console(&log);
+        terminal.stop().expect("stop");
+        terminal.write(&format!("{EXIT_ALT_SCREEN}document"));
+        assert_eq!(*log.lock().expect("console log"), round_trip);
+
+        // Back from the editor: the output is switched on again, then restored the same way.
+        log.lock().expect("console log").clear();
+        terminal.write(ENTER_ALT_SCREEN);
+        terminal.start(Box::new(|_| {}), Box::new(|| {}));
+        terminal.stop().expect("stop");
+        terminal.write(EXIT_ALT_SCREEN);
+        drop(terminal);
+        assert_eq!(*log.lock().expect("console log"), round_trip);
+    });
+}
+
+#[test]
+fn a_switch_of_the_running_screen_keeps_the_console_output_on() {
+    with_env(&[], || {
+        let log = ConsoleLog::default();
+        let mut terminal = fullscreen_terminal_on_console(&log);
+        terminal.write(EXIT_ALT_SCREEN);
+        assert!(
+            !log.lock()
+                .expect("console log")
+                .contains(&"output restored".to_string())
+        );
+        terminal.stop().expect("stop");
+        assert_eq!(
+            log.lock().expect("console log").last().map(String::as_str),
+            Some("output restored")
+        );
+    });
+}
+
+#[test]
+fn a_panic_between_stop_and_the_screen_switch_closes_the_screen_before_the_output_is_restored() {
+    with_env(&[], || {
+        let log = ConsoleLog::default();
+        let mut terminal = fullscreen_terminal_on_console(&log);
+        terminal.stop().expect("stop");
+        assert!(
+            !log.lock()
+                .expect("console log")
+                .contains(&"output restored".to_string())
+        );
+        log.lock().expect("console log").clear();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _owned = terminal;
+            panic!("rendering the last document failed");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(
+            *log.lock().expect("console log"),
+            [
+                "alternate screen closed",
+                "raw=false",
+                "input restored",
+                "output restored",
+            ]
+        );
+    });
+}
+
+#[test]
+fn an_owner_that_never_starts_still_closes_the_screen_and_keeps_the_raw_mode_it_found() {
+    with_env(&[], || {
+        for raw in [false, true] {
+            let log = ConsoleLog::default();
+            let mut terminal = terminal_on_console(&log, raw, Ok(()));
+            terminal.write(ENTER_ALT_SCREEN);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _owned = terminal;
+                panic!("failed before start");
+            }));
+            assert!(unwound.is_err());
+            assert_eq!(
+                *log.lock().expect("console log"),
+                [
+                    "output on".to_string(),
+                    "alternate screen opened".to_string(),
+                    "alternate screen closed".to_string(),
+                    format!("raw={raw}"),
+                    "input restored".to_string(),
+                    "output restored".to_string(),
+                ]
+            );
+        }
+    });
+}
+
+// ---- Windows console records (libuv tty.c) ----
+
+const VK_MENU: u16 = 0x12;
+const LEFT_ALT: u32 = 0x0002;
+const ENHANCED: u32 = 0x0100;
+
+#[test]
+fn a_console_record_carries_text_on_press_and_not_on_release() {
+    let a = u16::from(b'a');
+    assert_eq!(console_record_text(0x41, true, a, 0), [a]);
+    assert!(console_record_text(0x41, false, a, 0).is_empty());
+}
+
+#[test]
+fn releasing_alt_delivers_the_composed_character() {
+    assert_eq!(console_record_text(VK_MENU, false, 0x00e9, 0), [0x00e9]);
+    assert!(console_record_text(VK_MENU, false, 0, 0).is_empty());
+    assert!(console_record_text(VK_MENU, true, 0, LEFT_ALT).is_empty());
+}
+
+#[test]
+fn numpad_presses_under_the_left_alt_only_compose_the_code() {
+    // VK_NUMPAD2 with Num Lock, VK_DOWN and VK_CLEAR without it.
+    for (key, unit) in [(0x62, u16::from(b'2')), (0x28, 0), (0x0c, 0)] {
+        assert!(console_record_text(key, true, unit, LEFT_ALT).is_empty());
+    }
+    assert_eq!(
+        console_record_text(0x62, true, u16::from(b'2'), 0),
+        [u16::from(b'2')]
+    );
+    // The dedicated arrow is a shortcut, not part of a code.
+    assert_eq!(
+        String::from_utf16_lossy(&console_record_text(0x28, true, 0, LEFT_ALT | ENHANCED)),
+        "\x1b[1;3B"
+    );
+}
+
+#[test]
+fn a_surrogate_pair_split_over_two_alt_releases_is_joined() {
+    let mut pending = None;
+    let half = |unit| console_record_text(VK_MENU, false, unit, 0);
+    assert_eq!(decode_console_units(half(0xd83d), &mut pending), None);
+    assert_eq!(decode_console_units(Vec::new(), &mut pending), None);
+    assert_eq!(
+        decode_console_units(half(0xde00), &mut pending),
+        Some("😀".as_bytes().to_vec())
+    );
+    assert_eq!(pending, None);
+}
+
 // ---- progress, dimensions, title ----
 
 #[test]

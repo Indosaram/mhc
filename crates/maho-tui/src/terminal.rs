@@ -19,7 +19,7 @@ use regex::Regex;
 use crate::keys::set_kitty_protocol_active;
 use crate::mux::is_multiplexer_session_in;
 use crate::native_modifiers::{ModifierKey, is_native_modifier_pressed};
-use crate::native_platform::{get_native_platform_helper, node_platform};
+use crate::native_platform::{NativePlatformHelper, get_native_platform_helper, node_platform};
 use crate::process_env::{self, Env};
 use crate::process_stdio::{self, StreamWrite};
 use crate::stderr_observer::observe_process_stderr_writes;
@@ -29,11 +29,15 @@ use crate::stdin_buffer::{
 use crate::tmux_cursor_query::{
     TmuxCursorQuery, TmuxExecFile, finish_tmux_cursor_query, query_tmux_cursor_position,
 };
+use crate::tui::{DISABLE_TERMINAL_COLOR_SCHEME_NOTIFICATIONS, FRAME_END};
+use crate::tui_alt_screen::{DISABLE_MOUSE, ENTER_ALT_SCREEN, EXIT_ALT_SCREEN};
 use crate::wsl_session::is_wsl_session;
 
 const TERMINAL_PROGRESS_KEEPALIVE_MS: u64 = 1000;
 const TERMINAL_PROGRESS_ACTIVE_SEQUENCE: &str = "\x1b]9;4;3\x07";
 const TERMINAL_PROGRESS_CLEAR_SEQUENCE: &str = "\x1b]9;4;0\x07";
+/// What [`ENTER_ALT_SCREEN`] and [`EXIT_ALT_SCREEN`] have in common.
+const ALT_SCREEN_SWITCH: &str = "\x1b[?1049";
 const NATIVE_SHIFT_ENTER_SEQUENCE: &str = "\x1b[13;2u";
 const DESIRED_KITTY_KEYBOARD_PROTOCOL_FLAGS: u32 = 7;
 const DEAD_TERMINAL_ERROR_CODES: [&str; 4] = ["EIO", "EPIPE", "ENOTCONN", "ENXIO"];
@@ -601,39 +605,85 @@ fn read_console_input(
         if console.number_of_console_input_events()? > 0 {
             let mut units = Vec::new();
             for record in console.read_console_input()? {
-                if let InputRecord::KeyEvent(key) = record
-                    && key.key_down
-                {
-                    units.extend(console_key_units(&key));
+                if let InputRecord::KeyEvent(key) = record {
+                    // crossterm_winapi hides the raw mask behind `has_state`; bits 0-8 are all of it.
+                    let control_state: u32 = (0..9)
+                        .map(|bit| 1u32 << bit)
+                        .filter(|mask| key.control_key_state.has_state(*mask))
+                        .sum();
+                    let text = console_record_text(
+                        key.virtual_key_code,
+                        key.key_down,
+                        key.u_char,
+                        control_state,
+                    );
+                    units.extend(text.repeat(usize::from(key.repeat_count.max(1))));
                 }
             }
-            if !units.is_empty() {
-                if let Some(high) = pending_high_surrogate.take() {
-                    units.insert(0, high);
-                }
-                if units.last().is_some_and(|u| (0xd800..=0xdbff).contains(u)) {
-                    *pending_high_surrogate = units.pop();
-                }
-                if !units.is_empty() {
-                    return Ok(Some(String::from_utf16_lossy(&units).into_bytes()));
-                }
+            if let Some(bytes) = decode_console_units(units, pending_high_surrogate) {
+                return Ok(Some(bytes));
             }
-            // Only focus, mouse, menu or resize records were queued: consumed, wait again.
+            // Only releases, focus, mouse, menu or resize records were queued: consumed, wait again.
         }
     }
 }
 
-/// `KEY_EVENT_RECORD` → the UTF-16 units Node's raw-mode stdin would have delivered.
+/// Joins the UTF-16 units of one read into bytes. A high surrogate at the end waits in
+/// `pending_high_surrogate` for its other half; `None` when nothing is complete yet.
+#[cfg(any(windows, test))]
+fn decode_console_units(
+    mut units: Vec<u16>,
+    pending_high_surrogate: &mut Option<u16>,
+) -> Option<Vec<u8>> {
+    if units.is_empty() {
+        return None;
+    }
+    if let Some(high) = pending_high_surrogate.take() {
+        units.insert(0, high);
+    }
+    if units.last().is_some_and(|u| (0xd800..=0xdbff).contains(u)) {
+        *pending_high_surrogate = units.pop();
+    }
+    (!units.is_empty()).then(|| String::from_utf16_lossy(&units).into_bytes())
+}
+
+/// The `KEY_EVENT_RECORD` fields → the UTF-16 units Node's raw-mode stdin would have delivered.
+///
+/// Which records carry text is libuv's rule (`src/win/tty.c`): a key release counts only when it is
+/// Alt's and carries a character, which is how the console reports an Alt code and some emoji input;
+/// the numpad presses that compose such a code under the left Alt are not input themselves.
 ///
 /// With `ENABLE_VIRTUAL_TERMINAL_INPUT` the console already expands special keys into VT
 /// sequences, so `u_char` carries every byte. When the console rejects that mode (legacy conhost,
 /// redirected handle) the same keys arrive with `u_char == 0` and only a virtual-key code, which
 /// would otherwise be dropped; this maps those to the sequences the renderer expects.
-#[cfg(windows)]
-fn console_key_units(key: &crossterm_winapi::KeyEventRecord) -> Vec<u16> {
+#[cfg(any(windows, test))]
+fn console_record_text(
+    virtual_key: u16,
+    key_down: bool,
+    unit: u16,
+    control_state: u32,
+) -> Vec<u16> {
+    const RIGHT_ALT_PRESSED: u32 = 0x0001;
+    const LEFT_ALT_PRESSED: u32 = 0x0002;
+    const CTRL_PRESSED: u32 = 0x0004 | 0x0008;
     const SHIFT_PRESSED: u32 = 0x0010;
-    let shift = key.control_key_state.has_state(SHIFT_PRESSED);
-    let sequence: &[u16] = match key.virtual_key_code {
+    /// Set for the dedicated navigation keys, clear for the same keys on the numpad.
+    const ENHANCED_KEY: u32 = 0x0100;
+    const VK_MENU: u16 = 0x12;
+
+    if !key_down && (virtual_key != VK_MENU || unit == 0) {
+        return Vec::new();
+    }
+    // VK_CLEAR, VK_PRIOR..=VK_DOWN, VK_INSERT and VK_NUMPAD0..=VK_NUMPAD9.
+    if control_state & LEFT_ALT_PRESSED != 0
+        && control_state & ENHANCED_KEY == 0
+        && matches!(virtual_key, 0x0c | 0x21..=0x28 | 0x2d | 0x60..=0x69)
+    {
+        return Vec::new();
+    }
+    let shift = control_state & SHIFT_PRESSED != 0;
+    let sequence: &[u16] = match virtual_key {
         // A shifted Tab is reported as a plain 0x09 tab even without VT input.
         0x09 if shift => &[0x1b, b'[' as u16, b'Z' as u16],
         0x09 => &[0x09],
@@ -662,13 +712,12 @@ fn console_key_units(key: &crossterm_winapi::KeyEventRecord) -> Vec<u16> {
         0x79 => &[0x1b, b'[' as u16, b'2' as u16, b'1' as u16, b'~' as u16],
         0x7a => &[0x1b, b'[' as u16, b'2' as u16, b'3' as u16, b'~' as u16],
         0x7b => &[0x1b, b'[' as u16, b'2' as u16, b'4' as u16, b'~' as u16],
-        _ if key.u_char != 0 => &[key.u_char],
+        _ if unit != 0 => &[unit],
         _ => &[],
     };
-    let repeat = usize::from(key.repeat_count.max(1));
-    if key.u_char == 0 && matches!(key.virtual_key_code, 0x21..=0x28 | 0x2d..=0x2e) {
-        let alt = key.control_key_state.has_state(0x01) || key.control_key_state.has_state(0x02);
-        let ctrl = key.control_key_state.has_state(0x04) || key.control_key_state.has_state(0x08);
+    if unit == 0 && matches!(virtual_key, 0x21..=0x28 | 0x2d..=0x2e) {
+        let alt = control_state & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED) != 0;
+        let ctrl = control_state & CTRL_PRESSED != 0;
         let modifier = 1 + u16::from(shift) + 2 * u16::from(alt) + 4 * u16::from(ctrl);
         if modifier != 1 {
             let mut modified = sequence[..sequence.len() - 1].to_vec();
@@ -680,10 +729,10 @@ fn console_key_units(key: &crossterm_winapi::KeyEventRecord) -> Vec<u16> {
                 b'0' as u16 + modifier,
                 sequence[sequence.len() - 1],
             ]);
-            return modified.repeat(repeat);
+            return modified;
         }
     }
-    sequence.repeat(repeat)
+    sequence.to_vec()
 }
 
 /// Blocks until the console input buffer holds a record or `timeout` passes; `Ok(false)` on timeout.
@@ -792,6 +841,8 @@ pub struct ProcessTerminalOptions {
     pub observe_external_stderr_writes: Option<ObserveExternalStderrWrites>,
     pub io: Option<Box<dyn TerminalIo>>,
     pub clock: Option<Arc<dyn Clock>>,
+    /// Console modes to switch and put back; the registered Windows helper by default.
+    pub native_platform: Option<Arc<dyn NativePlatformHelper>>,
 }
 
 struct PendingCursorQuery {
@@ -821,6 +872,13 @@ fn note_external_write(observers: &Observers) {
 pub struct ProcessTerminal {
     io: Box<dyn TerminalIo>,
     clock: Arc<dyn Clock>,
+    native_platform: Option<Arc<dyn NativePlatformHelper>>,
+    /// Between `start` and `stop`: the terminal's modes are this object's to put back.
+    started: bool,
+    /// The renderer's last screen switch was into the alternate screen.
+    alt_screen_open: bool,
+    /// The console output mode and code page are switched, and they are not back yet.
+    console_output_changed: bool,
     was_raw: bool,
     tmux_exec_file: Option<TmuxExecFile>,
     on_external_stdout_write: Option<ExternalStdoutHandler>,
@@ -882,6 +940,10 @@ impl ProcessTerminal {
             clock: options
                 .clock
                 .unwrap_or_else(|| Arc::new(SystemClock::default())),
+            native_platform: options.native_platform,
+            started: false,
+            alt_screen_open: false,
+            console_output_changed: false,
             was_raw: false,
             tmux_exec_file: options.tmux_exec_file,
             on_external_stdout_write: options.on_external_stdout_write,
@@ -1276,34 +1338,100 @@ impl ProcessTerminal {
 
     /// On Windows, ENABLE_VIRTUAL_TERMINAL_INPUT makes the console send VT sequences for
     /// modified keys (e.g. \`\x1b[Z\` for Shift+Tab).
-    fn enable_windows_vt_input(&mut self) {
-        if node_platform() != "win32" {
-            return;
-        }
-        if let Some(helper) = get_native_platform_helper() {
+    fn enable_windows_vt_input(&self) {
+        if let Some(helper) = self.console_helper() {
             let _ = helper.enable_virtual_terminal_input();
         }
     }
 
+    fn console_helper(&self) -> Option<Arc<dyn NativePlatformHelper>> {
+        if self.native_platform.is_some() {
+            return self.native_platform.clone();
+        }
+        if node_platform() != "win32" {
+            return None;
+        }
+        get_native_platform_helper()
+    }
+
     /// A Windows console starts in the OEM code page with VT processing off, so every escape the
     /// renderer writes would be printed literally and non-ASCII text would be mojibake. Enable
-    /// UTF-8 output plus `ENABLE_VIRTUAL_TERMINAL_PROCESSING` before the first write; [`Self::stop`]
-    /// restores the previous state.
+    /// UTF-8 output plus `ENABLE_VIRTUAL_TERMINAL_PROCESSING` before the first write;
+    /// [`Self::restore_windows_console_output`] puts the previous state back.
     fn enable_windows_vt_output(&mut self) {
-        if node_platform() != "win32" {
+        // Already on since the alternate screen was entered: enabling again would save the TUI's own
+        // state as the one to restore.
+        if self.console_output_changed {
             return;
         }
-        if let Some(helper) = get_native_platform_helper() {
+        if let Some(helper) = self.console_helper() {
             let _ = helper.enable_virtual_terminal_output();
+            self.console_output_changed = true;
         }
     }
 
+    /// Waits until the terminal is stopped and the alternate screen is closed. The renderer closes
+    /// that screen after `stop`, and without VT processing the console would print the sequence.
     fn restore_windows_console_output(&mut self) {
-        if node_platform() != "win32" {
+        if self.started || self.alt_screen_open || !self.console_output_changed {
             return;
         }
-        if let Some(helper) = get_native_platform_helper() {
+        self.console_output_changed = false;
+        if let Some(helper) = self.console_helper() {
             helper.restore_console_output();
+        }
+    }
+
+    /// Puts back everything `start` changed. `abandoned` means the renderer never ran its own stop
+    /// (a panic, an early return), so the modes it turned on are reset here too. Those writes go
+    /// around the protocol reset in the order the screens need: Kitty keeps one keyboard stack per
+    /// screen, so the pop must reach the alternate screen before it closes.
+    fn release(&mut self, abandoned: bool) -> Result<(), TerminalError> {
+        self.settle_cursor_query(None);
+        if let Some(stop) = self.stop_external_stderr_observation.take() {
+            stop();
+        }
+        if abandoned {
+            self.raw_write(&format!(
+                "{DISABLE_MOUSE}{DISABLE_TERMINAL_COLOR_SCHEME_NOTIFICATIONS}"
+            ));
+        }
+        if self.clear_progress_interval() {
+            self.raw_write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
+        }
+        self.raw_write("\x1b[?2004l");
+        self.disable_keyboard_protocols();
+        if abandoned {
+            // Leaving an alternate screen that is not open would move the cursor, so the main screen
+            // instead drops what is left of the frame below the cursor.
+            let screen = if self.alt_screen_open {
+                EXIT_ALT_SCREEN
+            } else {
+                "\r\n\x1b[J"
+            };
+            self.raw_write(&format!("\x1b[0m{FRAME_END}{screen}\x1b[?25h"));
+            self.alt_screen_open = false;
+        }
+        if let Some(mut buffer) = self.stdin_buffer.take() {
+            buffer.destroy();
+        }
+        self.stdin_data_listening = false;
+        self.input_handler = None;
+        self.resize_handler = None;
+        // Pause stdin so buffered input (e.g. Ctrl+D) is not re-read after raw mode ends.
+        self.io.pause();
+        let restored = self.io.set_raw_mode(self.was_raw);
+        self.remove_external_stdout_guard();
+        if let Some(helper) = self.console_helper() {
+            // After raw mode: both are bits of the same input mode.
+            helper.restore_console_input();
+        }
+        self.schedule_stdin_error_handler_cleanup();
+        self.started = false;
+        self.restore_windows_console_output();
+        match restored {
+            Err(error) if !is_dead_terminal_error(&error) => Err(error),
+            _ => Ok(()),
         }
     }
 
@@ -1455,7 +1583,13 @@ enum NegotiationRead {
 }
 
 impl Drop for ProcessTerminal {
+    /// The owner unwound or returned without `stop` (or before the renderer left the alternate
+    /// screen). This is the place to restore, not the panic hook: panics are also caught on purpose.
     fn drop(&mut self) {
+        if self.started || self.alt_screen_open {
+            // Nobody is left to report a failed raw-mode switch to.
+            let _ = self.release(true);
+        }
         if let Some(id) = self.stdin_error_subscription.take() {
             unsubscribe_from_stdin_errors(id);
         }
@@ -1465,6 +1599,7 @@ impl Drop for ProcessTerminal {
 
 impl Terminal for ProcessTerminal {
     fn start(&mut self, on_input: InputHandler, on_resize: ResizeHandler) {
+        self.started = true;
         self.enable_windows_vt_output();
         self.install_external_stdout_guard();
         self.install_external_stderr_observer();
@@ -1495,34 +1630,7 @@ impl Terminal for ProcessTerminal {
     }
 
     fn stop(&mut self) -> Result<(), TerminalError> {
-        self.settle_cursor_query(None);
-        if let Some(stop) = self.stop_external_stderr_observation.take() {
-            stop();
-        }
-        if self.clear_progress_interval() {
-            self.raw_write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
-        }
-        self.raw_write("\x1b[?2004l");
-        self.disable_keyboard_protocols();
-        if let Some(mut buffer) = self.stdin_buffer.take() {
-            buffer.destroy();
-        }
-        self.stdin_data_listening = false;
-        self.input_handler = None;
-        self.resize_handler = None;
-        // Pause stdin so buffered input (e.g. Ctrl+D) is not re-read after raw mode ends.
-        self.io.pause();
-        let was_raw = self.was_raw;
-        let restored = self.io.set_raw_mode(was_raw);
-        if let Err(error) = restored
-            && !is_dead_terminal_error(&error)
-        {
-            return Err(error);
-        }
-        self.remove_external_stdout_guard();
-        self.restore_windows_console_output();
-        self.schedule_stdin_error_handler_cleanup();
-        Ok(())
+        self.release(false)
     }
 
     fn drain_input(&mut self, max_ms: u64, idle_ms: u64) {
@@ -1593,7 +1701,22 @@ impl Terminal for ProcessTerminal {
     }
 
     fn write(&mut self, data: &str) {
+        let opens_alt_screen = data
+            .rfind(ALT_SCREEN_SWITCH)
+            .map(|at| data[at..].starts_with(ENTER_ALT_SCREEN));
+        if opens_alt_screen == Some(true) {
+            // The renderer enters the alternate screen before `start`: the console must already obey
+            // the sequence, and an owner that never reaches `start` still needs the mode it had.
+            if !self.started {
+                self.was_raw = self.io.is_raw();
+            }
+            self.enable_windows_vt_output();
+        }
         self.raw_write(data);
+        if let Some(open) = opens_alt_screen {
+            self.alt_screen_open = open;
+            self.restore_windows_console_output();
+        }
         if !self.write_log_path.is_empty()
             && let Ok(mut file) = std::fs::OpenOptions::new()
                 .create(true)
