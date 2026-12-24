@@ -419,7 +419,8 @@ impl WorkflowScheduler {
             if node.state.is_terminal() {
                 continue;
             }
-            let task = node.task_id.as_deref().filter(|_| node.state.is_active());
+            // A paused node has a task only when its child could not be stopped.
+            let task = node.task_id.as_deref();
             let stopped = task.map_or(Ok(()), |task| self.executor.cancel(task));
             node.state = NodeState::Cancelled;
             node.error = Some(cancelled_error(&message, stopped));
@@ -728,6 +729,21 @@ impl WorkflowScheduler {
         Ok((run, rerun))
     }
 
+    /// Stops the child of a paused node. The node keeps the task of a child that could not be
+    /// stopped, and its error names it.
+    fn stop_paused(&self, node: &mut NodeRecord) -> Result<(), String> {
+        let Some(task) = node.task_id.as_deref() else {
+            return Ok(());
+        };
+        if let Err(refused) = self.executor.cancel(task) {
+            node.error = Some(cancelled_error("the run was paused", Err(refused.clone())));
+            return Err(refused);
+        }
+        node.task_id = None;
+        node.error = None;
+        Ok(())
+    }
+
     /// The user-facing stop control: children are cancelled, their nodes become `paused`, and
     /// the run waits for [`Self::user_resume`].
     ///
@@ -744,13 +760,10 @@ impl WorkflowScheduler {
             return Ok(run.clone());
         }
         for node in run.nodes.values_mut() {
-            if node.state.is_active() {
-                if let Some(task) = node.task_id.take()
-                    && let Err(refused) = self.executor.cancel(&task)
-                {
-                    node.error = Some(cancelled_error("the run was paused", Err(refused)));
-                }
+            if node.state.is_active() || node.state == NodeState::Paused {
                 node.state = NodeState::Paused;
+                // A refusal stays in the node's error; the resume tries again.
+                let _ = self.stop_paused(node);
             }
         }
         run.status = RunStatus::Paused;
@@ -767,7 +780,8 @@ impl WorkflowScheduler {
     /// dispatch, paused nodes go back to `pending` and scheduling continues.
     ///
     /// # Errors
-    /// `run_not_user_paused`.
+    /// `run_not_user_paused`, `task_not_stopped` (a child that the pause could not stop still
+    /// refuses; the run stays paused).
     pub fn user_resume(
         self: &Arc<Self>,
         caller: &Caller,
@@ -781,6 +795,24 @@ impl WorkflowScheduler {
                     "run_not_user_paused",
                     "the run was not stopped by the user",
                 ));
+            }
+            // The next run of a node must not start beside its old child.
+            let mut refused = Vec::new();
+            for node in run.nodes.values_mut() {
+                if node.state == NodeState::Paused
+                    && let Err(error) = self.stop_paused(node)
+                {
+                    refused.push((node.id.clone(), error));
+                }
+            }
+            if !refused.is_empty() {
+                self.persist(&mut run);
+                let (nodes, errors): (Vec<_>, Vec<_>) = refused.into_iter().unzip();
+                return Err(WorkflowError::new(
+                    "task_not_stopped",
+                    format!("the run stays paused: {}", errors.join("; ")),
+                )
+                .with_nodes(nodes));
             }
             for note in &mut run.guidance {
                 note.frozen = true;
