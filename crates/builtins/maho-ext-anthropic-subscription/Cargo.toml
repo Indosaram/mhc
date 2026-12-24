@@ -31,6 +31,7 @@ url.workspace = true
 nix = { version = "=0.28.0", features = ["signal", "process"] }
 
 [dev-dependencies]
+maho-support = { path = "../../maho-support", features = ["test-env"] }
 maho-ext-host = { path = "../../maho-ext-host" }
 maho-test-support = { path = "../../maho-test-support", features = ["sdk"] }
 tokio = { version = "=1.52.3", features = ["macros", "rt", "sync", "time", "test-util"] }

@@ -51,6 +51,8 @@ pub struct JsEnvironmentsOptions {
     pub cwd: PathBuf,
     pub runtime: String,
     pub env: HashMap<String, String>,
+    /// Variables whose value is not UTF-8, given to an installer beside `env`, which wins.
+    pub non_utf8_env: Vec<(String, std::ffi::OsString)>,
     pub settings: EnvironmentSettings,
 }
 pub struct JsEnvironments {
@@ -206,6 +208,7 @@ impl JsEnvironments {
                 recorded_specs: &recorded_specs,
                 cwd: &self.options.cwd,
                 env: &self.options.env,
+                non_utf8_env: &self.options.non_utf8_env,
                 signal,
                 on_output: on_output.as_ref(),
             })

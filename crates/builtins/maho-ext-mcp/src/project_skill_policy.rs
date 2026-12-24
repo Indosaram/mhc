@@ -445,7 +445,7 @@ pub async fn prepare_project_skill_server_with_notices(
     let raw = original.raw.clone();
     let identity = identity_for_roots(name, &original.source_path, &raw, &project_root, cwd)?;
     let store_path = resolve_grants_store_path(Some(agent_dir));
-    let ambient = std::env::vars().collect();
+    let ambient = maho_support::utf8_env().into_iter().collect();
     let decision = decision_lock(&store_path, &identity);
     let (_decision, shared_decision) = join_decision(decision).await;
     let mut names = effective_grant_names(&read(&store_path), &identity);

@@ -45,6 +45,7 @@ impl BashOperations for ChildBashOperations {
                 signal,
                 timeout,
                 env,
+                non_utf8_env,
                 session_id: _,
             } = options;
             if signal.is_aborted() {
@@ -63,6 +64,13 @@ impl BashOperations for ChildBashOperations {
                 Value::String(cwd.to_string_lossy().into_owned()),
             );
             args.insert("env".into(), Value::Object(shell_env));
+            if !non_utf8_env.is_empty() {
+                // JSON holds text only. The child inherited the values, so their names are enough.
+                let names = non_utf8_env
+                    .into_iter()
+                    .map(|(name, _)| Value::String(name));
+                args.insert("nonUtf8Env".into(), Value::Array(names.collect()));
+            }
             args.insert(
                 "redactSecretsInOutput".into(),
                 Value::Bool(redact_secrets_in_output),
@@ -109,4 +117,57 @@ pub fn child_bash_operations(
         runner,
         shell_path: shell_path.map(str::to_owned),
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::super::tool_dispatcher::ToolChildRunResult;
+    use super::*;
+    use std::sync::Mutex;
+
+    /// JSON cannot hold the value, so the tool child is told which of its own variables to hand on.
+    #[tokio::test]
+    async fn the_child_is_told_the_names_of_the_values_that_are_not_utf8() {
+        if !maho_support::test_env::has_not_utf8_variables(concat!(
+            module_path!(),
+            "::the_child_is_told_the_names_of_the_values_that_are_not_utf8"
+        )) {
+            return;
+        }
+        let sent = Arc::new(Mutex::new(Value::Null));
+        let seen = Arc::clone(&sent);
+        let operations = child_bash_operations(
+            Arc::new(move |_, args, _| {
+                *seen.lock().expect("args") = args.unwrap_or_default();
+                Box::pin(async {
+                    Ok(ToolChildRunResult {
+                        value: serde_json::json!({ "exitCode": 0 }),
+                        pid: 1,
+                        generation: 1,
+                    })
+                })
+            }),
+            None,
+        );
+        operations
+            .exec(
+                "true",
+                Path::new("/"),
+                BashExecOptions {
+                    on_data: Arc::new(|_, _| Ok(())),
+                    redact_secrets_in_output: false,
+                    signal: maho_ext_api::AbortSignal::default(),
+                    timeout: None,
+                    env: None,
+                    non_utf8_env: maho_tools::env_scrub::non_utf8_env(Some(&[])),
+                    session_id: None,
+                },
+            )
+            .await
+            .expect("the runner answered");
+        let sent = sent.lock().expect("args");
+        let names = sent["nonUtf8Env"].as_array().expect("names");
+        assert!(names.contains(&"DATA".into()), "{names:?}");
+        assert!(!names.contains(&"DB_PASSWORD".into()), "{names:?}");
+    }
 }

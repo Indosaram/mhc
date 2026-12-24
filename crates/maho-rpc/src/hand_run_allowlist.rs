@@ -41,7 +41,7 @@ impl HandRunContext {
         Self {
             uid,
             platform: platform.to_owned(),
-            own_env: std::env::vars().collect(),
+            own_env: maho_support::utf8_env(),
         }
     }
 }

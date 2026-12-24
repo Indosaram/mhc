@@ -272,8 +272,10 @@ pub async fn perform_idle_handover(
     agent_dir: &std::path::Path,
     presenter_bootstrap: Option<crate::mcp_presenter_wire::BoxedPrivateStream>,
 ) -> crate::host_idle_handover::HandoverOutcome {
-    let mut env: std::collections::HashMap<String, Option<String>> =
-        std::env::vars().map(|(name, _)| (name, None)).collect();
+    let mut env: std::collections::HashMap<String, Option<String>> = maho_support::utf8_env()
+        .into_keys()
+        .map(|name| (name, None))
+        .collect();
     for (name, value) in &request.env {
         env.insert(name.clone(), Some(value.clone()));
     }

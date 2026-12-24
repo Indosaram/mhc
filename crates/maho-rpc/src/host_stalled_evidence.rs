@@ -201,7 +201,7 @@ pub fn generation_heartbeat_stopped_with(
         .is_some_and(|age| age >= 0 && age as u64 >= stall_refusal_window_ms(env))
 }
 pub fn generation_heartbeat_stopped(generation: &HostGenerationPaths, now: i64) -> bool {
-    generation_heartbeat_stopped_with(generation, now, &std::env::vars().collect())
+    generation_heartbeat_stopped_with(generation, now, &maho_support::utf8_env())
 }
 
 fn is_safe_instance_id(value: &str) -> bool {

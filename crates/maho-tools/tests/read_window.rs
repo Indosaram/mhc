@@ -56,7 +56,7 @@ async fn custom_folder_can_recover_full_lossy_text_from_truncated_window() {
     assert_eq!(text.as_str(), String::from_utf8_lossy(&bytes));
     eprintln!(
         "RP2_OWNER {}",
-        serde_json::json!({"tag": "folder", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"length":text.len(),"prefix":text.get(..5),"suffix":text.get(text.len()-5..),"aCount":text.bytes().filter(|b| *b == b'a').count(),"detailsAbsent":result.details.is_none()}})
+        serde_json::json!({"tag": "folder", "argv": maho_support::args_lossy().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"length":text.len(),"prefix":text.get(..5),"suffix":text.get(text.len()-5..),"aCount":text.bytes().filter(|b| *b == b'a').count(),"detailsAbsent":result.details.is_none()}})
     );
     assert!(result.details.is_none());
 }
@@ -79,7 +79,7 @@ fn truncation_priority_when_partial_tail_reaches_line_cap() {
     );
     eprintln!(
         "RP2_OWNER {}",
-        serde_json::json!({"tag": "cap", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": result})
+        serde_json::json!({"tag": "cap", "argv": maho_support::args_lossy().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": result})
     );
     assert_eq!(result.content, "");
 }

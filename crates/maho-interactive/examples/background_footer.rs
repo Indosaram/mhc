@@ -6,10 +6,12 @@ use maho_interactive::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let width = std::env::args()
+    let width = maho_support::args_lossy()
         .nth(1)
         .map_or(Ok(120), |arg| arg.parse::<usize>())?;
-    let theme_name = std::env::args().nth(2).unwrap_or_else(|| "dark".into());
+    let theme_name = maho_support::args_lossy()
+        .nth(2)
+        .unwrap_or_else(|| "dark".into());
     let theme = Theme::builtin(&theme_name, ColorMode::Truecolor)?;
     for state in ["running", "paused", "failed", "empty"] {
         for now_ms in [0, 150, 300, 450] {

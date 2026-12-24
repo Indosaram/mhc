@@ -152,7 +152,9 @@ impl NativeLoopController {
         let mut runtime = LoopRuntime::new(
             context.session_manager.session_id(),
             initial.as_ref().ok().cloned().flatten(),
-            &std::env::vars().collect::<BTreeMap<_, _>>(),
+            &maho_support::utf8_env()
+                .into_iter()
+                .collect::<BTreeMap<_, _>>(),
         );
         if let Err(error) = initial {
             runtime.store_failure = Some(LoopStoreFailure {

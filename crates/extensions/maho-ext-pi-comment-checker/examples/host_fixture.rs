@@ -104,7 +104,8 @@ impl ExtensionUi for Ui {
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let source = std::env::args()
+    let source = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
         .nth(1)
         .ok_or("expected installed package source path")?;
     let fixture = tempfile::tempdir()?;

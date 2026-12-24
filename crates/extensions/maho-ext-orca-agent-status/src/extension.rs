@@ -313,8 +313,9 @@ impl Extension for OrcaAgentStatus {
         let metadata = Arc::new(Mutex::new(Map::new()));
         // Upstream `isOmpRuntime` inspects process.title, env._, argv[1] and argv[0] only; in a native
         // binary argv[0] and the executable path stand in for the title/script, never later CLI args.
-        let names = std::env::args()
+        let names = std::env::args_os()
             .next()
+            .map(|name| name.to_string_lossy().into_owned())
             .into_iter()
             .chain(
                 std::env::current_exe()

@@ -117,7 +117,7 @@ impl SupervisorDrain {
         }
         (self.begin_stopping)();
         supervisor_log("draining into the next generation");
-        let grace_ms = crate::host_lifecycle::resolve_handoff_grace_ms(&std::env::vars().collect());
+        let grace_ms = crate::host_lifecycle::resolve_handoff_grace_ms(&maho_support::utf8_env());
         let this = Arc::clone(self);
         *self
             .grace

@@ -143,7 +143,13 @@ impl WorkerHost {
             env.insert((*key).to_owned(), (*value).to_owned());
         }
         scrub_host_env(&mut env, env_passthrough);
-        let process = SubprocessProcess::spawn("bun", &args, cwd, &env)?;
+        let process = SubprocessProcess::spawn(
+            "bun",
+            &args,
+            cwd,
+            &env,
+            &maho_process_env::env_scrub::non_utf8_env(env_passthrough),
+        )?;
         Ok(Self { mode, process })
     }
 

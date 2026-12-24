@@ -1,8 +1,8 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let width = std::env::args()
+    let width = maho_support::args_lossy()
         .nth(1)
         .map_or(Ok(80), |value| value.parse::<usize>())?;
-    let timestamp = std::env::args()
+    let timestamp = maho_support::args_lossy()
         .nth(2)
         .map_or(Ok(0.0), |value| value.parse::<f64>())?;
     println!(

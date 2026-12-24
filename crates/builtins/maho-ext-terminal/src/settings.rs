@@ -57,6 +57,11 @@ impl ShellPolicy {
             maho_tools::env_scrub::scrub_secrets(env, passthrough);
         }
     }
+
+    /// The inherited variables that no text environment can hold, scrubbed like it.
+    pub fn non_utf8_env(&self) -> Vec<(String, std::ffi::OsString)> {
+        maho_tools::env_scrub::non_utf8_env(self.env_passthrough.as_deref())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

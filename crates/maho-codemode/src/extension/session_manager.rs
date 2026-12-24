@@ -86,7 +86,7 @@ impl CodemodeSessionManager {
             overlay.extend(scrubbed);
         }
         let mut environment = crate::kernels::session_env::apply_session_environment(
-            &std::env::vars().collect(),
+            &maho_support::utf8_env(),
             options.session_env.as_ref(),
         );
         // SAFETY-DIVERGENCE(senpi tools/bash.ts): scrub the final eval kernel env after the overlay merge.
@@ -104,6 +104,9 @@ impl CodemodeSessionManager {
                 cwd: options.cwd.clone(),
                 runtime: "bun".into(),
                 env: environment,
+                non_utf8_env: maho_process_env::env_scrub::non_utf8_env(
+                    options.settings.env_passthrough.as_deref(),
+                ),
                 settings: options.settings.environments.clone(),
             },
         ));

@@ -54,7 +54,7 @@ pub fn get_internal_process_role() -> Result<Option<InternalProcessRole>, String
 /// descendants do not inherit it. An invalid role is an error and stays set, as upstream throws before the delete.
 /// Removing a variable is only sound while the process is single-threaded (see `maho_process_env`).
 pub fn consume_process_internal_role() -> Result<Option<InternalProcessRole>, String> {
-    let current: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let current: std::collections::HashMap<String, String> = maho_support::utf8_env();
     let mut env: std::collections::BTreeMap<String, String> = current.clone().into_iter().collect();
     let role = consume_internal_process_role(&mut env)?;
     maho_process_env::apply(&current, &env.into_iter().collect());
@@ -91,6 +91,7 @@ pub fn spawn_internal_process(
         .args(args)
         .current_dir(cwd)
         .env_clear()
+        .envs(maho_support::non_utf8_env(|_| true))
         .envs(env)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

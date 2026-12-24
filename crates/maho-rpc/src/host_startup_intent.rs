@@ -283,7 +283,7 @@ pub fn settle_startup_intent(
     socket: &str,
     read_start_time: Option<&(dyn Fn(u32) -> Option<String> + Sync)>,
 ) -> Result<(), StartupIntentRefusal> {
-    let env: HashMap<String, String> = std::env::vars().collect();
+    let env: HashMap<String, String> = maho_support::utf8_env();
     let expiry_ms = startup_envelope(Some(child_stalled_stop_max_ms(&env))).settled as i64;
     let intent = read_startup_intent(&paths.dir);
     let read_fn = |pid: u32| -> Option<String> {

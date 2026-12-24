@@ -174,7 +174,7 @@ fn local_replay_can_select_disk_ancestry_after_a_mirror_trim() {
     assert_eq!(manager.count_compactions(), 1);
     eprintln!(
         "RP2_OWNER {}",
-        serde_json::json!({"tag": "ancestry", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"leaf":manager.leaf_id(),"trim":manager.entries_after(0).is_none(),"compactions":manager.count_compactions(),"context":context,"expected":[old,assistant,kept]}})
+        serde_json::json!({"tag": "ancestry", "argv": maho_support::args_lossy().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"leaf":manager.leaf_id(),"trim":manager.entries_after(0).is_none(),"compactions":manager.count_compactions(),"context":context,"expected":[old,assistant,kept]}})
     );
     assert_eq!(context, [old, assistant, kept]);
 }

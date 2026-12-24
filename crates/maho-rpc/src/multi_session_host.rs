@@ -430,9 +430,7 @@ impl HostCore {
             crate::host_idle_handover::HostIdleHandoverOptions {
                 identity: Box::new(move || crate::host_idle_handover::HostIdentityView {
                     instance_id: crate::protocol_identity::host_instance_id().to_owned(),
-                    generation: crate::protocol_identity::host_generation(
-                        &std::env::vars().collect(),
-                    ),
+                    generation: crate::protocol_identity::host_generation(&maho_support::utf8_env()),
                     runtime_build_id: Some(identity_build.clone()),
                     engine: Some(maho_core::engine_build_identity::engine_build_identity().clone()),
                 }),
@@ -1739,7 +1737,7 @@ impl HostCore {
             kind,
             command.session_id.as_deref(),
             attached,
-            || std::env::vars().collect(),
+            maho_support::utf8_env,
         ) {
             crate::session_attachment_gate::AttachmentGate::Pass => {}
             crate::session_attachment_gate::AttachmentGate::Warn(line) => eprintln!("{line}"),
@@ -1848,7 +1846,7 @@ impl HostCore {
             },
             crate::rpc_types::RpcCommandBody::GetProtocolInfo => {
                 // senpi `process.argv.slice(2)`: every CLI argument after the executable.
-                let argv = std::env::args().skip(1).collect::<Vec<_>>();
+                let argv = maho_support::args_lossy().skip(1).collect::<Vec<_>>();
                 let mut data =
                     crate::protocol_identity::host_launch_profile(&argv, &self.options.cwd)
                         .ok()
@@ -1859,7 +1857,7 @@ impl HostCore {
                                 // replace this host (#3560).
                                 crate::protocol_identity::protocol_identity_for(
                                     profile,
-                                    &std::env::vars().collect(),
+                                    &maho_support::utf8_env(),
                                     &std::path::absolute(&self.options.agent_dir)
                                         .unwrap_or_else(|_| self.options.agent_dir.clone())
                                         .to_string_lossy(),
@@ -2047,7 +2045,7 @@ impl HostCore {
                 let kernels =
                     maho_core::memory_report::kernel_registry_read::read_codemode_kernel_rows();
                 let generation =
-                    crate::protocol_identity::host_generation(&std::env::vars().collect());
+                    crate::protocol_identity::host_generation(&maho_support::utf8_env());
                 let instance_id = crate::protocol_identity::host_instance_id();
                 for row in &mut sessions {
                     let memory = session_memory(&kernels, row["sessionId"].as_str().unwrap_or(""));
@@ -3885,7 +3883,7 @@ impl HostCore {
     ) -> tokio::task::JoinHandle<()> {
         let core = std::sync::Arc::clone(self);
         tokio::spawn(async move {
-            let env: HashMap<String, String> = std::env::vars().collect();
+            let env: HashMap<String, String> = maho_support::utf8_env();
             let reader = std::sync::Arc::clone(&core);
             let publisher = std::sync::Arc::clone(&core);
             let memory = move || {
@@ -6862,7 +6860,7 @@ pub struct HostShutdownSignals {
 /// The shutdown triggers a supervised host reads from its own environment: the canonical (or
 /// branded) watchdog binding the supervisor set, and the empty-exit window from the idle policy.
 pub fn host_shutdown_signals_from_env() -> HostShutdownSignals {
-    let env: HashMap<String, String> = std::env::vars().collect();
+    let env: HashMap<String, String> = maho_support::utf8_env();
     let policy = resolve_host_idle_policy(&env, None, None);
     HostShutdownSignals {
         watchdog: crate::host_internal_transport::host_watchdog_binding(),
@@ -6919,7 +6917,7 @@ async fn run_multi_session_host_inner(
                 {
                     eprintln!("senpi rpc host: readiness observer dropped");
                 }
-                run_stdio_host(core, tokio::io::stdin(), &std::env::vars().collect()).await
+                run_stdio_host(core, tokio::io::stdin(), &maho_support::utf8_env()).await
             }
             Some(_) => Err(std::io::Error::other(
                 "rpc host sockets are not supported on this platform yet",
@@ -6937,7 +6935,7 @@ async fn run_multi_session_host_inner(
                 {
                     eprintln!("senpi rpc host: readiness observer dropped");
                 }
-                run_stdio_host(core, tokio::io::stdin(), &std::env::vars().collect()).await
+                run_stdio_host(core, tokio::io::stdin(), &maho_support::utf8_env()).await
             }
             Some(path) => run_socket_host(core, path.to_owned(), signals, ready).await,
         }
@@ -7246,7 +7244,7 @@ async fn run_socket_host(
     }
     // The supervisor's signal-free relay, the drain channel every platform shares (senpi#3653).
     let _drain_request_watch = crate::host_stop_intent::host_child_drain_request_file(
-        &std::env::vars().collect(),
+        &maho_support::utf8_env(),
     )
     .map(|file| {
         let relay = drain_tx.clone();
@@ -7421,7 +7419,7 @@ async fn run_socket_host(
     // Self-observation, idle eviction and the child reaper run for the host's life (senpi
     // `startHostObservers`, the router's idle sweep, `startHostChildReaper`). This loop keeps
     // the connection-gated empty exit, so the sweep here only evicts.
-    let env: HashMap<String, String> = std::env::vars().collect();
+    let env: HashMap<String, String> = maho_support::utf8_env();
     let (observers_stop, observers_stopped) = tokio::sync::watch::channel(false);
     let observers = core.start_host_observers(observers_stopped.clone());
     let idle_policy = resolve_host_idle_policy(&env, None, Some(f64::INFINITY));
@@ -7452,7 +7450,7 @@ async fn run_socket_host(
                     eprintln!("senpi rpc host: draining for a generation handoff");
                     let superseded=endpoint_superseded(&path,&bound,handoff_public_socket.as_deref(),&public_owner);
                     let announced_socket=handoff_public_socket.clone().unwrap_or_else(||path.clone());
-                    let generation=crate::protocol_identity::host_generation(&std::env::vars().collect::<std::collections::HashMap<String,String>>());
+                    let generation=crate::protocol_identity::host_generation(&maho_support::utf8_env());
                     // The announcement is registered before the drain is visible to admitting connections.
                     let announcing=handoff.begin(async{Ok(superseded)},crate::protocol_identity::host_instance_id(),generation,&announced_socket,|message|eprintln!("senpi rpc host: {message}"));
                     draining_flag.store(true,std::sync::atomic::Ordering::SeqCst);
@@ -7535,7 +7533,7 @@ async fn run_socket_host(
 /// senpi `startupRuntimeBuildId`: this process's runtime id over its launch profile, or `None` (logged) when unreadable.
 #[cfg(any(unix, windows))]
 fn startup_runtime_build_id(cwd: &str) -> Option<String> {
-    let argv = std::env::args().skip(1).collect::<Vec<_>>();
+    let argv = maho_support::args_lossy().skip(1).collect::<Vec<_>>();
     let computed = crate::protocol_identity::host_launch_profile(&argv, cwd)
         .map_err(std::io::Error::other)
         .and_then(|profile| {

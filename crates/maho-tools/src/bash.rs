@@ -85,7 +85,7 @@ fn local_shell_host(
         env_mode: EnvMode::Exact,
         default_env: Arc::new(|| {
             Some(crate::bash_executor::with_kill_guard_env(
-                std::env::vars().collect(),
+                maho_support::utf8_env().into_iter().collect(),
             ))
         }),
         signal_number: Arc::new(move |sig| {
@@ -225,7 +225,9 @@ pub fn create_shell_tool_definition(
     let shell_env = options.shell_env.unwrap_or_else(|| {
         Arc::new(|| {
             crate::bash_executor::with_kill_guard_env(
-                std::env::vars().collect::<BTreeMap<String, String>>(),
+                maho_support::utf8_env()
+                    .into_iter()
+                    .collect::<BTreeMap<String, String>>(),
             )
         })
     });
@@ -469,7 +471,8 @@ mod shell_lifecycle_tests {
                     redact_secrets_in_output: false,
                     signal: AbortSignal::default(),
                     timeout: None,
-                    env: Some(std::env::vars().collect()),
+                    env: Some(maho_support::utf8_env().into_iter().collect()),
+                    non_utf8_env: Vec::new(),
                     session_id: None,
                 },
             ),

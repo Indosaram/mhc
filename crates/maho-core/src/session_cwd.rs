@@ -282,7 +282,11 @@ async fn move_session_file(
     cwd: &str,
 ) -> Result<std::path::PathBuf, std::io::Error> {
     move_session_file_with_hook::<futures::future::Ready<Result<(), std::io::Error>>>(
-        source, target, cwd, None,
+        source,
+        target,
+        cwd,
+        None,
+        rename_over,
     )
     .await
 }

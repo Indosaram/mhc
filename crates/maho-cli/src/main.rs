@@ -22,13 +22,22 @@ fn main() {
     maho_core::engine_build_identity::set_engine_version(
         maho_cli::native_update::release::engine_version(),
     );
-    let early_args: Vec<String> = std::env::args().skip(1).collect();
+    // The kill guard judges any command line, also one that is not UTF-8.
+    let early_args: Vec<String> = maho_support::args_lossy().skip(1).collect();
     if let Some(code) = maho_cli::cli::kill_guard_command::dispatch_kill_guard_command(&early_args)
     {
         std::process::exit(code);
     }
+    let argv = match maho_support::utf8_args() {
+        Ok(argv) => argv,
+        Err(message) => {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{message}");
+            std::process::exit(2);
+        }
+    };
     if let Err(error) =
-        maho_cli::cli::session_of_pid_command::dispatch_session_of_pid_command(&early_args)
+        maho_cli::cli::session_of_pid_command::dispatch_session_of_pid_command(&argv)
     {
         eprintln!("{error}");
         std::process::exit(1);
@@ -58,7 +67,7 @@ fn main() {
     let entry = std::thread::Builder::new()
         .name("main".to_owned())
         .stack_size(ENTRY_THREAD_STACK_BYTES)
-        .spawn(run);
+        .spawn(move || run(argv));
     let result = match entry {
         Ok(entry) => match entry.join() {
             Ok(result) => result,
@@ -161,9 +170,8 @@ fn ensure_managed_tool(
         }
     }))
 }
-fn run() -> Result<(), String> {
+fn run(mut argv: Vec<String>) -> Result<(), String> {
     use std::path::PathBuf;
-    let mut argv: Vec<String> = std::env::args().skip(1).collect();
     // senpi main.ts `main()`: `resetTimings()` opens the startup phase timeline (`PI_TIMING=1`).
     maho_core::timings::reset_timings(maho_core::timings::TimingLabel::Main);
     maho_cli::valid_cwd::ensure_valid_cwd().map_err(|e| e.to_string())?;

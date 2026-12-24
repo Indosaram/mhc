@@ -44,6 +44,7 @@ pub async fn spawn_process_worker(
         &[entry.to_string_lossy().into_owned()],
         options.cwd,
         &env,
+        &maho_process_env::env_scrub::non_utf8_env(options.env_passthrough),
         Some(token.clone()),
     )?;
     process.send_token(&token).await?;

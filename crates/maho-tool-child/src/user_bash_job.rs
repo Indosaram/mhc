@@ -28,6 +28,8 @@ pub struct UserBashJobArgs {
     pub command: String,
     pub cwd: String,
     pub env: HashMap<String, String>,
+    /// The variables this process hands on although their value is not UTF-8.
+    pub non_utf8_env: Vec<String>,
     pub shell_path: Option<String>,
     pub timeout_seconds: Option<f64>,
     pub redact_secrets_in_output: bool,
@@ -65,6 +67,12 @@ pub fn parse_user_bash_args(value: Option<&Value>) -> Result<UserBashJobArgs, To
         env: env
             .iter()
             .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_owned())))
+            .collect(),
+        non_utf8_env: field("nonUtf8Env")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|name| name.as_str().map(str::to_owned))
             .collect(),
         shell_path: field("shellPath")
             .and_then(Value::as_str)
@@ -298,6 +306,9 @@ async fn run_user_bash(
         options: Some(OwnGroupOptions {
             cwd: Some(args.cwd.clone().into()),
             env: Some(args.env.clone()),
+            non_utf8_env: maho_support::non_utf8_env(|name| {
+                args.non_utf8_env.iter().any(|kept| kept == name)
+            }),
             stdio: [
                 if from_stdin {
                     StdioKind::Pipe
@@ -433,6 +444,7 @@ mod tests {
             "command": "echo hi",
             "cwd": "/tmp",
             "env": { "A": "1", "B": 2 },
+            "nonUtf8Env": ["DATA"],
             "shellPath": "/bin/sh",
             "timeoutSeconds": 5
         })));
@@ -444,6 +456,7 @@ mod tests {
             parsed.env,
             HashMap::from([("A".to_owned(), "1".to_owned())])
         );
+        assert_eq!(parsed.non_utf8_env, ["DATA"]);
         assert_eq!(parsed.shell_path.as_deref(), Some("/bin/sh"));
         assert_eq!(parsed.timeout_seconds, Some(5.0));
         assert!(!parsed.redact_secrets_in_output);

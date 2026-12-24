@@ -217,7 +217,7 @@ pub async fn stop_child(
     if wait_for_child_exit(child, CHILD_STOP_TIMEOUT_MS).await {
         return Ok(());
     }
-    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let env: std::collections::HashMap<String, String> = maho_support::utf8_env();
     let stall_wait_ms = crate::host_lifecycle_stall_wait::wait_out_stalled_child(
         &mut *child,
         generation,

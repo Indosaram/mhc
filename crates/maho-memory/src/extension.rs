@@ -1598,7 +1598,7 @@ fn register_memory_commands(
                             Ok(scope) => commands::palace::palace(
                                 &scope,
                                 ctx.has_ui,
-                                &std::env::vars().collect(),
+                                &maho_support::utf8_env().into_iter().collect(),
                                 &commands::palace::system_opener,
                             ),
                             Err(error) => Reply::error(error),

@@ -427,6 +427,9 @@ pub struct ExecRequest {
     /// Environment entries; with `EnvMode::Overlay` (default) laid over a curated base, with `Exact` used as-is.
     pub env: Option<BTreeMap<String, String>>,
     pub env_mode: EnvMode,
+    /// Variables whose value is not UTF-8, so `env` cannot hold them; `env` wins over them. Only for a
+    /// command of this machine: no wire format carries them.
+    pub non_utf8_env: Vec<(String, std::ffi::OsString)>,
     /// Default: `/bin/sh -c` (POSIX), `cmd.exe /d /s /c` (Windows).
     pub shell: Option<ExecShell>,
     /// Default `ctx.limits.exec_timeout_default_ms`; `Some(None)` disables the timeout.

@@ -247,6 +247,10 @@ pub async fn run_exec(
         cmd.current_dir(cwd);
     }
     cmd.env_clear();
+    cmd.envs(req.non_utf8_env.iter().map(|(name, value)| (name, value)));
+    if token.is_some() {
+        cmd.env_remove(RUNTIME_ENV);
+    }
     cmd.envs(&env);
     cmd.stdin(if via_stdin {
         Stdio::piped()

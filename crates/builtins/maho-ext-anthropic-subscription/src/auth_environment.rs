@@ -36,26 +36,28 @@ pub fn merge_request_auth_environment(
     environment
 }
 
+pub(crate) fn is_managed_auth_name(name: &str) -> bool {
+    is_claude_oauth_token_name(name)
+        || name.starts_with("SENPI_")
+        || matches!(
+            name,
+            "ANTHROPIC_API_KEY"
+                | "ANTHROPIC_AUTH_TOKEN"
+                | "ANTHROPIC_BASE_URL"
+                | "ANTHROPIC_CUSTOM_HEADERS"
+                | "CLAUDE_CODE_USE_BEDROCK"
+                | "CLAUDE_CODE_USE_FOUNDRY"
+                | "CLAUDE_CODE_USE_GATEWAY"
+                | "CLAUDE_CODE_USE_VERTEX"
+        )
+}
+
 pub fn strip_managed_auth_environment(
     parent: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
     parent
         .iter()
-        .filter(|(name, _)| {
-            !is_claude_oauth_token_name(name)
-                && !name.starts_with("SENPI_")
-                && !matches!(
-                    name.as_str(),
-                    "ANTHROPIC_API_KEY"
-                        | "ANTHROPIC_AUTH_TOKEN"
-                        | "ANTHROPIC_BASE_URL"
-                        | "ANTHROPIC_CUSTOM_HEADERS"
-                        | "CLAUDE_CODE_USE_BEDROCK"
-                        | "CLAUDE_CODE_USE_FOUNDRY"
-                        | "CLAUDE_CODE_USE_GATEWAY"
-                        | "CLAUDE_CODE_USE_VERTEX"
-                )
-        })
+        .filter(|(name, _)| !is_managed_auth_name(name))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect()
 }

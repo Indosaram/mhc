@@ -209,7 +209,7 @@ fn is_session_event(record: &serde_json::Value, session: &str, kind: &str) -> bo
 
 /// Direct children of `pid`, across every thread of the process.
 #[cfg(target_os = "linux")]
-fn children(pid: u32) -> Vec<u32> {
+pub(crate) fn children(pid: u32) -> Vec<u32> {
     let mut children = Vec::new();
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
         return children;

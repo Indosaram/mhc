@@ -285,7 +285,7 @@ impl GoalDelivery {
         });
         let cache = crate::cache_warm::estimate_cache_warm_metrics(
             ctx.model.as_ref(),
-            &std::env::vars().collect(),
+            &maho_support::utf8_env().into_iter().collect(),
             usage,
         );
         let schedule = self

@@ -12,6 +12,9 @@ license = "MIT"
 name = "maho_process_env"
 path = "src/lib.rs"
 
+[dependencies]
+maho-support = { path = "../maho-support" }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Console"] }
 

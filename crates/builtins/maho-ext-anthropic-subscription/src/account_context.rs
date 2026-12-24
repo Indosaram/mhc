@@ -154,7 +154,7 @@ pub fn log_attempt_account(
     agent_dir: &std::path::Path,
 ) {
     let agent_dir = agent_dir.to_string_lossy();
-    let environment: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let environment: std::collections::HashMap<String, String> = maho_support::utf8_env();
     let data = attempt_account_log_data(auth, session_id, &agent_dir, &environment);
     maho_core::session_log::SessionLogger::create(Some(&agent_dir), Default::default())
         .info("claude_sdk_oauth_session_auth", Some(&data));

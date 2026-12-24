@@ -65,7 +65,7 @@ async fn early_spawn_failure_reaps_child_and_removes_its_registration() {
         socket,
         &launch,
         maho_rpc::host_ensure::HostStartOptions {
-            env: std::env::vars().collect(),
+            env: maho_support::utf8_env(),
             settings,
             launch_profile_id: "profile".into(),
             timeout: std::time::Duration::from_secs(2),

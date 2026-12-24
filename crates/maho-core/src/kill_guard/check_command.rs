@@ -82,8 +82,8 @@ pub fn run_kill_guard_check(args: &[String], options: &mut KillGuardCheckOptions
 
 /// The production call: this process's argv and environment; stderr is written synchronously before exit.
 pub fn run_kill_guard_check_command() -> i32 {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let args: Vec<String> = maho_support::args_lossy().skip(1).collect();
+    let env: BTreeMap<String, String> = maho_support::utf8_env().into_iter().collect();
     let mut write_err = |text: &str| {
         let mut stderr = std::io::stderr().lock();
         let _ = stderr.write_all(text.as_bytes());

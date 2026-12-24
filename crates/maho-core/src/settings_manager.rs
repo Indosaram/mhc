@@ -1593,7 +1593,7 @@ impl SettingsManager {
 
     /// senpi `getClearOnShrink`: the setting, then the brand `CLEAR_ON_SHRINK` env value, then false.
     pub fn get_clear_on_shrink(&self) -> bool {
-        self.get_clear_on_shrink_with_env(&std::env::vars().collect())
+        self.get_clear_on_shrink_with_env(&maho_support::utf8_env())
     }
 
     /// `get_clear_on_shrink` against an explicit environment.
@@ -1722,7 +1722,7 @@ impl SettingsManager {
 
     /// senpi `getShowHardwareCursor`: the setting, then the brand `HARDWARE_CURSOR` env value.
     pub fn get_show_hardware_cursor(&self) -> bool {
-        self.get_show_hardware_cursor_with_env(&std::env::vars().collect())
+        self.get_show_hardware_cursor_with_env(&maho_support::utf8_env())
     }
 
     /// `get_show_hardware_cursor` against an explicit environment.

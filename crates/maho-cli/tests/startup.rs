@@ -674,3 +674,146 @@ fn startup_theme_registry_loads_custom_resources_and_reports_fallbacks() {
     assert_eq!(collision.name, "packaged");
     assert_eq!(collision.loser_path, duplicate_path.to_string_lossy());
 }
+
+#[cfg(unix)]
+mod not_utf8 {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::process::{Output, Stdio};
+
+    /// Runs mhc with a variable whose value, one whose name and a `PATH` with a folder that is not
+    /// UTF-8.
+    async fn mhc(args: &[&OsStr]) -> Output {
+        let home = tempfile::tempdir().expect("home");
+        let agent = home.path().join("agent");
+        std::fs::create_dir_all(agent.join("omo-senpi/omo-native")).expect("agent folder");
+        std::fs::create_dir(home.path().join(".omo")).expect("state folder");
+        for done in [
+            home.path().join(".omo/onboarding-completed"),
+            agent.join("omo-senpi/omo-native/onboarding-completed"),
+        ] {
+            std::fs::write(done, "{}\n").expect("onboarding");
+        }
+        let models = serde_json::json!({"providers": {"offline": {
+            "api": "openai-completions", "baseUrl": "http://127.0.0.1:9/v1", "apiKey": "fixture",
+            "models": [{"id": "offline", "reasoning": false, "input": ["text"],
+                "contextWindow": 128_000, "maxTokens": 4096}]
+        }}});
+        std::fs::write(agent.join("models.json"), models.to_string()).expect("models");
+        let mut path = std::env::var_os("PATH").unwrap_or_default().into_vec();
+        path.extend_from_slice(b":/opt/\xff/bin");
+        let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+            .args(args)
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("MAHO_CODING_AGENT_DIR", &agent)
+            .env("PATH", OsString::from_vec(path))
+            .env("BAD_VALUE", OsStr::from_bytes(b"\xff"))
+            .env(OsStr::from_bytes(b"BAD_NAME_\xff"), "x")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start mhc");
+        tokio::time::timeout(std::time::Duration::from_secs(60), child.wait_with_output())
+            .await
+            .expect("mhc ended")
+            .expect("output")
+    }
+
+    #[tokio::test]
+    async fn variables_that_are_not_utf8_do_not_stop_mhc() {
+        let print = [
+            "-p",
+            "--offline",
+            "--no-session",
+            "--model",
+            "offline/offline",
+            // Answered without a model.
+            "/todo help",
+        ];
+        for args in [&["--version"][..], &print] {
+            let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+            let output = mhc(&args).await;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+            assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+        }
+    }
+
+    /// A first start, its host child, and both after a handoff take the same variables: `LC_X` is on the
+    /// daemon's list, `DB_PASSWORD` is not, and a name that is not UTF-8 cannot be on it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn every_host_process_gets_only_allowed_variables_that_are_not_utf8() {
+        async fn host(home: &std::path::Path, args: &[&str]) -> Output {
+            let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+                .arg("host")
+                .args(args)
+                .arg("--json")
+                .current_dir(home)
+                .env_clear()
+                .env("HOME", home)
+                .env("MAHO_CODING_AGENT_DIR", home.join("agent"))
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("LC_X", OsStr::from_bytes(b"\xff"))
+                .env("DB_PASSWORD", OsStr::from_bytes(b"p\xff"))
+                .env(OsStr::from_bytes(b"LC_\xff"), "x")
+                .stdin(Stdio::null())
+                .output();
+            tokio::time::timeout(std::time::Duration::from_secs(90), child)
+                .await
+                .expect("the host command ended")
+                .expect("run the host command")
+        }
+        /// The environments of the supervisor a host command named and of its children.
+        fn environments(output: &Output) -> Result<Vec<Vec<Vec<u8>>>, String> {
+            let failed = || format!("{output:?}");
+            let reply: serde_json::Value =
+                serde_json::from_slice(&output.stdout).map_err(|_| failed())?;
+            let pid = reply["pid"].as_u64().ok_or_else(failed)?;
+            let pid = u32::try_from(pid).map_err(|_| failed())?;
+            let children = crate::session_runtime_worker::children(pid);
+            if children.is_empty() {
+                return Err(format!("no host child: {}", failed()));
+            }
+            [pid]
+                .into_iter()
+                .chain(children)
+                .map(|pid| -> Result<Vec<Vec<u8>>, String> {
+                    let environment = std::fs::read(format!("/proc/{pid}/environ"))
+                        .map_err(|error| format!("{pid}: {error}"))?;
+                    let entries = environment.split(|byte| *byte == 0);
+                    Ok(entries.map(<[u8]>::to_vec).collect())
+                })
+                .collect()
+        }
+        let home = tempfile::tempdir().expect("home");
+        std::fs::create_dir(home.path().join("agent")).expect("agent folder");
+        let started = environments(&host(home.path(), &["ensure"]).await);
+        let replaced = environments(&host(home.path(), &["handoff"]).await);
+        // Before any check, so that a failed one leaves no host behind.
+        let stopped = host(home.path(), &["stop", "--force"]).await;
+        for environments in [started, replaced] {
+            for environment in environments.expect("a ready host and its child") {
+                assert!(environment.contains(&b"LC_X=\xff".to_vec()));
+                assert!(!environment.iter().any(|entry| {
+                    entry.starts_with(b"DB_PASSWORD=") || entry.starts_with(b"LC_\xff=")
+                }));
+            }
+        }
+        assert!(stopped.status.success(), "{stopped:?}");
+    }
+
+    #[tokio::test]
+    async fn an_argument_that_is_not_utf8_is_named() {
+        let output = mhc(&[OsStr::new("-p"), OsStr::from_bytes(b"a\xffb")]).await;
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "Argument 2 is not valid UTF-8: a\u{FFFD}b\n"
+        );
+    }
+}

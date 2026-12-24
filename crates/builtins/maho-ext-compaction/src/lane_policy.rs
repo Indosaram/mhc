@@ -82,7 +82,8 @@ const PROVIDER_ENV_PREFIX: &str = "SENPI_CLAUDE_SDK_OAUTH_";
 fn provider_settings(
     snapshot: &maho_core::settings_snapshot::SettingsSnapshot,
 ) -> maho_ext_anthropic_subscription::settings::ProviderSettings {
-    let environment: std::collections::BTreeMap<String, String> = std::env::vars()
+    let environment: std::collections::BTreeMap<String, String> = maho_support::utf8_env()
+        .into_iter()
         .filter(|(name, _)| name.starts_with(PROVIDER_ENV_PREFIX))
         .collect();
     maho_ext_anthropic_subscription::settings::load(

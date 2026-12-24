@@ -105,7 +105,7 @@ async fn repeated_goal_updates_leave_one_visible_card_and_one_expansion_recipien
     assert!(paint.contains("[card:512]"));
     eprintln!(
         "RP2_OWNER {}",
-        serde_json::json!({"tag": "recipients", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"visible":paint.matches("[card:").count(),"last":paint.matches("[card:512]").count(),"recipients":calls,"expanded":f.mode.tools_expanded}})
+        serde_json::json!({"tag": "recipients", "argv": maho_support::args_lossy().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"visible":paint.matches("[card:").count(),"last":paint.matches("[card:512]").count(),"recipients":calls,"expanded":f.mode.tools_expanded}})
     );
     assert_eq!(calls, [(512, f.mode.tools_expanded)]);
 }
@@ -151,7 +151,7 @@ async fn replacement_preserves_status_stream_position_and_rebuilt_dispatch() {
     let rebuilt = f.toggle();
     eprintln!(
         "RP2_OWNER {}",
-        serde_json::json!({"tag": "card-order", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"offsets":(["[card:1]","[card:2]","[card:3]","[card:5]","status-boundary","[card:6]","stream-tail"].map(|s|paint.find(s))),"retired":paint.find("[card:4]"),"calls":calls,"rebuilt":rebuilt}})
+        serde_json::json!({"tag": "card-order", "argv": maho_support::args_lossy().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"offsets":(["[card:1]","[card:2]","[card:3]","[card:5]","status-boundary","[card:6]","stream-tail"].map(|s|paint.find(s))),"retired":paint.find("[card:4]"),"calls":calls,"rebuilt":rebuilt}})
     );
     assert_eq!(rebuilt, [1, 2, 3, 5, 6].map(|n| (n, f.mode.tools_expanded)));
 }

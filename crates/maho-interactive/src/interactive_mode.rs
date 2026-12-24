@@ -7112,7 +7112,8 @@ impl InteractiveMode {
             let config_path =
                 std::path::Path::new(&self.session.agent_dir()).join("keybindings.json");
             let editor_command = self.keybindings_editor_override.clone().or_else(|| {
-                let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+                let env: std::collections::BTreeMap<String, String> =
+                    maho_support::utf8_env().into_iter().collect();
                 crate::keybindings_command::resolve_editor_command(&env)
             });
             let Some(editor_command) = editor_command else {
@@ -14514,7 +14515,7 @@ impl InteractiveMode {
                         .map(|deadline| Box::new(move || deadline()) as Box<dyn Fn() -> u64>),
                     pending_count,
                     theme: self.theme.clone(),
-                    env: std::env::vars().collect(),
+                    env: maho_support::utf8_env(),
                     mouse_capture_active: self.terminal_mouse_mode() != "off",
                     on_option_click: Some(Box::new(move |index| {
                         actions
@@ -17272,7 +17273,7 @@ mod tests {
             let consumed = InteractiveMode::entry_message_count(&entry);
             eprintln!(
                 "RP2_OWNER {}",
-                serde_json::json!({"tag": "projection", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"entry":entry,"count":consumed,"materialized":session_entry_to_context_messages(&entry)}})
+                serde_json::json!({"tag": "projection", "argv": maho_support::args_lossy().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"entry":entry,"count":consumed,"materialized":session_entry_to_context_messages(&entry)}})
             );
             assert_eq!(consumed, session_entry_to_context_messages(&entry).len());
         }
@@ -17561,7 +17562,7 @@ mod tests {
 
         eprintln!(
             "RP2_OWNER {}",
-            serde_json::json!({"tag": "weak", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"strong":released.strong_count(),"upgrade":released.upgrade().is_some(),"ordered":history.ordered.len(),"calls":*calls.borrow()}})
+            serde_json::json!({"tag": "weak", "argv": maho_support::args_lossy().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"strong":released.strong_count(),"upgrade":released.upgrade().is_some(),"ordered":history.ordered.len(),"calls":*calls.borrow()}})
         );
         assert!(released.upgrade().is_none());
         assert_eq!(history.ordered.len(), 3);

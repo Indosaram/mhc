@@ -12,9 +12,14 @@ const USAGE: &str =
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    let mut argv = std::env::args();
-    let program = argv.next().unwrap_or_default();
-    let args = maho_lsp::mcp::alias_args(&maho_lsp::mcp::program_stem(&program), argv.collect());
+    let program = maho_support::args_lossy().next().unwrap_or_default();
+    let args = match maho_support::utf8_args() {
+        Ok(args) => maho_lsp::mcp::alias_args(&maho_lsp::mcp::program_stem(&program), args),
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(2);
+        }
+    };
     match args.first().map(String::as_str) {
         Some("mcp") => run_mcp().await,
         Some("--version" | "-V") => {

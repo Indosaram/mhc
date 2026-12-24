@@ -66,8 +66,21 @@ pub fn env_from(pairs: &[(&str, &str)]) -> Env {
         .collect()
 }
 
+/// The process environment itself, without the overrides.
+pub(crate) fn inherited() -> Env {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        maho_support::utf8_env()
+    }
+    // The browser build has no process environment, and maho-support does not build there.
+    #[cfg(target_arch = "wasm32")]
+    {
+        Env::new()
+    }
+}
+
 pub fn current() -> Env {
-    let mut env: Env = std::env::vars().collect();
+    let mut env = inherited();
     OVERRIDES.with(|stack| {
         for layer in stack.borrow().iter() {
             for (k, v) in layer {

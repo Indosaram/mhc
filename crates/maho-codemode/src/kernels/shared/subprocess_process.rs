@@ -98,14 +98,16 @@ impl SubprocessProcess {
         args: &[String],
         cwd: &Path,
         env: &std::collections::HashMap<String, String>,
+        non_utf8_env: &[(String, std::ffi::OsString)],
     ) -> Result<Self, ProcessError> {
-        Self::spawn_with_frame_token(command, args, cwd, env, None)
+        Self::spawn_with_frame_token(command, args, cwd, env, non_utf8_env, None)
     }
     pub fn spawn_with_frame_token(
         command: &str,
         args: &[String],
         cwd: &Path,
         env: &std::collections::HashMap<String, String>,
+        non_utf8_env: &[(String, std::ffi::OsString)],
         token: Option<String>,
     ) -> Result<Self, ProcessError> {
         let mut command = tokio::process::Command::new(command);
@@ -113,6 +115,7 @@ impl SubprocessProcess {
             .args(args)
             .current_dir(cwd)
             .env_clear()
+            .envs(non_utf8_env.iter().map(|(name, value)| (name, value)))
             .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

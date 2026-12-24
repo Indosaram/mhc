@@ -191,6 +191,34 @@ fn exact_env_child_sees_only_the_supplied_variables() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_value_that_is_not_utf8_reaches_the_child_and_the_text_environment_wins() {
+    use std::os::unix::ffi::OsStringExt;
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&output);
+    let mut options = PtySessionOptions::new("/bin/sh")
+        .arg("-c")
+        .arg("printf '%s|%s' \"$DATA\" \"$BOTH\"")
+        .env("BOTH", "text")
+        .exact_env();
+    options.non_utf8_env = ["DATA", "BOTH"]
+        .map(|name| {
+            (
+                name.to_owned(),
+                std::ffi::OsString::from_vec(b"/d/caf\xe9".to_vec()),
+            )
+        })
+        .into();
+    let mut session = PtySession::start(options, move |chunk| {
+        seen.lock().unwrap().extend_from_slice(chunk)
+    })
+    .unwrap();
+
+    assert_eq!(session.wait().unwrap().exit_code, Some(0));
+    assert_eq!(output.lock().unwrap().as_slice(), b"/d/caf\xe9|text");
+}
+
 /// `NUMBER_OF_PROCESSORS` is stored in the machine's registry environment on every Windows, so it
 /// comes back through the registry merge unless the environment is exact.
 #[cfg(windows)]

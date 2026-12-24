@@ -249,7 +249,7 @@ pub fn env_value(suffix: &str, env: &HashMap<String, String>) -> Option<String> 
 }
 
 fn current_env() -> HashMap<String, String> {
-    std::env::vars().collect()
+    maho_support::utf8_env()
 }
 
 #[cfg(test)]

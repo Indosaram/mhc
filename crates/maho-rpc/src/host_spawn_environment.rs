@@ -86,8 +86,28 @@ fn identity(paths: &HostDaemonPaths, instance_id: &str, generation: u64) -> Host
     ])
 }
 
+/// Gives a host process exactly `env`, and the variables of this process that the daemon may have
+/// but whose value is not UTF-8, so `env` cannot hold them. The one place for a first start, the host
+/// child of a supervisor and a successor: none of them may keep a variable the others drop.
+pub(crate) fn set_host_environment(
+    command: &mut tokio::process::Command,
+    env: impl IntoIterator<Item = (String, String)>,
+) {
+    let platform = if cfg!(windows) {
+        "win32"
+    } else {
+        std::env::consts::OS
+    };
+    command
+        .env_clear()
+        .envs(maho_support::non_utf8_env(|name| {
+            daemon_env_is_allowed(name, platform)
+        }))
+        .envs(env);
+}
+
 fn process_env() -> BTreeMap<String, String> {
-    std::env::vars().collect()
+    maho_support::utf8_env().into_iter().collect()
 }
 
 pub fn initial_host_environment(

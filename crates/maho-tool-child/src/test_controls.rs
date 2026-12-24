@@ -63,7 +63,7 @@ pub struct TestControls {
 
 /// The process environment in the shape `read_test_controls` takes (`process.env` upstream).
 pub fn process_env() -> HashMap<String, String> {
-    std::env::vars().collect()
+    maho_support::utf8_env()
 }
 
 pub fn read_test_controls(env: &HashMap<String, String>) -> TestControls {

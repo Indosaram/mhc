@@ -49,7 +49,11 @@ pub async fn resolve_context_image_gen_auth(
             registry: ctx.model_registry.clone(),
         }) as std::sync::Arc<dyn ImageGenAuthRegistry>
     };
-    Ok(resolve_image_gen_auth(registry.as_ref(), &std::env::vars().collect()).await)
+    Ok(resolve_image_gen_auth(
+        registry.as_ref(),
+        &maho_support::utf8_env().into_iter().collect(),
+    )
+    .await)
 }
 /// Builds the ordered candidate stream for the context registry (or the test override).
 pub fn context_image_gen_candidates(
@@ -65,7 +69,10 @@ pub fn context_image_gen_candidates(
             registry: ctx.model_registry.clone(),
         }) as std::sync::Arc<dyn ImageGenAuthRegistry>
     };
-    Ok(image_gen_candidates(registry, std::env::vars().collect()))
+    Ok(image_gen_candidates(
+        registry,
+        maho_support::utf8_env().into_iter().collect(),
+    ))
 }
 struct ContextAuthRegistry {
     stored_api_key: bool,

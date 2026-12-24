@@ -72,9 +72,8 @@ pub async fn start_successor_gated(
         .collect();
     let env = options.env;
     let configure = |command: &mut tokio::process::Command| {
+        crate::host_spawn_environment::set_host_environment(command, env);
         command
-            .env_clear()
-            .envs(env)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(stderr);
