@@ -1,6 +1,6 @@
 //! Where a host request proves endpoint keys from (senpi `rpc/host-request-key-root.ts`, senpi#3815): the caller's
 //! explicit `--rpc-key-root`, then a gc's explicit target directory (it dials that directory's endpoints, whose
-//! hosts published their records there), then an enclosing key root, `SENPI_RPC_KEY_ROOT`, and finally the
+//! hosts published their records there), then an enclosing key root, `<PREFIX>_RPC_KEY_ROOT`, and finally the
 //! target's agent dir.
 use crate::host_runner::HostRequest;
 use std::path::{Path, PathBuf};
@@ -56,7 +56,8 @@ mod tests {
         .await;
         assert_eq!(enclosed.0, Path::new("/gc-target"));
         assert_eq!(enclosed.1, Path::new("/caller"));
-        if std::env::var_os("SENPI_RPC_KEY_ROOT").is_none() {
+        let env = maho_core::config::current_env();
+        if maho_core::brand::env_value("RPC_KEY_ROOT", &env).is_none() {
             assert_eq!(
                 host_request_key_root(&status("/target"), None),
                 Path::new("/target")

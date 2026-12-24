@@ -11,6 +11,15 @@ pub const PROJECT_FILE_MAX_BYTES: usize = 512 * 1024;
 const INSTRUCTION_FILE_NAMES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 const EXCLUDED_SEGMENTS: [&str; 2] = [".git", "node_modules"];
 
+/// Case is ignored on every OS, because the volume may ignore it; Windows also drops trailing dots
+/// and spaces from a name.
+fn is_excluded_segment(segment: &str) -> bool {
+    let name = segment.trim_end_matches(['.', ' ']);
+    EXCLUDED_SEGMENTS
+        .iter()
+        .any(|excluded| name.eq_ignore_ascii_case(excluded))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectFilePath {
     pub relative: String,
@@ -23,11 +32,7 @@ pub fn parse_project_file_path(input: &str) -> Option<ProjectFilePath> {
     }
     let segments: Vec<String> = input.split('/').map(str::to_owned).collect();
     for segment in &segments {
-        if segment.is_empty()
-            || segment == "."
-            || segment == ".."
-            || EXCLUDED_SEGMENTS.contains(&segment.as_str())
-        {
+        if segment.is_empty() || segment == "." || segment == ".." || is_excluded_segment(segment) {
             return None;
         }
     }
@@ -53,8 +58,8 @@ pub enum ResolvedProjectFile {
     Refused,
 }
 
-/// Whether `requested` reached `.git` or `node_modules` under another spelling (another case, or a
-/// Windows short name), which the check of the requested text cannot see.
+/// Whether `requested` reached `.git` or `node_modules` under another spelling, such as a Windows
+/// short name, which the check of the requested text cannot see.
 fn reaches_excluded_folder(requested: &str, real: &Path) -> bool {
     real.file_name().is_some_and(|name| {
         name != requested
@@ -173,6 +178,19 @@ mod tests {
         assert!(parse_project_file_path("../AGENTS.md").is_none());
         assert!(parse_project_file_path(".git/AGENTS.md").is_none());
         assert!(parse_project_file_path("node_modules/pkg/CLAUDE.md").is_none());
+        for other_spelling in [
+            ".GIT/AGENTS.md",
+            "sub/.Git/AGENTS.md",
+            "Node_Modules/pkg/CLAUDE.md",
+            ".git./AGENTS.md",
+            ".git /AGENTS.md",
+        ] {
+            assert!(
+                parse_project_file_path(other_spelling).is_none(),
+                "{other_spelling}"
+            );
+        }
+        assert!(parse_project_file_path(".github/AGENTS.md").is_some());
         assert!(parse_project_file_path(".omo/rules").is_none());
         assert!(parse_project_file_path("sub/.omo/omo.jsonc").is_none());
         assert!(parse_project_file_path("README.md").is_none());
@@ -209,9 +227,12 @@ mod tests {
         assert_eq!(read(&upper), "second");
         assert_eq!(read(&lower), if ignores_case { "second" } else { "first" });
 
-        // Another spelling of an excluded folder opens nothing where it is that folder.
+        // The skill verbs do not go through the parser, so the resolver refuses another spelling too.
         std::fs::create_dir(dir.path().join(".git")).expect("git folder");
-        let file = parse_project_file_path(".GIT/AGENTS.md").expect("listed path");
+        let file = ProjectFilePath {
+            relative: ".GIT/AGENTS.md".to_owned(),
+            segments: vec![".GIT".to_owned(), "AGENTS.md".to_owned()],
+        };
         let resolved = resolve_project_file(dir.path(), &file)
             .await
             .expect("resolve");

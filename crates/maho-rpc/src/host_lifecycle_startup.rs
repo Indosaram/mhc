@@ -24,6 +24,7 @@ use crate::host_startup_wire::{
 };
 #[cfg(unix)]
 use crate::host_supervisor_log::supervisor_log;
+use crate::jsonl::{JsonlLineReader, LineRecord};
 #[cfg(unix)]
 use crate::socket_ownership::{SocketFileIdentity, stat_socket_identity, unlink_owned_socket};
 #[cfg(unix)]
@@ -259,7 +260,7 @@ pub async fn read_grant_line<R: AsyncRead + Unpin>(
     budget_ms: u64,
 ) -> io::Result<()> {
     let read_fut = async {
-        let mut pending = String::new();
+        let mut lines = JsonlLineReader::new(MAX_STARTUP_EVENT_BYTES).map_err(io::Error::other)?;
         let mut buf = [0u8; MAX_STARTUP_EVENT_BYTES];
         loop {
             let bytes = stream.read(&mut buf).await?;
@@ -268,15 +269,14 @@ pub async fn read_grant_line<R: AsyncRead + Unpin>(
                     "the startup pipe closed before the publication grant",
                 ));
             }
-            pending.push_str(&String::from_utf8_lossy(&buf[..bytes]));
-            while let Some(newline) = pending.find('\n') {
-                if &pending[..newline] == expected {
-                    return Ok(());
+            for record in lines.push(&buf[..bytes]) {
+                match record {
+                    LineRecord::Line(line) if line == expected => return Ok(()),
+                    LineRecord::Line(_) => {}
+                    LineRecord::Oversized => {
+                        return Err(io::Error::other("oversized startup grant record"));
+                    }
                 }
-                pending.drain(..=newline);
-            }
-            if pending.len() > MAX_STARTUP_EVENT_BYTES {
-                return Err(io::Error::other("oversized startup grant record"));
             }
         }
     };
@@ -333,6 +333,16 @@ mod tests {
             .await
             .unwrap_err();
         assert!(over_err.to_string().contains("oversized"));
+    }
+
+    #[tokio::test]
+    async fn a_grant_split_inside_a_character_is_recognised() {
+        let line = startup_grant_line("시도");
+        let inside = line.find('도').expect("character") + 1;
+        let (first, second) = line.as_bytes().split_at(inside);
+        read_grant_line(first.chain(second), line.trim_end(), 5_000)
+            .await
+            .expect("matched");
     }
 
     #[test]
