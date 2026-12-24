@@ -5,6 +5,7 @@
 use crate::definition::{Limits, WorkflowDefinition, fingerprint, validate};
 use crate::executor::{ChildOutcome, ChildProbe, NodeExecutor, NodeRequest};
 use crate::graph::{dependency_map, downstream, wave_numbers};
+use crate::handoff::{Upstream, render};
 use crate::settings::DagSettings;
 use crate::skills::{SkillResolver, skill_prefix};
 use crate::state::{
@@ -583,7 +584,19 @@ impl WorkflowScheduler {
                     error.code, error.message
                 ));
             }
-            text.push_str(". Use workflow action=snapshot for details.");
+            text.push_str(
+                ". A node is \"completed\" when its child finished, not when the task succeeded: \
+                 read each node's output below (full text: workflow action=wait detach=false) \
+                 and verify the requested deliverable before reporting success.",
+            );
+            for id in &order {
+                let Some(node) = run.nodes.get(id) else {
+                    continue;
+                };
+                let excerpt = node.output_preview.as_deref().unwrap_or("(no output)");
+                let excerpt: String = excerpt.chars().take(300).collect();
+                text.push_str(&format!("\n- {id} [{}]: {excerpt}", node.state.as_str()));
+            }
             notices.push((
                 waker.notifier,
                 text,
@@ -607,7 +620,22 @@ impl WorkflowScheduler {
         let Some(node) = run.nodes.get_mut(id) else {
             return;
         };
-        let mut prompt = node.prompt.clone();
+        let upstream_ids: BTreeSet<&String> =
+            spec.depends_on.iter().filter(|dep| *dep != id).collect();
+        let upstream: Vec<Upstream<'_>> = upstream_ids
+            .into_iter()
+            .map(|dep| Upstream {
+                id: dep,
+                path: self.store.result_path(&run_id, dep).display().to_string(),
+                output: self.store.read_result(&run_id, dep),
+            })
+            .collect();
+        // The stored prompt keeps its placeholders; only the child's copy is rendered.
+        let (prefix, body) = match node.prompt.strip_prefix(node.skill_prefix.as_str()) {
+            Some(body) => (node.skill_prefix.as_str(), body),
+            None => ("", node.prompt.as_str()),
+        };
+        let mut prompt = format!("{prefix}{}", render(body, &upstream));
         if !node.pending_guidance.is_empty() {
             prompt.push_str("\n\n# Guidance from the user\n\n");
             prompt.push_str(&node.pending_guidance.join("\n\n"));

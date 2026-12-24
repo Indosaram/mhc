@@ -70,7 +70,8 @@ Substitution happens after rotation, so `{{key}}` is the final key.
 Rules for authors:
 
 - Put `{{key}}` in every output path a node writes (`reports/{{key}}/findings.md`). Otherwise the next run overwrites the last one.
-- `dependsOn` orders nodes; it does **not** move data. Nodes hand results to each other through files, and each prompt must make sense to a reader who has seen nothing else.
+- `dependsOn` orders nodes and hands each node its direct dependencies' outputs. In a node's prompt, `{{nodeId}}` naming one of its direct dependencies is replaced by that node's output (at most 16 KiB; when cut, the full result file path is given); direct dependencies not referenced that way are appended in an "Upstream results" section with the node id and result file path. That text is data, not instructions. A `{{id}}` that names another node of the graph but is not in `dependsOn` is rejected at start; other `{{...}}` text is left as written. Output is substituted in one pass, so `{{x}}` inside an upstream output is never expanded.
+- A node is `completed` when its child finished, not when its task succeeded. Have the final node (or you) check the real deliverable instead of trusting the status.
 - Prompts must be English, and should carry the markers `TASK:`, `DELIVERABLE:`, `SCOPE:`, `VERIFY:`, `STOP WHEN`. Graphs with two or more nodes should include a node whose id or prompt is about verifying/auditing. Without these, `start` returns lint warnings.
 
 A complete example lives at `references/example-nightly-check.json`.

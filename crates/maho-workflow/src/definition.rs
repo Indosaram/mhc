@@ -303,6 +303,21 @@ pub fn validate(definition: &WorkflowDefinition, limits: Limits) -> Vec<Validati
             }
         }
     }
+    let graph_ids: BTreeSet<&str> = counts.keys().copied().collect();
+    for node in nodes {
+        for name in
+            crate::handoff::undeclared_references(&node.prompt, &graph_ids, &node.depends_on)
+        {
+            issues.push(ValidationIssue::new(
+                "undeclared_dependency_reference",
+                format!(
+                    "node \"{}\" uses `{{{{{name}}}}}` but does not list \"{name}\" in dependsOn; only a declared dependency's output can be substituted",
+                    node.id
+                ),
+                Some(node.id.as_str()),
+            ));
+        }
+    }
     if let Some(path) = find_cycle(nodes) {
         let mut issue = ValidationIssue::new(
             "cycle",
@@ -406,6 +421,17 @@ mod tests {
             codes(&validate(&def(vec![node("a", &["zz"])]), LIMITS)),
             ["unknown_dependency"]
         );
+        let mut undeclared = node("b", &[]);
+        undeclared.prompt = "{{a}}{{x}}".into();
+        assert_eq!(
+            codes(&validate(
+                &def(vec![node("a", &[]), undeclared.clone()]),
+                LIMITS
+            )),
+            ["undeclared_dependency_reference"]
+        );
+        undeclared.depends_on = vec!["a".into()];
+        assert!(validate(&def(vec![node("a", &[]), undeclared]), LIMITS).is_empty());
         let cyc = def(vec![node("a", &["b"]), node("b", &["a"])]);
         assert_eq!(codes(&validate(&cyc, LIMITS)), ["cycle"]);
     }

@@ -894,6 +894,45 @@ async fn acceptance_17_skills_prepended_once() {
 }
 
 #[tokio::test]
+async fn dependent_child_receives_upstream_output_and_stored_prompt_keeps_placeholder() {
+    let mut h = harness();
+    let mut b = node("b", &["a"]);
+    b.prompt = "join {{a}}".into();
+    let out = h
+        .scheduler
+        .start(&h.caller, def("handoff", vec![node("a", &[]), b]))
+        .expect("start");
+    let a = h.next_start().await;
+    h.exec.complete(&a.task);
+    let b = h.next_start().await;
+    assert!(
+        b.prompt
+            .starts_with(&format!("join result of {}\n", a.task)),
+        "{}",
+        b.prompt
+    );
+    assert!(b.prompt.contains(&"a.txt"));
+    let record = h.scheduler.store().load(&out.run.run_id).expect("record");
+    assert_eq!(record.nodes["b"].prompt, "join {{a}}");
+    assert_eq!(record.definition.nodes[1].prompt, "join {{a}}");
+}
+
+#[tokio::test]
+async fn placeholder_naming_an_undeclared_node_is_rejected_at_start() {
+    let h = harness();
+    let mut b = node("b", &[]);
+    b.prompt = "join {{a}} {{ template }}".into();
+    let error = h
+        .scheduler
+        .start(&h.caller, def("undeclared", vec![node("a", &[]), b]))
+        .expect_err("rejected");
+    assert_eq!(error.code, "invalid_definition");
+    assert_eq!(error.errors[0].code, "undeclared_dependency_reference");
+    assert_eq!(error.node_ids, ["b"]);
+    assert!(h.scheduler.list(&h.caller.session_id).is_empty());
+}
+
+#[tokio::test]
 async fn acceptance_18_recovery_reattaches_live_children() {
     let mut h = harness();
     let out = h

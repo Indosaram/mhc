@@ -177,7 +177,7 @@ pub fn parameters() -> Value {
     })
 }
 
-pub const DESCRIPTION: &str = "Run a dependency graph of delegated tasks. Each node is one subagent task (`category` or `subagent_type`); `dependsOn` only orders nodes, it passes no data, so every prompt must stand alone (later nodes read earlier results from the workspace). \
+pub const DESCRIPTION: &str = "Run a dependency graph of delegated tasks. Each node is one subagent task (`category` or `subagent_type`); `dependsOn` orders nodes and hands data: in a node's prompt, `{{nodeId}}` naming one of its direct dependencies is replaced by that node's output (capped at 16 KiB, with the full file path when cut), and every direct dependency's output or result file is appended in a labeled data-only section. `{{id}}` naming a graph node that is not a declared dependency is rejected at start. A node is `completed` when its child finished, not when the task succeeded: check each node's output before reporting success. \
 Nodes whose dependencies completed start in parallel; a failed node skips its dependents but not unrelated branches. \
 Actions: start (definition; same key + same definition reuses the run), attach, snapshot, wait (detach defaults to true: you are notified per settled node and when the run settles; detach=false blocks), cancel, retry (settled run; failed/cancelled/skipped nodes or node_id/node_ids, prompt only with one node), send (message to a node's child), amend (same key; changed nodes and their dependents re-run), guide / cancel_node (runs the user stopped), resume.";
 

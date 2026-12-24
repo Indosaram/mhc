@@ -23,6 +23,7 @@ pub mod dag;
 pub mod definition;
 pub mod executor;
 pub mod graph;
+pub mod handoff;
 pub mod rpc;
 pub mod scheduler;
 pub mod scheduler_ops;
