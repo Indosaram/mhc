@@ -45,6 +45,12 @@ Written by implementers who were given only a functional spec and the MIT base
 | give-me-tips (2026-10-27) | none | written from spec only; MIT (c) 2026 Indo Yoon; `tests/static-check.mjs` |
 | onboarding (2026-10-27) | none | written from spec only; MIT (c) 2026 Indo Yoon; ships `scripts/savings-estimate.mjs`, `scripts/init-deep-gate.mjs` and `tests/` (replacing `qa-validator.sh` / `qa-savings-fixture.sh`) |
 
+## Ported from openclaw (2026-12-24)
+
+| Skill | Source | Changes made in mhc |
+| --- | --- | --- |
+| test-audit | `openclaw/openclaw` @ `a05f2cf174d3cfd347633f213d8ec741e6e74ce0`, `.agents/skills/test-audit/` (MIT, Copyright (c) 2026 OpenClaw Foundation; the skill carries its `LICENSE`) | frontmatter `description` rewritten; links to openclaw docs and skills replaced by the `programming` and `review-work` skills; pnpm/Vitest/openclaw gate commands replaced by the repository's own checks |
+
 ## Removed
 
 - `mass-ulw` (2026-10-27): dropped from the bundle and listed under `retired` in

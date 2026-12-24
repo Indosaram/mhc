@@ -32,6 +32,7 @@
     "refactor",
     "remove-ai-slops",
     "review-work",
+    "test-audit",
     "ultimate-browsing",
     "ultrawork",
     "ulw-execute",
@@ -50,7 +51,7 @@
     "AGENTS.md": {
       "path": "skills/AGENTS.md",
       "source": "packages/omo-senpi/skills/AGENTS.md",
-      "sha256": "eac53dc7f3d7704d54b0b1568cfa38b0160a8cc4298fb5736e79b1bf4d2dcf66",
+      "sha256": "f968f83b47bb39c5976b68937f3c049d8509fcf2eaae2b5378b03765ac047b18",
       "note": "Pool-root developer doc with mhc-specific routing notes; not a staged skill."
     }
   },
@@ -2935,6 +2936,32 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/review-work/SKILL.md"
       }
     ],
+    "test-audit": [
+      {
+        "path": "CAMPAIGN.md",
+        "bytes": 4193,
+        "sha256": "27d1bea5dc0596a1fae15e83cccddd0f0c573132ff9109596870f8fa078464b6",
+        "source": "openclaw@a05f2cf1:.agents/skills/test-audit/CAMPAIGN.md (MIT)"
+      },
+      {
+        "path": "LICENSE",
+        "bytes": 1076,
+        "sha256": "9efd316ecf1c4c60f6fd5d26433142fff2b6794d7d328e9bc6179b29bf9c82a4",
+        "source": "openclaw@a05f2cf1:LICENSE (MIT)"
+      },
+      {
+        "path": "SKILL.md",
+        "bytes": 2596,
+        "sha256": "d747d94d9eef4e6805535613bc7aa18d08011a6f3d55c2ffddf646456c4962f5",
+        "source": "openclaw@a05f2cf1:.agents/skills/test-audit/SKILL.md (MIT)"
+      },
+      {
+        "path": "references/audit.md",
+        "bytes": 3029,
+        "sha256": "814ac25f1889e477975430c02e02a8ca50db739a108501ba16fe29977e6a57a7",
+        "source": "openclaw@a05f2cf1:.agents/skills/test-audit/references/audit.md (MIT)"
+      }
+    ],
     "ultimate-browsing": [
       {
         "path": "ATTRIBUTION.md",
@@ -4110,6 +4137,7 @@
     "refactor",
     "remove-ai-slops",
     "review-work",
+    "test-audit",
     "ultimate-browsing",
     "ultrawork",
     "ulw-execute",
@@ -7136,8 +7164,8 @@
     "invocation": "bun tools/package-native.mjs --binary <mhc> --output <install> --skill-source latest --git-bash-binary <omo-git-bash> --omowright-runtime <materialized runtime dir>; the installed mhc then resolves the staged tree through crates/maho-skills/src/root.rs (bundled skill root beside the executable)."
   },
   "contentBinding": {
-    "files": 661,
-    "declaredSha256": 661,
+    "files": 665,
+    "declaredSha256": 665,
     "unbound": 0,
     "mechanism": "The skills map declares each selected skill's complete file set; staging refuses a set that differs (a missing or extra file is `latest overlay is incomplete`). Every staged file is hashed into the package manifest at stage time, and every declared sha256 is checked against the overlay bytes before staging."
   }
