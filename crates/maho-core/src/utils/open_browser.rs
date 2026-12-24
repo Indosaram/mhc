@@ -4,8 +4,10 @@
 //! Unlike senpi, a launcher that cannot be started is reported, so the caller can say why nothing
 //! opened. One that starts and fails later is not seen: always show the link as well.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::io;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// A program and the arguments that go before the target.
@@ -35,13 +37,30 @@ impl std::error::Error for OpenError {}
 
 /// Opens `target` with the first launcher of this system that starts, detached from this process.
 pub fn open_browser(target: &str) -> Result<(), OpenError> {
-    let os = std::env::consts::OS;
-    let wsl = maho_tui::wsl_session::is_wsl_session(
+    let launchers = launchers(std::env::consts::OS, is_wsl());
+    open_with(target.as_ref(), launchers, spawn_detached)
+}
+
+/// [`open_browser`] for a file of this system, given by its absolute path.
+pub fn open_file(path: &Path) -> Result<(), OpenError> {
+    let launchers = file_launchers(std::env::consts::OS, is_wsl());
+    open_with(path.as_os_str(), launchers, spawn_detached)
+}
+
+fn is_wsl() -> bool {
+    maho_tui::wsl_session::is_wsl_session(
         &maho_support::utf8_env(),
-        os,
-        std::path::Path::new("/proc/version"),
-    );
-    open_with(target, launchers(os, wsl), spawn_detached)
+        std::env::consts::OS,
+        Path::new("/proc/version"),
+    )
+}
+
+/// [`launchers`] without the Windows program of WSL: it starts, but cannot find a Linux path.
+/// `wslview` translates the path itself.
+fn file_launchers(os: &str, wsl: bool) -> impl Iterator<Item = &'static Launcher> {
+    launchers(os, wsl)
+        .iter()
+        .filter(|(program, _)| *program != "rundll32.exe")
 }
 
 /// The launchers of `os` (`std::env::consts::OS`) in the order they are tried. WSL prefers the
@@ -61,13 +80,13 @@ fn launchers(os: &str, wsl: bool) -> &'static [Launcher] {
 }
 
 fn open_with(
-    target: &str,
-    launchers: &[Launcher],
-    mut spawn: impl FnMut(&str, &[&str]) -> io::Result<()>,
+    target: &OsStr,
+    launchers: impl IntoIterator<Item = &'static Launcher>,
+    mut spawn: impl FnMut(&str, &[&OsStr]) -> io::Result<()>,
 ) -> Result<(), OpenError> {
     let mut failures = Vec::new();
     for (program, leading) in launchers {
-        let mut args = leading.to_vec();
+        let mut args: Vec<&OsStr> = leading.iter().map(OsStr::new).collect();
         args.push(target);
         match spawn(program, &args) {
             Ok(()) => return Ok(()),
@@ -77,7 +96,7 @@ fn open_with(
     Err(OpenError(failures))
 }
 
-fn spawn_detached(program: &str, args: &[&str]) -> io::Result<()> {
+fn spawn_detached(program: &str, args: &[&OsStr]) -> io::Result<()> {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -105,6 +124,7 @@ fn spawn_detached(program: &str, args: &[&str]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
 
     const URL: &str = "https://example.com/login?a=1&b=2";
 
@@ -115,8 +135,9 @@ mod tests {
         installed: Option<&str>,
     ) -> (Result<(), OpenError>, Vec<String>) {
         let mut attempts = Vec::new();
-        let result = open_with(URL, launchers(os, wsl), |program, args| {
-            attempts.push(format!("{program} {}", args.join(" ")));
+        let result = open_with(URL.as_ref(), launchers(os, wsl), |program, args| {
+            let args = args.join(OsStr::new(" "));
+            attempts.push(format!("{program} {}", args.display()));
             if installed == Some(program) {
                 Ok(())
             } else {
@@ -169,9 +190,39 @@ mod tests {
     }
 
     #[test]
+    fn a_file_path_is_one_argument_whatever_it_contains() {
+        let path = r"C:\a & b\x.html";
+        let mut started = Vec::new();
+        open_with(
+            path.as_ref(),
+            file_launchers("windows", false),
+            |program, args| {
+                started.push((program.to_owned(), args.join(OsStr::new("|"))));
+                Ok(())
+            },
+        )
+        .expect("rundll32 starts");
+        assert_eq!(
+            started,
+            [(
+                "rundll32".to_owned(),
+                OsString::from(format!("url.dll,FileProtocolHandler|{path}"))
+            )]
+        );
+    }
+
+    #[test]
+    fn a_linux_file_is_not_given_to_a_windows_program_on_wsl() {
+        let programs: Vec<&str> = file_launchers("linux", true)
+            .map(|(program, _)| *program)
+            .collect();
+        assert_eq!(programs, ["wslview", "xdg-open", "gio"]);
+    }
+
+    #[test]
     fn wsl_without_windows_programs_falls_back_to_the_linux_browser() {
         let mut attempts = Vec::new();
-        open_with(URL, launchers("linux", true), |program, _| {
+        open_with(URL.as_ref(), launchers("linux", true), |program, _| {
             attempts.push(program.to_owned());
             match program {
                 "xdg-open" => Ok(()),
@@ -188,7 +239,7 @@ mod tests {
     fn a_launcher_that_does_not_start_is_an_error() {
         let directory = tempfile::tempdir().expect("directory");
         let missing = directory.path().join("missing");
-        let error = spawn_detached(missing.to_str().expect("UTF-8 path"), &[URL])
+        let error = spawn_detached(missing.to_str().expect("UTF-8 path"), &[OsStr::new(URL)])
             .expect_err("the program does not exist");
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }

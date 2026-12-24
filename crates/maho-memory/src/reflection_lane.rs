@@ -3237,6 +3237,7 @@ mod tests {
         // The child is a whole session: its agent home stays writable, the store does not.
         let home = store.memory_root().join("home");
         let bound = |flag: &str, path: &Path| {
+            let path = maho_support::canonicalize_lenient(path);
             let path = path.to_string_lossy().into_owned();
             launches[0]
                 .wrapper

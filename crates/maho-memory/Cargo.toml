@@ -9,6 +9,8 @@ autotests = false
 
 [dependencies]
 maho-config = { path = "../maho-config" }
+# `/palace` opens its page with the shared launcher (`utils::open_browser`).
+maho-core = { path = "../maho-core" }
 # Clears the git variables a store must not inherit, and tells whether the holder of a lock still runs.
 maho-support = { path = "../maho-support" }
 maho-ext-api = { path = "../maho-ext-api" }
