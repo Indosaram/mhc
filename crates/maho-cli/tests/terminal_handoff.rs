@@ -288,6 +288,51 @@ fn a_copy_in_the_terminal_ui_reaches_the_terminal() {
     assert!(copied.contains("Copied task"), "{copied}");
 }
 
+/// The entry shares its renderer with the mode, which mounts the side column in it, and hands the
+/// new one over when the TUI mode changes. The debug key renders while the renderer is shared, and
+/// its log tells how many columns the mode left for the transcript.
+#[test]
+fn the_debug_key_sees_the_side_column_of_the_mounted_renderer() {
+    let home = tempfile::tempdir().expect("home");
+    let mut command = isolated(env!("CARGO_BIN_EXE_mhc"), home.path());
+    std::fs::write(
+        home.path().join(".omo/omo.jsonc"),
+        r#"{"side_panel":{"enabled":true}}"#,
+    )
+    .expect("side panel on");
+    command.args(["--offline", "--no-session", "--no-approve"]);
+    command.args(["--model", "openai/gpt-4o", "--tui-mode", "fullscreen"]);
+    let mut session = Session::run(command);
+    session.until("SESSION");
+
+    let log = home.path().join(".omo/agent/maho-debug.log");
+    let widest = |session: &mut Session| {
+        let _ = std::fs::remove_file(&log);
+        session.send("\x1b[100;6u");
+        // A redraw may show the notice of an earlier log once more.
+        while !log.exists() {
+            session.until("Debug log written");
+        }
+        let log = std::fs::read_to_string(&log).expect("debug log");
+        log.lines()
+            .filter_map(|line| line.split_once("(w=")?.1.split_once(')')?.0.parse().ok())
+            .max()
+            .unwrap_or(0_usize)
+    };
+    let beside_column = widest(&mut session);
+    assert!((60..240).contains(&beside_column), "{beside_column}");
+
+    session.send("/settings\r");
+    session.until("Type to search");
+    session.send("tui mode");
+    session.until("Interface layout");
+    for (mode, width) in [("regular", 240), ("fullscreen", beside_column)] {
+        session.send("\r");
+        session.until(&format!("TUI mode: {mode}"));
+        assert_eq!(widest(&mut session), width, "{mode}");
+    }
+}
+
 /// Set in the copy of this test binary that stands for a starting mhc: the config value to resolve.
 const CONFIG_VALUE: &str = "MAHO_CONFIG_VALUE_PROBE";
 

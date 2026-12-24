@@ -267,6 +267,10 @@ impl ExtensionUi for LifecycleUi {
         self.runtime.assert_active()?;
         self.inner.request_render()
     }
+    fn set_side_column(&self, column: Option<ExtensionSideColumn>) -> Result<(), ExtensionFailure> {
+        self.runtime.assert_active()?;
+        self.inner.set_side_column(column)
+    }
 }
 
 impl ExtensionUiFactories for LifecycleUi {

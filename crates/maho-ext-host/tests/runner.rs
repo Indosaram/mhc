@@ -472,6 +472,10 @@ impl ExtensionUi for RenderCountingUi {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
+    fn set_side_column(&self, _: Option<ExtensionSideColumn>) -> Result<(), ExtensionFailure> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
 }
 // A repaint requested through the lifecycle wrapper reaches the bound UI; a stale runtime rejects it.
 #[test]
@@ -483,6 +487,18 @@ fn lifecycle_ui_forwards_request_render_while_active() {
     assert_eq!(inner.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     runtime.invalidate("replaced");
     assert_eq!(ui.request_render().unwrap_err().message, "replaced");
+    assert_eq!(inner.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+// Without the forward the side panel mounts nowhere, and only a debug line says so.
+#[test]
+fn lifecycle_ui_forwards_the_side_column_while_active() {
+    let inner = Arc::new(RenderCountingUi(Default::default()));
+    let runtime = ExtensionRuntime::default();
+    let ui = maho_ext_host::ui::LifecycleUi::new(inner.clone(), runtime.clone(), Arc::new(|_| {}));
+    ui.set_side_column(None).unwrap();
+    assert_eq!(inner.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    runtime.invalidate("replaced");
+    assert_eq!(ui.set_side_column(None).unwrap_err().message, "replaced");
     assert_eq!(inner.0.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 fn extension(path: &str, kind: EventKind, handler: ExtensionHandler) -> LoadedExtension {

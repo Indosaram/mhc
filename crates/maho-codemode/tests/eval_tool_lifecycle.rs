@@ -1,4 +1,5 @@
 use maho_codemode::{
+    environments::js_environments::{JsEnvironments, JsEnvironmentsOptions},
     extension::session_manager_proxy::{
         SessionDisposeFuture, SessionManagerLifecycle, SessionManagerProxy,
     },
@@ -609,4 +610,93 @@ fn description_teaches_resolved_run_budget_and_detached_capacity() {
         "{}",
         tool.description
     );
+}
+
+struct InstallManager(Arc<JavaScriptKernel>, Arc<JsEnvironments>);
+impl EvalKernelManager for InstallManager {
+    fn js_environments(&self) -> Option<Arc<JsEnvironments>> {
+        Some(self.1.clone())
+    }
+    fn get_kernel(&self, _: EvalLanguage) -> EvalKernelFuture<'_, Arc<dyn EvalKernel>> {
+        Box::pin(async { Ok(self.0.clone() as Arc<dyn EvalKernel>) })
+    }
+}
+
+/// Esc in the terminal UI: the agent aborts its turn while `%bun add` waits for a registry that
+/// never answers. The installer holds the connection, so its end closes it.
+#[tokio::test]
+async fn aborting_the_turn_ends_the_package_installer() {
+    use maho_agent::{Agent, AgentOptions, AgentPromptInput, PartialAgentState};
+    use tokio::io::AsyncReadExt;
+    let limit = Duration::from_secs(30);
+    let root = tempfile::tempdir().expect("root");
+    let registry = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("registry");
+    let address = registry.local_addr().expect("address");
+    let mut env = maho_support::utf8_env();
+    env.insert("BUN_CONFIG_REGISTRY".into(), format!("http://{address}/"));
+    env.insert(
+        "BUN_INSTALL_CACHE_DIR".into(),
+        root.path().join("cache").to_string_lossy().into_owned(),
+    );
+    let kernel = Arc::new(
+        JavaScriptKernel::start(root.path(), "aborted-install", 4, None)
+            .await
+            .expect("kernel"),
+    );
+    let environments = Arc::new(JsEnvironments::new(JsEnvironmentsOptions {
+        artifacts_dir: root.path().join("artifacts"),
+        cwd: root.path().into(),
+        runtime: "bun".into(),
+        env,
+        non_utf8_env: Vec::new(),
+        settings: Default::default(),
+    }));
+    let (calls, _host_calls) = tokio::sync::mpsc::unbounded_channel();
+    let options = CreateEvalToolOptions::new(
+        Arc::new(InstallManager(kernel.clone(), environments)),
+        Arc::new(Executor(calls)),
+        Arc::new(Mutex::new(EvalDetachedCellManager::new(Default::default()))),
+        Arc::new(Images),
+    );
+    let tool = create_eval_tool(Arc::new(options)).expect("eval tool");
+    let model = json!({"id":"mock","name":"mock","api":"openai-responses","provider":"openai","baseUrl":"https://example.invalid","reasoning":false,"input":["text"],"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0},"contextWindow":8192,"maxTokens":2048});
+    let call = json!({"role":"assistant","api":"openai-responses","provider":"openai","model":"mock","timestamp":1,"stopReason":"toolUse","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}},
+        "content":[{"type":"toolCall","id":"call-1","name":"eval","arguments":{"language":"js","summary":"install","code":"%bun add fixture"}}]});
+    let call: maho_ai::types::AssistantMessage = serde_json::from_value(call).expect("call");
+    let agent = Arc::new(Agent::new(AgentOptions {
+        initial_state: Some(PartialAgentState {
+            model: Some(serde_json::from_value(model).expect("model")),
+            tools: Some(vec![
+                maho_tools::tool_definition_wrapper::wrap_tool_definition(tool, None, None),
+            ]),
+            ..Default::default()
+        }),
+        stream_fn: Some(Arc::new(move |_, _, _| {
+            let stream = maho_ai::utils::event_stream::AssistantMessageEventStream::assistant();
+            stream.push(maho_ai::types::AssistantMessageEvent::Done {
+                reason: maho_ai::types::DoneReason::ToolUse,
+                message: call.clone(),
+            });
+            stream
+        })),
+        ..Default::default()
+    }));
+    let runner = agent.clone();
+    let turn = tokio::spawn(async move { runner.prompt(AgentPromptInput::text("run")).await });
+    let (mut installer, _) = tokio::time::timeout(limit, registry.accept())
+        .await
+        .expect("installer started")
+        .expect("connection");
+    agent.abort(None);
+    tokio::time::timeout(limit, turn)
+        .await
+        .expect("turn ended")
+        .expect("join");
+    // What is left of the request, then the end of the connection (Windows may reset it).
+    let _reset = tokio::time::timeout(limit, installer.read_to_end(&mut Vec::new()))
+        .await
+        .expect("installer ended");
+    kernel.close().await.expect("close kernel");
 }
