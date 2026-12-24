@@ -1,6 +1,8 @@
 #[cfg(unix)]
-use crate::process_descendants::{signal_known, snapshot, KnownProcess};
+use crate::process_descendants::{signal_known, snapshot};
 use crate::{PtyError, PtyResult};
+#[cfg(unix)]
+use maho_support::process_probe::KnownProcess;
 #[cfg(windows)]
 use portable_pty::win::WinChildKiller;
 #[cfg(windows)]

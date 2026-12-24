@@ -164,8 +164,6 @@ fn copy_symlink_with(
     roots: Roots<'_>,
     create: impl FnOnce(&Path, &Path, bool) -> io::Result<()>,
 ) -> io::Result<()> {
-    /// winerror.h: "A required privilege is not held by the client."
-    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
     let dir = is_dir_link(file_type);
     let mut target = fs::read_link(src)?;
     if dir
@@ -175,7 +173,7 @@ fn copy_symlink_with(
         target = rebased;
     }
     match create(&target, dst, dir) {
-        Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
+        Err(error) if maho_support::is_missing_symlink_right(&error) => {
             copy_link_without_symlink(src, dst, roots)
         }
         result => result,

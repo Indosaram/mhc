@@ -1,9 +1,8 @@
 use crate::{
     accounts::{AccountSlot, assert_valid_account_name},
-    claude_cli_account_dir::{
-        MakeLink, is_missing_symlink_right, link_dir, symlink_dir, symlink_file,
-    },
+    claude_cli_account_dir::{MakeLink, link_dir, symlink_dir, symlink_file},
 };
+use maho_support::is_missing_symlink_right;
 use std::{
     fs,
     path::{Path, PathBuf},

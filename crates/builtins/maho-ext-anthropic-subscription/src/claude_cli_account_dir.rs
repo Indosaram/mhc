@@ -4,7 +4,7 @@
 //! crate; its port is in `maho_core::subscription_limits::usage_accounts`.
 use crate::{claude_cli_auth_status::logout_claude_cli, claude_cli_process::ClaudeCliRun};
 use maho_ai::utils::abort::AbortSignal;
-use maho_support::{create_dir_link, remove_dir_link};
+use maho_support::{create_dir_link, is_missing_symlink_right, remove_dir_link};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -56,12 +56,6 @@ pub fn claude_cli_shared_root(env: &BTreeMap<String, String>) -> PathBuf {
 
 /// Creates the link `path` to `target`: `(target, path)`.
 pub(crate) type MakeLink = fn(&Path, &Path) -> std::io::Result<()>;
-
-/// Windows creates symlinks only with Developer Mode or administrator rights.
-pub(crate) fn is_missing_symlink_right(error: &std::io::Error) -> bool {
-    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
-    error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD)
-}
 
 /// Links a directory with `symlink`, or with a junction when this user may not create symlinks.
 /// A junction that does not reach `target` is removed again and reported.

@@ -1,16 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub const SESSION_ENVIRONMENT_KEYS: [&str; 8] = [
-    "PI_SESSION_ID",
-    "PI_SESSION_FILE",
-    "PI_SESSION_CWD",
-    "PI_GOAL_STORE_FILE",
-    "PI_PROVIDER",
-    "PI_MODEL",
-    "PI_REASONING_LEVEL",
-    "OMO_BROWSER_ENGINE",
-];
+pub use maho_process_env::env_scrub::SESSION_ENV as SESSION_ENVIRONMENT_KEYS;
 
 /// The environment a kernel and its children inherit from the host (`senpi#5635`): `process.env`
 /// without the RPC host's supervisor hand-off, computed at each spawn.

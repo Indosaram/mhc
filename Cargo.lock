@@ -3942,6 +3942,7 @@ dependencies = [
  "maho-ext-permission-system",
  "maho-ext-tool-search",
  "maho-interactive",
+ "maho-pty",
  "maho-support",
  "maho-test-support",
  "maho-tui",

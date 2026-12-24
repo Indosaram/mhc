@@ -30,6 +30,30 @@ pub enum ProcessProbe {
     Unknown,
 }
 
+/// One process, told apart from a later one with the same pid by its start token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownProcess {
+    pub pid: u32,
+    /// The start token of [`probe`].
+    pub start: String,
+}
+
+impl KnownProcess {
+    /// The process that has `pid` now; `None` when there is none or the system does not tell its start.
+    pub fn find(pid: u32) -> Option<Self> {
+        match probe(pid) {
+            ProcessProbe::Alive { start, .. } => start.map(|start| Self { pid, start }),
+            ProcessProbe::Dead | ProcessProbe::Unknown => None,
+        }
+    }
+
+    /// Whether the pid still names this process. On Unix an exited one counts until its parent
+    /// waited for it.
+    pub fn is_running(&self) -> bool {
+        Self::find(self.pid).as_ref() == Some(self)
+    }
+}
+
 /// Looks up `pid`. Pid 0 names no single process and is [`ProcessProbe::Unknown`].
 pub fn probe(pid: u32) -> ProcessProbe {
     if pid == 0 {
@@ -207,15 +231,19 @@ fn from_wait(result: u32, start: impl FnOnce() -> Start) -> ProcessProbe {
     }
 }
 
-/// The start for a creation FILETIME (100 ns ticks since 1601). The token drops the last digit:
-/// older versions recorded the time that CIM reports, which stops at microseconds.
+/// The start token for a creation FILETIME (100 ns ticks since 1601). It drops the last digit: older
+/// versions recorded the time that CIM reports, which stops at microseconds.
+pub fn windows_start_token(ticks: u64) -> String {
+    (ticks / 10 * 10).to_string()
+}
+
 #[cfg(any(windows, test))]
 fn filetime_start(ticks: u64) -> Start {
     const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
     let started_ms = ticks
         .checked_sub(UNIX_EPOCH_TICKS)
         .map(|ticks| ticks / 10_000);
-    (Some((ticks / 10 * 10).to_string()), started_ms)
+    (Some(windows_start_token(ticks)), started_ms)
 }
 
 #[cfg(test)]

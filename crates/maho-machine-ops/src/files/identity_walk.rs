@@ -128,10 +128,10 @@ fn escape_glob(text: &str) -> String {
 /// directory is shared, so only its identity files are hidden, entry by entry ([`IdentityWalk::hides`]); an override
 /// that names it changes nothing (docs/divergences.md, IDENTITY-SHARED-HOME).
 pub async fn protected_directories() -> Result<Vec<PathBuf>, MachineOpError> {
-    let shared = canonicalize_filesystem_path(&shared_home()).await?;
+    let shared = canonicalize_filesystem_path(&shared_home()?).await?;
     let mut originals = Vec::new();
     let mut canonical = Vec::new();
-    for dir in identity_directories() {
+    for dir in identity_directories()? {
         let resolved = canonicalize_filesystem_path(&dir).await?;
         if resolved != shared {
             originals.push(dir);
