@@ -5,6 +5,7 @@
 //! encoding and refuses to edit text it cannot decode without loss.
 
 use encoding_rs::{EUC_KR, EncoderResult};
+use maho_support::text::decode_utf16;
 use std::borrow::Cow;
 use std::str::Utf8Error;
 
@@ -80,10 +81,14 @@ pub fn decode_text(bytes: &[u8]) -> Result<DecodedText<'_>, Utf8Error> {
         if units.starts_with(&[0, 0]) {
             None
         } else {
-            decode_utf16(units, u16::from_le_bytes).map(|text| (TextEncoding::Utf16Le, text))
+            decode_utf16(units, u16::from_le_bytes)
+                .ok()
+                .map(|text| (TextEncoding::Utf16Le, Cow::Owned(text)))
         }
     } else if let Some(units) = bytes.strip_prefix(&UTF16_BE_BOM) {
-        decode_utf16(units, u16::from_be_bytes).map(|text| (TextEncoding::Utf16Be, text))
+        decode_utf16(units, u16::from_be_bytes)
+            .ok()
+            .map(|text| (TextEncoding::Utf16Be, Cow::Owned(text)))
     } else {
         decode_cp949(bytes).map(|text| (TextEncoding::Cp949, text))
     };
@@ -93,15 +98,6 @@ pub fn decode_text(bytes: &[u8]) -> Result<DecodedText<'_>, Utf8Error> {
         }
         _ => Err(not_utf8),
     }
-}
-
-fn decode_utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> Option<Cow<'static, str>> {
-    let (pairs, rest) = bytes.as_chunks::<2>();
-    if !rest.is_empty() {
-        return None;
-    }
-    let units: Vec<u16> = pairs.iter().map(|pair| unit(*pair)).collect();
-    String::from_utf16(&units).ok().map(Cow::Owned)
 }
 
 /// CP949 has no marker, so it must decode without an error, hold a Hangul syllable and have no NUL.
