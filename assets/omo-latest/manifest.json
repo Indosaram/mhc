@@ -3988,8 +3988,8 @@
       },
       {
         "path": "scripts/image-diff.ts",
-        "bytes": 3771,
-        "sha256": "043a38c77b00c869f7f88de6a251483f07c17e645a8d338293f3aa9848574be1",
+        "bytes": 3880,
+        "sha256": "48ddb6898b3f8485951c9136c7656d5deab31499fcb98cb4bbbe690c89cfa511",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/visual-qa/scripts/image-diff.ts"
       },
       {
@@ -4030,8 +4030,8 @@
       },
       {
         "path": "scripts/visual-qa.mjs",
-        "bytes": 16502,
-        "sha256": "0cde7d1099dbb09d8f4a5c1cb6335d14e4fc51339692a6987c977d35440a8fc2",
+        "bytes": 16498,
+        "sha256": "0704e6ec1e19114cab31f78fb6c787275795c8153b4247b3b71cbc9b47115f85",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/visual-qa/scripts/visual-qa.mjs"
       }
     ],
