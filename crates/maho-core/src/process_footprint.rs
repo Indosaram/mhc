@@ -1,10 +1,9 @@
 //! Port of senpi packages/coding-agent/src/core/process-footprint.ts.
 //!
 //! How much memory a process really holds, read from the kernel without spawning anything. RSS keeps
-//! counting freed pages, so the footprint is reported: `RssAnon` from `/proc/<pid>/status` on Linux.
-//! The darwin (`proc_pid_rusage`) and win32 (`K32GetProcessMemoryInfo`) readers need FFI, which this
-//! crate denies (`unsafe_code = "deny"`); there `read_process_footprint` answers `None`, and the own
-//! process falls back to `VmRSS` labelled `rss` where it is readable. Every read never fails.
+//! counting freed pages, so the footprint is reported: `RssAnon` from `/proc/<pid>/status` on Linux,
+//! `phys_footprint` from `proc_pid_rusage` on macOS and `PrivateUsage` from `GetProcessMemoryInfo` on
+//! Windows. The own process falls back to `VmRSS` labelled `rss` where it is readable.
 
 /// Which kernel counter `bytes` came from; `Rss` means no footprint counter was readable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,30 +52,78 @@ fn read_status(pid: u32) -> Option<String> {
     std::fs::read_to_string(format!("/proc/{pid}/status")).ok()
 }
 
+#[cfg(target_os = "macos")]
+fn phys_footprint(usage: &libproc::pid_rusage::RUsageInfoV2) -> ProcessFootprint {
+    ProcessFootprint {
+        bytes: usage.ri_phys_footprint,
+        measure: ProcessFootprintMeasure::PhysFootprint,
+    }
+}
+
+#[cfg(windows)]
+fn private_usage(counters: &winsafe::PROCESS_MEMORY_COUNTERS_EX) -> ProcessFootprint {
+    ProcessFootprint {
+        bytes: counters.PrivateUsage as u64,
+        measure: ProcessFootprintMeasure::PrivateUsage,
+    }
+}
+
 /// The memory footprint of `pid`, or `None` when it cannot be read (the process is gone, is not ours to
 /// inspect, or this platform has no reader).
 pub fn read_process_footprint(pid: u32) -> Option<ProcessFootprint> {
     if pid == 0 {
         return None;
     }
-    if cfg!(target_os = "linux") {
-        let bytes = parse_proc_status_rss_anon(&read_status(pid)?)?;
-        return Some(ProcessFootprint {
-            bytes,
+    #[cfg(target_os = "linux")]
+    {
+        Some(ProcessFootprint {
+            bytes: parse_proc_status_rss_anon(&read_status(pid)?)?,
             measure: ProcessFootprintMeasure::RssAnon,
-        });
+        })
     }
-    None
+    #[cfg(target_os = "macos")]
+    {
+        libproc::pid_rusage::pidrusage(i32::try_from(pid).ok()?)
+            .ok()
+            .as_ref()
+            .map(phys_footprint)
+    }
+    #[cfg(windows)]
+    {
+        use winsafe::{HPROCESS, co};
+        let process =
+            HPROCESS::OpenProcess(co::PROCESS::QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        process
+            .GetProcessMemoryInfo()
+            .ok()
+            .as_ref()
+            .map(private_usage)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        None
+    }
 }
 
-/// The memory footprint of this process: RSS (`VmRSS`) when no footprint counter is readable, and zero
-/// RSS when not even that is (a platform without `/proc`).
-pub fn read_own_footprint() -> ProcessFootprint {
+/// RSS (`VmRSS`) for a kernel whose status names no anonymous memory.
+fn status_rss(status: &str) -> Option<ProcessFootprint> {
+    status_kib(status, "VmRSS").map(|kib| ProcessFootprint {
+        bytes: kib * 1024,
+        measure: ProcessFootprintMeasure::Rss,
+    })
+}
+
+/// The memory footprint of this process, its RSS when no footprint counter is readable, or `None` when
+/// not even that is.
+pub fn measure_own_footprint() -> Option<ProcessFootprint> {
     let pid = std::process::id();
-    read_process_footprint(pid).unwrap_or_else(|| ProcessFootprint {
-        bytes: read_status(pid)
-            .and_then(|status| status_kib(&status, "VmRSS"))
-            .map_or(0, |kib| kib * 1024),
+    read_process_footprint(pid).or_else(|| status_rss(&read_status(pid)?))
+}
+
+/// [`measure_own_footprint`], with zero RSS for a process that cannot be measured.
+pub fn read_own_footprint() -> ProcessFootprint {
+    measure_own_footprint().unwrap_or(ProcessFootprint {
+        bytes: 0,
         measure: ProcessFootprintMeasure::Rss,
     })
 }
@@ -92,16 +139,55 @@ mod tests {
             Some(12 * 1024)
         );
         assert_eq!(parse_proc_status_rss_anon("VmRSS:\t900 kB\n"), None);
+        assert_eq!(
+            status_rss("VmRSS:\t900 kB\n"),
+            Some(ProcessFootprint {
+                bytes: 900 * 1024,
+                measure: ProcessFootprintMeasure::Rss,
+            })
+        );
+        assert_eq!(status_rss("Name:\tx\n"), None);
         assert_eq!(parse_proc_status_rss_anon("RssAnon:\t12 MB\n"), None);
     }
 
     #[test]
     fn reads_this_process_and_rejects_pid_zero() {
         assert_eq!(read_process_footprint(0), None);
-        let own = read_own_footprint();
-        if cfg!(target_os = "linux") {
-            assert_eq!(own.measure, ProcessFootprintMeasure::RssAnon);
-            assert!(own.bytes > 0);
+        let expected = if cfg!(target_os = "macos") {
+            ProcessFootprintMeasure::PhysFootprint
+        } else if cfg!(windows) {
+            ProcessFootprintMeasure::PrivateUsage
+        } else {
+            ProcessFootprintMeasure::RssAnon
+        };
+        let own = read_process_footprint(std::process::id()).expect("own footprint");
+        assert_eq!(own.measure, expected);
+        assert!(own.bytes > 0);
+        assert_eq!(read_own_footprint().measure, expected);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_physical_footprint_is_read_and_not_the_resident_size() {
+        for bytes in [0, 9_007_199_254_740_993] {
+            let usage = libproc::pid_rusage::RUsageInfoV2 {
+                ri_phys_footprint: bytes,
+                ri_resident_size: 88_000,
+                ..Default::default()
+            };
+            assert_eq!(phys_footprint(&usage).bytes, bytes);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn private_usage_is_read_and_not_the_working_set() {
+        for bytes in [0, 9_007_199_254_740_993] {
+            let mut counters = winsafe::PROCESS_MEMORY_COUNTERS_EX::default();
+            counters.PrivateUsage = bytes;
+            counters.WorkingSetSize = 90_000;
+            counters.PagefileUsage = 80_000;
+            assert_eq!(private_usage(&counters).bytes, bytes as u64);
         }
     }
 }
