@@ -231,6 +231,20 @@ impl ProcessTree {
         state.processes.kill().map_err(PtyError::from)
     }
 
+    /// See [`PtySession::kill_may_have_missed`](crate::PtySession::kill_may_have_missed).
+    pub(crate) fn kill_may_have_missed(&self) -> bool {
+        #[cfg(windows)]
+        return self.state().processes.walked;
+        #[cfg(not(windows))]
+        false
+    }
+
+    /// Act as if Windows had refused the job.
+    #[cfg(all(test, windows))]
+    pub(crate) fn forget_job(&self) {
+        self.state().processes.has_job = false;
+    }
+
     /// Let what a finished command started on purpose live on after the session is forgotten.
     #[cfg(windows)]
     pub(crate) fn keep_leftovers(&self) -> PtyResult<()> {
@@ -299,6 +313,9 @@ struct WindowsProcesses {
     root: Option<(u32, u64)>,
     /// What refused the walk so far.
     refused: Vec<(u32, u64)>,
+    has_job: bool,
+    /// A walk ended the tree.
+    walked: bool,
 }
 
 #[cfg(windows)]
@@ -312,16 +329,19 @@ impl WindowsProcesses {
             .process_id()
             .and_then(|pid| Some((pid, crate::process_tree_windows::creation_time(pid)?)));
         Ok(Self {
+            has_job: killer.has_job(),
             killer,
             root,
             refused: Vec::new(),
+            walked: false,
         })
     }
 
     fn kill(&mut self) -> std::io::Result<()> {
-        if self.killer.has_job() {
+        if self.has_job {
             return self.killer.kill();
         }
+        self.walked = true;
         match self.root {
             Some((pid, created)) => {
                 crate::process_tree_windows::terminate_process_tree(pid, created, &mut self.refused)

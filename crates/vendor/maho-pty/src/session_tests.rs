@@ -873,6 +873,22 @@ fn windows_kill_after_the_shell_exited_ends_its_child() {
     assert!(ping.ended_within(10_000), "ping outlived the kill");
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_only_a_kill_without_a_job_may_have_missed_something() {
+    for has_job in [true, false] {
+        let (mut session, _, _ping) = orphaned_ping();
+        if !has_job {
+            session.forget_job();
+        }
+        assert!(!session.kill_may_have_missed(), "nothing was killed yet");
+
+        session.kill().unwrap();
+
+        assert_eq!(session.kill_may_have_missed(), !has_job);
+    }
+}
+
 /// The walk that stands in for the job where Windows refuses one.
 #[cfg(windows)]
 #[test]

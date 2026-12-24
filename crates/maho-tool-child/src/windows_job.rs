@@ -4,7 +4,8 @@
 //! `WindowsJob::create` sets `KILL_ON_JOB_CLOSE | BREAKAWAY_OK`: closing the server's handle ends every member, and a
 //! launch that explicitly asked to be detached can leave the job with `CREATE_BREAKAWAY_FROM_JOB`. The launcher uses
 //! `create_without_children` (`KILL_ON_JOB_CLOSE | SILENT_BREAKAWAY_OK`): only the process put in the job ends with it,
-//! and whatever that process starts is outside. Membership evidence
+//! and whatever that process starts is outside. A command on plain pipes uses `holding_until_terminated` (`BREAKAWAY_OK`
+//! only): `terminate` ends every member, closing the handle none. Membership evidence
 //! is creation-time (`command_started`); the process-id listing here only confirms, never refutes. Upstream reaches
 //! kernel32 through `bun:ffi`; here `RealKernel32Job` calls it through `windows-sys` (Windows builds only), and every
 //! other platform has no kernel (`load_kernel32_job` is `None`), exactly as upstream on non-win32.
@@ -112,7 +113,20 @@ impl WindowsJob {
     /// [`create`](Self::create) with the running process `pid` in the job. A refused process, for example one that
     /// already exited, leaves no job behind.
     pub fn holding(kernel: Arc<dyn Kernel32Job>, pid: u32) -> Result<WindowsJob, WindowsJobError> {
-        let job = Self::create(kernel)?;
+        Self::create(kernel)?.with_member(pid)
+    }
+
+    /// Like [`holding`](Self::holding), but the members live on when the job is closed: only
+    /// [`terminate`](Self::terminate) ends them.
+    pub fn holding_until_terminated(
+        kernel: Arc<dyn Kernel32Job>,
+        pid: u32,
+    ) -> Result<WindowsJob, WindowsJobError> {
+        Self::create_with(kernel, JOB_OBJECT_LIMIT_BREAKAWAY_OK)?.with_member(pid)
+    }
+
+    fn with_member(self, pid: u32) -> Result<WindowsJob, WindowsJobError> {
+        let job = self;
         if let Err(error) = job.assign(pid) {
             job.close();
             return Err(error);
@@ -224,10 +238,16 @@ impl WindowsJob {
             .collect()
     }
 
-    pub fn terminate(&self, exit_code: u32) {
-        if !self.closed.load(Ordering::SeqCst) {
-            self.kernel.terminate_job_object(self.handle, exit_code);
+    /// End every member. A closed job has nothing to end; a refusal is the system's error.
+    pub fn terminate(&self, exit_code: u32) -> std::io::Result<()> {
+        if self.closed.load(Ordering::SeqCst)
+            || self.kernel.terminate_job_object(self.handle, exit_code) != 0
+        {
+            return Ok(());
         }
+        Err(std::io::Error::from_raw_os_error(
+            self.kernel.get_last_error() as i32,
+        ))
     }
 
     pub fn close(&self) {
@@ -271,16 +291,72 @@ fn query_in_job(kernel: &dyn Kernel32Job) -> bool {
 }
 
 #[cfg(windows)]
+pub use real::resume_process;
+
+#[cfg(windows)]
 mod real {
     use super::Kernel32Job;
     use std::ffi::c_void;
-    use std::ptr;
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::{io, ptr};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, QueryInformationJobObject,
         SetInformationJobObject, TerminateJobObject,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+    };
+
+    /// Let a process created with `CREATE_SUSPENDED` run. Put in a job before that, it cannot start anything outside.
+    /// `std` closes the handle of the first thread, so the thread is looked up.
+    pub fn resume_process(pid: u32) -> io::Result<()> {
+        // SAFETY: plain value arguments; the result is checked before use.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the handle was just created and nothing else owns it.
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+        let mut entry = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut resumed = false;
+        // SAFETY: the snapshot is open and `entry` is a writable entry that carries its size.
+        let mut more = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) } != 0;
+        while more {
+            if entry.th32OwnerProcessID == pid {
+                resume_thread(entry.th32ThreadID)?;
+                resumed = true;
+            }
+            // SAFETY: as above.
+            more = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } != 0;
+        }
+        if resumed {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("process {pid} has no thread")))
+        }
+    }
+
+    fn resume_thread(id: u32) -> io::Result<()> {
+        // SAFETY: plain value arguments; the result is checked before use.
+        let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, id) };
+        if thread.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the handle was just opened and nothing else owns it.
+        let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+        // SAFETY: the handle is open and allows THREAD_SUSPEND_RESUME.
+        if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 
     pub struct RealKernel32Job;
 
@@ -404,6 +480,7 @@ mod tests {
         calls: Mutex<Vec<String>>,
         limits: Mutex<Option<Vec<u8>>>,
         set_info_ok: bool,
+        terminate_ok: bool,
         in_job: Option<i32>,
         current_in_job: Option<bool>,
     }
@@ -414,6 +491,7 @@ mod tests {
                 calls: Mutex::new(Vec::new()),
                 limits: Mutex::new(None),
                 set_info_ok: true,
+                terminate_ok: true,
                 in_job: None,
                 current_in_job: None,
             })
@@ -488,7 +566,7 @@ mod tests {
         }
         fn terminate_job_object(&self, _job: usize, exit_code: u32) -> i32 {
             self.push(format!("Terminate:{exit_code}"));
-            1
+            i32::from(self.terminate_ok)
         }
         fn close_handle(&self, handle: usize) -> i32 {
             self.push(format!("Close:{handle}"));
@@ -568,6 +646,14 @@ mod tests {
     }
 
     #[test]
+    fn a_job_until_terminated_ends_nothing_on_close_and_names_a_refused_end() {
+        let kernel = with(|k| k.terminate_ok = false);
+        let job = WindowsJob::holding_until_terminated(kernel.clone(), 42).unwrap();
+        assert_eq!(kernel.limit_flags(), 0x0800);
+        assert_eq!(job.terminate(1).unwrap_err().raw_os_error(), Some(5));
+    }
+
+    #[test]
     fn closes_the_job_handle_when_the_limits_cannot_be_set() {
         let kernel = with(|k| k.set_info_ok = false);
         let error = WindowsJob::create(kernel.clone()).err().unwrap();
@@ -591,10 +677,10 @@ mod tests {
         let kernel = Recorded::new();
         let job = WindowsJob::create(kernel.clone()).unwrap();
         assert_eq!(job.member_pids(), vec![101, 202]);
-        job.terminate(9);
+        job.terminate(9).unwrap();
         job.close();
         job.close();
-        job.terminate(1);
+        job.terminate(1).unwrap();
         assert_eq!(kernel.calls()[2..].to_vec(), vec!["Terminate:9", "Close:7"]);
     }
 

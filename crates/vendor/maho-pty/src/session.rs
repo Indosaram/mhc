@@ -310,6 +310,12 @@ impl PtySession {
         self.timeout = None;
     }
 
+    /// Act as if Windows had refused the job.
+    #[cfg(all(test, windows))]
+    pub(crate) fn forget_job(&self) {
+        self.shared.tree.forget_job();
+    }
+
     /// Reap the shell without ending the session, as the waiter does before it drains the output.
     #[cfg(test)]
     pub(crate) fn reap_shell(&mut self) {
@@ -323,6 +329,12 @@ impl PtySession {
     /// process was not killed: it left the session, and its parent is gone.
     pub fn terminal_held(&self) -> bool {
         self.shared.terminal_held.load(Ordering::SeqCst)
+    }
+
+    /// Whether the command was killed without a job object, which Windows had refused. What it left
+    /// in the background is not found then and may still run.
+    pub fn kill_may_have_missed(&self) -> bool {
+        self.shared.tree.kill_may_have_missed()
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> PtyResult<()> {

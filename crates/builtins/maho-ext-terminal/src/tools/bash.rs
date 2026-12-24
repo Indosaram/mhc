@@ -4,7 +4,7 @@ use super::context::{
 use super::spawn::describe_exit;
 use crate::manager::TerminalManager;
 use crate::output_format::format_terminal_tool_output;
-use crate::runtime_session::TerminalRuntimeSession;
+use crate::runtime_session::{Leftover, TerminalRuntimeSession};
 use crate::settings::ShellPolicy;
 use crate::shared::FOREGROUND_ENV_OVERRIDES;
 use maho_pty::PtyExit;
@@ -137,15 +137,17 @@ pub fn session_env_overrides(
 const PIPE_BACKEND_NOTE: &str = "(native PTY unavailable \u{2014} running via pipe fallback; bash_input/bash_resize are limited.)";
 const TERMINAL_HELD_NOTE: &str =
     "(the command ended, but a detached process still holds its terminal and was not killed.)";
+const LEFTOVER_UNKNOWN_NOTE: &str = "(the command was killed, but Windows gave it no job object: processes it left in the background were not found and may still run.)";
 /// What the model must know about how a foreground command ran and ended.
 fn session_notes(runtime: &TerminalRuntimeSession) -> Vec<&'static str> {
     let mut notes = Vec::new();
     if runtime.backend() == "pipe-fallback" {
         notes.push(PIPE_BACKEND_NOTE);
     }
-    if runtime.terminal_held() {
-        notes.push(TERMINAL_HELD_NOTE);
-    }
+    notes.extend(runtime.leftover().map(|leftover| match leftover {
+        Leftover::HoldsTerminal => TERMINAL_HELD_NOTE,
+        Leftover::Unknown => LEFTOVER_UNKNOWN_NOTE,
+    }));
     notes
 }
 fn with_session_notes(mut result: TerminalToolResult, notes: &[&str]) -> TerminalToolResult {

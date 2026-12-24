@@ -140,8 +140,13 @@ impl ServerTree {
             );
         }
         #[cfg(windows)]
-        if let Some(job) = &self.job {
-            job.terminate(1);
+        if let Some(job) = &self.job
+            && let Err(error) = job.terminate(1)
+        {
+            maho_support::log(
+                &format!("the processes of a server were not killed: {error}"),
+                None,
+            );
         }
         let _signalled = self.child.start_kill();
     }

@@ -2,6 +2,8 @@
 //! when `SENPI_PTY_FORCE_PIPE` is set (memory reflection/facts children set it), or when the system
 //! has no pseudo terminal to give.
 use maho_pty::{PtyError, PtyExit, PtyResult, PtySessionOptions};
+#[cfg(windows)]
+use maho_tool_child::windows_job::{WindowsJob, load_kernel32_job, resume_process};
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,9 +70,46 @@ struct ChildTree {
     /// Tells the child from a later process with its pid.
     #[cfg(windows)]
     created: Option<u64>,
-    /// What refused a kill so far, for the next one.
+    /// Holds everything the child starts. `None` when Windows refused it.
     #[cfg(windows)]
-    refused: Arc<Mutex<Vec<(u32, u64)>>>,
+    job: Option<Arc<ChildJob>>,
+    #[cfg(windows)]
+    walk: Arc<Mutex<Walk>>,
+}
+
+/// Ends the child with everything below it when it is told to, and nothing when it is closed: what a
+/// command started on purpose outlives a normal end.
+#[cfg(windows)]
+struct ChildJob(WindowsJob);
+
+#[cfg(windows)]
+impl Drop for ChildJob {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+#[cfg(windows)]
+impl ChildJob {
+    fn holding(pid: u32) -> Option<Arc<Self>> {
+        WindowsJob::holding_until_terminated(load_kernel32_job()?, pid)
+            .inspect_err(|error| {
+                maho_ext_api::diagnostic(&format!(
+                    "pipe fallback: process {pid} runs without a job object: {error}"
+                ));
+            })
+            .ok()
+            .map(|job| Arc::new(Self(job)))
+    }
+}
+
+/// The kills of a child without a job: a walk from parent to child.
+#[cfg(windows)]
+#[derive(Default)]
+struct Walk {
+    /// What refused so far, for the next kill.
+    refused: Vec<(u32, u64)>,
+    done: bool,
 }
 
 impl ChildTree {
@@ -80,8 +119,22 @@ impl ChildTree {
             #[cfg(windows)]
             created: maho_pty::creation_time(child.id()),
             #[cfg(windows)]
-            refused: Arc::default(),
+            job: ChildJob::holding(child.id()),
+            #[cfg(windows)]
+            walk: Arc::default(),
         }
+    }
+
+    /// See [`PipeFallbackSession::kill_may_have_missed`].
+    fn kill_may_have_missed(&self) -> bool {
+        #[cfg(windows)]
+        return self
+            .walk
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .done;
+        #[cfg(not(windows))]
+        false
     }
 
     /// A process that is already gone is a success; one that refuses is an error.
@@ -94,22 +147,29 @@ impl ChildTree {
     /// a success; one that refuses is an error.
     #[cfg(windows)]
     fn terminate(&self, _signal: &str) -> PtyResult<()> {
+        if let Some(job) = &self.job {
+            return job.0.terminate(1).map_err(PtyError::from);
+        }
         let created = self.created.ok_or_else(|| {
             PtyError::from(std::io::Error::other(format!(
                 "process {} was not killed: the system does not tell when it started",
                 self.pid
             )))
         })?;
-        let mut refused = self
-            .refused
+        let mut walk = self
+            .walk
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        maho_pty::terminate_process_tree(self.pid, created, &mut refused).map_err(PtyError::from)
+        walk.done = true;
+        maho_pty::terminate_process_tree(self.pid, created, &mut walk.refused)
+            .map_err(PtyError::from)
     }
 }
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
 
 pub struct PipeFallbackSession {
     tree: ChildTree,
@@ -171,7 +231,8 @@ impl PipeFallbackSession {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            command.creation_flags(CREATE_NO_WINDOW);
+            // Suspended until it is in its job, so nothing it starts is outside.
+            command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
         }
         let mut child = command.spawn().map_err(|error| {
             PtyError::from(std::io::Error::new(
@@ -183,6 +244,12 @@ impl PipeFallbackSession {
             ))
         })?;
         let tree = ChildTree::of(&child);
+        #[cfg(windows)]
+        if let Err(error) = resume_process(child.id()) {
+            child.kill()?;
+            child.wait()?;
+            return Err(error.into());
+        }
         let sink = Arc::new(Mutex::new(on_chunk));
         let mut readers = Vec::new();
         let streams: [Option<Box<dyn Read + Send>>; 2] = [
@@ -275,6 +342,12 @@ impl PipeFallbackSession {
         self.kill_with(|| self.tree.terminate(signal))
     }
 
+    /// Whether the command was killed without a job object, which Windows had refused. What it left
+    /// in the background is not found then and may still run.
+    pub fn kill_may_have_missed(&self) -> bool {
+        self.tree.kill_may_have_missed()
+    }
+
     fn kill_with(&self, terminate: impl FnOnce() -> PtyResult<()>) -> PtyResult<()> {
         if self.finished.load(Ordering::SeqCst) {
             return Ok(());
@@ -357,31 +430,89 @@ mod kill_tests {
         Ok(())
     }
 
-    /// taskkill does not find a tree whose root is gone, and its failure went unnoticed.
+    /// A session whose shells have all ended while the ping they started prints on. The parent of ping
+    /// is a second shell, so no walk from the first one finds it.
     #[cfg(windows)]
-    #[test]
-    fn a_kill_after_the_shell_exited_ends_what_it_started() -> PtyResult<()> {
+    fn orphaned_ping() -> PtyResult<(PipeFallbackSession, Receiver<Vec<u8>>)> {
         use winsafe::{HPROCESS, co};
-        let mut session = PipeFallbackSession::start(
+        let (sender, output) = std::sync::mpsc::channel();
+        let session = PipeFallbackSession::start(
             &PtySessionOptions::new("cmd.exe")
                 .arg("/d")
                 .arg("/c")
-                .arg("start /b ping -n 120 127.0.0.1"),
-            |_| {},
+                .arg("cmd /d /c start /b ping -n 120 127.0.0.1"),
+            move |chunk| {
+                let _ = sender.send(chunk.to_vec());
+            },
         )?;
         let shell = HPROCESS::OpenProcess(co::PROCESS::SYNCHRONIZE, false, session.pid())
             .expect("the shell");
-        let exit = exit_of(&mut session)?;
         assert_eq!(
             shell.WaitForSingleObject(Some(20_000)),
             Ok(co::WAIT::OBJECT_0)
         );
+        Ok((session, output))
+    }
+
+    /// The only processes left in the job of an [`orphaned_ping`].
+    #[cfg(windows)]
+    fn leftovers(session: &PipeFallbackSession) -> Vec<(u32, u64)> {
+        let job = session.tree.job.as_ref().expect("a job");
+        let pids = job.0.member_pids().into_iter();
+        pids.filter_map(|pid| u32::try_from(pid).ok())
+            .filter_map(|pid| Some((pid, maho_pty::creation_time(pid)?)))
+            .collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_session_that_is_dropped_leaves_what_its_shell_started() -> PtyResult<()> {
+        let (session, output) = orphaned_ping()?;
+        let left = leftovers(&session);
+        assert!(!left.is_empty());
+
+        drop(session);
+
+        // More than what was on its way: ping prints once a second.
+        while output.try_recv().is_ok() {}
+        for _ in 0..3 {
+            output.recv_timeout(LIMIT).expect("ping prints on");
+        }
+        for (pid, created) in left {
+            maho_pty::terminate_process_tree(pid, created, &mut Vec::new())?;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_kill_without_a_job_does_not_claim_to_have_reached_everything() -> PtyResult<()> {
+        let (mut session, _output) = orphaned_ping()?;
+        let left = leftovers(&session);
+        session.tree.job = None;
+        assert!(!session.kill_may_have_missed(), "nothing was killed yet");
+
+        session.kill("SIGKILL")?;
+
+        assert!(session.kill_may_have_missed());
+        for (pid, created) in left {
+            maho_pty::terminate_process_tree(pid, created, &mut Vec::new())?;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_kill_ends_what_was_started_in_the_background_of_ended_shells() -> PtyResult<()> {
+        let (mut session, _output) = orphaned_ping()?;
+        let exit = exit_of(&mut session)?;
         assert!(exit.try_recv().is_err(), "ping holds the output");
 
         session.kill("SIGKILL")?;
 
         let exit = exit.recv_timeout(LIMIT).expect("ping outlived the kill")?;
         assert!(exit.cancelled);
+        assert!(!session.kill_may_have_missed());
         Ok(())
     }
 }
