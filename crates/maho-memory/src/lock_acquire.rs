@@ -20,7 +20,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::host_identity::same_machine_for;
+use crate::host_identity::UNKNOWN_HOST;
 use crate::lock_record::{LockRecord, parse_lock_record};
 
 /// How long an unreadable/partial lock file is left alone before it may be reclaimed.
@@ -46,7 +46,18 @@ pub struct LockContention {
 
 impl std::fmt::Display for LockContention {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "lock is held: {}", self.lock_path.display())
+        write!(f, "lock is held: {}", self.lock_path.display())?;
+        match &self.owner {
+            Some(owner) if owner.holder_lock != Some(true) && owner.hostname == UNKNOWN_HOST => {
+                write!(
+                    f,
+                    " (by pid {} on a machine that did not record its name; if that process no \
+                     longer runs on any machine that uses this folder, delete this file)",
+                    owner.pid
+                )
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -118,8 +129,9 @@ pub enum HolderLock {
 /// An owner that recorded that it holds the `.holder` lock is judged by that lock alone, whatever its
 /// host and pid say: containers have their own host names and count their pids from 1. For any other
 /// owner, a lock held on another host is never reclaimed: this process cannot observe that host's
-/// process table, so it cannot prove anything about the owner. A record with no parseable owner falls
-/// back to the file's age.
+/// process table, so it cannot prove anything about the owner. That includes an owner whose host is
+/// [`UNKNOWN_HOST`], unless this machine does not know its own name either. A record with no parseable
+/// owner falls back to the file's age.
 pub fn freshness(
     owner: Option<&LockRecord>,
     holder: HolderLock,
@@ -142,7 +154,7 @@ pub fn freshness(
             HolderLock::Unknown => Freshness::Unknown,
         };
     }
-    if !same_machine_for(&owner.hostname, &local.hostname()) {
+    if owner.hostname != local.hostname() {
         return Freshness::Unknown;
     }
     match liveness {
@@ -987,14 +999,32 @@ mod tests {
     }
 
     #[test]
-    fn an_owner_that_did_not_know_its_host_is_judged_by_its_pid() {
-        let mut owner = record("n", 5);
-        owner.hostname = crate::host_identity::UNKNOWN_HOST.to_owned();
-        let dead = DeadPids(HashSet::from([5]));
-        assert_eq!(
-            freshness(Some(&owner), HolderLock::Free, Some(&dead), &local(), None),
-            Freshness::ProvenDead
-        );
+    fn an_owner_without_a_host_name_is_reclaimed_only_where_the_host_has_none_either() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("memory-write.lock");
+        let mut theirs = record("theirs", 42);
+        theirs.hostname = UNKNOWN_HOST.to_owned();
+        publish(&path, &theirs, "theirs").expect("publish");
+
+        // The pid is dead here, but its process may run on the machine that wrote the record.
+        let dead = DeadPids(HashSet::from([42]));
+        let error = try_acquire(&path, &record("mine", 7), &dead, &local(), now())
+            .expect_err("nothing proves an exit");
+        assert!(matches!(error, AcquireError::Contention(_)));
+        let message = error.to_string();
+        for part in [path.display().to_string().as_str(), "42", "delete"] {
+            assert!(message.contains(part), "{message}");
+        }
+        assert_eq!(owner_nonce(&path), "theirs");
+
+        let nameless = FixedHost(UNKNOWN_HOST);
+        let alive = DeadPids(HashSet::new());
+        let error = try_acquire(&path, &record("mine", 7), &alive, &nameless, now())
+            .expect_err("its pid runs");
+        assert!(matches!(error, AcquireError::Contention(_)));
+        let _held =
+            try_acquire(&path, &record("mine", 7), &dead, &nameless, now()).expect("acquire");
+        assert_eq!(owner_nonce(&path), "mine");
     }
 
     #[test]

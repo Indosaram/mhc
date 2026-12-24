@@ -66,6 +66,7 @@ host name or pid says. This is what recovers a lock left in a container or under
 | owner with `holder_lock`, somebody has the `.holder` lock | `Alive` |
 | owner with `holder_lock`, the `.holder` lock cannot be queried | `Unknown` |
 | any other owner record, on another host | `Unknown` — this process cannot observe that host's process table |
+| the same, host `unknown` while this host has a name | `Unknown` — the contention message says when to delete the file |
 | owner on this host, liveness probe says alive | `Alive` |
 | owner on this host, liveness probe says dead | `ProvenDead` |
 | parseable owner, no probe available | `Unknown` |

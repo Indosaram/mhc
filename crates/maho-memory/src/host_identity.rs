@@ -10,6 +10,7 @@ use maho_support::process_probe::{ProcessProbe, probe};
 
 use crate::lock_record::LockHost;
 
+/// The name of a machine that does not tell its own. It says nothing about any other machine.
 pub const UNKNOWN_HOST: &str = "unknown";
 
 /// Best-effort host name. Never empty: lock-record validation rejects an empty host, so an
@@ -31,16 +32,6 @@ pub fn hostname() -> String {
         }
     }
     UNKNOWN_HOST.to_string()
-}
-
-/// Whether a recorded host name was written by the machine now reporting `current`.
-///
-/// [`UNKNOWN_HOST`] matches: it is the sentinel written before the kernel name was consulted, so a
-/// record carrying it could be ours. Treating it as foreign would make those dead owners
-/// unreclaimable forever, which is worse than the under-claim it allows — a liveness check still runs
-/// before any reclaim.
-pub fn same_machine_for(recorded: &str, current: &str) -> bool {
-    recorded == current || recorded == UNKNOWN_HOST
 }
 
 /// The real machine, for callers that need a [`LockHost`].
@@ -130,21 +121,6 @@ mod tests {
     #[test]
     fn the_hostname_is_stable_across_calls() {
         assert_eq!(hostname(), hostname());
-    }
-
-    #[test]
-    fn this_host_matches_itself() {
-        assert!(same_machine_for(&hostname(), &hostname()));
-    }
-
-    #[test]
-    fn the_legacy_unknown_sentinel_matches_any_host() {
-        assert!(same_machine_for(UNKNOWN_HOST, "any-host"));
-    }
-
-    #[test]
-    fn another_host_does_not_match() {
-        assert!(!same_machine_for("other-machine", "this-machine"));
     }
 
     #[test]

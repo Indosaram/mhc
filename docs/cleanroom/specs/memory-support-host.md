@@ -24,13 +24,11 @@ The upstream implementation called `gethostname(2)` first. This crate forbids `u
 needs it, so the kernel's procfs entry is the primary source instead: it is the same value the syscall
 returns on Linux, read without unsafe. The fallback order below it is unchanged.
 
-## `unknown` is a wildcard, deliberately
+## `unknown` is not a wildcard
 
-`same_machine_for(recorded, current)` returns true when `recorded == current` **or** `recorded == "unknown"`.
-
-`unknown` is what builds wrote before the OS name was consulted. A record carrying it *might* be ours.
-Treating it as foreign would make every such owner permanently unreclaimable — a store no one can ever lock
-again. The wildcard under-claims safety, and the liveness check that runs before reclaim covers that gap.
+A record from `unknown` can come from any machine that did not tell its name, such as an older version on
+a Mac that shares the store with a Linux container. Its pid means nothing here, so it counts as this host
+only when this host is `unknown` too. Elsewhere the lock is kept and the message says when to delete it.
 
 ## Process start tokens
 
