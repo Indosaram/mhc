@@ -232,9 +232,8 @@ impl InteractiveTui {
 /// senpi `TuiMainScreen.applyMouseTracking`'s support predicate: a TTY stdout, not Termux, and on
 /// Windows only inside Windows Terminal.
 fn main_screen_mouse_support() -> maho_tui::tui_main_screen::MouseTrackingSupport {
-    use std::io::IsTerminal;
     maho_tui::tui_main_screen::MouseTrackingSupport {
-        is_tty: std::io::stdout().is_terminal(),
+        is_tty: maho_tui::process_stdio::stdout_is_terminal(),
         is_termux: std::env::var_os("TERMUX_VERSION").is_some_and(|value| !value.is_empty()),
         is_windows_without_wt: cfg!(windows)
             && std::env::var_os("WT_SESSION").is_none_or(|value| value.is_empty()),

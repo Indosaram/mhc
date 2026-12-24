@@ -932,16 +932,16 @@ pub async fn run(
     let stopped = terminal.stop().map_err(|error| error.to_string());
     screen.after_terminal_stop(&mut terminal, fullscreen);
     screen.base_mut().reset_for_stop();
+    // Everything below is for the terminal, which stdout and stderr have to reach again.
+    maho_interactive::interactive_stderr_guard::restore_interactive_stderr();
     if startup_benchmark {
         // senpi: `interactiveMode.stop(); stopThemeWatcher(); printTimings(); process.exit(0)`.
-        maho_interactive::interactive_stderr_guard::restore_interactive_stderr();
         maho_core::timings::print_timings();
         result.and(stopped)?;
         std::process::exit(0);
     }
     // senpi `handleFatalRuntimeError`: `stop("transcript")` then `process.exit(1)`.
     if mode.fatal_runtime_error {
-        maho_interactive::interactive_stderr_guard::restore_interactive_stderr();
         result.and(stopped)?;
         std::process::exit(1);
     }
@@ -957,6 +957,9 @@ pub async fn run(
             "\x1b[2mTo resume this session:\x1b[22m {command}\n"
         ));
     }
+    // senpi `shutdown` keeps stderr hidden while the runtime is disposed. Here the caller does that,
+    // and its guard gives stderr back before anything is reported.
+    maho_interactive::interactive_stderr_guard::take_over_interactive_stderr();
     result.and(stopped)
 }
 
