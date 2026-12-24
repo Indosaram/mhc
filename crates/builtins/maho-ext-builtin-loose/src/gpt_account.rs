@@ -46,7 +46,7 @@ pub type AccountLogin = Arc<
 >;
 pub struct GptAccount {
     pub login: AccountLogin,
-    pub open_browser: Arc<dyn Fn(&str) + Send + Sync>,
+    pub open_browser: crate::oauth_login_interaction::OpenBrowser,
 }
 impl Extension for GptAccount {
     fn register(&self, api: &mut ExtensionApi) {
