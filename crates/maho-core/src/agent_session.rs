@@ -11339,6 +11339,23 @@ impl AgentSession {
         hinted
     }
 
+    /// senpi `agent_end`: a post-turn compaction that failed was already reported by its
+    /// `compaction_end` and leaves the turn's own answer or provider error as the outcome. Only input
+    /// queued behind it makes the originating prompt reject, since that input cannot be admitted.
+    fn settle_failed_auto_compaction(&self, error: String) {
+        self.session_logger.warn(
+            "auto_compaction_failed",
+            Some(&serde_json::Map::from_iter([(
+                "error".to_owned(),
+                Value::String(error),
+            )])),
+        );
+        if !self.state().user_aborted && self.agent.has_queued_messages() {
+            self.state().required_compaction_admission_error =
+                Some(RequiredCompactionError.to_string());
+        }
+    }
+
     /// senpi `_checkCompaction` rung step: spend one overflow recovery rung and return its
     /// `keepRecentTokensOverride`. The second rung keeps nothing but the summary and the turn being
     /// answered, because a re-send still too long after the configured tail needs a smaller one.
@@ -11519,6 +11536,7 @@ impl AgentSession {
                     })
                     .await?;
                 if should_continue && can_continue && !self.state().user_aborted {
+                    self.state().required_compaction_admission_error = None;
                     if let Err(error) = heap_future(|| self.agent.continue_boundary()).await {
                         self.settle_refused_continuation(error);
                         return Ok(());
@@ -11547,6 +11565,8 @@ impl AgentSession {
                 }
                 return Ok(());
             }
+            // senpi: the continuation owns the queue now, so a stored admission rejection is stale.
+            self.state().required_compaction_admission_error = None;
             if let Err(error) =
                 heap_future(|| self.agent.continue_with_queued_messages(Default::default())).await
             {
@@ -11802,7 +11822,8 @@ impl AgentSession {
                         maho_ai::utils::overflow::should_retry_overflow_without_compact(
                             false, &error,
                         );
-                    return Err(error);
+                    self.settle_failed_auto_compaction(error);
+                    return Ok(());
                 }
                 if !will_retry {
                     return Ok(());
@@ -12030,8 +12051,10 @@ impl AgentSession {
                             let _auto = self.begin_auto_compaction();
                             heap_future(|| self.compact_for_model(None, &model, "threshold")).await
                         };
-                        if !self.is_compaction_delegated() {
-                            result?;
+                        if let Err(error) = result
+                            && !self.is_compaction_delegated()
+                        {
+                            self.settle_failed_auto_compaction(error);
                         }
                     }
                 }
@@ -21694,7 +21717,11 @@ impl AgentSession {
             self.state().pending_next_turn_messages.push(agent_message);
             return Ok(());
         }
-        if (self.is_streaming() || self.is_compacting()) && options.trigger_turn {
+        // senpi's `isStreaming` spans the whole run. During a retry backoff the agent itself is idle but
+        // the prompt still holds `prompt_admission`: a new turn would wait for that whole prompt to
+        // end, while a queued message rides the retry request.
+        let retry_backoff = self.state().retry_abort_controller.is_some();
+        if (self.is_streaming() || self.is_compacting() || retry_backoff) && options.trigger_turn {
             if let Some(receipt) = receipt {
                 self.track_queued_custom_receipt(message, receipt);
             }

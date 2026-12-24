@@ -16864,7 +16864,12 @@ async fn successful_overflow_compacts_without_retrying_completed_assistant() {
     session
         .finish_provider_turn()
         .await
-        .expect_err("fresh oversized content still requires compaction");
+        .expect("a failed post-turn compaction keeps the completed answer");
+    let compactions = lock(&retries).len();
+    assert!(
+        compactions > 1,
+        "fresh oversized content still requires compaction"
+    );
     session.agent.set_model(original_model);
     session.agent.set_messages(prior_messages.clone());
     let mut pending_assistant =
@@ -16888,9 +16893,12 @@ async fn successful_overflow_compacts_without_retrying_completed_assistant() {
     let mut pending_messages = prior_messages.clone();
     pending_messages.push(pending_assistant);
     session.agent.set_messages(pending_messages);
-    let pending_result = session.finish_provider_turn().await;
+    session
+        .finish_provider_turn()
+        .await
+        .expect("a failed post-turn compaction keeps the provider error");
     assert!(
-        pending_result.is_err() || lock(&retries).len() > 1,
+        lock(&retries).len() > compactions,
         "unpersisted assistant is not the old branch assistant"
     );
 }
@@ -17622,6 +17630,174 @@ async fn provider_overflow_recovers_when_proactive_compaction_is_disabled() {
         StopReason::Stop
     );
     assert_eq!(session.compaction_state().status(), "completed");
+}
+
+/// Counts the `CompactionEnd` events, so a test proves the compaction ran and failed.
+fn count_compaction_ends(
+    session: &AgentSession,
+) -> (
+    Arc<std::sync::atomic::AtomicUsize>,
+    AgentSessionSubscription,
+) {
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let captured = count.clone();
+    let subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::CompactionEnd { .. }) {
+            captured.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    (count, subscription)
+}
+
+/// A tiny session whose provider error reads as an overflow has nothing worth compacting: the prompt
+/// must settle with that provider error, not reject with the compaction's own failure.
+#[tokio::test]
+async fn a_failed_overflow_compaction_leaves_the_provider_error_as_the_outcome() {
+    let failed = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("prompt is too long".into()),
+            ..Default::default()
+        },
+    );
+    let session = retry_session(vec![failed], 0);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:reject-overflow>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeCompact,
+        vec![Arc::new(|_, _| {
+            Box::pin(async {
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        cancel: Some(true),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let (compactions, _subscription) = count_compaction_ends(&session);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("small task", Default::default()),
+    )
+    .await
+    .expect("bounded prompt")
+    .expect("the turn settles");
+    assert!(compactions.load(Ordering::SeqCst) > 0);
+    let last = session.last_runtime_assistant().expect("assistant");
+    assert_eq!(last.stop_reason, StopReason::Error);
+    assert_eq!(last.error_message.as_deref(), Some("prompt is too long"));
+}
+
+/// A completed answer over the threshold keeps its result when the follow-up compaction finds
+/// nothing to compact.
+#[tokio::test]
+async fn a_failed_threshold_compaction_keeps_the_completed_answer() {
+    let session = retry_session(Vec::new(), 0);
+    session.agent.set_model(test_model());
+    let mut completed =
+        maho_ai::providers::faux::faux_assistant_message("completed answer", Default::default());
+    completed.usage.input = 120_000;
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(serde_json::json!({"role":"user","content":[{"type":"text","text":"task"}],"timestamp":0}));
+        manager.append_message(serde_json::to_value(completed).expect("completed"));
+    });
+    session.rebuild_session_context().expect("context");
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"reserveTokens":20000,"reserveScalingEnabled":false}),
+        )]))
+    });
+    let (compactions, _subscription) = count_compaction_ends(&session);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.finish_provider_turn(),
+    )
+    .await
+    .expect("bounded settle")
+    .expect("the completed turn settles");
+    assert!(compactions.load(Ordering::SeqCst) > 0);
+    assert_eq!(
+        session.get_last_assistant_text().as_deref(),
+        Some("completed answer")
+    );
+}
+
+/// During a retry backoff the agent is idle but the prompt still owns the session. A wake sent then
+/// must ride the retry request, not wait for the whole prompt to end and start another turn.
+#[tokio::test]
+async fn a_wake_sent_during_a_retry_backoff_rides_the_retry_request() {
+    let failed = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("overloaded_error".to_owned()),
+            ..Default::default()
+        },
+    );
+    let session = retry_session(
+        vec![
+            failed,
+            maho_ai::providers::faux::faux_assistant_message("recovered", Default::default()),
+        ],
+        1,
+    );
+    let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
+    let receipts = Arc::new(Mutex::new(Vec::new()));
+    let captured = receipts.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::AutoRetryStart { .. }) {
+            let receipt = maho_ext_api::ExtensionActions::send_message_with_receipt(
+                &actions,
+                maho_ext_api::CustomMessage {
+                    custom_type: "senpi-terminal:notification".to_owned(),
+                    content: vec![maho_tools::definition::ToolContent::text("bash_1 finished")],
+                    display: false,
+                    details: None,
+                },
+                maho_ext_api::SendMessageOptions {
+                    trigger_turn: true,
+                    deliver_as: Some(maho_ext_api::DeliverAs::Steer),
+                },
+            )
+            .expect("accepted wake");
+            lock(&captured).push(receipt);
+        }
+    }));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("input", Default::default()),
+    )
+    .await
+    .expect("bounded prompt")
+    .expect("prompt");
+    let receipts = lock(&receipts).clone();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].outcome(), Some(Ok(())));
+    let entries = session.with_session_manager(|manager| manager.entries());
+    let wake = entries
+        .iter()
+        .position(|entry| entry["customType"] == "senpi-terminal:notification")
+        .expect("wake entry");
+    let recovered = entries
+        .iter()
+        .rposition(|entry| entry["message"]["role"] == "assistant")
+        .expect("retried answer");
+    assert!(wake < recovered, "the retry request carries the wake");
 }
 
 #[tokio::test]
