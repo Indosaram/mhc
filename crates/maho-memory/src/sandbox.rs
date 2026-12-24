@@ -5,7 +5,10 @@
 //! paths its run needs. Linux wraps the child in `bwrap`, macOS in `sandbox-exec`; anywhere else
 //! the sandbox is unavailable. `auto` then runs the child unsandboxed with a warning, `required`
 //! refuses to start it.
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
+
+use maho_support::canonicalize_lenient;
 
 /// The reason recorded when `required` cannot sandbox a child.
 pub const UNAVAILABLE_REASON: &str = "sandbox_unavailable";
@@ -54,10 +57,14 @@ impl SandboxHost for SystemSandboxHost {
     }
 
     fn which(&self, program: &str) -> Option<PathBuf> {
-        let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path)
-            .map(|dir| dir.join(program))
-            .find(|candidate| candidate.is_file())
+        maho_support::find_program(
+            program,
+            &maho_support::ProgramSearch {
+                env: &|name: &str| std::env::var_os(name),
+                cwd: &std::env::current_dir().unwrap_or_default(),
+                windows: cfg!(windows),
+            },
+        )
     }
 
     fn runs(&self, argv: &[String]) -> bool {
@@ -124,9 +131,51 @@ fn sbpl_quote(path: &Path) -> String {
         .replace('"', "\\\"")
 }
 
+/// Every symbolic link that is followed on the way to `path`, each at its own real location.
+/// `path` must be absolute.
+fn links_on(path: &Path) -> Vec<PathBuf> {
+    /// As many as Linux follows; a longer chain does not resolve anyway.
+    const MOST: usize = 40;
+    let reversed = |path: &Path| -> Vec<OsString> {
+        path.components()
+            .rev()
+            .map(|component| component.as_os_str().to_owned())
+            .collect()
+    };
+    let mut links = Vec::new();
+    let mut current = PathBuf::new();
+    let mut rest = reversed(path);
+    while let Some(part) = rest.pop() {
+        if part == Component::CurDir.as_os_str() {
+            continue;
+        }
+        if part == Component::ParentDir.as_os_str() {
+            current.pop();
+            continue;
+        }
+        current.push(part);
+        if links.len() < MOST
+            && let Ok(target) = std::fs::read_link(&current)
+        {
+            links.push(current.clone());
+            // A relative target starts at the link's directory; an absolute one replaces it.
+            current.pop();
+            rest.extend(reversed(&target));
+        }
+    }
+    links
+}
+
+/// `sandbox-exec` compares the real path of a file, so every path must already be canonical.
+///
 /// SBPL applies the last rule that matches, so the order is: the child's state writable, the
-/// protected paths read-only again, the run paths writable again.
-fn macos_profile(state: &[PathBuf], protected: &[PathBuf], run: &[PathBuf]) -> String {
+/// protected paths and the links that lead to them read-only again, the run paths writable again.
+fn macos_profile(
+    state: &[PathBuf],
+    protected: &[PathBuf],
+    links: &[PathBuf],
+    run: &[PathBuf],
+) -> String {
     let mut profile = String::from(
         "(version 1)\n(allow default)\n(deny file-write*)\n\
          (allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n",
@@ -141,6 +190,12 @@ fn macos_profile(state: &[PathBuf], protected: &[PathBuf], run: &[PathBuf]) -> S
         profile.push_str(&format!(
             "(deny file-write* (subpath \"{}\"))\n",
             sbpl_quote(path)
+        ));
+    }
+    for link in links {
+        profile.push_str(&format!(
+            "(deny file-write* (literal \"{}\"))\n",
+            sbpl_quote(link)
         ));
     }
     for path in run {
@@ -161,7 +216,8 @@ pub fn child_state_dirs(host: &dyn SandboxHost) -> Vec<PathBuf> {
     let omo = home.join(".omo");
     let mut dirs = vec![omo.clone()];
     let agent = child_agent_dir(host, &home).unwrap_or_else(|| omo.join("agent"));
-    if !agent.starts_with(&omo) {
+    // An `agent` that is a link to a directory elsewhere is not covered by `~/.omo`.
+    if !maho_support::is_within(&agent, &omo) {
         dirs.push(agent);
     }
     let non_empty = |key: &str| host.var(key).filter(|value| !value.trim().is_empty());
@@ -244,17 +300,36 @@ pub fn plan(
         return unavailable(mode, format!("{}: {error}", temp.display()));
     }
     let state = child_state_dirs(host);
-    let protected = &grants.protected;
     for dir in state
         .iter()
-        .chain(protected.iter().filter(|path| !path.exists()))
+        .chain(grants.protected.iter().filter(|path| !path.exists()))
     {
         if let Err(error) = std::fs::create_dir_all(dir) {
             return unavailable(mode, format!("{}: {error}", dir.display()));
         }
     }
-    let mut run: Vec<PathBuf> = grants.run.clone();
-    run.push(temp.clone());
+    // Both sandboxes need real paths: `sandbox-exec` matches nothing else, and `bwrap` cannot
+    // mount on a link.
+    let real = |paths: &[PathBuf]| -> Vec<PathBuf> {
+        paths
+            .iter()
+            .map(|path| canonicalize_lenient(path))
+            .collect()
+    };
+    let state = real(&state);
+    let protected = real(&grants.protected);
+    let mut run = real(&grants.run);
+    run.push(canonicalize_lenient(&temp));
+    // A protected path is only as safe as the links that lead to it: a child that may write the
+    // directory of such a link could put its own directory in the link's place.
+    let mut links: Vec<PathBuf> = grants
+        .protected
+        .iter()
+        .flat_map(|path| links_on(path))
+        .filter(|link| state.iter().any(|dir| link.starts_with(dir)))
+        .collect();
+    links.sort();
+    links.dedup();
     match host.os() {
         "linux" => {
             let Some(bwrap) = host.which("bwrap") else {
@@ -275,6 +350,19 @@ pub fn plan(
             if !host.runs(&probe) {
                 return unavailable(mode, "bwrap cannot create a sandbox here".to_owned());
             }
+            // `bwrap` cannot make a link read-only. `auto` accepts that; what the link leads to
+            // stays read-only.
+            if mode == SandboxMode::Required
+                && let Some(link) = links.first()
+            {
+                return unavailable(
+                    mode,
+                    format!(
+                        "bwrap cannot protect the symbolic link {} from the child",
+                        link.display()
+                    ),
+                );
+            }
             // Later mounts cover earlier ones: state writable, protected read-only again, the run
             // paths writable again.
             let mut bind = |flag: &str, path: &Path| {
@@ -284,7 +372,7 @@ pub fn plan(
             for path in &state {
                 bind("--bind", path);
             }
-            for path in protected {
+            for path in &protected {
                 bind("--ro-bind", path);
             }
             for path in &run {
@@ -311,7 +399,7 @@ pub fn plan(
                 prefix: vec![
                     exec.to_string_lossy().into_owned(),
                     "-p".to_owned(),
-                    macos_profile(&state, protected, &run),
+                    macos_profile(&state, &protected, &links, &run),
                 ],
                 temp,
             }
@@ -378,9 +466,9 @@ mod tests {
         }
     }
 
-    /// The position of `--<flag> path path` in a bwrap prefix.
+    /// The position of `--<flag> path path` in a bwrap prefix, for the real path of `path`.
     fn bind_at(prefix: &[String], flag: &str, path: &Path) -> Option<usize> {
-        let path = path.to_string_lossy().into_owned();
+        let path = canonicalize_lenient(path).to_string_lossy().into_owned();
         prefix
             .windows(3)
             .position(|w| w[0] == flag && w[1] == path && w[2] == path)
@@ -567,20 +655,176 @@ mod tests {
         assert_eq!(prefix[1], "-p");
         let profile = &prefix[2];
         assert!(profile.contains("(deny file-write*)"));
-        let at = |rule: &str| profile.find(rule).expect(rule);
-        let state = at(&format!(
-            "(allow file-write* (subpath \"{}\"))",
-            dir.path().join(".omo").display()
-        ));
-        let store = at(&format!(
-            "(deny file-write* (subpath \"{}\"))",
-            memory.display()
-        ));
-        let granted = at(&format!(
-            "(allow file-write* (subpath \"{}\"))",
-            run.display()
-        ));
+        let state = rule_at(profile, "allow", "subpath", &real(&dir.path().join(".omo")));
+        let store = rule_at(profile, "deny", "subpath", &real(&memory));
+        let granted = rule_at(profile, "allow", "subpath", &real(&run));
         assert!(state < store && store < granted, "{profile}");
+    }
+
+    fn real(path: &Path) -> PathBuf {
+        path.canonicalize().expect("the path exists")
+    }
+
+    /// The position of one `file-write*` rule in a macOS profile.
+    fn rule_at(profile: &str, verdict: &str, filter: &str, path: &Path) -> usize {
+        let rule = format!(
+            "({verdict} file-write* ({filter} \"{}\"))",
+            sbpl_quote(path)
+        );
+        profile
+            .find(&rule)
+            .unwrap_or_else(|| panic!("no rule {rule} in {profile}"))
+    }
+
+    /// A home whose `.omo` is a link to a directory elsewhere, with the `skills` of the agent dir
+    /// linked to a third place, as a dotfiles setup makes them.
+    #[cfg(unix)]
+    struct LinkedHome {
+        /// Holds the three directories.
+        _base: tempfile::TempDir,
+        home: PathBuf,
+        /// Where `~/.omo` leads.
+        omo: PathBuf,
+        /// Where `~/.omo/agent/skills` leads.
+        skills: PathBuf,
+        worktree: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl LinkedHome {
+        fn new() -> Self {
+            let base = tempfile::tempdir().expect("base");
+            let root = real(base.path());
+            let (home, omo, skills) = (root.join("home"), root.join("omo"), root.join("skills"));
+            for dir in [
+                &home,
+                &skills,
+                &omo.join("agent"),
+                &omo.join("memory/repo"),
+                &omo.join("memory/worktree"),
+            ] {
+                std::fs::create_dir_all(dir).expect("layout");
+            }
+            std::os::unix::fs::symlink(&omo, home.join(".omo")).expect("omo link");
+            std::os::unix::fs::symlink(&skills, omo.join("agent/skills")).expect("skills link");
+            Self {
+                worktree: home.join(".omo/memory/worktree"),
+                _base: base,
+                home,
+                omo,
+                skills,
+            }
+        }
+
+        fn plan(&self, mode: SandboxMode, host: &dyn SandboxHost) -> SandboxPlan {
+            let mut protected = vec![self.home.join(".omo/memory")];
+            protected.extend(protected_agent_paths(host));
+            let grants = Grants {
+                run: vec![self.worktree.clone()],
+                protected,
+            };
+            plan(mode, host, &grants, &self.worktree)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_macos_profile_names_real_paths_when_the_omo_home_is_a_link() {
+        let linked = LinkedHome::new();
+        let host = Host::new("macos", vec!["sandbox-exec"], true, &linked.home);
+        let SandboxPlan::Wrapped { prefix, .. } = linked.plan(SandboxMode::Required, &host) else {
+            panic!("expected a wrapper");
+        };
+        let profile = &prefix[2];
+        let state = rule_at(profile, "allow", "subpath", &linked.omo);
+        let store = rule_at(profile, "deny", "subpath", &linked.omo.join("memory"));
+        let skills = rule_at(profile, "deny", "subpath", &linked.skills);
+        // The link itself must not be replaceable by a directory of the child.
+        let link = rule_at(profile, "deny", "literal", &linked.omo.join("agent/skills"));
+        let run = rule_at(
+            profile,
+            "allow",
+            "subpath",
+            &linked.omo.join("memory/worktree"),
+        );
+        assert!(state < store && store < run, "{profile}");
+        assert!(state < skills && state < link && link < run, "{profile}");
+        assert!(
+            !profile.contains(&sbpl_quote(&linked.home.join(".omo"))),
+            "{profile}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_binds_real_paths_and_required_refuses_a_link_it_cannot_protect() {
+        let linked = LinkedHome::new();
+        let host = Host::new("linux", vec!["bwrap"], true, &linked.home);
+        let SandboxPlan::Wrapped { prefix, .. } = linked.plan(SandboxMode::Auto, &host) else {
+            panic!("expected a wrapper");
+        };
+        for bound in prefix.windows(3).filter(|w| w[0].ends_with("bind")) {
+            let path = Path::new(&bound[1]);
+            assert_eq!(real(path), path, "{prefix:?}");
+        }
+        assert!(bind_at(&prefix, "--bind", &linked.omo).is_some());
+        assert!(bind_at(&prefix, "--ro-bind", &linked.skills).is_some());
+
+        let link = linked.omo.join("agent/skills");
+        let required = linked.plan(SandboxMode::Required, &host);
+        assert!(
+            matches!(&required, SandboxPlan::Refused { reason }
+                if reason.contains(&link.display().to_string())),
+            "{required:?}"
+        );
+        // With a plain directory there is nothing to refuse, although `~/.omo` is still a link.
+        std::fs::remove_file(&link).expect("unlink");
+        let required = linked.plan(SandboxMode::Required, &host);
+        assert!(
+            matches!(required, SandboxPlan::Wrapped { .. }),
+            "{required:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_dir_linked_out_of_the_omo_home_is_granted_where_it_really_is() {
+        let base = tempfile::tempdir().expect("base");
+        let elsewhere = base.path().join("elsewhere");
+        let omo = base.path().join("home/.omo");
+        std::fs::create_dir_all(&elsewhere).expect("agent");
+        std::fs::create_dir_all(&omo).expect("omo");
+        std::os::unix::fs::symlink(&elsewhere, omo.join("agent")).expect("link");
+        let host = Host::new(
+            "macos",
+            vec!["sandbox-exec"],
+            true,
+            &base.path().join("home"),
+        );
+        let SandboxPlan::Wrapped { prefix, .. } =
+            plan(SandboxMode::Auto, &host, &Grants::default(), base.path())
+        else {
+            panic!("expected a wrapper");
+        };
+        rule_at(&prefix[2], "allow", "subpath", &real(&elsewhere));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_link_on_a_path_is_found_and_a_loop_ends() {
+        let base = tempfile::tempdir().expect("base");
+        let root = real(base.path());
+        std::fs::create_dir_all(root.join("target/dir")).expect("target");
+        std::os::unix::fs::symlink("target/../target", root.join("relative")).expect("link");
+        std::os::unix::fs::symlink(root.join("relative"), root.join("absolute")).expect("link");
+        assert_eq!(
+            links_on(&root.join("absolute/dir")),
+            [root.join("absolute"), root.join("relative")]
+        );
+        assert!(links_on(&root.join("target/dir")).is_empty());
+
+        std::os::unix::fs::symlink("loop", root.join("loop")).expect("link");
+        assert!(!links_on(&root.join("loop/dir")).is_empty());
     }
 
     /// The real host, except that the child's home is a temp dir.
@@ -610,16 +854,12 @@ mod tests {
         }
     }
 
-    /// Runs only where `bwrap` can actually create a sandbox; elsewhere it reports itself as
-    /// skipped by the environment. Given the real layout of a reflection child, the child can
-    /// take the auth lock and the migration lock and write its worktree, but cannot write the
-    /// memory store outside its run paths or anywhere else.
+    /// Whether `bwrap` can actually create a sandbox here; says so when it cannot.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn a_bwrap_child_cannot_write_outside_its_grants() {
+    fn bwrap_works() -> bool {
         let Some(bwrap) = SystemSandboxHost.which("bwrap") else {
             eprintln!("skipped-by-environment: bwrap is not on PATH");
-            return;
+            return false;
         };
         let works = std::process::Command::new(&bwrap)
             .args([
@@ -636,6 +876,52 @@ mod tests {
             .is_ok_and(|status| status.success());
         if !works {
             eprintln!("skipped-by-environment: bwrap cannot create a sandbox here");
+        }
+        works
+    }
+
+    /// Whether a shell under `prefix` can write `target`.
+    #[cfg(target_os = "linux")]
+    fn child_writes(prefix: &[String], target: &Path) -> bool {
+        std::process::Command::new(&prefix[0])
+            .args(&prefix[1..])
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg(format!("echo x > '{}'", target.display()))
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// Skipped where `bwrap` does not work. Given a linked `~/.omo`, the child starts, writes
+    /// through the link and cannot change the store or the linked skills.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bwrap_child_starts_when_the_omo_home_is_a_link() {
+        if !bwrap_works() {
+            return;
+        }
+        let linked = LinkedHome::new();
+        let host = RealHost(linked.home.clone());
+        let SandboxPlan::Wrapped { prefix, .. } = linked.plan(SandboxMode::Auto, &host) else {
+            panic!("expected a wrapper");
+        };
+        let omo = linked.home.join(".omo");
+        assert!(child_writes(&prefix, &omo.join("agent/auth.json.lock")));
+        assert!(child_writes(&prefix, &linked.worktree.join("inside.md")));
+        assert!(!child_writes(&prefix, &omo.join("memory/repo/escape.md")));
+        assert!(!child_writes(&prefix, &omo.join("agent/skills/planted.md")));
+        assert!(!linked.skills.join("planted.md").exists());
+    }
+
+    /// Runs only where `bwrap` can actually create a sandbox; elsewhere it reports itself as
+    /// skipped by the environment. Given the real layout of a reflection child, the child can
+    /// take the auth lock and the migration lock and write its worktree, but cannot write the
+    /// memory store outside its run paths or anywhere else.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bwrap_child_cannot_write_outside_its_grants() {
+        if !bwrap_works() {
             return;
         }
         let home = tempfile::tempdir().expect("home");
@@ -657,16 +943,7 @@ mod tests {
         else {
             panic!("expected a wrapper");
         };
-        let run = |target: &Path| {
-            std::process::Command::new(&prefix[0])
-                .args(&prefix[1..])
-                .arg("/bin/sh")
-                .arg("-c")
-                .arg(format!("echo x > '{}'", target.display()))
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success())
-        };
+        let run = |target: &Path| child_writes(&prefix, target);
         assert!(run(&worktree.join("inside.txt")));
         assert!(run(&omo.join("agent").join("auth.json.lock")));
         assert!(run(&omo.join(".migration.lock")));

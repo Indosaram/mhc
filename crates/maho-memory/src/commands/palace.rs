@@ -211,27 +211,7 @@ pub fn is_remote(env: &BTreeMap<String, String>) -> bool {
 
 /// Open `path` with the platform's default handler.
 pub fn system_opener(path: &Path) -> Result<(), String> {
-    let mut command = if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
-    } else if cfg!(windows) {
-        let mut command = std::process::Command::new("cmd");
-        command.args(["/c", "start", ""]);
-        command
-    } else {
-        std::process::Command::new("xdg-open")
-    };
-    let child = command
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|error| error.to_string())?;
-    std::thread::spawn(move || {
-        let mut child = child;
-        let _ignored = child.wait();
-    });
-    Ok(())
+    maho_core::utils::open_browser::open_file(path).map_err(|error| error.to_string())
 }
 
 /// `/palace` (§3.11).
@@ -322,5 +302,19 @@ mod tests {
         let reply = palace(&scope, true, &BTreeMap::new(), &opener);
         assert_eq!(opened.get(), 1);
         assert!(reply.text.ends_with(".html"));
+    }
+
+    #[test]
+    fn a_failed_opener_is_reported_with_the_page_it_could_not_open() {
+        let dir = tempfile::tempdir().expect("dir");
+        let scope = scope(dir.path(), json!({}));
+        let opener = |_: &Path| -> Result<(), String> { Err("xdg-open was not found".to_owned()) };
+        let reply = palace(&scope, true, &BTreeMap::new(), &opener);
+        let path = reply
+            .text
+            .strip_prefix("Memory palace written to ")
+            .and_then(|rest| rest.strip_suffix(" (could not open it: xdg-open was not found)"))
+            .expect("the page and the reason");
+        assert!(Path::new(path).is_file());
     }
 }
