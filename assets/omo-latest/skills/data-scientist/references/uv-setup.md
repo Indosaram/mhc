@@ -6,8 +6,8 @@ This skill's uv lane (kernel-less harnesses, isolated one-shots) runs through `u
 
 | Platform | Command |
 |---|---|
-| macOS / Linux / WSL / Git Bash | `bash scripts/setup-uv.sh` |
-| Windows (PowerShell) | `powershell -ExecutionPolicy Bypass -File scripts/setup-uv.ps1` |
+| macOS / Linux / WSL | `bash scripts/setup-uv.sh` |
+| Windows (PowerShell or Git Bash) | `powershell -ExecutionPolicy Bypass -File scripts/setup-uv.ps1` |
 
 Both scripts: detect OS + architecture → install uv to the latest release when missing → upgrade it when present (`uv self update`) → make it resolvable for the current shell → verify with `uv --version`. They are idempotent — safe to re-run any time.
 
@@ -37,9 +37,9 @@ powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | ie
 winget install --id=astral-sh.uv -e
 ```
 
-### Windows Subsystem for Linux / Git Bash
+### Windows Subsystem for Linux
 
-Use the Linux/macOS installer inside the Unix shell, not the PowerShell installer:
+Use the Linux installer inside the WSL shell, not the PowerShell installer:
 
 ```bash
 curl -LsSf https://astral.sh/uv/install.sh | sh

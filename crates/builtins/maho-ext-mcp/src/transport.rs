@@ -319,9 +319,9 @@ pub async fn shutdown_mcp_transport(connection: &McpTransportConnection) -> Resu
     } else if let Some(client) = connection.client.get() {
         let cleanup = async {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            if let Some(pid) = client.root_pid {
+            if let Some(root) = &client.root_process {
                 crate::process_tree::reap_process_tree(
-                    pid,
+                    root,
                     Duration::from_millis(400),
                     Duration::from_millis(500),
                 )

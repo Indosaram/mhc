@@ -4,6 +4,7 @@
 //! (`systemChromiumCandidates`, `resolveSystemChromium`, `buildHeadlessLaunchArgs`, the
 //! `PUPPETEER_EXECUTABLE_PATH` override and the `PUPPETEER_PROXY*` flags). The same file's Chrome
 //! for Testing download lives in [`chrome_for_testing`] and its stealth patches in [`stealth`].
+use maho_support::{ProgramSearch, account_home, find_program, home_dir_from, is_executable_file};
 use std::path::{Path, PathBuf};
 
 pub mod chrome_for_testing;
@@ -21,43 +22,33 @@ pub const DEFAULT_VIEWPORT: (u32, u32) = (1365, 768);
 
 const UNGOOGLED_CHROMIUM_FLATPAK_ID: &str = "io.github.ungoogled_software.ungoogled_chromium";
 
+/// A Linux browser on `path_var`, on every host.
 fn which(name: &str, path_var: Option<&str>) -> Option<PathBuf> {
-    let path_var = path_var?;
-    std::env::split_paths(path_var)
-        .map(|dir| dir.join(name))
-        .find(|candidate| is_executable_file(candidate))
-}
-
-/// Whether `path` is a regular file this process may execute.
-pub fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
+    let search = ProgramSearch {
+        env: &|variable: &str| {
+            path_var
+                .filter(|_| variable == "PATH")
+                .map(std::ffi::OsString::from)
+        },
+        cwd: Path::new(""),
+        windows: false,
     };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    find_program(name, &search)
 }
 
-/// System Chrome/Chromium/Edge locations for `platform` (`"macos"`, `"linux"`, `"windows"`).
+/// System Chrome/Chromium/Edge locations for `platform` (`"macos"`, `"linux"`, `"windows"`). Without a
+/// `home` the ones below it are left out.
 pub fn system_candidates(
     platform: &str,
-    home: &Path,
+    home: Option<&Path>,
     path_var: Option<&str>,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     match platform {
         "macos" => {
-            for root in [PathBuf::from("/Applications"), home.join("Applications")] {
+            let own = home.map(|home| home.join("Applications"));
+            for root in std::iter::once(PathBuf::from("/Applications")).chain(own) {
                 for app in [
                     "Google Chrome.app/Contents/MacOS/Google Chrome",
                     "Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",
@@ -92,7 +83,7 @@ pub fn system_candidates(
                 candidates.push(PathBuf::from(path));
             }
             if Path::new("/etc/NIXOS").exists() {
-                candidates.push(home.join(".nix-profile/bin/chromium"));
+                candidates.extend(home.map(|home| home.join(".nix-profile/bin/chromium")));
                 candidates.push(PathBuf::from("/run/current-system/sw/bin/chromium"));
             }
             for name in ["ungoogled-chromium", "ungoogled-chromium-browser"] {
@@ -103,10 +94,10 @@ pub fn system_candidates(
             candidates.push(
                 Path::new("/var/lib/flatpak/exports/bin").join(UNGOOGLED_CHROMIUM_FLATPAK_ID),
             );
-            candidates.push(
+            candidates.extend(home.map(|home| {
                 home.join(".local/share/flatpak/exports/bin")
-                    .join(UNGOOGLED_CHROMIUM_FLATPAK_ID),
-            );
+                    .join(UNGOOGLED_CHROMIUM_FLATPAK_ID)
+            }));
         }
         "windows" => {
             let program_files =
@@ -114,14 +105,20 @@ pub fn system_candidates(
             let program_files_x86 =
                 env("ProgramFiles(x86)").unwrap_or_else(|| "C:\\Program Files (x86)".to_owned());
             let local_app_data = env("LOCALAPPDATA")
-                .map_or_else(|| home.join("AppData").join("Local"), PathBuf::from);
+                .map(PathBuf::from)
+                .or_else(|| home.map(|home| home.join("AppData").join("Local")));
             let program_files = PathBuf::from(program_files);
             let program_files_x86 = PathBuf::from(program_files_x86);
             candidates.push(program_files.join("Google\\Chrome\\Application\\chrome.exe"));
             candidates.push(program_files_x86.join("Google\\Chrome\\Application\\chrome.exe"));
-            candidates.push(local_app_data.join("Google\\Chrome\\Application\\chrome.exe"));
+            candidates.extend(
+                local_app_data
+                    .as_ref()
+                    .map(|dir| dir.join("Google\\Chrome\\Application\\chrome.exe")),
+            );
             candidates.push(program_files.join("Chromium\\Application\\chrome.exe"));
-            candidates.push(local_app_data.join("Chromium\\Application\\chrome.exe"));
+            candidates
+                .extend(local_app_data.map(|dir| dir.join("Chromium\\Application\\chrome.exe")));
             candidates.push(program_files.join("Microsoft\\Edge\\Application\\msedge.exe"));
             candidates.push(program_files_x86.join("Microsoft\\Edge\\Application\\msedge.exe"));
         }
@@ -152,16 +149,18 @@ pub fn find_executable(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> 
 
 /// The first installed system Chrome/Chromium/Edge (oh-my-pi `resolveSystemChromium`).
 pub fn find_system_executable(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    let home = env("HOME")
-        .or_else(|| env("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_default();
+    let home = home_dir_from(|key| env(key).map(Into::into), account_home);
     let path_var = env("PATH");
     let mut seen = std::collections::HashSet::new();
-    system_candidates(current_platform(), &home, path_var.as_deref(), env)
-        .into_iter()
-        .filter(|candidate| seen.insert(candidate.clone()))
-        .find(|candidate| is_executable_file(candidate))
+    system_candidates(
+        current_platform(),
+        home.as_deref(),
+        path_var.as_deref(),
+        env,
+    )
+    .into_iter()
+    .filter(|candidate| seen.insert(candidate.clone()))
+    .find(|candidate| is_executable_file(candidate))
 }
 
 fn truthy(value: Option<String>) -> bool {
@@ -180,13 +179,39 @@ pub struct LaunchFeatures {
     pub allow_file_access: bool,
 }
 
+/// Told to the user when [`launch_args`] turned the sandbox off.
+pub const ROOT_NOTICE: &str = "Chrome runs without its sandbox because mhc runs as root.";
+
+/// Whether this process is root on Linux, where Chrome exits at once unless its sandbox is off.
+pub fn runs_as_root() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        nix::unistd::geteuid().is_root()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Advice for a launch that failed with `output` because the system refuses Chrome its sandbox.
+pub fn sandbox_hint(output: &str) -> Option<&'static str> {
+    ["No usable sandbox", "The SUID sandbox helper binary"]
+        .iter()
+        .any(|message| output.contains(message))
+        .then_some("This system does not let Chrome create its sandbox: unprivileged user namespaces are blocked. mhc keeps the sandbox on. Allow user namespaces for this browser (on Ubuntu 23.10 and later with an AppArmor profile), or install Google Chrome from its package and use that.")
+}
+
 /// Base Chromium argv (oh-my-pi `buildHeadlessLaunchArgs` without the WebMCP feature flag) plus
 /// the profile, headless and first-run switches the puppeteer launcher adds on its own.
+///
+/// The sandbox is turned off only for `is_root` ([`runs_as_root`]): Chrome has no other way to run then.
 pub fn launch_args(
     viewport: (u32, u32),
     headless: bool,
     user_data_dir: &Path,
     features: &LaunchFeatures,
+    is_root: bool,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<String> {
     let mut args = vec![
@@ -202,6 +227,9 @@ pub fn launch_args(
     ];
     if headless {
         args.push("--headless=new".to_owned());
+    }
+    if is_root {
+        args.push("--no-sandbox".to_owned());
     }
     if features.ignore_https_errors {
         args.push("--ignore-certificate-errors".to_owned());
@@ -247,25 +275,34 @@ mod tests {
     #[test]
     fn candidates_cover_each_platform() {
         let home = Path::new("/home/u");
-        let mac = system_candidates("macos", home, None, &no_env);
+        let mac = system_candidates("macos", Some(home), None, &no_env);
         assert!(mac.contains(&PathBuf::from(
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
         )));
         assert!(mac.contains(&home.join("Applications/Chromium.app/Contents/MacOS/Chromium")));
-        let linux = system_candidates("linux", home, None, &no_env);
+        let linux = system_candidates("linux", Some(home), None, &no_env);
         assert_eq!(
             linux.first(),
             Some(&PathBuf::from("/usr/bin/google-chrome-stable"))
         );
         assert!(linux.contains(&PathBuf::from("/snap/bin/chromium")));
-        let windows = system_candidates("windows", home, None, &|key: &str| {
+        let windows = system_candidates("windows", Some(home), None, &|key: &str| {
             (key == "ProgramFiles").then(|| "D:\\PF".to_owned())
         });
         assert!(
             windows
                 .contains(&PathBuf::from("D:\\PF").join("Google\\Chrome\\Application\\chrome.exe"))
         );
-        assert!(system_candidates("plan9", home, None, &no_env).is_empty());
+        assert!(system_candidates("plan9", Some(home), None, &no_env).is_empty());
+        for platform in ["macos", "linux"] {
+            let candidates = system_candidates(platform, None, None, &no_env);
+            assert!(!candidates.is_empty(), "{platform}");
+            // Not `is_absolute`: these are Unix paths on every host.
+            assert!(
+                candidates.iter().all(|path| path.starts_with("/")),
+                "{candidates:?}"
+            );
+        }
     }
 
     #[test]
@@ -281,7 +318,7 @@ mod tests {
             let _ = std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755));
         }
         let path_var = dir.path().display().to_string();
-        let found = system_candidates("linux", Path::new("/nonexistent"), Some(&path_var), &no_env);
+        let found = system_candidates("linux", None, Some(&path_var), &no_env);
         assert_eq!(found.first(), Some(&exe));
     }
 
@@ -301,6 +338,7 @@ mod tests {
                 ignore_https_errors: true,
                 allow_file_access: true,
             },
+            false,
             &env,
         );
         assert!(
@@ -326,8 +364,39 @@ mod tests {
             false,
             Path::new("/p"),
             &LaunchFeatures::default(),
+            false,
             &no_env,
         );
         assert!(!headed.iter().any(|arg| arg.starts_with("--headless")));
+    }
+
+    #[test]
+    fn only_root_runs_chrome_without_its_sandbox() {
+        let sandbox_off = |is_root: bool| {
+            launch_args(
+                DEFAULT_VIEWPORT,
+                true,
+                Path::new("/p"),
+                &LaunchFeatures::default(),
+                is_root,
+                &no_env,
+            )
+            .iter()
+            .filter(|arg| *arg == "--no-sandbox")
+            .count()
+        };
+        assert_eq!(sandbox_off(true), 1);
+        assert_eq!(sandbox_off(false), 0);
+    }
+
+    #[test]
+    fn only_a_refused_sandbox_gets_the_hint() {
+        for output in [
+            "[1:1:FATAL:zygote_host_impl_linux.cc(128)] No usable sandbox! If you are running on Ubuntu 23.10+",
+            "The SUID sandbox helper binary was found, but is not configured correctly.",
+        ] {
+            assert!(sandbox_hint(output).is_some(), "{output}");
+        }
+        assert_eq!(sandbox_hint("cannot open display"), None);
     }
 }

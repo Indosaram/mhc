@@ -32,6 +32,7 @@ Follows the frontend skill perfection ruleset:
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -77,12 +78,22 @@ const config = {
 """
 
 
+def _tool(name: str) -> str:
+    """Full path of a program: on Windows npm is npm.cmd, which only starts by its full name."""
+    found = shutil.which(name)
+    if found is None:
+        rprint(f"[red]{name} not found on PATH.[/red] Install Node.js and run again.")
+        raise SystemExit(1)
+    return found
+
+
 def _check_node_deps() -> bool:
     """Check if lighthouse and chrome-launcher are available."""
     result = subprocess.run(
-        ["node", "-e", "require('lighthouse'); require('chrome-launcher')"],
+        [_tool("node"), "-e", "require('lighthouse'); require('chrome-launcher')"],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     return result.returncode == 0
 
@@ -91,7 +102,7 @@ def _install_node_deps() -> None:
     """Install lighthouse + chrome-launcher globally."""
     rprint("[yellow]Installing lighthouse + chrome-launcher...[/yellow]")
     subprocess.run(
-        ["npm", "install", "-g", "lighthouse", "chrome-launcher"],
+        [_tool("npm"), "install", "-g", "lighthouse", "chrome-launcher"],
         capture_output=True,
         check=True,
     )
@@ -99,15 +110,16 @@ def _install_node_deps() -> None:
 
 def _run_lighthouse_via_cdp(url: str, cdp_port: int, preset: str) -> dict[str, int]:
     """Run lighthouse against a CDP endpoint."""
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".js", delete=False) as f:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".js", delete=False, encoding="utf-8") as f:
         f.write(LIGHTHOUSE_RUNNER_JS)
         js_path = f.name
 
     try:
         result = subprocess.run(
-            ["node", js_path, url, str(cdp_port), preset],
+            [_tool("node"), js_path, url, str(cdp_port), preset],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=120,
         )
         if result.returncode != 0:
@@ -172,6 +184,9 @@ def main(
     mobile_only: bool = typer.Option(False, "--mobile-only", help="Skip desktop audit"),
 ) -> None:
     """Run Lighthouse audit via real Playwright Chrome."""
+    # The report holds check marks a legacy code page (cp949, cp1252) cannot print.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
     # Check node deps
     if not _check_node_deps():
         _install_node_deps()

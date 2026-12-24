@@ -1,8 +1,13 @@
+use maho_core::settings_manager::SettingsManager;
 use maho_ext_permission_system::{
     cli::{
-        DropReason, DroppedEntry, parse_permission_flag, parse_permission_flag_entries,
-        parse_permission_preset_name, report_problems,
+        DropReason, DroppedEntry, combine_permission_flag, parse_permission_flag,
+        parse_permission_flag_entries, parse_permission_preset_name, report_problems,
     },
+    events::PermissionEventEmitter,
+    path_identity::ExecutedPaths,
+    service::{DecisionOptions, PermissionService},
+    settings::resolve_permission_config,
     types::{Action, PermissionPresetName, Rule},
 };
 use std::cell::RefCell;
@@ -159,4 +164,147 @@ fn problems_are_notified_with_a_ui_and_logged_without_one() {
 fn a_report_escapes_control_characters_and_stays_one_line() {
     let (_, logged) = routed(false, &["edit=den\u{1b}[2Jied\nx".to_owned()]);
     assert_eq!(logged, ["edit=den\\u{1b}[2Jied\\nx"]);
+}
+
+/// What a session with `flags`, given one after the other, decides for `target`, which `tool` opens
+/// below `cwd`, in a session that also has `--permission-preset full-access`.
+fn decide_flags(cwd: &std::path::Path, flags: &[&str], tool: &str, target: &str) -> Action {
+    let value = flags
+        .iter()
+        .map(|flag| (*flag).to_owned())
+        .reduce(|earlier, later| {
+            combine_permission_flag("permission", &earlier, &later).expect("combined")
+        })
+        .expect("a flag");
+    let home = cwd.to_string_lossy();
+    let settings =
+        SettingsManager::create(&home, &cwd.join("agent").to_string_lossy(), &home, true);
+    let preset = Some(PermissionPresetName::FullAccess);
+    let rules = resolve_permission_config(
+        &settings,
+        &parse_permission_flag(&value),
+        &home,
+        preset,
+        true,
+    )
+    .expect("settings")
+    .rules;
+    let options = DecisionOptions {
+        executed: (tool != "bash").then(|| ExecutedPaths {
+            cwd: cwd.into(),
+            opened: vec![(target.into(), cwd.join(target))],
+        }),
+        ..Default::default()
+    };
+    PermissionService::new(rules, Vec::new(), PermissionEventEmitter::default())
+        .decide(tool, target, &options)
+        .action
+}
+
+#[test]
+fn a_later_flag_never_lifts_the_deny_of_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("secret"), "x").unwrap();
+    std::fs::write(dir.path().join("other"), "x").unwrap();
+    let absolute = |name: &str| dir.path().join(name).display().to_string();
+    let absolute_secret = format!("read:{}=allow", absolute("secret"));
+    let below = format!("read:{}=allow", absolute("*"));
+    for later in [
+        "read:./secret=allow",
+        "read:sub/../secret=allow",
+        "read:SECRET=allow",
+        "read:./s*=ask",
+        "read:./*=allow",
+        "*:./secret=allow",
+        &absolute_secret,
+        &below,
+    ] {
+        for target in ["secret", "./secret", &absolute("secret")] {
+            assert_eq!(
+                decide_flags(dir.path(), &["read:secret=deny", later], "read", target),
+                Action::Deny,
+                "{later}: {target}"
+            );
+        }
+    }
+    // The other rules of the later flag count.
+    let flags = ["read=ask", "read:secret=deny", "read:./other=allow"];
+    assert_eq!(
+        decide_flags(dir.path(), &flags, "read", "other"),
+        Action::Allow
+    );
+    assert_eq!(
+        decide_flags(dir.path(), &flags, "read", "secret"),
+        Action::Deny
+    );
+}
+
+#[test]
+fn a_later_flag_is_an_exception_only_when_that_is_certain() {
+    let dir = tempfile::tempdir().unwrap();
+    for (flags, tool, target, action) in [
+        (
+            ["bash=deny", "bash:git status=allow"],
+            "bash",
+            "git status",
+            Action::Allow,
+        ),
+        (
+            ["bash=deny", "bash:git status=allow"],
+            "bash",
+            "rm x",
+            Action::Deny,
+        ),
+        (
+            ["bash=deny", "bash:??*=allow"],
+            "bash",
+            "rm x",
+            Action::Deny,
+        ),
+        (
+            ["bash:rm ?=deny", "bash:r* x=allow"],
+            "bash",
+            "rm x",
+            Action::Deny,
+        ),
+        (
+            ["bash:rm *=deny", "bash:r* x=allow"],
+            "bash",
+            "rm x",
+            Action::Deny,
+        ),
+        (["*=deny", "read=allow"], "read", "file", Action::Allow),
+        (["*=deny", "??*=allow"], "bash", "rm x", Action::Deny),
+        (
+            ["read=deny", "read:docs/*=allow"],
+            "read",
+            "docs/a",
+            Action::Allow,
+        ),
+        (
+            ["read=deny", "read:??*=allow"],
+            "read",
+            "file",
+            Action::Deny,
+        ),
+        (["read=deny", "read:/*=allow"], "read", "file", Action::Deny),
+    ] {
+        assert_eq!(
+            decide_flags(dir.path(), &flags, tool, target),
+            action,
+            "{flags:?}: {target}"
+        );
+    }
+}
+
+#[test]
+fn a_tool_wide_allow_after_the_deny_of_a_file_is_refused() {
+    for later in ["read=allow", "*=allow", "read=ask"] {
+        let error = combine_permission_flag("permission", "read:secret=deny", later).unwrap_err();
+        assert!(error.contains("read:secret=deny"), "{error}");
+    }
+    // Repeating the deny would undo the exception of the same value.
+    let own = "read:secret/*=deny,read:secret/ok=allow";
+    let error = combine_permission_flag("permission", own, "read:./docs/*=allow").unwrap_err();
+    assert!(error.contains("read:secret/ok"), "{error}");
 }

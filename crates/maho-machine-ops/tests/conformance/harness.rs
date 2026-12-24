@@ -37,10 +37,9 @@ async fn link_escape(outside: &Path, link: &Path) -> bool {
 /// `false` when Windows refuses the link for want of the privilege; any other failure is the fixture's own bug.
 #[cfg(windows)]
 async fn link_escape(outside: &Path, link: &Path) -> bool {
-    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
     match tokio::fs::symlink_dir(outside, link).await {
         Ok(()) => true,
-        Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => false,
+        Err(error) if maho_support::is_missing_symlink_right(&error) => false,
         Err(error) => panic!("symlink escape: {error}"),
     }
 }

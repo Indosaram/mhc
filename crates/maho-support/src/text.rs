@@ -44,7 +44,8 @@ pub fn decode_text(bytes: &[u8]) -> Result<String, NotText> {
         })
 }
 
-fn decode_utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> Result<String, NotText> {
+/// Decodes UTF-16 without its byte order mark; `unit` puts the two bytes of a code unit together.
+pub fn decode_utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> Result<String, NotText> {
     let (pairs, rest) = bytes.as_chunks::<2>();
     if !rest.is_empty() {
         return Err(NotText::OddUtf16Length);

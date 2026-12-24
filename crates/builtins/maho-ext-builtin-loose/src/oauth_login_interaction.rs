@@ -49,28 +49,12 @@ pub fn redact_oauth_url(value: &str) -> String {
     url.to_string()
 }
 
-pub fn platform_open_browser() -> Arc<dyn Fn(&str) + Send + Sync> {
-    Arc::new(|url: &str| {
-        use std::process::{Command, Stdio};
-        let mut command = if cfg!(target_os = "macos") {
-            Command::new("open")
-        } else if cfg!(target_os = "windows") {
-            let mut command = Command::new("rundll32");
-            command.arg("url.dll,FileProtocolHandler");
-            command
-        } else {
-            Command::new("xdg-open")
-        };
-        command
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Ok(mut child) = command.spawn() {
-            std::thread::spawn(move || {
-                let _result = child.wait();
-            });
-        }
+/// Opens a login page, or says why it could not.
+pub type OpenBrowser = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+pub fn platform_open_browser() -> OpenBrowser {
+    Arc::new(|url| {
+        maho_core::utils::open_browser::open_browser(url).map_err(|error| error.to_string())
     })
 }
 type PendingLogins = Mutex<HashMap<String, Weak<AbortController>>>;
@@ -81,7 +65,10 @@ pub struct ExtensionLoginInteraction {
     mode: ExtensionMode,
     provider_label: String,
     controller: Arc<AbortController>,
-    open_browser: Arc<dyn Fn(&str) + Send + Sync>,
+    open_browser: OpenBrowser,
+    /// The link that was shown last. The terminal UI replaces one status text by the next, so a
+    /// progress text there repeats it.
+    link: Mutex<Option<String>>,
 }
 
 impl ExtensionLoginInteraction {
@@ -90,7 +77,7 @@ impl ExtensionLoginInteraction {
         mode: ExtensionMode,
         provider_label: String,
         provider_id: Option<&str>,
-        open_browser: Arc<dyn Fn(&str) + Send + Sync>,
+        open_browser: OpenBrowser,
     ) -> Self {
         let controller = Arc::new(AbortController::new());
         if let Some(provider_id) = provider_id {
@@ -120,7 +107,15 @@ impl ExtensionLoginInteraction {
             provider_label,
             controller,
             open_browser,
+            link: Mutex::default(),
         }
+    }
+
+    fn keep_link(&self, text: String) -> String {
+        if self.mode == ExtensionMode::Tui {
+            *self.link.lock().expect("login link lock") = Some(text.clone());
+        }
+        text
     }
 }
 
@@ -221,9 +216,11 @@ impl AuthInteraction for ExtensionLoginInteraction {
     fn notify(&self, event: AuthEvent) {
         let message = match event {
             AuthEvent::AuthUrl { url, instructions } => {
-                if self.mode == ExtensionMode::Tui {
-                    (self.open_browser)(&url);
-                }
+                let opened = if self.mode == ExtensionMode::Tui {
+                    (self.open_browser)(&url)
+                } else {
+                    Ok(())
+                };
                 let mut lines = vec![
                     format!("Open this URL to authorize {}:", self.provider_label),
                     redact_oauth_url(&url),
@@ -231,18 +228,21 @@ impl AuthInteraction for ExtensionLoginInteraction {
                 if let Some(instructions) = instructions.filter(|value| !value.is_empty()) {
                     lines.push(instructions);
                 }
-                lines.join("\n")
+                if let Err(reason) = opened {
+                    lines.push(format!(
+                        "Could not open the browser: {reason}. Open the link above yourself."
+                    ));
+                }
+                self.keep_link(lines.join("\n"))
             }
             AuthEvent::DeviceCode {
                 user_code,
                 verification_uri,
                 ..
-            } => {
-                format!(
-                    "Open this URL to authorize {}:\n{verification_uri}\nEnter code: {user_code}",
-                    self.provider_label
-                )
-            }
+            } => self.keep_link(format!(
+                "Open this URL to authorize {}:\n{verification_uri}\nEnter code: {user_code}",
+                self.provider_label
+            )),
             AuthEvent::Info { message, links } => {
                 let mut lines = vec![message];
                 lines.extend(links.unwrap_or_default().into_iter().map(|link| {
@@ -253,7 +253,12 @@ impl AuthInteraction for ExtensionLoginInteraction {
                 }));
                 lines.join("\n")
             }
-            AuthEvent::Progress { message } => message,
+            AuthEvent::Progress { message } => {
+                match self.link.lock().expect("login link lock").as_ref() {
+                    Some(link) => format!("{link}\n{message}"),
+                    None => message,
+                }
+            }
         };
         self.ui.notify(&message, NotificationType::Info);
     }

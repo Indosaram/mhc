@@ -4,6 +4,7 @@
 //! the query set mirrors the parts of oh-my-pi's `pi-vcs` facade that its task isolation and
 //! agentic-commit tools call (`diffText`, `numstat`, `changedFiles`, `lsFiles`, `logSubjects`,
 //! `readTree`/`writeTree` on a temporary index, `applyPatch`).
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -75,6 +76,25 @@ pub struct ApplyOptions {
     pub check: bool,
 }
 
+/// Settings every command gets. `git diff` rewrites the index, under its lock, when a file was
+/// touched but not changed; it ignores `GIT_OPTIONAL_LOCKS`, only `diff.autoRefreshIndex` stops it.
+/// Git for Windows refuses paths over 260 characters without `core.longpaths`; the setting reaches
+/// the git processes a command starts itself.
+fn config_args(windows: bool) -> Vec<&'static str> {
+    let mut args = vec![
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "color.ui=false",
+        "-c",
+        "diff.autoRefreshIndex=false",
+    ];
+    if windows {
+        args.extend(["-c", "core.longpaths=true"]);
+    }
+    args
+}
+
 /// `git` bound to a working directory and, optionally, a temporary index file.
 #[derive(Clone, Debug)]
 pub struct Git {
@@ -109,26 +129,34 @@ impl Git {
         S: AsRef<OsStr>,
     {
         let mut command = Command::new("git");
+        maho_support::clear_repository_env(&mut command);
+        // The environment may be the only place the user's identity is set.
+        for name in [
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
         command
             .arg("-C")
             .arg(&self.dir)
-            .args(["-c", "core.quotepath=false", "-c", "color.ui=false"])
+            .args(config_args(cfg!(windows)))
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        match &self.index_file {
-            Some(index) => {
-                command.env("GIT_INDEX_FILE", index);
-            }
-            None => {
-                command.env_remove("GIT_INDEX_FILE");
-            }
+        if let Some(index) = &self.index_file {
+            command.env("GIT_INDEX_FILE", index);
         }
+        // CREATE_NO_WINDOW: a host without a console would open a window for each git.
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
         command
     }
 
@@ -146,7 +174,11 @@ impl Git {
     /// # Errors
     /// Spawn failure or non-zero exit.
     pub fn run_with_input(&self, args: &[&str], input: Option<&[u8]>) -> GitResult<Vec<u8>> {
-        let mut command = self.command(args);
+        Self::execute(self.command(args), args, input)
+    }
+
+    /// Runs `command`, which [`Self::command`] made of `args`.
+    fn execute(mut command: Command, args: &[&str], input: Option<&[u8]>) -> GitResult<Vec<u8>> {
         if input.is_some() {
             command.stdin(Stdio::piped());
         }
@@ -218,13 +250,23 @@ impl Git {
     /// Top level of the work tree containing `dir`.
     ///
     /// # Errors
-    /// [`GitError::NotARepository`] outside a work tree.
+    /// [`GitError::NotARepository`] outside a repository; any other failure as git reported it.
     pub fn repo_root(&self) -> GitResult<PathBuf> {
-        match self.line(&["rev-parse", "--show-toplevel"]) {
-            Ok(root) if !root.is_empty() => Ok(PathBuf::from(root)),
-            Ok(_) | Err(GitError::Failed { .. }) => Err(GitError::NotARepository(self.dir.clone())),
-            Err(error) => Err(error),
+        let args = ["rev-parse", "--show-toplevel"];
+        let mut command = self.command(args);
+        // The message is matched below: keep git from translating it.
+        command.env("LC_ALL", "C");
+        let root = match Self::execute(command, &args, None) {
+            Ok(out) => String::from_utf8_lossy(&out).trim().to_owned(),
+            Err(GitError::Failed { stderr, .. }) if stderr.contains("not a git repository") => {
+                String::new()
+            }
+            Err(error) => return Err(error),
+        };
+        if root.is_empty() {
+            return Err(GitError::NotARepository(self.dir.clone()));
         }
+        Ok(PathBuf::from(root))
     }
 
     /// Whether `dir` is inside a git work tree.
@@ -317,7 +359,31 @@ impl Git {
         if cached {
             args.push("--cached");
         }
-        Ok(split_nul(&self.run(&args)?))
+        let mut files = split_nul(&self.run(&args)?);
+        if !cached && !files.is_empty() {
+            let edited = self.edited_files()?;
+            files.retain(|file| edited.contains(file));
+        }
+        Ok(files)
+    }
+
+    /// Paths whose work tree content or mode differs from the index. Without refreshing the index,
+    /// `git diff --name-only` also names files that were only touched, and `--numstat` the binary
+    /// ones among them; `git status` compares the content.
+    fn edited_files(&self) -> GitResult<HashSet<String>> {
+        let out = self.run(&[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=no",
+            "--no-renames",
+        ])?;
+        // Each entry is `XY path`; Y is the state of the work tree.
+        Ok(split_nul(&out)
+            .iter()
+            .filter(|entry| entry.as_bytes().get(1).is_some_and(|state| *state != b' '))
+            .filter_map(|entry| entry.get(3..).map(str::to_owned))
+            .collect())
     }
 
     /// `git diff --numstat` rows (renames reported under their new path).
@@ -330,7 +396,7 @@ impl Git {
             args.push("--cached");
         }
         let out = self.run(&args)?;
-        Ok(split_nul(&out)
+        let mut rows: Vec<NumstatEntry> = split_nul(&out)
             .into_iter()
             .filter_map(|row| {
                 let mut parts = row.splitn(3, '\t');
@@ -343,7 +409,12 @@ impl Git {
                     removed: removed.parse().ok(),
                 })
             })
-            .collect())
+            .collect();
+        if !cached && !rows.is_empty() {
+            let edited = self.edited_files()?;
+            rows.retain(|row| edited.contains(&row.path));
+        }
+        Ok(rows)
     }
 
     /// Untracked, non-ignored paths (`ls-files --others --exclude-standard`).
@@ -553,4 +624,25 @@ pub fn split_nul(bytes: &[u8]) -> Vec<String> {
         .filter(|part| !part.is_empty())
         .map(|part| String::from_utf8_lossy(part).into_owned())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Git, config_args};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn long_paths_are_turned_on_for_windows_only() {
+        assert!(config_args(true).ends_with(&["-c", "core.longpaths=true"]));
+        assert!(!config_args(false).contains(&"core.longpaths=true"));
+
+        let command = Git::new("repo").command(["status"]);
+        let args: Vec<&OsStr> = command.get_args().collect();
+        // Settings only count before the subcommand.
+        assert_eq!(args.last(), Some(&OsStr::new("status")));
+        assert_eq!(
+            args.contains(&OsStr::new("core.longpaths=true")),
+            cfg!(windows)
+        );
+    }
 }

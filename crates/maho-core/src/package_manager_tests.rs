@@ -992,6 +992,39 @@ async fn system_runner_names_a_missing_program() {
 }
 
 #[tokio::test]
+async fn a_missing_npm_or_git_says_what_to_install() {
+    // Given a PATH without programs.
+    let empty = tempfile::tempdir().expect("tempdir");
+    let mut npm = install_command("npm", empty.path());
+    npm.env = [(
+        "PATH".to_owned(),
+        empty.path().to_string_lossy().into_owned(),
+    )]
+    .into();
+    // When npm is run.
+    let errors = [
+        SystemPackageProcessRunner.run(npm.clone()).await,
+        SystemPackageProcessRunner.run_sync(npm.clone()),
+    ];
+    // Then the error names it and what to install.
+    for error in errors {
+        let error = error.expect_err("npm is not there").to_string();
+        assert!(error.starts_with("Could not run npm: "), "{error}");
+        assert!(error.contains("https://nodejs.org"), "{error}");
+    }
+    let not_found = || std::io::Error::from(std::io::ErrorKind::NotFound);
+    let git = install_command("git", empty.path());
+    let error = run_error(&git, not_found()).to_string();
+    assert!(error.contains("https://git-scm.com"), "{error}");
+    // A missing working folder and any other failure are not a missing program.
+    npm.cwd = Some(empty.path().join("gone").to_string_lossy().into_owned());
+    let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    for error in [run_error(&npm, not_found()), run_error(&git, denied)] {
+        assert!(!error.to_string().contains("Install"), "{error}");
+    }
+}
+
+#[tokio::test]
 async fn install_warns_about_cloud_sync_only_when_marking_should_have_worked() {
     let cases: [(fn() -> PackageManagerError, bool); 3] = [
         (

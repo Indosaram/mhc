@@ -1,11 +1,15 @@
-use maho_ai::auth::types::{AuthInteraction, AuthPrompt, AuthPromptKind, AuthPromptOption};
+use maho_ai::auth::types::{
+    AuthEvent, AuthInteraction, AuthPrompt, AuthPromptKind, AuthPromptOption,
+};
 use maho_ai::utils::abort::AbortController;
 use maho_ext_api::*;
 use maho_ext_builtin_loose::oauth_login_interaction::{ExtensionLoginInteraction, LoginCancelled};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 struct DialogUi {
     answer: Option<String>,
+    /// `None` when a test expects no notification.
+    notified: Option<Arc<Mutex<Vec<String>>>>,
 }
 impl ExtensionUi for DialogUi {
     fn select<'a>(
@@ -32,8 +36,12 @@ impl ExtensionUi for DialogUi {
     ) -> UiFuture<'a, Option<String>> {
         Box::pin(async { self.answer.clone() })
     }
-    fn notify(&self, _: &str, _: NotificationType) {
-        panic!("unexpected notification")
+    fn notify(&self, message: &str, _: NotificationType) {
+        let notified = self.notified.as_ref().expect("no notification");
+        notified
+            .lock()
+            .expect("notifications")
+            .push(message.to_owned());
     }
     fn set_status(&self, _: &str, _: Option<&str>) {
         panic!("unexpected status")
@@ -74,6 +82,7 @@ fn interaction(answer: Option<&str>, provider: Option<&str>) -> ExtensionLoginIn
     ExtensionLoginInteraction::new(
         Arc::new(DialogUi {
             answer: answer.map(str::to_owned),
+            notified: None,
         }),
         ExtensionMode::Rpc,
         "Test".into(),
@@ -127,6 +136,44 @@ async fn aborted_prompt_does_not_abort_login() {
     let result = login.prompt(prompt).await;
     assert!(result.unwrap_err().is::<LoginCancelled>());
     assert!(!login.signal().expect("signal").aborted());
+}
+
+#[test]
+fn a_progress_text_in_the_terminal_keeps_the_link() {
+    for (mode, last) in [
+        (
+            ExtensionMode::Tui,
+            "Open this URL to authorize Test:\nhttps://example.test/a\nCould not open the browser: none found. Open the link above yourself.\nWaiting",
+        ),
+        (ExtensionMode::Rpc, "Waiting"),
+    ] {
+        let notified = Arc::new(Mutex::new(Vec::new()));
+        let login = ExtensionLoginInteraction::new(
+            Arc::new(DialogUi {
+                answer: None,
+                notified: Some(notified.clone()),
+            }),
+            mode,
+            "Test".into(),
+            None,
+            Arc::new(|_| Err("none found".into())),
+        );
+        login.notify(AuthEvent::AuthUrl {
+            url: "https://example.test/a".into(),
+            instructions: None,
+        });
+        login.notify(AuthEvent::Progress {
+            message: "Waiting".into(),
+        });
+        assert_eq!(
+            notified
+                .lock()
+                .expect("notifications")
+                .last()
+                .expect("a notification"),
+            last
+        );
+    }
 }
 
 #[test]
@@ -188,7 +235,10 @@ async fn secret_prompt_sets_secret_option_when_ui_supports_it() {
             Box::pin(async { Some("tok".into()) })
         }
         fn notify(&self, msg: &str, _: NotificationType) {
-            self.notified.lock().unwrap().push(msg.into());
+            self.notified
+                .lock()
+                .expect("notifications")
+                .push(msg.into());
         }
         fn capabilities(&self) -> ExtensionUiCapabilities {
             ExtensionUiCapabilities { secret_input: true }
@@ -226,7 +276,10 @@ async fn secret_prompt_sets_secret_option_when_ui_supports_it() {
         ExtensionMode::Tui,
         "OpenAI".into(),
         None,
-        Arc::new(move |url| opened_cb.lock().unwrap().push(url.into())),
+        Arc::new(move |url| {
+            opened_cb.lock().unwrap().push(url.into());
+            Err("xdg-open was not found".into())
+        }),
     );
     let answer = login
         .prompt(AuthPrompt {
@@ -246,6 +299,10 @@ async fn secret_prompt_sets_secret_option_when_ui_supports_it() {
         instructions: None,
     });
     assert_eq!(*opened.lock().unwrap(), [raw_url]);
-    let msg = ui.notified.lock().unwrap()[0].clone();
-    assert!(!msg.contains("topsecret"));
+    let msg = ui.notified.lock().expect("notifications")[0].clone();
+    assert_eq!(
+        msg,
+        "Open this URL to authorize OpenAI:\nhttps://auth.example.com/authorize?code=1\n\
+         Could not open the browser: xdg-open was not found. Open the link above yourself."
+    );
 }

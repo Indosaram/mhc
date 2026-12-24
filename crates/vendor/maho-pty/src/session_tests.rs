@@ -880,7 +880,7 @@ fn windows_process_walk_ends_the_child_of_an_exited_shell() {
     let (session, created, ping) = orphaned_ping();
     let shell = session.pid().unwrap();
 
-    crate::process_tree_windows::terminate_process_tree(shell, created).unwrap();
+    crate::process_tree_windows::terminate_process_tree(shell, created, &mut Vec::new()).unwrap();
 
     assert!(ping.ended_within(10_000), "ping outlived the walk");
 }

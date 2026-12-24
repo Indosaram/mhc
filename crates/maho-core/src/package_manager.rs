@@ -104,11 +104,25 @@ fn package_program(command: &PackageCommand, windows: bool) -> std::ffi::OsStrin
     )
 }
 
-/// Names the configured program and keeps the error kind, which tells a missing program apart.
+/// Names the configured program, says what to install when it is missing, and keeps the error kind,
+/// which tells a missing program apart.
 fn run_error(command: &PackageCommand, error: std::io::Error) -> std::io::Error {
+    // A missing working folder is reported like a missing program.
+    let missing = error.kind() == std::io::ErrorKind::NotFound
+        && command
+            .cwd
+            .as_deref()
+            .is_none_or(|cwd| Path::new(cwd).is_dir());
+    let next_step = match command.program.as_str() {
+        "npm" if missing => {
+            ". Install Node.js, which includes npm, from https://nodejs.org, or name another package manager in the npmCommand setting, for example [\"pnpm\"]"
+        }
+        "git" if missing => ". Install Git from https://git-scm.com",
+        _ => "",
+    };
     std::io::Error::new(
         error.kind(),
-        format!("Could not run {}: {error}", command.program),
+        format!("Could not run {}: {error}{next_step}", command.program),
     )
 }
 

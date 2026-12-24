@@ -513,7 +513,7 @@ async fn a_host_replaces_a_stale_socket_and_keeps_the_mode_of_an_existing_folder
     assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 0);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn a_host_refuses_the_socket_of_a_live_listener_and_leaves_it_alone() {
     let temp = tempfile::tempdir().unwrap();
@@ -528,16 +528,28 @@ async fn a_host_refuses_the_socket_of_a_live_listener_and_leaves_it_alone() {
     }
     let dir = isolated_dir();
     let socket = dir.join("live.sock");
-    let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let cwd = dir.to_string_lossy().into_owned();
     let listen = socket.to_string_lossy().into_owned();
+    #[cfg(unix)]
+    let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    #[cfg(windows)]
+    let (address, _listener) = {
+        use maho_rpc::{host_lifecycle::win32_pipe, socket_transport};
+        let key = socket_transport::socket_secret_path(&listen).unwrap();
+        let secret = socket_transport::ensure_socket_secret(std::path::Path::new(&key)).unwrap();
+        let address =
+            socket_transport::resolve_socket_transport_address(&listen, "win32", Some(&secret))
+                .unwrap();
+        let listener = win32_pipe::create_first_instance(&address).unwrap();
+        (address, listener)
+    };
     let core = create_host_core(rpc_config(&cwd, &cwd), &cwd, Some(&listen)).expect("host core");
     let (ready, _listening) = tokio::sync::oneshot::channel();
     let error = tokio::time::timeout(
         Duration::from_secs(120),
         run_multi_session_host_with_signals_and_ready(
             core,
-            Some(listen),
+            Some(listen.clone()),
             HostShutdownSignals::default(),
             ready,
         ),
@@ -546,15 +558,21 @@ async fn a_host_refuses_the_socket_of_a_live_listener_and_leaves_it_alone() {
     .expect("the host refused")
     .expect_err("the address is taken");
     assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
-    assert!(
-        error
-            .to_string()
-            .contains("address already in use by a live server"),
-        "{error}"
-    );
+    let error = error.to_string();
+    for part in [
+        format!("{listen}: address already in use by a live server"),
+        format!("`mhc host stop --socket \"{listen}\"`"),
+    ] {
+        assert!(error.contains(&part), "{error}");
+    }
+    #[cfg(unix)]
     tokio::net::UnixStream::connect(&socket)
         .await
         .expect("the listener still has its socket");
+    #[cfg(windows)]
+    maho_rpc::host_lifecycle::win32_pipe::connect(&address, Duration::from_secs(5))
+        .await
+        .expect("the listener still has its pipe");
 }
 
 /// A signal ends the process without unwinding, so the host itself has to clean up before.

@@ -1,4 +1,5 @@
 //! Port of senpi `legacy-dir-copy.ts`.
+use maho_support::is_missing_symlink_right;
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -66,12 +67,6 @@ fn create_link(original: &Path, link: &Path, kind: fs::FileType) -> io::Result<(
     } else {
         std::os::windows::fs::symlink_file(original, link)
     }
-}
-
-/// Windows creates symlinks only with Developer Mode or administrator rights.
-fn is_missing_symlink_right(error: &io::Error) -> bool {
-    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
-    error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD)
 }
 
 struct EntryCopy<'a> {

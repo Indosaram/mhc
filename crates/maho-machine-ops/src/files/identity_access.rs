@@ -13,7 +13,8 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-/// The marker a refused identity file's error message starts with, followed by the protected name.
+/// The marker a refused identity file's error message starts with, followed by the protected name, or by the reason when
+/// nothing can be opened because the protected names are unknown.
 pub const IDENTITY_FILE_REFUSED: &str = "IDENTITY_FILE_REFUSED";
 
 tokio::task_local! {
@@ -48,19 +49,39 @@ fn unique(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     out
 }
 
-fn home() -> PathBuf {
-    env_dir("HOME")
-        .or_else(|| env_dir("USERPROFILE"))
-        .unwrap_or_default()
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_HOME: Option<PathBuf>;
+}
+
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Ok(home) = TEST_HOME.try_with(Clone::clone) {
+        return home;
+    }
+    maho_support::home_dir()
+}
+
+/// The home that holds the identity files. Without one nobody can tell which files are protected, so every check fails
+/// closed instead of protecting names below the working directory.
+fn home() -> Result<PathBuf, MachineOpError> {
+    home_dir().ok_or_else(|| {
+        MachineOpError::new(
+            OpErrorCode::PolicyDenied,
+            format!(
+                "{IDENTITY_FILE_REFUSED} no home directory was found, so the device identity files cannot be told from other files. Set HOME."
+            ),
+        )
+    })
 }
 
 /// `~/.omo`: it holds an identity file among the settings, skills, plans and worktrees every session works with.
-pub(crate) fn shared_home() -> PathBuf {
-    resolve(&home().join(".omo"))
+pub(crate) fn shared_home() -> Result<PathBuf, MachineOpError> {
+    Ok(resolve(&home()?.join(".omo")))
 }
 
-fn names() -> Vec<PathBuf> {
-    let home = home();
+fn names() -> Result<Vec<PathBuf>, MachineOpError> {
+    let home = home()?;
     let mut names = vec![
         home.join(".omo/device-identity.json"),
         home.join(".omo/device-service/device-identity.json"),
@@ -75,15 +96,13 @@ fn names() -> Vec<PathBuf> {
     if let Ok(service) = SERVICE_DIRECTORY.try_with(Clone::clone) {
         names.push(service.join("device-identity.json"));
     }
-    names.into_iter().map(|name| resolve(&name)).collect()
+    Ok(names.into_iter().map(|name| resolve(&name)).collect())
 }
 
-pub fn identity_directories() -> Vec<PathBuf> {
-    unique(
-        names()
-            .into_iter()
-            .map(|name| name.parent().map(Path::to_path_buf).unwrap_or(name)),
-    )
+pub fn identity_directories() -> Result<Vec<PathBuf>, MachineOpError> {
+    Ok(unique(names()?.into_iter().map(|name| {
+        name.parent().map(Path::to_path_buf).unwrap_or(name)
+    })))
 }
 
 static ROTATION_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
@@ -140,7 +159,7 @@ async fn protected_names(
 ) -> Result<Vec<PathBuf>, MachineOpError> {
     let requested = file_name(target);
     let mut out = Vec::new();
-    for base in unique(names()) {
+    for base in unique(names()?) {
         let dir = base.parent().map(Path::to_path_buf).unwrap_or_default();
         let name = file_name(&base);
         out.push(base);
@@ -333,6 +352,43 @@ mod tests {
         ] {
             assert!(!variant(name, "device-identity.json"), "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn without_a_home_nothing_is_opened_or_searched() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("notes.txt");
+        tokio::fs::write(&file, "text").await.expect("write notes");
+        let mut read = tokio::fs::OpenOptions::new();
+        read.read(true);
+
+        TEST_HOME
+            .scope(None, async {
+                let refusals = [
+                    open_tool_file(&file, &read, None).await.err(),
+                    crate::files::identity_walk::identity_walk(temp.path())
+                        .await
+                        .err(),
+                    identity_files_for_native_search().await.err(),
+                ];
+                for error in refusals {
+                    let error = error.expect("refused without a home");
+                    assert_eq!(error.code, OpErrorCode::PolicyDenied);
+                    assert!(error.message.starts_with(IDENTITY_FILE_REFUSED));
+                }
+            })
+            .await;
+
+        let home = temp.path().join("home");
+        TEST_HOME
+            .scope(Some(home.clone()), async {
+                let names = names().expect("a home is known");
+                assert!(names.contains(&home.join(".omo/device-identity.json")));
+                open_tool_file(&file, &read, None)
+                    .await
+                    .expect("another file");
+            })
+            .await;
     }
 
     #[tokio::test]

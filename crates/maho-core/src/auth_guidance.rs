@@ -11,7 +11,12 @@ pub fn get_provider_login_help() -> String {
 }
 
 pub fn format_no_models_available_message() -> String {
-    format!("No models available. {}", get_provider_login_help())
+    // A key helper that hung is a likely reason, and nothing else would name it.
+    let hung: String = crate::resolve_config_command::command_timeout_reports()
+        .iter()
+        .map(|report| format!("No key from shell command: {report}. "))
+        .collect();
+    format!("No models available. {hung}{}", get_provider_login_help())
 }
 pub fn format_no_model_selected_message() -> String {
     format!(

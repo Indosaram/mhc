@@ -164,7 +164,8 @@ pub struct ProcessChild {
 impl ProcessChild {
     /// The child's command line: the sandbox prefix, this executable, the session's permission
     /// flags with the launch's extra rules after the session's rules, then the launch's own
-    /// arguments. `--permission` keeps only its last value, so the rules go in one value.
+    /// arguments. The extra rules may lift a deny of the session, which only rules in one
+    /// `--permission` value can do.
     fn command(&self, launch: &ChildLaunch) -> Command {
         let mut permissions = self.permissions.clone();
         if let Some(extra) = &launch.extra_rules {
@@ -3237,6 +3238,7 @@ mod tests {
         // The child is a whole session: its agent home stays writable, the store does not.
         let home = store.memory_root().join("home");
         let bound = |flag: &str, path: &Path| {
+            let path = maho_support::canonicalize_lenient(path);
             let path = path.to_string_lossy().into_owned();
             launches[0]
                 .wrapper

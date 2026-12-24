@@ -19,6 +19,8 @@ pub mod http;
 pub mod jsonc;
 pub mod misc;
 pub mod paths;
+#[cfg(unix)]
+pub mod pinned_entry;
 pub mod process_env;
 pub mod process_probe;
 pub mod program;
@@ -31,7 +33,7 @@ pub use atomic::{
     replace_file_with, resolve_replace_target, unique_temp_path, write_atomically,
     write_atomically_with, write_exclusive,
 };
-pub use dir_link::{create_dir_link, remove_dir_link};
+pub use dir_link::{create_dir_link, is_missing_symlink_right, remove_dir_link};
 pub use env::{args_lossy, non_utf8_env, utf8_args, utf8_args_from, utf8_env, utf8_vars};
 pub use git_env::clear_repository_env;
 pub use home::{account_home, home_dir, home_dir_from};
@@ -42,7 +44,7 @@ pub use misc::{
 };
 pub use paths::{
     canonicalize_lenient, contains_path, is_markdown_file, is_symlink, is_within,
-    normalize_lexically, resolve_symlink,
+    normalize_lexically, normalize_windows_shell_path, resolve_symlink,
 };
-pub use program::{ProgramSearch, find_program, spawn_program};
+pub use program::{ProgramSearch, find_program, is_executable_file, spawn_program};
 pub use text::{NotText, decode_text};

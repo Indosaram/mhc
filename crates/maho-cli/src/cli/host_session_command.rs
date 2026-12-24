@@ -386,7 +386,7 @@ fn into_action(
 fn host_session_key_root(explicit: Option<&str>, agent_dir: &Path) -> PathBuf {
     host_session_key_root_with(
         explicit,
-        std::env::var("SENPI_RPC_KEY_ROOT").ok().as_deref(),
+        maho_core::brand::env_value("RPC_KEY_ROOT", &maho_core::config::current_env()).as_deref(),
         agent_dir,
     )
 }

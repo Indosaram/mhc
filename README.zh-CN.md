@@ -16,7 +16,7 @@
 
 ## 为什么用 mhc
 
-- **原生核心程序。** 核心智能体运行为独立原生可执行文件，无需 Node、Bun 或 npm（代码执行 eval 工具需要 [Bun](https://bun.sh)，扩展包安装 `mhc install` 需要 `npm`）。
+- **原生核心程序。** 核心智能体运行为独立原生可执行文件，无需 Node、Bun 或 npm（代码执行 eval 工具需要 [Bun](https://bun.sh)，扩展包安装 `mhc install` 需要 `npm`）。部分内置技能通过 [Node.js](https://nodejs.org) 或 Python 3.11+ 运行辅助脚本。
 - **经过校验的 `senpi` 一致性与 `OmO` 工作流兼容。** 逐文件移植 `senpi`（MIT）TypeScript 源码并用上游生成的 golden fixtures 校验，同时通过洁净室（clean-room）MIT 多智能体编排实现兼容 `OmO` 工作流、界面与按键行为。
 - **直接沿用现有配置。** 与 OmO 读取同一套 `~/.omo` 配置、模型、认证和智能体设置。
 - **内置丰富功能。** 子智能体、`ultrawork` / `ulw-loop` 工作流、长期记忆、LSP、ast-grep 工具及 MCP 服务、网页搜索和内置技能随发布包提供；外部 `ast-grep` 程序不在包内。

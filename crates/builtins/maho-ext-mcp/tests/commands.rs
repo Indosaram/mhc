@@ -459,7 +459,7 @@ async fn auth_without_ui_gives_the_headless_hint_and_unknown_servers_fail() {
     let ui = Arc::new(RecordingUi::default());
     let ctx = context(ui.clone(), root.path(), false);
     run("auth remote", &ctx, &host).await;
-    assert_eq!(last(&ui), ("MCP server remote needs interactive OAuth. Run senpi in a terminal, then: /mcp auth-start remote  and  /mcp auth-complete remote <redirect-url>".into(), NotificationType::Error));
+    assert_eq!(last(&ui), ("MCP server remote needs interactive OAuth. Run mhc in a terminal, then: /mcp auth-start remote  and  /mcp auth-complete remote <redirect-url>".into(), NotificationType::Error));
     run("auth-complete remote", &ctx, &host).await;
     assert_eq!(
         last(&ui).0,

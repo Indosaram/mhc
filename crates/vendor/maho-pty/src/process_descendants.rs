@@ -4,28 +4,12 @@
 //!
 //! A child whose parent already exited belongs to init and is not found here; it is never hunted.
 
-use maho_support::process_probe::{probe, ProcessProbe};
+use maho_support::process_probe::KnownProcess;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-/// One process, told apart from a later one with the same pid by its start token.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct KnownProcess {
-    pub(crate) pid: u32,
-    pub(crate) start: String,
-}
-
-impl KnownProcess {
-    pub(crate) fn is_running(&self) -> bool {
-        start_token(self.pid).as_ref() == Some(&self.start)
-    }
-}
-
 fn start_token(pid: u32) -> Option<String> {
-    match probe(pid) {
-        ProcessProbe::Alive { start, .. } => start,
-        ProcessProbe::Dead | ProcessProbe::Unknown => None,
-    }
+    KnownProcess::find(pid).map(|process| process.start)
 }
 
 /// A start token as a comparable number: clock ticks on Linux, seconds.microseconds on macOS.
@@ -36,8 +20,18 @@ fn start_order(token: &str) -> Option<(u64, u64)> {
 
 /// Every process below root right now. It must run while root is unreaped: later its pid may name
 /// a stranger. Empty when the system does not tell when root started.
-pub(crate) fn snapshot(root: u32) -> Vec<KnownProcess> {
-    descendants_of(root, std::process::id(), &process_parents(), start_token)
+pub fn snapshot(root: u32) -> Vec<KnownProcess> {
+    KnownProcess::find(root).map_or_else(Vec::new, |root| snapshot_below(&root))
+}
+
+/// Every process below root right now; empty when its pid names another process by now.
+pub fn snapshot_below(root: &KnownProcess) -> Vec<KnownProcess> {
+    let parents = process_parents();
+    // Asked after the listing: the pid was not reused while the listing was made.
+    if !root.is_running() {
+        return Vec::new();
+    }
+    descendants_of(root.pid, std::process::id(), &parents, start_token)
 }
 
 /// pid 1, this process and its ancestors are never included. Neither is a "child" that started
@@ -73,11 +67,7 @@ fn descendants_of(
 
 /// Signal each process that is still the recorded one, except the members of signalled_group, which
 /// a group signal already reached. Returns the first refusal.
-pub(crate) fn signal_known(
-    processes: &[KnownProcess],
-    signalled_group: Option<i32>,
-    signal: i32,
-) -> io::Result<()> {
+pub fn signal_known(processes: &[KnownProcess], signalled_group: Option<i32>, signal: i32) -> io::Result<()> {
     let mut outcome = Ok(());
     for process in processes.iter().filter(|process| process.is_running()) {
         let Ok(pid) = i32::try_from(process.pid) else {
@@ -229,6 +219,7 @@ mod tests {
     #[test]
     fn the_parent_is_read_after_any_program_name() {
         assert_eq!(parent_in_stat("41 (a) b (c) S 7 41 41"), Some(7));
+        assert_eq!(parent_in_stat("41 (\u{fffd}) R 9) S 7 41 41"), Some(7));
         assert_eq!(parent_in_stat("41 (cut) S"), None);
     }
 }

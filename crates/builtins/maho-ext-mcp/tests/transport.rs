@@ -166,8 +166,7 @@ async fn cmd_wrapper_connects_by_bare_name_and_shuts_down_with_its_server() {
     let connection = create_mcp_transport("wrapper", &config, None, logger).unwrap();
     let client = connect_mcp_transport(&connection).await.unwrap();
     assert_eq!(client.server_info.read().await["name"], "cancel-fixture");
-    let pids =
-        maho_ext_mcp::process_tree::collect_process_tree(connection.get_root_pid().unwrap()).await;
+    let pids = maho_ext_mcp::process_tree::collect_process_tree(connection.get_root_pid().unwrap());
     // Only the server counts: Windows may keep the tree's conhost.exe a little longer.
     let servers: Vec<u32> = maho_agent::harness::env::windows_process_probe::process_rows()
         .into_iter()
@@ -177,7 +176,7 @@ async fn cmd_wrapper_connects_by_bare_name_and_shuts_down_with_its_server() {
     assert!(!servers.is_empty(), "no node.exe in {pids:?}");
     shutdown_mcp_transport(&connection).await.unwrap();
     for pid in servers {
-        assert!(!maho_ext_mcp::process_tree::is_process_alive(pid).await);
+        assert!(!maho_ext_mcp::process_tree::is_process_alive(pid));
     }
 }
 #[test]
@@ -437,13 +436,12 @@ async fn shutdown_reaps_fixture_process_tree() {
     };
     let connection = create_mcp_transport("tree", &config, None, logger).unwrap();
     connect_mcp_transport(&connection).await.unwrap();
-    let pids =
-        maho_ext_mcp::process_tree::collect_process_tree(connection.get_root_pid().unwrap()).await;
+    let pids = maho_ext_mcp::process_tree::collect_process_tree(connection.get_root_pid().unwrap());
     assert!(pids.len() > 1);
     shutdown_mcp_transport(&connection).await.unwrap();
     for pid in pids {
         assert!(
-            !maho_ext_mcp::process_tree::is_process_alive(pid).await,
+            !maho_ext_mcp::process_tree::is_process_alive(pid),
             "fixture pid {pid} still alive"
         );
     }
@@ -546,13 +544,17 @@ async fn concurrent_shutdowns_coalesce_and_wait_for_the_child() {
     .unwrap();
     connect_mcp_transport(&connection).await.unwrap();
     let pid = connection.get_root_pid().unwrap();
+    let client = connection.client().unwrap();
+    let server = client.root_process.as_ref().unwrap();
+    assert!(server.pid == pid && server.is_running());
     let (first, second) = tokio::join!(
         shutdown_mcp_transport(&connection),
         shutdown_mcp_transport(&connection)
     );
     first.unwrap();
     second.unwrap();
-    assert!(!maho_ext_mcp::process_tree::is_process_alive(pid).await);
+    assert!(!server.is_running());
+    assert!(!maho_ext_mcp::process_tree::is_process_alive(pid));
 }
 #[tokio::test(start_paused = true)]
 async fn shutdown_without_a_process_to_reap_skips_the_grace() {

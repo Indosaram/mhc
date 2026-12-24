@@ -12,7 +12,8 @@
 //   font      - font-family values come from var(--font-sans|--font-mono, ...)
 //   howto     - a "how computed" block exists (element with data-role="method")
 //   nojs      - the main figure (data-role="figure") contains static content (svg/table/img/text), not only an empty mount
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 export const ALLOWED_VARS = new Set([
 	"--background", "--foreground", "--muted", "--muted-foreground", "--card", "--border",
@@ -120,4 +121,15 @@ function main(argv) {
 	return all.length ? 1 : 0;
 }
 
-if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop())) process.exitCode = main(process.argv.slice(2));
+// Whether node was started with this file. Resolved paths, because a symlink, a Windows separator or the case
+// of a Windows path makes the two spellings differ, and a wrong "no" would report every page as clean.
+function isCliEntry() {
+	if (!process.argv[1]) return false;
+	try {
+		return realpathSync.native(process.argv[1]) === realpathSync.native(fileURLToPath(import.meta.url));
+	} catch {
+		return false; // argv[1] is not a file, e.g. an eval
+	}
+}
+
+if (isCliEntry()) process.exitCode = main(process.argv.slice(2));

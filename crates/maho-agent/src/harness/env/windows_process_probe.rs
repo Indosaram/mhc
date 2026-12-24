@@ -4,6 +4,8 @@
 //! called from 25 ms polling loops; `OpenProcess` and a ToolHelp snapshot answer the same questions
 //! in microseconds. Non-Windows targets get inert fallbacks.
 
+#[cfg(not(target_arch = "wasm32"))]
+use maho_support::process_probe::{KnownProcess, windows_start_token};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// `created_at` is the Win32 creation time in 100 ns units (0 when unreadable), which is what
@@ -14,6 +16,21 @@ pub struct ProcessRow {
     pub parent_pid: u32,
     pub created_at: u128,
     pub name: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ProcessRow {
+    /// This process, told apart from a later one with its pid; `None` when its creation time was not
+    /// readable.
+    pub fn known(&self) -> Option<KnownProcess> {
+        let ticks = u64::try_from(self.created_at)
+            .ok()
+            .filter(|ticks| *ticks != 0)?;
+        Some(KnownProcess {
+            pid: self.pid,
+            start: windows_start_token(ticks),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +93,23 @@ pub fn terminate_process(pid: u32) -> Result<bool, String> {
         let _ = pid;
         Ok(false)
     }
+}
+
+/// Terminate `process`, but not a later one that has its pid; `Ok(false)` when it was already gone.
+#[cfg(windows)]
+pub fn terminate_known(process: &KnownProcess) -> Result<bool, String> {
+    use winsafe::{HPROCESS, co};
+
+    let failed = |error| format!("TerminateProcess({}): {error}", process.pid);
+    let opened = HPROCESS::OpenProcess(co::PROCESS::TERMINATE, false, process.pid);
+    // Asked with the handle open, which keeps the pid from being reused until the call.
+    if !process.is_running() {
+        return Ok(false);
+    }
+    opened
+        .and_then(|handle| handle.TerminateProcess(1))
+        .map(|()| true)
+        .map_err(failed)
 }
 
 /// Terminate every pid in `pids` (skipping 0/1 and failures); returns how many were signalled.

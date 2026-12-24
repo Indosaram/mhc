@@ -173,9 +173,18 @@ fn describe(options: &TaskOptions, task: &str) -> String {
 
 struct Live {
     cancel: CancelToken,
+    /// Set for a run that an ended process started: no runner here ends its child.
+    followed: Option<Arc<Followed>>,
     done: tokio::sync::watch::Receiver<bool>,
     /// Distinguishes launches of the same id (a settled run must not remove its successor).
     generation: u64,
+}
+
+/// The child of a re-attached run.
+struct Followed {
+    record: TaskRecord,
+    /// Held while the child is told to end, so that the end that follows counts as a cancel.
+    ending: Mutex<()>,
 }
 
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -429,8 +438,32 @@ impl TaskManager {
         self.is_live(id)
     }
 
-    pub(crate) fn cancel_token(&self, id: &str) -> Option<CancelToken> {
-        lock(&self.live).get(id).map(|live| live.cancel.clone())
+    /// Stops the run of `id` when it is live here; `None` when it is not. The child of a re-attached
+    /// run is told to end by `end`, and the run counts as cancelled only after that worked.
+    ///
+    /// # Errors
+    /// The child was not told to end: the run goes on, and a later cancel tries again.
+    pub(crate) fn stop_live(
+        &self,
+        id: &str,
+        end: impl FnOnce(u32) -> std::io::Result<()>,
+    ) -> Option<Result<(), String>> {
+        let (cancel, followed) = {
+            let live = lock(&self.live);
+            let live = live.get(id)?;
+            (live.cancel.clone(), live.followed.clone())
+        };
+        let Some(followed) = followed else {
+            cancel.cancel();
+            return Some(Ok(()));
+        };
+        let _ending = lock(&followed.ending);
+        // A child that ended by itself is settled from its transcript.
+        Some(end_child(&followed.record, end).map(|ended| {
+            if ended {
+                cancel.cancel();
+            }
+        }))
     }
 
     /// Saves `record`, keeping the pending list stored on disk (the pending list is only changed
@@ -727,10 +760,15 @@ impl TaskManager {
         let cancel = CancelToken::default();
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let followed = Arc::new(Followed {
+            record: record.clone(),
+            ending: Mutex::default(),
+        });
         lock(&self.live).insert(
             record.id.clone(),
             Live {
                 cancel: cancel.clone(),
+                followed: Some(Arc::clone(&followed)),
                 done: done_rx,
                 generation,
             },
@@ -747,22 +785,16 @@ impl TaskManager {
         tokio::spawn(async move {
             let id = record.id.clone();
             let mut check = tokio::time::interval(REATTACH_CHECK);
-            let mut stopping = false;
             while child_alive(&record).await {
-                if stopping {
-                    check.tick().await;
-                    continue;
-                }
-                tokio::select! {
-                    _ = check.tick() => {}
-                    () = cancel.cancelled() => {
-                        stopping = true;
-                        if let Some(pid) = record.pid {
-                            terminate(pid);
-                        }
-                    }
-                }
+                check.tick().await;
             }
+            // Off the runtime threads: a cancel under way holds the lock until its kill is done.
+            let stopping = tokio::task::spawn_blocking(move || {
+                let _ending = lock(&followed.ending);
+                cancel.is_cancelled()
+            })
+            .await
+            .unwrap_or(false);
             let reason = lock(&manager.cancelling).get(&id).cloned().flatten();
             let sessions = manager.options.state.sessions_dir();
             let settled = manager.update(&id, |stored| {
@@ -1200,6 +1232,7 @@ impl TaskManager {
             record.id.clone(),
             Live {
                 cancel: cancel.clone(),
+                followed: None,
                 done: done_rx,
                 generation,
             },
@@ -1708,47 +1741,85 @@ impl TaskManager {
     }
 
     /// Cancels `job_id` when it is one of [`Self::background_jobs_of`] `session_id`; `false`
-    /// otherwise.
+    /// otherwise, and when it could not be stopped.
     pub fn stop_background_job(&self, session_id: &str, job_id: &str) -> bool {
         let owned = self
             .background_jobs_of(session_id, 0)
             .iter()
             .any(|record| record.id == job_id);
-        if owned {
-            self.cancel(job_id);
-        }
-        owned
+        owned && self.try_cancel(job_id).is_ok()
     }
 
     /// Cancels `id`: a run owned here is stopped through its token; an orphaned running child
     /// (owned by an ended process) is signalled directly. Returns a status message.
     pub fn cancel(&self, id: &str) -> String {
-        if let Some(live) = lock(&self.live).get(id) {
-            live.cancel.cancel();
-            return format!("Cancelling task {id}");
+        self.try_cancel(id).unwrap_or_else(|refused| refused)
+    }
+
+    /// [`Self::cancel`], with the status message of a run that could not be cancelled as the error.
+    ///
+    /// # Errors
+    /// The child of the run was not stopped, or its record could not be saved. A later cancel tries
+    /// again.
+    pub fn try_cancel(&self, id: &str) -> Result<String, String> {
+        let refused = |error| format!("Task {id} could not be cancelled: {error}");
+        if let Some(stopped) = self.stop_live(id, terminate) {
+            return stopped
+                .map(|()| format!("Cancelling task {id}"))
+                .map_err(refused);
         }
         let Some(record) = self.options.state.load(id) else {
-            return unknown_task(id);
+            return Ok(unknown_task(id));
         };
         if !record.status.is_active() {
-            return format!("Task {id} is already {}", record.status.as_str());
+            return Ok(format!("Task {id} is already {}", record.status.as_str()));
         }
-        // Signal only a pid that is still this task's child (task.md Delta D8).
-        if let Some(pid) = record.pid.filter(|_| is_task_child(&record)) {
-            terminate(pid);
-        }
-        let _ = self.update(id, |record| {
-            record.status = TaskStatus::Cancelled;
-            record.pending_messages.clear();
-            record.finished_at_ms = Some(now_ms());
-        });
-        format!("Cancelled task {id}")
+        self.cancel_orphan(&record, None, terminate)
+            .map(|_| format!("Cancelled task {id}"))
+            .map_err(refused)
+    }
+
+    /// Cancels a run owned by another process (running) or by none (interrupted), ending its child
+    /// through `end`. Returns the number of dropped messages and whether a child was signalled.
+    ///
+    /// # Errors
+    /// The child was not ended: the record stays as it is, so a later cancel tries again. Or the
+    /// record could not be saved.
+    pub(crate) fn cancel_orphan(
+        &self,
+        record: &TaskRecord,
+        reason: Option<String>,
+        end: impl FnOnce(u32) -> std::io::Result<()>,
+    ) -> Result<(usize, bool), String> {
+        let signalled = record.status == TaskStatus::Running && end_child(record, end)?;
+        let (_, dropped) = self.update(&record.id, |stored| {
+            let dropped = stored.pending_messages.len();
+            stored.pending_messages.clear();
+            stored.status = TaskStatus::Cancelled;
+            stored.error = reason;
+            stored.finished_at_ms = Some(now_ms());
+            dropped
+        })?;
+        Ok((dropped, signalled))
     }
 }
 
 /// Resolves once the hold watched by `hold` is released (at once when there is none).
 async fn released(mut hold: tokio::sync::watch::Receiver<Option<u64>>) {
     let _ = hold.wait_for(Option::is_none).await;
+}
+
+/// Ends the child of `record` through `end`. The pid is signalled only while it is still this task's
+/// child (task.md Delta D8); `false` when it is not.
+fn end_child(
+    record: &TaskRecord,
+    end: impl FnOnce(u32) -> std::io::Result<()>,
+) -> Result<bool, String> {
+    let Some(pid) = record.pid.filter(|_| is_task_child(record)) else {
+        return Ok(false);
+    };
+    end(pid).map_err(|error| format!("its process {pid} was not stopped: {error}"))?;
+    Ok(true)
 }
 
 /// Whether the child of `record` still runs (checked off the runtime threads).
@@ -1803,28 +1874,42 @@ fn prepare_next_run(record: &mut TaskRecord, background: bool) {
 
 /// Tells process `pid` to stop. On Unix a child mhc then stops its own commands and servers; on
 /// Windows the whole tree is ended here, and the call returns when that is done.
+///
+/// # Errors
+/// The system refused. A process that is already gone is a success.
 #[cfg(unix)]
-pub(crate) fn terminate(pid: u32) {
-    if let Ok(raw) = i32::try_from(pid) {
-        let _ = nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(raw),
-            nix::sys::signal::Signal::SIGTERM,
-        );
+pub(crate) fn terminate(pid: u32) -> std::io::Result<()> {
+    let raw = i32::try_from(pid).map_err(std::io::Error::other)?;
+    match nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(raw),
+        nix::sys::signal::Signal::SIGTERM,
+    ) {
+        Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 
 #[cfg(windows)]
-pub(crate) fn terminate(pid: u32) {
-    let _ = std::process::Command::new("taskkill")
+pub(crate) fn terminate(pid: u32) -> std::io::Result<()> {
+    use maho_support::process_probe::{ProcessProbe, probe};
+    let status = std::process::Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
+        .status()?;
+    // taskkill also fails for a process that is gone.
+    if status.success() || probe(pid) == ProcessProbe::Dead {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!("taskkill failed: {status}")))
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn terminate(_pid: u32) {}
+pub(crate) fn terminate(_pid: u32) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
 
 #[cfg(test)]
 mod tests {
@@ -2297,6 +2382,90 @@ mod tests {
         let mut isolated = request(dir.path(), "x", false);
         isolated.isolated = true;
         assert!(manager.start(isolated).is_err());
+    }
+
+    /// A running task whose child is a real shell, so that a cancel gets as far as ending it. The
+    /// shell ends by itself when its stdin closes.
+    #[cfg(unix)]
+    fn running_task(manager: &TaskManager, id: &str) -> (TaskRecord, std::process::Child) {
+        use std::io::BufRead;
+        let session = format!("{id}-session");
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "echo ready; read _", "--session-id", &session])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("sh");
+        // The line proves that the command line is the one of the shell.
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut ready)
+            .expect("ready");
+        let mut record = crate::record::sample(id);
+        record.session_id = session;
+        record.set_child(Some(&ChildProcess::started_now(child.id())));
+        manager.state().save(&record).expect("save");
+        (record, child)
+    }
+
+    /// A refused cancel of a re-attached run leaves nothing behind: the run can still end by itself,
+    /// and the next cancel tries again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_cancel_of_a_followed_run_is_reported_and_tried_again() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (manager, _runner) = manager(dir.path(), 1);
+        for (id, cancel_again, status) in [
+            ("Ends", false, TaskStatus::Interrupted),
+            ("Again", true, TaskStatus::Cancelled),
+        ] {
+            let (record, mut child) = running_task(&manager, id);
+            manager.reattach(record);
+            let refused =
+                manager.stop_live(id, |_| Err(std::io::ErrorKind::PermissionDenied.into()));
+            let again = cancel_again.then(|| manager.stop_live(id, terminate));
+            drop(child.stdin.take());
+            child.wait().expect("wait");
+            let settled = tokio::time::timeout(Duration::from_secs(10), manager.wait(id, None))
+                .await
+                .expect("bounded wait")
+                .expect("record");
+
+            assert!(matches!(refused, Some(Err(_))), "{refused:?}");
+            assert!(matches!(again, None | Some(Some(Ok(())))), "{again:?}");
+            assert_eq!(settled.status, status, "{id}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_kill_leaves_the_task_running() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (manager, _runner) = manager(dir.path(), 1);
+        let (record, mut child) = running_task(&manager, "Refused");
+
+        let refused = manager.cancel_orphan(&record, None, |_| {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        let kept = manager.get("Refused").expect("record");
+        let cancelled = manager.cancel_orphan(&record, None, terminate);
+        // Ended before the assertions, so that a failing one leaves no process.
+        drop(child.stdin.take());
+        child.wait().expect("wait");
+
+        assert_eq!(
+            refused,
+            Err(format!(
+                "its process {} was not stopped: permission denied",
+                child.id()
+            ))
+        );
+        assert_eq!(kept.status, TaskStatus::Running);
+        assert_eq!(cancelled, Ok((0, true)));
+        assert_eq!(
+            manager.get("Refused").expect("record").status,
+            TaskStatus::Cancelled
+        );
     }
 
     #[tokio::test]

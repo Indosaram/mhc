@@ -90,6 +90,8 @@ struct Inner {
     host: Option<Arc<dyn WorkerHost>>,
     io: Mutex<()>,
     runtime: Mutex<Runtime>,
+    /// The workers of cancelled pools that could not be stopped, by pool id.
+    unstopped: Mutex<HashMap<String, Vec<String>>>,
     events: tokio::sync::broadcast::Sender<PoolEvent>,
 }
 
@@ -311,6 +313,7 @@ impl PoolEngine {
                 host,
                 io: Mutex::default(),
                 runtime: Mutex::default(),
+                unstopped: Mutex::default(),
                 events,
             }),
         }
@@ -530,16 +533,23 @@ impl PoolEngine {
         Ok(record)
     }
 
-    /// `cancel` (spec §3).
+    /// `cancel` (spec §3). Returns the record and why workers could not be stopped; another cancel
+    /// tries those again.
     ///
     /// # Errors
     /// `pool_not_found`, `scope_denied`, `store_corrupt`.
-    pub fn cancel(&self, session: &str, pool_id: &str) -> Result<PoolRecord, PoolError> {
+    pub fn cancel(
+        &self,
+        session: &str,
+        pool_id: &str,
+    ) -> Result<(PoolRecord, Vec<String>), PoolError> {
         let (record, cancel) = {
-            let _io = lock(&self.inner.io);
+            let io = lock(&self.inner.io);
             let mut record = self.load_owned(session, pool_id)?;
             if record.status == PoolStatus::Cancelled {
-                return Ok(record);
+                drop(io);
+                let refused = self.stop_workers(pool_id, Vec::new());
+                return Ok((record, refused));
             }
             self.fold_logs(&mut record);
             record.status = PoolStatus::Cancelled;
@@ -564,12 +574,32 @@ impl PoolEngine {
         self.emit(vec![PoolEvent::Changed {
             pool_id: pool_id.to_owned(),
         }]);
-        if let Some(host) = &self.inner.host {
-            for task_id in cancel {
-                host.cancel(&task_id);
+        let refused = self.stop_workers(pool_id, cancel);
+        Ok((record, refused))
+    }
+
+    /// Stops `tasks` and the workers of the cancelled pool that refused before. Returns the
+    /// refusals.
+    fn stop_workers(&self, pool_id: &str, mut tasks: Vec<String>) -> Vec<String> {
+        let Some(host) = &self.inner.host else {
+            return Vec::new();
+        };
+        tasks.extend(
+            lock(&self.inner.unstopped)
+                .remove(pool_id)
+                .unwrap_or_default(),
+        );
+        let mut refusals = Vec::new();
+        for task_id in tasks {
+            if let Err(refused) = host.cancel(&task_id) {
+                refusals.push(refused);
+                lock(&self.inner.unstopped)
+                    .entry(pool_id.to_owned())
+                    .or_default()
+                    .push(task_id);
             }
         }
-        Ok(record)
+        refusals
     }
 
     /// `inspect` (spec §1): the record with every worker log folded in.
@@ -1211,7 +1241,12 @@ impl PoolEngine {
                     }
                     self.watch(&record.pool_id.clone(), &task_id);
                 }
-                Some(true) => host.cancel(&task_id),
+                Some(true) => {
+                    let pool_id = record.pool_id.clone();
+                    for refused in self.stop_workers(&pool_id, vec![task_id]) {
+                        maho_ext_api::diagnostic(&format!("workpool: {refused}"));
+                    }
+                }
                 Some(false) => Self::end_run(record, &task_id),
                 None => {
                     for item in &mut record.items {

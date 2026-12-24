@@ -215,14 +215,7 @@ pub fn register_with_router(
                     AccountAction::Add=> {
                         if !ctx.has_ui {anyhow::bail!("/cursor-account add requires an interactive UI.");}
                         use maho_ai::auth::types::{AuthInteraction,OAuthAuth,ProviderAuthInteraction};
-                        let interaction:std::sync::Arc<dyn AuthInteraction>=std::sync::Arc::new(maho_ext_builtin_loose::oauth_login_interaction::ExtensionLoginInteraction::new(ctx.ui.clone(),ctx.mode,crate::oauth_login::PROVIDER_NAME.into(),Some(crate::oauth_login::PROVIDER_ID),std::sync::Arc::new(|url| {
-                            let url=url.to_owned();
-                            tokio::spawn(async move {
-                                let (program,args)=match std::env::consts::OS {"macos"=>("open",vec![url]),"windows"=>("rundll32",vec!["url.dll,FileProtocolHandler".into(),url]),_=>("xdg-open",vec![url])};
-                                let result=tokio::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().await;
-                                if !result.is_ok_and(|status|status.success()) {maho_ext_api::diagnostic("OAuth browser launcher failed; use the displayed authorization URL.");}
-                            });
-                        })));
+                        let interaction:std::sync::Arc<dyn AuthInteraction>=std::sync::Arc::new(maho_ext_builtin_loose::oauth_login_interaction::ExtensionLoginInteraction::new(ctx.ui.clone(),ctx.mode,crate::oauth_login::PROVIDER_NAME.into(),Some(crate::oauth_login::PROVIDER_ID),maho_ext_builtin_loose::oauth_login_interaction::platform_open_browser()));
                         let interaction=ProviderAuthInteraction::new(interaction.signal().expect("login signal"),interaction);
                         let before=store.read(crate::oauth_login::PROVIDER_ID,None).await?.and_then(Credential::into_oauth).unwrap_or_else(empty_credential);
                         let credential=oauth.login(&interaction).await?;

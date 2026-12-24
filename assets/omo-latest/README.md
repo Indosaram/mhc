@@ -138,7 +138,7 @@ the overlay file set is exactly what a distribution would carry.
 
 ## Provenance and license
 
-Files here are byte copies of the immutable latest checkout at `commit`, under the same terms as the
-rest of the skill set: the overlay is MIT throughout. `browser/ATTRIBUTION.md` carries the skill's
+Files here come from the sources named per file in `manifest.json`, with mhc's own changes (see
+`MIT-SKILLS.md`): the overlay is MIT throughout. `browser/ATTRIBUTION.md` carries the skill's
 own third-party notices; no third-party license text is stripped or rewritten. `PROVENANCE.md` and
 `authoring/assets.md` record the provenance.

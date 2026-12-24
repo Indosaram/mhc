@@ -132,6 +132,13 @@ receipts and skill pointers. Core tools (task, memory, LSP, skills, MCP) stay on
 `--omo-senpi-claim-receipt-nudge` (alias of `--claim-receipt-nudge`) shows a notice when an answer
 claims results that no check in the session backs; without it, the verdicts are only recorded.
 
+## Side panel
+
+`{"side_panel": {"enabled": true}}` in `omo.jsonc`, or `--side-panel` for one session, shows a panel
+with the state of the session, its tasks and the changed files. In fullscreen mode it is a column on
+the right, hidden while the terminal is too narrow (`side_panel.min_columns`). In regular mode it is
+a block above the editor. `/side-panel-diff` opens the diff viewer.
+
 ## Session retention
 
 Sessions are kept forever by default. Set `sessionRetentionDays` in `settings.json` to a whole number
@@ -299,7 +306,11 @@ memory engine next to the `retain`/`recall` tools:
   `memory.reflection.merge: "integration"` keeps each run on a `memory-run/<id>` branch for a manual
   `git merge`, `memory.reflection.max_concurrent_runs` caps the runs of all identities at once, and
   `memory.reflection.sandbox` (`auto`, `required`, `off`) runs the child under `bwrap` or
-  `sandbox-exec` where one exists.
+  `sandbox-exec` where one exists. On Linux `required` refuses to run the child, and names the link,
+  when a symbolic link in a directory the child may write (such as `~/.omo`) leads to something it
+  must not change: `extensions`, `skills` or `bin` in the agent directory, `~/.omo/omo.jsonc`,
+  `~/.omo/omo.json` or the memory root. `bwrap` cannot protect the link itself. Relative links used
+  to start in earlier versions. `auto` runs the child and protects only what the link leads to.
 - **Sync.** After an engine commit the branch is pushed to `memory.sync.remote` (else `origin`)
   when one exists and `memory.sync.enabled` is on.
 - **Recall-only sessions.** A session opened with `context.memory_write = "deny"` keeps
@@ -358,6 +369,9 @@ one that is set wins. The table uses the canonical spelling shown by `mhc --help
 Credentials for a built-in provider resolve in this order: `--api-key` (runtime override), the
 stored credential in `auth.json` (a value may be a `!command` that prints the key), then the
 provider's environment variable. Custom providers in `models.json` carry their own `apiKey`.
+
+A `!command` may ask for a password on the terminal. It has 30 seconds; one that takes longer is ended
+and not started again until mhc is restarted, and the error names it.
 
 ### macOS privacy permissions
 

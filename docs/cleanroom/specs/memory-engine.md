@@ -245,8 +245,9 @@ pin prose.
 
 Every write to `repo/` (tool writes, fact writes, merges, seeding) holds the writer lock
 `locks::memory_writer_lock_path(locks)` through `lock_acquire::with_lock`. Liveness of a recorded
-holder: the same host and a live process whose start token (`host_identity`) equals the record's
-`process_start`; a record whose host differs is never reclaimed (`lock_acquire::freshness`). A
+holder: its OS lock on `<lock>.holder` when the record says it has one; otherwise the same host and a
+live process whose start token (`host_identity`) does not contradict the record's `process_start`, and
+a record whose host differs is never reclaimed (`lock_acquire::freshness`). A
 writer that finds the lock held retries for up to 5 s (25 ms steps are acceptable here: this is a
 cross-process file lock, not a test), then reports contention for that operation.
 
@@ -571,7 +572,7 @@ bytes) is kept per session in `runtime/reflection-sessions/<session>.json` and s
 ### 8.2 A run
 
 A reserved **active** run is executed by `mhc memory run-lane` (§8.4), always started detached
-(own process group, null stdio) so the run outlives the session that reserved it: from the settle
+(own process group, null stdio, on Windows a hidden console of its own) so the run outlives the session that reserved it: from the settle
 trigger, `/reflect`, `/dream`, and idle or shutdown dreams alike. No run executes on a thread of
 the session process.
 

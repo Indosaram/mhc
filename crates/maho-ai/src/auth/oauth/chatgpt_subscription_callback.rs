@@ -4,6 +4,7 @@ use super::callback_server::{
     OAUTH_CANCEL_HEADER, OAuthCallbackServer, OAuthCallbackServerOptions,
     start_oauth_callback_server,
 };
+use super::loopback::port_unavailable;
 use crate::utils::abort::AbortSignal;
 use std::sync::Arc;
 
@@ -28,6 +29,35 @@ pub async fn start_chat_gpt_callback(
             &configured
         }
     });
+    start_on_first_port(host, signal, ports, |port| {
+        start_oauth_callback_server(OAuthCallbackServerOptions {
+            provider_name: "OpenAI".into(),
+            host: host.into(),
+            port,
+            path: "/auth/callback".into(),
+            redirect_host: Some("localhost".into()),
+            state: Some(state.into()),
+            cancel_path: Some("/cancel".into()),
+            complete: Arc::new(|code| -> super::callback_server::CompletionFuture<String> {
+                Box::pin(async move { Ok(code) })
+            }),
+            signal: Some(signal.clone()),
+            timeout_ms: None,
+        })
+    })
+    .await
+}
+
+/// Tries `ports` in order with `start`; `None` when none of them can be had.
+async fn start_on_first_port<F>(
+    host: &str,
+    signal: &AbortSignal,
+    ports: &[u16],
+    start: impl Fn(u16) -> F,
+) -> anyhow::Result<Option<OAuthCallbackServer<String>>>
+where
+    F: Future<Output = anyhow::Result<OAuthCallbackServer<String>>>,
+{
     let Some((&primary, fallbacks)) = ports.split_first() else {
         return Ok(None);
     };
@@ -38,29 +68,19 @@ pub async fn start_chat_gpt_callback(
         let attempts = if index == 0 { 10 } else { 1 };
         for attempt in 0..attempts {
             signal.throw_if_aborted()?;
-            match start_oauth_callback_server(OAuthCallbackServerOptions {
-                provider_name: "OpenAI".into(),
-                host: host.into(),
-                port,
-                path: "/auth/callback".into(),
-                redirect_host: Some("localhost".into()),
-                state: Some(state.into()),
-                cancel_path: Some("/cancel".into()),
-                complete: Arc::new(|code| -> super::callback_server::CompletionFuture<String> {
-                    Box::pin(async move { Ok(code) })
-                }),
-                signal: Some(signal.clone()),
-                timeout_ms: None,
-            })
-            .await
-            {
+            match start(port).await {
                 Ok(server) => return Ok(Some(server)),
                 Err(error) => {
-                    if error
+                    let Some(error) = error
                         .downcast_ref::<std::io::Error>()
-                        .is_none_or(|error| error.kind() != std::io::ErrorKind::AddrInUse)
-                    {
+                        .filter(|error| port_unavailable(error))
+                    else {
                         return Ok(None);
+                    };
+                    if error.kind() != std::io::ErrorKind::AddrInUse {
+                        // Reserved by the system: nobody listens there who could be asked to let go,
+                        // and it stays reserved.
+                        break;
                     }
                     if index == 0 {
                         if attempt == 0 {
@@ -184,6 +204,31 @@ mod tests {
                 .as_deref(),
             Some("the-code")
         );
+    }
+
+    #[tokio::test]
+    async fn a_reserved_port_is_tried_once_and_the_next_one_is_used() {
+        let signal = AbortController::new().signal();
+        for (reserved, served) in [(&[1455_u16][..], true), (&[1455, 1457][..], false)] {
+            let tried = std::sync::Mutex::new(Vec::new());
+            let server = start_on_first_port(HOST, &signal, CHATGPT_CALLBACK_PORTS, |port| {
+                tried.lock().expect("tried ports").push(port);
+                let signal = &signal;
+                async move {
+                    if reserved.contains(&port) {
+                        let code = if cfg!(windows) { 10013 } else { 13 };
+                        let error = std::io::Error::from_raw_os_error(code);
+                        return Err(anyhow::Error::new(error));
+                    }
+                    let server = start_chat_gpt_callback(HOST, "state", signal, Some(&[0])).await?;
+                    Ok(server.expect("a free port"))
+                }
+            })
+            .await
+            .expect("a reserved port is no failure");
+            assert_eq!(server.is_some(), served);
+            assert_eq!(*tried.lock().expect("tried ports"), CHATGPT_CALLBACK_PORTS);
+        }
     }
 
     async fn stubborn_listener() -> (TcpListener, u16) {

@@ -8,6 +8,7 @@ license = "MIT"
 
 [dependencies]
 maho-ext-api = { path = "../maho-ext-api" }
+maho-support = { path = "../maho-support" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt"] }

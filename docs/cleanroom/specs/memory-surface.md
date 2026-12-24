@@ -258,7 +258,7 @@ Memory checks (each yields `name`, `level` ∈ `ok|warn|fail`, `detail`):
 | `repository` | `repo/.git` exists | fail: missing; detail names `/memfs init`. If this fails, no other check runs. |
 | `frontmatter` | every `.md` outside `skills/` and `.git` parses with a `description` (reuse `frontmatter` module) | fail: count and `path (reason)` list |
 | `persona` | `system/persona.md` exists | warn: missing |
-| `locks` | no lock record under `locks/` whose host is this host and whose pid is dead (reuse `locks`/`stale_holder`) | warn: list of stale lock files |
+| `locks` | no lock record under `locks/` whose owner is proven dead (`lock_acquire::inspect`, the rules an acquirer reclaims by) | warn: list of stale lock files |
 | `worktrees` | no leftover `runtime/worktrees/*` without an active reservation | warn: list |
 | `reflection-health` | streak (§1.1) < 3 | warn: streak and last failure reason |
 | `tokens` | projected system block estimate (bytes/4) < `memory.compile_warn_tokens` | warn: estimate vs limit |
@@ -433,9 +433,10 @@ the current session (fake model call count = 1).
   run records); people graph (only when `memory.people.enabled`). All text HTML-escaped and passed
   through the secret redactor (`redact` module).
 - Opening: if the session has UI and is not remote (any of `TMUX`, `SSH_CONNECTION`, `SSH_TTY`,
-  `SSH_CLIENT` non-empty) run the platform opener (`open` / `xdg-open` / `cmd /c start ""`); on
+  `SSH_CLIENT` non-empty) run the shared launcher (`maho_core::utils::open_browser::open_file`:
+  `open` / `xdg-open` or `gio open` / `rundll32 url.dll,FileProtocolHandler`, never a shell); on
   success say nothing more than the path; on failure or remote/no UI, notify (or print without UI)
-  the absolute path.
+  the absolute path. A failure names each program that was tried.
 
 Tests: generated file exists under `viewers/`, contains every committed system path and no raw
 `sk-…` token present in a note; with `SSH_TTY` set the opener is not invoked (fake exec).
@@ -955,7 +956,11 @@ the facts child when extraction is handed to `run-lane --facts-session`.
   of the run paths, in that order, `--dev /dev --proc /proc`, network shared). macOS:
   `sandbox-exec` with a generated profile that denies `file-write*` and then, in the same order
   (the last matching rule wins), allows the state dirs, denies the protected paths and allows the
-  run paths. Other platforms: unavailable.
+  run paths. Every path is given as its real path, because `sandbox-exec` matches no other and
+  `bwrap` cannot mount on a link. A symbolic link inside the writable directories that leads to a
+  protected path (say `agent/skills` linked to a dotfiles folder) is read-only itself on macOS.
+  `bwrap` cannot do that: `auto` protects only what the link leads to, `required` counts as
+  unavailable and names the link. Other platforms: unavailable.
 - Unavailable (tool missing, platform unsupported, or a run path cannot be granted): `auto` runs
   unsandboxed and records a warning in the run record (`detail`) and receipt; `required` does not
   start the child, outcome `failed`, reason `sandbox_unavailable`.

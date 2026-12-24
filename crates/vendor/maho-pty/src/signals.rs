@@ -1,6 +1,8 @@
 #[cfg(unix)]
-use crate::process_descendants::{signal_known, snapshot, KnownProcess};
+use crate::process_descendants::{signal_known, snapshot};
 use crate::{PtyError, PtyResult};
+#[cfg(unix)]
+use maho_support::process_probe::KnownProcess;
 #[cfg(windows)]
 use portable_pty::win::WinChildKiller;
 #[cfg(windows)]
@@ -295,6 +297,8 @@ struct WindowsProcesses {
     killer: Box<WinChildKiller>,
     /// The pid and creation time of the shell, for the walk.
     root: Option<(u32, u64)>,
+    /// What refused the walk so far.
+    refused: Vec<(u32, u64)>,
 }
 
 #[cfg(windows)]
@@ -307,7 +311,11 @@ impl WindowsProcesses {
         let root = child
             .process_id()
             .and_then(|pid| Some((pid, crate::process_tree_windows::creation_time(pid)?)));
-        Ok(Self { killer, root })
+        Ok(Self {
+            killer,
+            root,
+            refused: Vec::new(),
+        })
     }
 
     fn kill(&mut self) -> std::io::Result<()> {
@@ -315,7 +323,9 @@ impl WindowsProcesses {
             return self.killer.kill();
         }
         match self.root {
-            Some((pid, created)) => crate::process_tree_windows::terminate_process_tree(pid, created),
+            Some((pid, created)) => {
+                crate::process_tree_windows::terminate_process_tree(pid, created, &mut self.refused)
+            }
             None => self.killer.kill(),
         }
     }

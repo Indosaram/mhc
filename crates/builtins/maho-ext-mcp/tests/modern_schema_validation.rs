@@ -165,21 +165,27 @@ async fn connect(results: Vec<Value>, tools: Option<Vec<Value>>) -> Peer {
 /// Serializes the tests that swap the process-wide stderr writer (upstream `vi.spyOn(console, "warn")`).
 static STDERR_CAPTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-struct Warnings {
-    text: Arc<Mutex<String>>,
+pub struct Warnings {
+    pub text: Arc<Mutex<String>>,
+    /// Signalled after every write.
+    pub written: Arc<tokio::sync::Notify>,
     previous: Option<maho_tui::process_stdio::StreamWrite>,
     _serial: tokio::sync::MutexGuard<'static, ()>,
 }
 impl Warnings {
-    async fn capture() -> Self {
+    pub async fn capture() -> Self {
         let serial = STDERR_CAPTURE.lock().await;
         let text = Arc::new(Mutex::new(String::new()));
         let sink = text.clone();
+        let written = Arc::new(tokio::sync::Notify::new());
+        let signal = written.clone();
         let previous = maho_tui::process_stdio::set_stderr_writer(Arc::new(move |line: &str| {
-            sink.lock().unwrap().push_str(line)
+            sink.lock().unwrap().push_str(line);
+            signal.notify_one();
         }));
         Self {
             text,
+            written,
             previous: Some(previous),
             _serial: serial,
         }

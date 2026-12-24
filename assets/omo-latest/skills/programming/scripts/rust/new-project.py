@@ -137,7 +137,8 @@ def main(
             ["cargo", "init", str(project_dir), "--name", name],
             check=True,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
         )
     except FileNotFoundError:
         console.print("[bold red]Error:[/] cargo not found. Install Rust via https://rustup.rs")
@@ -147,28 +148,28 @@ def main(
         sys.exit(1)
 
     # ── rust-toolchain.toml ──────────────────────────────────────────
-    (project_dir / "rust-toolchain.toml").write_text(RUST_TOOLCHAIN_TOML)
+    (project_dir / "rust-toolchain.toml").write_text(RUST_TOOLCHAIN_TOML, encoding="utf-8")
     console.print("  [dim]wrote[/] rust-toolchain.toml")
 
     # ── Declare the MSRV and append [lints] to Cargo.toml ────────────
     cargo_toml = project_dir / "Cargo.toml"
-    manifest = cargo_toml.read_text()
+    manifest = cargo_toml.read_text(encoding="utf-8")
     if 'edition = "2024"\n' not in manifest:
         console.print("[bold red]Error:[/] cargo did not create an edition 2024 package; install Rust >= 1.85")
         sys.exit(1)
     manifest = manifest.replace(
         'edition = "2024"\n', 'edition = "2024"\nrust-version = "1.85"\npublish = false\n', 1
     )
-    cargo_toml.write_text(manifest + CARGO_TOML_LINTS)
-    (project_dir / "src" / "main.rs").write_text(MAIN_RS)
+    cargo_toml.write_text(manifest + CARGO_TOML_LINTS, encoding="utf-8")
+    (project_dir / "src" / "main.rs").write_text(MAIN_RS, encoding="utf-8")
     console.print("  [dim]appended[/] [lints] to Cargo.toml")
 
     # ── deny.toml ────────────────────────────────────────────────────
-    (project_dir / "deny.toml").write_text(DENY_TOML)
+    (project_dir / "deny.toml").write_text(DENY_TOML, encoding="utf-8")
     console.print("  [dim]wrote[/] deny.toml")
 
     # ── rustfmt.toml ─────────────────────────────────────────────────
-    (project_dir / "rustfmt.toml").write_text(RUSTFMT_TOML)
+    (project_dir / "rustfmt.toml").write_text(RUSTFMT_TOML, encoding="utf-8")
     console.print("  [dim]wrote[/] rustfmt.toml")
 
     console.print(f"\n[bold green]Done![/] cd {project_dir} && cargo check")

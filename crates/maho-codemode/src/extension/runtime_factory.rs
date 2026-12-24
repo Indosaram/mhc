@@ -45,15 +45,6 @@ pub fn is_tool_available(
     }
 }
 
-pub fn enabled_languages_from(
-    settings: &crate::config::settings::CodemodeSettings,
-    available: bool,
-) -> crate::config::settings::Languages {
-    crate::config::settings::Languages {
-        js: settings.languages.js && available,
-    }
-}
-
 pub fn session_id_from(event: &JsonValue) -> String {
     event
         .get("sessionId")
@@ -96,14 +87,13 @@ pub struct PreparedRuntime {
     pub cwd: std::path::PathBuf,
     pub agent_dir: std::path::PathBuf,
     pub parallel_pool_width: u64,
-    pub enabled_languages: crate::config::settings::Languages,
     pub runtimes: Vec<(
         crate::tool::types::EvalLanguage,
         crate::tool::types::EvalRuntimeInfo,
     )>,
     pub settings: crate::config::settings::CodemodeSettings,
     pub artifacts: crate::output::output_meta::SessionArtifactsDir,
-    /// What was wrong with the codemode settings files, for [`report_settings_problems`].
+    /// What was wrong with the codemode settings files and a missing Bun, for [`report_settings_problems`].
     pub warnings: Vec<String>,
 }
 
@@ -113,7 +103,7 @@ pub async fn prepare_runtime(
 ) -> Result<PreparedRuntime, std::io::Error> {
     use crate::config::settings::{load_codemode_settings, resolve_enabled_languages};
     let loaded = load_codemode_settings(options.cwd, options.home_dir).await?;
-    let warnings = loaded.warnings;
+    let mut warnings = loaded.warnings;
     let mut settings = loaded.settings;
     settings.languages = resolve_enabled_languages(&settings, options.environment);
     let detection = detector.detect(crate::tool::types::EvalLanguage::Js).await;
@@ -121,7 +111,10 @@ pub async fn prepare_runtime(
         &detection,
         crate::interpreters::detect::InterpreterDetection::Detected { .. }
     );
-    let enabled_languages = enabled_languages_from(&settings, detected);
+    // eval stays registered: it answers the same, and works as soon as Bun is there.
+    if settings.languages.js && !detected {
+        warnings.push(crate::interpreters::resolve_command::BUN_MISSING.to_owned());
+    }
     let artifacts =
         crate::output::output_meta::resolve_session_artifacts_dir(options.session_file)?;
     let configured_width = settings.parallel_pool_width;
@@ -136,7 +129,6 @@ pub async fn prepare_runtime(
         cwd: options.cwd.into(),
         agent_dir: options.agent_dir.unwrap_or(options.home_dir).to_path_buf(),
         parallel_pool_width,
-        enabled_languages,
         runtimes,
         settings,
         artifacts,
@@ -175,7 +167,6 @@ pub struct SessionRuntime {
     pub cwd: std::path::PathBuf,
     pub parallel_pool_width: u64,
     pub manager: std::sync::Arc<super::session_manager::CodemodeSessionManager>,
-    pub enabled_languages: crate::config::settings::Languages,
     pub runtimes: Vec<(
         crate::tool::types::EvalLanguage,
         crate::tool::types::EvalRuntimeInfo,
@@ -246,7 +237,6 @@ where
         cwd: prepared.cwd,
         parallel_pool_width: prepared.parallel_pool_width,
         manager: std::sync::Arc::new(manager),
-        enabled_languages: prepared.enabled_languages,
         runtimes: prepared.runtimes,
         settings: prepared.settings,
         artifacts_dir: prepared.artifacts.dir,

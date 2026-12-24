@@ -134,6 +134,18 @@ fn make_bind_dir(socket_path: &str) -> std::io::Result<PathBuf> {
     })
 }
 
+/// Holds the entry at `socket_path` through a bind folder of its own; `None` when there is none. While it is held no other
+/// socket can get its identity.
+#[cfg(unix)]
+pub(crate) fn pin_socket_entry(
+    socket_path: &str,
+) -> std::io::Result<Option<maho_support::pinned_entry::PinnedEntry>> {
+    maho_support::pinned_entry::PinnedEntry::new(
+        Path::new(socket_path),
+        make_bind_dir(socket_path)?,
+    )
+}
+
 /// The directories a listener was bound through: `<socket_path>.bind-<hex>` and, for a long path, its
 /// `senpi-bind-XXXXXX` alias. The kernel knows the socket by its name in there, and on macOS that name is what proves a
 /// listener with a full backlog alive. So whoever holds the listener holds this too, and drops it before it calls

@@ -1,3 +1,4 @@
+use crate::interpreters::resolve_command::resolve_runtime_path;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -46,31 +47,16 @@ pub type InstallOutput = Arc<dyn Fn(&str, &str) + Send + Sync>;
 pub fn resolve_js_installer(
     choice: JsInstallerChoice,
     env: &HashMap<String, String>,
+    cwd: &Path,
 ) -> Result<(&'static str, PathBuf), EnvironmentError> {
     let order: &[&str] = match choice {
         JsInstallerChoice::Auto => &["bun", "npm"],
         JsInstallerChoice::Bun => &["bun"],
         JsInstallerChoice::Npm => &["npm"],
     };
-    let path = env
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
-        .map(|(_, value)| value);
     for &name in order {
-        for directory in std::env::split_paths(&path.cloned().unwrap_or_default()) {
-            if directory.as_os_str().is_empty() {
-                continue;
-            }
-            for extension in if cfg!(windows) {
-                &[".exe", ".cmd", ""][..]
-            } else {
-                &[""][..]
-            } {
-                let candidate = directory.join(format!("{name}{extension}"));
-                if candidate.exists() {
-                    return Ok((name, candidate));
-                }
-            }
+        if let Some(command) = resolve_runtime_path(name, env, cwd, cfg!(windows)) {
+            return Ok((name, command));
         }
     }
     Err(EnvironmentError {
@@ -127,10 +113,13 @@ pub fn js_install_argv(
     let mut argv = vec![verb.into(), "--ignore-scripts".into()];
     if installer == "bun" {
         argv.push("--cwd".into());
+        argv.push(root.to_string_lossy().into_owned());
     } else {
         argv.extend(["--no-audit".into(), "--no-fund".into(), "--prefix".into()]);
+        // npm looks for the parents of a verbatim path (`\\?\C:\...`) until its stack is full.
+        let root = maho_core::paths::strip_verbatim_prefix(root.to_path_buf());
+        argv.push(root.to_string_lossy().into_owned());
     }
-    argv.push(root.to_string_lossy().into_owned());
     match remove {
         Some(name) => argv.push(name.into()),
         None => argv.extend_from_slice(packages),
@@ -306,13 +295,21 @@ pub async fn run_js_install(input: JsInstall<'_>) -> Result<(), EnvironmentError
     let status = loop {
         tokio::select! {
             biased;
-            ()=input.signal.cancelled()=>{drop(group);child.kill().await?;return Err(EnvironmentError::cancelled());}
+            ()=input.signal.cancelled()=>{
+                drop(group);
+                // Windows can refuse to end a process that is already ending; the wait covers both.
+                if let Err(error) = child.start_kill() {
+                    maho_ext_api::diagnostic(&format!("installer cleanup failed: {error}"));
+                }
+                child.wait().await?;
+                return Err(EnvironmentError::cancelled());
+            }
             result=stdout.read(&mut out),if out_open=>{let n=result?;out_open=n!=0;if n>0 {record("stdout",&out[..n],&input,&mut tail);}}
             result=stderr.read(&mut err),if err_open=>{let n=result?;err_open=n!=0;if n>0 {record("stderr",&err[..n],&input,&mut tail);}}
             result=child.wait(),if !out_open && !err_open=>break result?,
         }
     };
-    drop(group);
+    group.installer_exited();
     if input.signal.is_aborted() {
         return Err(EnvironmentError::cancelled());
     }
@@ -341,11 +338,28 @@ fn record(stream: &str, data: &[u8], input: &JsInstall<'_>, tail: &mut String) {
         output(stream, &without_host_paths(&data, input));
     }
 }
+/// The installer and what it started, ended on drop. Must be dropped before the installer's own
+/// process is ended: Windows finds the others through it.
 struct InstallProcessGroup(Option<u32>);
+impl InstallProcessGroup {
+    /// Unix ends what is left of the group. Windows can give the id of a finished process to an
+    /// unrelated one, so there nothing is ended by it any more.
+    fn installer_exited(self) {
+        #[cfg(windows)]
+        std::mem::forget(self);
+    }
+}
 impl Drop for InstallProcessGroup {
     fn drop(&mut self) {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let _pid = self.0;
+        #[cfg(windows)]
+        if let Some(pid) = self.0 {
+            use maho_agent::harness::env::windows_process_probe::{
+                process_rows, terminate_all, tree_kill_plan,
+            };
+            terminate_all(&tree_kill_plan(&process_rows(), pid, std::process::id()).kill);
+        }
         #[cfg(unix)]
         if let Some(pid) = self
             .0

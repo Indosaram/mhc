@@ -164,29 +164,16 @@ pub async fn run_public_proxy(
     Ok(())
 }
 
-/// One entry's identity including its change time: a rebind at the same inode still moves ctime.
-#[cfg(unix)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct EntryStamp {
-    dev: u64,
-    ino: u64,
-    ctime_ns: i128,
-    socket: bool,
-}
-
-#[cfg(unix)]
-fn stamp_of(socket_path: &str) -> std::io::Result<Option<EntryStamp>> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    match std::fs::symlink_metadata(socket_path) {
-        Ok(entry) => Ok(Some(EntryStamp {
-            dev: entry.dev(),
-            ino: entry.ino(),
-            ctime_ns: i128::from(entry.ctime()) * 1_000_000_000 + i128::from(entry.ctime_nsec()),
-            socket: entry.file_type().is_socket(),
-        })),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+/// A live server answers on `socket_path`, so no second one starts there: `evidence` says how that was seen.
+#[cfg(any(unix, windows))]
+pub(crate) fn address_in_use(socket_path: &str, evidence: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        format!(
+            "{socket_path}: address already in use by a live server ({evidence}). Listen on another address, or end that server first; a shared host ends with `{} host stop --socket \"{socket_path}\"`.",
+            maho_core::config::app_command()
+        ),
+    )
 }
 
 /// senpi `prepareSocketPath`: makes `socket_path` bindable without ever removing a live listener's entry. A path the
@@ -220,6 +207,7 @@ where
     F: Future<Output = crate::socket_ownership::ListenerState>,
 {
     use crate::socket_ownership::{ListenerVerdict, MAX_SOCKET_PATH_BYTES};
+    use maho_support::pinned_entry::PinnedEntryState;
     if let Some(name) = socket_path.strip_prefix('\0') {
         return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -242,57 +230,58 @@ where
             .mode(0o700)
             .create(parent)?;
     }
-    let Some(probed) = stamp_of(socket_path)? else {
-        return Ok(());
-    };
-    let in_use = |evidence: &str| {
-        std::io::Error::new(
-            std::io::ErrorKind::AddrInUse,
-            format!("{socket_path}: address already in use by a live server ({evidence})."),
-        )
-    };
-    // Linux refuses a connect to a regular file too; never remove what is not a socket.
-    if !probed.socket {
-        return Err(std::io::Error::new(
+    let refuse_other_files = |entry: &std::fs::Metadata| {
+        use std::os::unix::fs::FileTypeExt;
+        if entry.file_type().is_socket() {
+            return Ok(());
+        }
+        Err(std::io::Error::new(
             std::io::ErrorKind::AddrInUse,
             format!(
                 "{socket_path}: address already in use, occupied by a non-socket entry (a symlink or other file; nothing listens there)."
             ),
-        ));
+        ))
+    };
+    // Linux refuses a connect to a regular file too; never remove what is not a socket.
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(entry) => refuse_other_files(&entry)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     }
     let state = listener_state(socket_path.to_owned()).await;
     match state.verdict {
         ListenerVerdict::Gone => return Ok(()),
-        ListenerVerdict::Live => return Err(in_use(&state.evidence)),
+        ListenerVerdict::Live => return Err(address_in_use(socket_path, &state.evidence)),
         ListenerVerdict::Dead => {}
     }
-    after_stale_probe().await;
-    let unchanged = || -> std::io::Result<bool> {
-        let Some(current) = stamp_of(socket_path)? else {
-            return Ok(false);
-        };
-        if (probed.dev, probed.ino, probed.ctime_ns) != (current.dev, current.ino, current.ctime_ns)
-        {
-            return Err(in_use("the entry changed after it was probed"));
-        }
-        Ok(true)
+    // Held from here on, so that no later socket can pass for this one; what is held is then probed itself. An earlier
+    // build binds without any lock, so no lock could rule out that a listener takes the name meanwhile.
+    let Some(pinned) = crate::host_socket_bind::pin_socket_entry(socket_path)? else {
+        return Ok(());
     };
-    if !unchanged()? {
+    refuse_other_files(&pinned.metadata()?)?;
+    after_stale_probe().await;
+    let still_there = |state: PinnedEntryState| match state {
+        PinnedEntryState::Pinned => Ok(true),
+        PinnedEntryState::Gone => Ok(false),
+        PinnedEntryState::Replaced => Err(address_in_use(
+            socket_path,
+            "the entry changed after it was probed",
+        )),
+    };
+    if !still_there(pinned.state()?)? {
         return Ok(());
     }
     let again = listener_state(socket_path.to_owned()).await;
     match again.verdict {
         ListenerVerdict::Gone => return Ok(()),
-        ListenerVerdict::Live => return Err(in_use(&again.evidence)),
+        ListenerVerdict::Live => return Err(address_in_use(socket_path, &again.evidence)),
         ListenerVerdict::Dead => {}
     }
-    if !unchanged()? {
-        return Ok(());
+    if still_there(pinned.state()?)? {
+        still_there(pinned.remove()?)?;
     }
-    match std::fs::remove_file(socket_path) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 /// What one readiness probe found (senpi `canConnect`).

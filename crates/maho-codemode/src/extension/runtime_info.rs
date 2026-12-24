@@ -60,7 +60,7 @@ pub fn probe_js_runtime_info(
 ) -> EvalRuntimeInfo {
     let cwd = std::env::current_dir().unwrap_or_default();
     let probe = |command: &str| -> Option<(String, String)> {
-        let path = crate::interpreters::resolve_command::resolve_command_path(
+        let path = crate::interpreters::resolve_command::resolve_runtime_path(
             command,
             environment,
             &cwd,

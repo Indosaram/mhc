@@ -6,7 +6,7 @@ pub struct HostProcessMetrics {
     pub rss_mb: Option<i64>,
     /// RSS of the supervisor and host processes only (rows with `pid == pid` or `ppid == pid`).
     pub host_rss_mb: Option<i64>,
-    /// Footprint of the same processes (`phys_footprint` on macOS, `RssAnon` on Linux); `None` when any is unreadable.
+    /// Footprint of the same processes (see `maho_core::process_footprint`); `None` when any is unreadable.
     pub host_footprint_mb: Option<i64>,
     pub open_fds: Option<usize>,
     pub zombies: Option<usize>,
@@ -42,30 +42,8 @@ pub fn footprint_megabytes(
     }
     Some((bytes as f64 / 1_048_576.).round() as i64)
 }
-/// `RssAnon` (bytes) from `/proc/<pid>/status`; read only on the status path, never at supervisor startup.
-#[cfg(target_os = "linux")]
-pub fn read_process_footprint(pid: u32) -> Option<u64> {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    let kilobytes = status
-        .lines()
-        .find_map(|line| line.strip_prefix("RssAnon:"))?
-        .trim()
-        .strip_suffix("kB")?
-        .trim()
-        .parse::<u64>()
-        .ok()?;
-    Some(kilobytes * 1024)
-}
-/// `phys_footprint` from libproc `proc_pid_rusage`.
-#[cfg(target_os = "macos")]
-pub fn read_process_footprint(pid: u32) -> Option<u64> {
-    libproc::pid_rusage::pidrusage::<libproc::pid_rusage::RUsageInfoV2>(i32::try_from(pid).ok()?)
-        .ok()
-        .map(|usage| usage.ri_phys_footprint)
-}
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn read_process_footprint(_pid: u32) -> Option<u64> {
-    None
+fn read_process_footprint(pid: u32) -> Option<u64> {
+    maho_core::process_footprint::read_process_footprint(pid).map(|footprint| footprint.bytes)
 }
 pub fn metrics_from_rows(
     rows: &[ProcessTableRow],

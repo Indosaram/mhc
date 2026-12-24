@@ -74,7 +74,7 @@ The helper does this automatically when you call `replace --apply`. Read `refere
 
 ## The helper script — `scripts/ast_grep_helper.py`
 
-A single-file Python 3 stdlib wrapper. Same on every OS. The agent's default entry point.
+A single-file Python 3 stdlib wrapper. Same on every OS. The agent's default entry point. If `python3` is missing or opens the Microsoft Store (common on Windows), use `python`, or `uv run --no-project --python 3.12 python`, in its place.
 
 ### `search` — find all matches of a pattern
 

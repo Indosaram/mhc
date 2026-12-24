@@ -26,6 +26,7 @@ pub mod types;
 pub mod value_pb;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
@@ -447,6 +448,16 @@ fn register_conversation_cache_key(session_id: Option<&str>, conversation_id: &s
         .insert(conversation_id.to_owned(), session_id.to_owned());
 }
 
+fn copy_conversation_cache(from: &str, to: &str) {
+    let mut caches = conversations();
+    if let Some(cached) = caches.state.get(from).cloned() {
+        caches.state.insert(to.to_owned(), cached);
+    }
+    if let Some(blobs) = caches.blobs.get(from).cloned() {
+        caches.blobs.insert(to.to_owned(), blobs);
+    }
+}
+
 fn forget_conversation_cache_key(conversation_id: &str) {
     let mut caches = conversations();
     caches.state.remove(conversation_id);
@@ -634,7 +645,7 @@ pub fn get_cursor_conversation_cache_stats() -> CursorConversationCacheStats {
 /// conversation.
 struct RotationStoreHolder {
     store: ConversationRotationStore<fn() -> String>,
-    persist_path: String,
+    persist_path: Option<PathBuf>,
 }
 
 static ROTATION: LazyLock<Mutex<RotationStoreHolder>> = LazyLock::new(|| {
@@ -643,7 +654,7 @@ static ROTATION: LazyLock<Mutex<RotationStoreHolder>> = LazyLock::new(|| {
             &maho_support::utf8_env(),
         );
     Mutex::new(RotationStoreHolder {
-        store: ConversationRotationStore::new(persist_path.clone().into()),
+        store: ConversationRotationStore::new(persist_path.clone()),
         persist_path,
     })
 });
@@ -658,7 +669,7 @@ fn rotation_store() -> MutexGuard<'static, RotationStoreHolder> {
         );
     if persist_path != holder.persist_path {
         holder.persist_path = persist_path.clone();
-        holder.store = ConversationRotationStore::new(persist_path.into());
+        holder.store = ConversationRotationStore::new(persist_path);
     }
     holder
 }
@@ -6561,12 +6572,7 @@ async fn run_stream(
                         drop(holder);
                         match decision {
                             PoisonDecision::Rotated { wire_id } => {
-                                if let Some(cached) = conversations().state.get(&current).cloned() {
-                                    conversations().state.insert(wire_id.clone(), cached);
-                                }
-                                if let Some(blobs) = conversations().blobs.get(&current).cloned() {
-                                    conversations().blobs.insert(wire_id.clone(), blobs);
-                                }
+                                copy_conversation_cache(&current, &wire_id);
                                 register_conversation_cache_key(
                                     options.base.session_id.as_deref(),
                                     &wire_id,
@@ -7572,6 +7578,32 @@ mod tests {
         assert_eq!(output.usage.output, 5);
         assert_eq!(output.usage.cache_read, 17_574);
         assert_eq!(output.usage.total_tokens, 5 + 5 + 17_574);
+    }
+
+    #[test]
+    fn a_rotated_conversation_keeps_its_cached_state_and_blobs() {
+        let blobs = Arc::new(Mutex::new(ConversationBlobStore::default()));
+        {
+            let mut caches = conversations();
+            caches
+                .state
+                .insert("rotated-from".to_owned(), Default::default());
+            caches
+                .blobs
+                .insert("rotated-from".to_owned(), blobs.clone());
+        }
+        // On a thread of its own, because a copy that locks the caches twice never returns.
+        let (done, copied) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            copy_conversation_cache("rotated-from", "rotated-to");
+            done.send(()).expect("the test waits");
+        });
+        copied
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the copy returns");
+        let caches = conversations();
+        assert!(caches.state.contains_key("rotated-to"));
+        assert!(Arc::ptr_eq(&caches.blobs["rotated-to"], &blobs));
     }
 
     #[test]

@@ -4,6 +4,8 @@
 //! and reflection lanes, `/reflect`, `/dream`, `/memory`). Serves the memory MCP server
 //! (`mhc memory mcp`, `--memory-mcp`, and the legacy `--omo-memory-mcp` entry) and runs
 //! `mhc memory ...` from the shell, including `run-lane` and the import of the legacy Markdown store.
+use maho_ext_api::{PERMISSION_PRESET_FLAG, PERMISSION_RULES_FLAG};
+use maho_ext_permission_system::cli::combine_permission_flag;
 use maho_memory::banks::{DEFAULT_BANK, Scoping};
 use maho_memory::legacy::{ImportOptions, default_root, import};
 use maho_memory::{MemoryContext, MemoryExtension, ServerConfig};
@@ -51,11 +53,21 @@ impl RunLane {
                 }
                 "--permission-preset" => {
                     let preset = iter.next().ok_or("--permission-preset needs a preset")?;
-                    permissions.preset = Some(preset.clone());
+                    permissions.preset = Some(match &permissions.preset {
+                        Some(earlier) => {
+                            combine_permission_flag(PERMISSION_PRESET_FLAG, earlier, preset)?
+                        }
+                        None => preset.clone(),
+                    });
                 }
                 "--permission" => {
                     let rules = iter.next().ok_or("--permission needs rules")?;
-                    permissions.rules = Some(rules.clone());
+                    permissions.rules = Some(match &permissions.rules {
+                        Some(earlier) => {
+                            combine_permission_flag(PERMISSION_RULES_FLAG, earlier, rules)?
+                        }
+                        None => rules.clone(),
+                    });
                 }
                 "--no-mcp" => permissions.no_mcp = true,
                 other => return Err(format!("unknown run-lane option: {other}")),
@@ -669,5 +681,23 @@ mod tests {
         assert_eq!(lane.permissions, maho_ext_api::ChildPermissions::default());
         let missing = strings(&["--identity", "x", "--exclude-tools"]);
         assert!(super::RunLane::parse(&missing, std::path::Path::new("/p")).is_err());
+
+        let repeated = |later| {
+            let args = [
+                "--identity",
+                "p",
+                "--permission",
+                "bash=deny",
+                "--permission",
+                later,
+            ];
+            super::RunLane::parse(&strings(&args), std::path::Path::new("/p"))
+        };
+        let lane = repeated("edit=deny").expect("parsed");
+        assert_eq!(
+            lane.permissions.rules.as_deref(),
+            Some("bash=deny,edit=deny")
+        );
+        assert!(repeated("bash=allow").is_err());
     }
 }

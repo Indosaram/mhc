@@ -7075,7 +7075,7 @@ impl HostListener {
         let address =
             crate::socket_transport::resolve_socket_transport_address(path, "win32", secret)
                 .map_err(std::io::Error::other)?;
-        let server = crate::host_lifecycle::win32_pipe::create_first_instance(&address)?;
+        let server = crate::host_lifecycle::win32_pipe::listen_first(path, &address)?;
         Ok((Self { address, server }, None))
     }
     async fn accept(&mut self) -> std::io::Result<HostStream> {
@@ -7389,7 +7389,6 @@ async fn run_socket_host(
     // keyless (senpi `transport.publish(() => shutdown(1))`).
     if transport.publish().is_err() {
         watchdog_task.abort();
-        drop(listener);
         crate::socket_ownership::unlink_owned_socket(
             &path,
             bound,
@@ -7400,6 +7399,7 @@ async fn run_socket_host(
             },
             |_| {},
         );
+        drop(listener);
         transport.dispose();
         std::process::exit(1);
     }
@@ -7512,8 +7512,8 @@ async fn run_socket_host(
     core.handover_answered().await;
     #[cfg(unix)]
     drop(presenter_dir);
-    drop(listener);
-    // Ownership-checked: only the entry THIS process bound is removed (senpi `unlinkOwnedSocket`).
+    // Ownership-checked: only the entry THIS process bound is removed (senpi `unlinkOwnedSocket`). The listener closes
+    // after that: until then no other socket can have the identity compared here.
     crate::socket_ownership::unlink_owned_socket(
         &path,
         bound,
@@ -7524,6 +7524,7 @@ async fn run_socket_host(
         },
         |_| {},
     );
+    drop(listener);
     transport.dispose();
     if let Some(code) = signal_code {
         std::process::exit(code);

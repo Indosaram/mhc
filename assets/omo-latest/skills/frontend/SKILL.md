@@ -224,7 +224,7 @@ Always run both the mobile and desktop presets, 3-5 runs each, report the median
 
 ### ui-ux-db
 
-A lookup tool for palettes, type, charts, landing structures, and UX rules; `README.md` documents the CLI and the master-plus-overrides persistence pattern. The script finds `data/` relative to its own location, so run it from the user's project directory: `--persist` writes `design-system/` into the current directory, and the skill directory may live inside a signed, read-only app bundle. `-B` stops Python from writing bytecode there.
+A lookup tool for palettes, type, charts, landing structures, and UX rules; `README.md` documents the CLI and the master-plus-overrides persistence pattern. The script finds `data/` relative to its own location, so run it from the user's project directory: `--persist` writes `design-system/` into the current directory, and the skill directory may live inside a signed, read-only app bundle. `-B` stops Python from writing bytecode there. If `python3` is missing or opens the Microsoft Store (common on Windows), use `python`, or `uv run --no-project --python 3.12 python`, in its place.
 
 ```bash
 python3 -B $SKILL_DIR/references/ui-ux-db/scripts/search.py "<query>" --design-system -p "Project"   # generate a design system

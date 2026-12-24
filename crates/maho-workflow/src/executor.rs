@@ -79,7 +79,11 @@ pub trait NodeExecutor: Send + Sync {
     fn start(&self, request: &NodeRequest) -> Result<String, StartError>;
     /// Resolves when the child settles.
     fn wait(&self, task_id: &str) -> BoxFuture<'static, ChildOutcome>;
-    fn cancel(&self, task_id: &str);
+    /// Tells the child to stop.
+    ///
+    /// # Errors
+    /// The child was not told to stop and may still run.
+    fn cancel(&self, task_id: &str) -> Result<(), String>;
     fn send(&self, task_id: &str, message: &str) -> SendOutcome;
     /// State of a child found in a recovered run.
     fn probe(&self, task_id: &str) -> ChildProbe;

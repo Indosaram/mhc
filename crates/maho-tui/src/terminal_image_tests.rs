@@ -28,6 +28,45 @@ fn image_rows_use_the_default_cell_size_when_none_is_given() {
     );
 }
 
+#[test]
+fn windows_paths_become_file_urls() {
+    for (path, url) in [
+        (r"C:\Users\me\a.rs", "file:///C:/Users/me/a.rs"),
+        ("C:/Users/me/a.rs", "file:///C:/Users/me/a.rs"),
+        (r"D:\my files\a.rs", "file:///D:/my%20files/a.rs"),
+        (r"C:\한\a.rs", "file:///C:/%ED%95%9C/a.rs"),
+        (r"C:\c#\100%.txt", "file:///C:/c%23/100%25.txt"),
+        (r"\\?\C:\deep\a.rs", "file:///C:/deep/a.rs"),
+        (r"\\server\share\a b.rs", "file://server/share/a%20b.rs"),
+        (r"\\?\UNC\server\share\a.rs", "file://server/share/a.rs"),
+        (r"\rooted\a.rs", "file:///rooted/a.rs"),
+    ] {
+        assert_eq!(encode_file_url(&windows_url_path(path)), url, "{path}");
+    }
+}
+
+#[test]
+fn unix_paths_keep_a_backslash_as_part_of_the_name() {
+    for (path, url) in [
+        ("/home/me/a.rs", "file:///home/me/a.rs"),
+        ("/tmp/a b#1?.rs", "file:///tmp/a%20b%231%3F.rs"),
+        (r"/tmp/a\b.rs", "file:///tmp/a%5Cb.rs"),
+        ("/tmp/한", "file:///tmp/%ED%95%9C"),
+    ] {
+        assert_eq!(encode_file_url(path), url, "{path}");
+    }
+}
+
+#[test]
+fn file_urls_follow_the_path_rules_of_this_system() {
+    let (path, url) = if cfg!(windows) {
+        (r"C:\dir\a.rs", "file:///C:/dir/a.rs")
+    } else {
+        (r"/dir/a\b.rs", "file:///dir/a%5Cb.rs")
+    };
+    assert_eq!(path_to_file_url(path), url);
+}
+
 // VS Code terminal without TERM_PROGRAM (#2826)
 const REMOTE_WSL_VS_CODE: [(&str, &str); 3] = [
     ("TERM", "xterm-256color"),

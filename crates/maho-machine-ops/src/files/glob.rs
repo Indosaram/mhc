@@ -35,43 +35,18 @@ async fn is_missing(dir: &Path) -> bool {
     }
 }
 
-fn is_executable(meta: &std::fs::Metadata) -> bool {
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 /// Look `fd` (or Debian's `fdfind`) up on `PATH`.
 async fn find_fd_on_path() -> Option<PathBuf> {
-    let names: &[&str] = if cfg!(windows) {
+    const NAMES: &[&str] = if cfg!(windows) {
         &["fd.exe"]
     } else {
         &["fd", "fdfind"]
     };
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        for name in names {
-            let candidate = dir.join(name);
-            if let Ok(meta) = tokio::fs::metadata(&candidate).await
-                && is_executable(&meta)
-            {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    // PATH may name a slow network folder, which must not hold the runtime.
+    tokio::task::spawn_blocking(|| NAMES.iter().find_map(|name| maho_support::which_safe(name)))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Whether `search_path` is inside a git repository. fd and the walk ask for one before they apply `.gitignore` files,

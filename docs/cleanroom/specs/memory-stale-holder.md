@@ -41,7 +41,7 @@ A live pid may be overridden to `Dead` only when a recorded start identity and a
 **comparable and differ**. Comparable means the same scheme prefix (`ps-lstart:`,
 `windows-process-creation-filetime:`): different schemes measure different quantities and are never
 evidence about each other. An unreadable start probe, an absent start probe, or a mismatched scheme keeps
-the pid `Live`.
+the pid `Live`. A reservation without a start identity is judged by its age (`memory-lock-liveness.md`).
 
 Pid `0` is `Unknown` at the probe, never `Dead` — it means "not recorded", not "not running".
 

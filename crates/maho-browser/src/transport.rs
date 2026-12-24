@@ -63,10 +63,54 @@ fn drain_into(stream: impl Read + Send + 'static, tail: StdioTail) {
         });
 }
 
+/// A browser this process started. It does not outlive this process even when that is killed:
+/// Chromium stops when its `--remote-debugging-pipe` closes, and on Windows, where that transport is
+/// not available, a job holds its process tree and ends it when the last handle closes. Only a
+/// browser started with the port transport on Unix stays then.
+pub struct BrowserProcess {
+    child: Child,
+    #[cfg(windows)]
+    job: Option<maho_tool_child::windows_job::WindowsJob>,
+}
+
+impl BrowserProcess {
+    fn spawn(command: &mut Command) -> io::Result<Self> {
+        let child = command.spawn()?;
+        Ok(Self {
+            #[cfg(windows)]
+            job: browser_job(child.id()),
+            child,
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for BrowserProcess {
+    fn drop(&mut self) {
+        if let Some(job) = &self.job {
+            job.close();
+        }
+    }
+}
+
+/// A job holding `pid` and what it starts from now on. `None` when Windows refuses: the browser
+/// works all the same, but stays when this process is killed.
+#[cfg(windows)]
+fn browser_job(pid: u32) -> Option<maho_tool_child::windows_job::WindowsJob> {
+    use maho_tool_child::windows_job::{WindowsJob, load_kernel32_job};
+    WindowsJob::holding(load_kernel32_job()?, pid)
+        .inspect_err(|error| {
+            maho_ext_api::diagnostic(&format!(
+                "browser: process {pid} runs without a job object: {error}"
+            ));
+        })
+        .ok()
+}
+
 /// A launched browser process and its CDP connection.
 pub struct Launched {
     pub client: CdpClient,
-    pub child: Child,
+    pub process: BrowserProcess,
     pub tail: StdioTail,
 }
 
@@ -128,17 +172,19 @@ pub fn launch_pipe(
     // fd 3 = our writes (the child's stdin pipe), fd 4 = our reads (the child's stdout pipe); the
     // browser's own stdin is /dev/null and its stdout joins stderr, which is drained into the tail
     // so startup noise never reaches the CDP stream or the caller's terminal.
-    let mut child = Command::new("/bin/sh")
-        .arg("-c")
-        .arg("exec \"$0\" \"$@\" 3<&0 4>&1 0</dev/null 1>&2")
-        .arg(executable)
-        .args(args)
-        .arg("--remote-debugging-pipe")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("cannot launch {}: {error}", executable.display()))?;
+    let mut process = BrowserProcess::spawn(
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exec \"$0\" \"$@\" 3<&0 4>&1 0</dev/null 1>&2")
+            .arg(executable)
+            .args(args)
+            .arg("--remote-debugging-pipe")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .map_err(|error| format!("cannot launch {}: {error}", executable.display()))?;
+    let child = &mut process.child;
     let tail = StdioTail::default();
     if let Some(stderr) = child.stderr.take() {
         drain_into(stderr, tail.clone());
@@ -170,12 +216,12 @@ pub fn launch_pipe(
     });
     let client = CdpClient::new(writer, reader);
     if let Err(error) = await_ready(&client, readiness) {
-        return Err(fail_launch(&mut child, &tail, &error));
+        return Err(fail_launch(child, &tail, &error));
     }
     let _ = client.send("Target.setDiscoverTargets", json!({"discover": true}), None);
     Ok(Launched {
         client,
-        child,
+        process,
         tail,
     })
 }
@@ -226,14 +272,16 @@ pub fn launch_port(
     args: &[String],
     readiness: Duration,
 ) -> Result<Launched, String> {
-    let mut child = Command::new(executable)
-        .args(args)
-        .arg("--remote-debugging-port=0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("cannot launch {}: {error}", executable.display()))?;
+    let mut process = BrowserProcess::spawn(
+        Command::new(executable)
+            .args(args)
+            .arg("--remote-debugging-port=0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .map_err(|error| format!("cannot launch {}: {error}", executable.display()))?;
+    let child = &mut process.child;
     let tail = StdioTail::default();
     if let Some(stdout) = child.stdout.take() {
         drain_into(stdout, tail.clone());
@@ -250,11 +298,11 @@ pub fn launch_port(
             let _ = client.send("Target.setDiscoverTargets", json!({"discover": true}), None);
             Ok(Launched {
                 client,
-                child,
+                process,
                 tail,
             })
         }
-        Err(error) => Err(fail_launch(&mut child, &tail, &error)),
+        Err(error) => Err(fail_launch(child, &tail, &error)),
     }
 }
 
@@ -402,7 +450,8 @@ fn connect_blocking(endpoint: &str) -> Result<CdpClient, String> {
 }
 
 /// Closes a launched browser: `Browser.close`, a grace period, then a kill (omowright `close`).
-pub fn shutdown(client: &CdpClient, child: &mut Child) {
+pub fn shutdown(client: &CdpClient, mut process: BrowserProcess) {
+    let child = &mut process.child;
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;
     }
@@ -480,5 +529,102 @@ mod tests {
             discover_websocket_url(&format!("http://127.0.0.1:{port}")).ok(),
             Some("ws://127.0.0.1:1/devtools/browser/x".into())
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::mpsc::{Receiver, channel};
+
+    const ROLE: &str = "MAHO_BROWSER_JOB_TEST_ROLE";
+    const ADDRESS: &str = "MAHO_BROWSER_JOB_TEST_ADDRESS";
+    const BOUND: Duration = Duration::from_secs(60);
+
+    /// The first test again, as one of the processes it is about.
+    fn command(role: &str, address: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().expect("test executable"));
+        command
+            .args([
+                "--exact",
+                "transport::windows_tests::a_killed_owner_ends_the_browser",
+                "--nocapture",
+            ])
+            .env(ROLE, role)
+            .env(ADDRESS, address)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
+    /// Where the processes connect to: the address and their connections.
+    fn meeting_point() -> (String, Receiver<TcpStream>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
+        let address = listener.local_addr().expect("address").to_string();
+        let (connected, connections) = channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if connected.send(stream.expect("accept")).is_err() {
+                    break;
+                }
+            }
+        });
+        (address, connections)
+    }
+
+    /// The next process that connects, and its role's first letter.
+    fn arrival(connections: &Receiver<TcpStream>) -> (u8, TcpStream) {
+        let mut stream = connections.recv_timeout(BOUND).expect("a process connects");
+        stream.set_read_timeout(Some(BOUND)).expect("read timeout");
+        let mut role = [0u8; 1];
+        stream.read_exact(&mut role).expect("role");
+        (role[0], stream)
+    }
+
+    /// The connection of a process ends with it.
+    fn assert_ended(mut browser: TcpStream) {
+        match browser.read(&mut [0u8; 1]) {
+            Ok(0) => {}
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+            other => panic!("the browser still runs: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_killed_owner_ends_the_browser() {
+        if let Ok(role) = std::env::var(ROLE) {
+            let address = std::env::var(ADDRESS).expect("address");
+            let _browser = (role == "owner").then(|| {
+                BrowserProcess::spawn(&mut command("browser", &address)).expect("start the browser")
+            });
+            let mut stream = TcpStream::connect(&address).expect("connect");
+            stream.write_all(&role.as_bytes()[..1]).expect("report");
+            // Blocks until this process is killed or the test ends.
+            let _ = stream.read_to_end(&mut Vec::new());
+            return;
+        }
+        let (address, connections) = meeting_point();
+        let mut owner = command("owner", &address).spawn().expect("start the owner");
+        // The owner connects after it has put the browser into the job.
+        let mut arrivals = [arrival(&connections), arrival(&connections)];
+        arrivals.sort_by_key(|(role, _)| *role);
+        let [(b'b', browser), (b'o', _owner_stream)] = arrivals else {
+            panic!("expected the browser and its owner");
+        };
+        owner.kill().expect("kill the owner");
+        owner.wait().expect("the owner ends");
+        assert_ended(browser);
+    }
+
+    #[test]
+    fn dropping_the_process_ends_the_browser() {
+        let (address, connections) = meeting_point();
+        let process =
+            BrowserProcess::spawn(&mut command("browser", &address)).expect("start the browser");
+        let (_, browser) = arrival(&connections);
+        drop(process);
+        assert_ended(browser);
     }
 }

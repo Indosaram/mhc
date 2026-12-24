@@ -548,3 +548,82 @@ fn spawned_by_is_ignored_with_a_warning_when_resuming_or_forking() {
     }
     assert_eq!(spawned_by_ignored_warning(&parse(&["--resume"])), None);
 }
+#[test]
+fn every_permission_flag_counts_in_order() {
+    for (values, joined) in [
+        (
+            &["read:~/x=deny", "bash:foo=deny"][..],
+            "read:~/x=deny,bash:foo=deny",
+        ),
+        // An exception leaves the rest of the denied commands denied.
+        (
+            &["bash=deny", "bash:git *=allow"][..],
+            "bash=deny,bash:git *=allow",
+        ),
+        (
+            &["*=deny", "read=allow", "read=deny"][..],
+            "*=deny,read=allow,read=deny",
+        ),
+        // One value may decide against its own rules, also before another flag.
+        (
+            &["bash=deny,bash=allow", "bash=allow"][..],
+            "bash=deny,bash=allow,bash=allow",
+        ),
+        (&["", "bash=deny"][..], "bash=deny"),
+    ] {
+        let flags: Vec<&str> = values.iter().flat_map(|v| ["--permission", *v]).collect();
+        let value = parse(&flags);
+        assert!(value.permission_conflict.is_none(), "{values:?}");
+        assert!(
+            value.unknown_flags["permission"] == FlagValue::String(joined.to_owned()),
+            "{values:?}"
+        );
+    }
+    let value = parse(&["--permission=edit=deny", "--permission", "bash=deny"]);
+    assert!(
+        value.unknown_flags["permission"] == FlagValue::String("edit=deny,bash=deny".to_owned())
+    );
+}
+#[test]
+fn a_permission_flag_that_would_undo_an_earlier_one_is_a_conflict() {
+    let home_file = format!("read:{}/*=allow", maho_core::config::home_dir());
+    for (flag, earlier, later, named) in [
+        ("--permission", "bash=deny", "bash=allow", "bash:*=deny"),
+        (
+            "--permission",
+            "bash:rm *=deny",
+            "bash=ask",
+            "bash:rm *=deny",
+        ),
+        ("--permission", "edit=deny", "*=allow", "edit:*=deny"),
+        (
+            "--permission",
+            "read:~/x=deny",
+            home_file.as_str(),
+            "/x=deny",
+        ),
+        (
+            "--permission-preset",
+            "read-only",
+            "full-access",
+            "read-only",
+        ),
+    ] {
+        let value = parse(&[flag, earlier, flag, later]);
+        let conflict = value.permission_conflict.expect(earlier);
+        assert!(conflict.contains(flag), "{conflict}");
+        assert!(conflict.contains(named), "{conflict}");
+    }
+    let same = parse(&["--permission-preset", "ask", "--permission-preset", "ask"]);
+    assert!(same.permission_conflict.is_none());
+    assert!(same.unknown_flags["permission-preset"] == FlagValue::String("ask".to_owned()));
+}
+#[test]
+fn a_permission_flag_without_a_value_stays_an_error() {
+    for values in [
+        &["--permission", "--permission", "bash=deny"],
+        &["--permission", "bash=deny", "--permission"],
+    ] {
+        assert!(parse(values).unknown_flags["permission"] == FlagValue::Boolean(true));
+    }
+}

@@ -318,14 +318,15 @@ impl WorkerHost for TaskHost {
         self.manager().get(task_id).map(|r| r.status.is_active())
     }
 
-    fn cancel(&self, task_id: &str) {
+    fn cancel(&self, task_id: &str) -> Result<(), String> {
         if self
             .manager()
             .get(task_id)
             .is_some_and(|r| r.status != TaskStatus::Cancelled)
         {
-            self.manager().cancel(task_id);
+            self.manager().try_cancel(task_id)?;
         }
+        Ok(())
     }
 
     fn deliver(&self, _session: &str, text: String, details: Value, done: DeliveryDone) {

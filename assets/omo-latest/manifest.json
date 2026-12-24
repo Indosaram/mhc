@@ -123,8 +123,8 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 13540,
-        "sha256": "2bb4e97dec0ca77a837e4dbe3764deace487c32b7194effc7eefbf58bc87a1e8",
+        "bytes": 13689,
+        "sha256": "c93ef6e275b0d32049e14e0f02675fd400b1847dcc22e77768f9173b69f9570e",
         "source": "lazycodex@75b01747:plugins/omo/skills/ast-grep/SKILL.md (MIT)"
       },
       {
@@ -153,8 +153,8 @@
       },
       {
         "path": "references/install.md",
-        "bytes": 5829,
-        "sha256": "4a6ce77b0a54ceab7d3117a0c06a2d667e02c4268f595160d03fa56433d4d973",
+        "bytes": 5849,
+        "sha256": "78e749e4ba70fb4e9a04d3fc184b32f2777485666f18e5211acba2de42002489",
         "source": "lazycodex@e809c369:plugins/omo/skills/ast-grep/references/install.md (MIT)"
       },
       {
@@ -189,8 +189,8 @@
       },
       {
         "path": "scripts/ast_grep_helper.py",
-        "bytes": 27452,
-        "sha256": "645f64e4bfeeb8fe8a3a727f3b1d7e32f9c4dfdc78e2c0ca2bfc7eb57d39a3cb",
+        "bytes": 27919,
+        "sha256": "dac9bbdf2cc04440935b0aa8e9ec7ae13e8ac153b62c3df8315ad82d3a832eb3",
         "source": "lazycodex@e809c369:plugins/omo/skills/ast-grep/scripts/ast_grep_helper.py (MIT)"
       },
       {
@@ -391,8 +391,8 @@
       },
       {
         "path": "scripts/agent_sessions/opencode.py",
-        "bytes": 10002,
-        "sha256": "690edd01415cbc87e92fd4f3a4e344ce63cfcec5ba814f6fcc36baa595194c84",
+        "bytes": 10039,
+        "sha256": "a70302fe50468bb14c7cd1d800951466733dede1890c1fce8c5489fbff397707",
         "source": "lazycodex@75b01747:plugins/omo/skills/coding-agent-sessions/scripts/agent_sessions/opencode.py (MIT)"
       },
       {
@@ -439,8 +439,8 @@
       },
       {
         "path": "scripts/find-agent-sessions.py",
-        "bytes": 827,
-        "sha256": "eaa130a580caeff029c60626f998b1aa337ecf33de85b0f6e5bd207480741841",
+        "bytes": 978,
+        "sha256": "ccab72a0cc3a1aea15772e39de336e5a07194d0c949cef734571b769bc2f3809",
         "source": "lazycodex@e809c369:plugins/omo/skills/coding-agent-sessions/scripts/find-agent-sessions.py (MIT)"
       }
     ],
@@ -521,8 +521,8 @@
       },
       {
         "path": "references/uv-setup.md",
-        "bytes": 2797,
-        "sha256": "7847082aa79cddf70d491e78fd83adf1bf98876b3028364800b0b2567fc27917",
+        "bytes": 2780,
+        "sha256": "8bf8ba24ceb9c0506bf17746f7160c31f12648d1af2647a587f88f7c638c6aa0",
         "source": "lazycodex@75b01747:plugins/omo/skills/data-scientist/references/uv-setup.md (MIT)"
       },
       {
@@ -571,8 +571,8 @@
       },
       {
         "path": "references/methodology/00-setup.md",
-        "bytes": 6309,
-        "sha256": "23cbdd92490642226019535ce6b583411acc3939da2373adf12ecbff81065ee4",
+        "bytes": 6366,
+        "sha256": "463ef08ff45411bac4b94bbdd451a8f892e4d1b62e1184b9db46d4d46403fa55",
         "source": "lazycodex@75b01747:plugins/omo/skills/debugging/references/methodology/00-setup.md (MIT)"
       },
       {
@@ -613,8 +613,8 @@
       },
       {
         "path": "references/methodology/09-cleanup.md",
-        "bytes": 6173,
-        "sha256": "5675b3e72c38b9d0c87ab1b473f9f303aaea24047c8ef8d96e069539c8125679",
+        "bytes": 6955,
+        "sha256": "8f08f46c4e8e63f6bbb8babaa56e485a27ed2eaf724674cdeb3fdf8fc138c57d",
         "source": "lazycodex@75b01747:plugins/omo/skills/debugging/references/methodology/09-cleanup.md (MIT)"
       },
       {
@@ -729,8 +729,8 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 32059,
-        "sha256": "ecb4d2f8c9c3d8520d7de34235eaa459f753779ed2e5fb8c43319eccbdec4a0a",
+        "bytes": 32208,
+        "sha256": "e400d1825fbd804e18c9342a240ff11d7db5b061af5ea315e55d9a4ccc4f1667",
         "source": "mhc clean-room (base lazycodex@e809c369 MIT where present): skills/frontend/SKILL.md"
       },
       {
@@ -2121,8 +2121,8 @@
       },
       {
         "path": "scripts/perfection/lighthouse-audit.py",
-        "bytes": 6575,
-        "sha256": "d9d1699d2cbe8ce17028cda2115fc085bde0589d5355af04358ee04f98a1100b",
+        "bytes": 7159,
+        "sha256": "532a651e46a310c789a5e6367a34167e00e59dca4cf4fe7d1178c462a1b99e54",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/scripts/perfection/lighthouse-audit.py"
       }
     ],
@@ -2169,8 +2169,8 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 25963,
-        "sha256": "45b1dbc701da581fa4a4911e94ffc733bbdd2ae7f3bfb38db8fe97dfb971f675",
+        "bytes": 26156,
+        "sha256": "d0bde58384c5748d9115f804376f993b58130c8ccfca3af99736cda80205377c",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/init-deep/SKILL.md"
       },
       {
@@ -2193,8 +2193,8 @@
       },
       {
         "path": "scripts/verify.py",
-        "bytes": 3510,
-        "sha256": "61dc7564308d5dddccf2ce48016821aaa725240f7fdd9862e9c4fe3abcd79f27",
+        "bytes": 3690,
+        "sha256": "86494f8080b42946c392009834fa33512820984ef306aa242e42744acd0792e0",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/init-deep/scripts/verify.py"
       }
     ],
@@ -2751,8 +2751,8 @@
       },
       {
         "path": "scripts/go/new-project.py",
-        "bytes": 4544,
-        "sha256": "233d7521ae549bd271e4f621099adc8d12739fa9d7d0bb5743bc8d89a8747db1",
+        "bytes": 4596,
+        "sha256": "4ff9e08766c4cf402ae5931e21c6dd62e8ea68ad541d7f3140daa7b853b6b9c0",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/programming/scripts/go/new-project.py"
       },
       {
@@ -2823,14 +2823,14 @@
       },
       {
         "path": "scripts/python/new-project.py",
-        "bytes": 4695,
-        "sha256": "3513d7e9d5817c9e1fd592edce227b57de33ed2c6eeac0e7b2790768c41cba4b",
+        "bytes": 4923,
+        "sha256": "1ba091cb17bdeaed95f7bec34a3fcb27d788caf32e33e5b9fe8568b4a5e7b713",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/programming/scripts/python/new-project.py"
       },
       {
         "path": "scripts/python/new-script.py",
-        "bytes": 3236,
-        "sha256": "cc707edad564c142164847b514879fc9ed3a349b43c16f18f6fed616c69704be",
+        "bytes": 3405,
+        "sha256": "4bca28bfbdb96b09c2d74132ccf634c47d10c0276d9041b854308b26b6157760",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/programming/scripts/python/new-script.py"
       },
       {
@@ -2841,8 +2841,8 @@
       },
       {
         "path": "scripts/rust/new-project.py",
-        "bytes": 5818,
-        "sha256": "4e791c6ab5ccff8dddc6f22173e9b6d9f5db2e2cdfc73634659a3194220bd9a8",
+        "bytes": 5961,
+        "sha256": "36a6fa4575731002cdceb966bbb3bcf0d2428f263844d8a15d40c46ad4641a8c",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/programming/scripts/rust/new-project.py"
       },
       {
@@ -2977,8 +2977,8 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 12707,
-        "sha256": "e542561e6479ad2c4123459f8a927c785cf94610dfd4abf75fc6e2691f07bee3",
+        "bytes": 12856,
+        "sha256": "451406de0c8dadd2c9f8ea15eda110cc11588840ff3bd1635219ae8d8dbdb52d",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/SKILL.md"
       },
       {
@@ -2995,8 +2995,8 @@
       },
       {
         "path": "engine/__main__.py",
-        "bytes": 5095,
-        "sha256": "150a39d79900aedb15bd32ee7c70bbd9b21cd6a9f6623ae212dfc48141c9896f",
+        "bytes": 5243,
+        "sha256": "a873d55c63cc2a9e6d37864943c46322718c1dada23dc39cdfdb0d687c9c2bb9",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/engine/__main__.py"
       },
       {
@@ -3013,8 +3013,8 @@
       },
       {
         "path": "engine/executor.py",
-        "bytes": 6405,
-        "sha256": "01833dc8674f0dc4a56cd27417f5e4d6dda47801cb266028684a1da4ba548145",
+        "bytes": 6442,
+        "sha256": "7851e05fcc87fa7e43554934cf794ec08a3a0cb427ee7af3bebaf59f8c518770",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/engine/executor.py"
       },
       {
@@ -3241,8 +3241,8 @@
       },
       {
         "path": "scripts/extract_cookies.py",
-        "bytes": 11384,
-        "sha256": "1a67409b5ac3031aa658526aef7562ab10a4a3691d5da29dbc1443ed8aece860",
+        "bytes": 11417,
+        "sha256": "12ff29d606017c0507a228352ce374c11e502c593afa27b125bd2f0adb833d36",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/scripts/extract_cookies.py"
       }
     ],
@@ -3881,8 +3881,8 @@
       },
       {
         "path": "scripts/source-commands.mjs",
-        "bytes": 11967,
-        "sha256": "130da49b66e06ca2f481aff8966b4d6289c128e7cae6d22cdf7529972cb9f352",
+        "bytes": 12255,
+        "sha256": "f7c9f3c82d22148bafd8d0d3e64ec63e569c0e37de0e79b682b9561747c4070c",
         "source": "lazycodex@e809c369:plugins/omo/skills/ulw-research/scripts/source-commands.mjs (MIT)"
       },
       {
@@ -4039,8 +4039,8 @@
       },
       {
         "path": "scripts/tui-capture.mjs",
-        "bytes": 15289,
-        "sha256": "4bb2fa70f5cc38f6dd470d8ea46962c985a04d4586ea1abe356550245c4edb99",
+        "bytes": 15753,
+        "sha256": "f0e6b6b732756ed263b646900a92ecfa8f4c38bde3ac2d187141cefb5e118e8a",
         "source": null
       },
       {
@@ -4077,8 +4077,8 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 7281,
-        "sha256": "351bd2ea9e5e0593575130cd3463238a9329db2c117a586e4e470070fc56a531",
+        "bytes": 7430,
+        "sha256": "86c178ea199fae10b5dff584994864020e289e54c8efb52c7c79205b97c2c2be",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/visualize/SKILL.md"
       },
       {
@@ -4101,14 +4101,14 @@
       },
       {
         "path": "scripts/build-example.mjs",
-        "bytes": 6443,
-        "sha256": "dbbd5bc4642bd362fc88c3e58f3dfd8d88b68ab66dec5cb74b1e855e23dcd9ba",
+        "bytes": 6474,
+        "sha256": "edfe74d837ad49249a0bf95d1d625c3ef3aa55e8270f360a58d05ef07462194e",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/visualize/scripts/build-example.mjs"
       },
       {
         "path": "scripts/check-inline-page.mjs",
-        "bytes": 5426,
-        "sha256": "6f6d2ad1fbfe6157759152b44e73c4a278dffacd564a2b8f9c3edb08f520efb1",
+        "bytes": 5875,
+        "sha256": "e332040b3dd45b2ba031815e1df5cf86900650936c17dfe1a22712727300d8db",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/visualize/scripts/check-inline-page.mjs"
       },
       {
@@ -7167,6 +7167,6 @@
     "files": 665,
     "declaredSha256": 665,
     "unbound": 0,
-    "mechanism": "The skills map declares each selected skill's complete file set; staging refuses a set that differs (a missing or extra file is `latest overlay is incomplete`). Every staged file is hashed into the package manifest at stage time, and every declared sha256 is checked against the overlay bytes before staging."
+    "mechanism": "The skills map declares each selected skill's complete file set; staging refuses a set that differs (a missing or extra file is `latest overlay is incomplete`). Every staged file is hashed into the package manifest at stage time, and every declared size and sha256 is checked against the overlay files before staging."
   }
 }

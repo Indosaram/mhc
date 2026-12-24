@@ -52,7 +52,7 @@ impl ClipboardIo for ProcessClipboardIo {
         maho_tui::native_platform::get_native_clipboard()?.set_text(text)
     }
     fn stdout_is_terminal(&self) -> bool {
-        std::io::IsTerminal::is_terminal(&std::io::stdout())
+        maho_tui::process_stdio::stdout_is_terminal()
     }
 }
 

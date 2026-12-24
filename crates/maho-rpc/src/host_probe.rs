@@ -1,5 +1,6 @@
 use crate::host_protocol_info::{HostProtocolInfo, parse_host_protocol_info};
 use serde_json::Value;
+use std::collections::HashMap;
 pub const DEFAULT_PROBE_TIMEOUT_MS: u64 = 10000;
 pub const DETACH_CONNECTION_CAPABILITY: &str = "detach_connection";
 pub struct ProbeHostOptions<'a> {
@@ -32,21 +33,17 @@ pub async fn with_rpc_key_root<F: std::future::Future>(
     RPC_KEY_ROOT.scope(root, operation).await
 }
 /// senpi rpc-auth-client `rpcKeyRoot`: the explicit option, then an enclosing [`with_rpc_key_root`], then
-/// `SENPI_RPC_KEY_ROOT`, then the caller's default (a target's agent dir), then this profile's agent dir.
+/// `<PREFIX>_RPC_KEY_ROOT`, then the caller's default (a target's agent dir), then this profile's agent dir.
 pub fn rpc_key_root(
     explicit: Option<&std::path::Path>,
     default_root: Option<&std::path::Path>,
 ) -> std::path::PathBuf {
-    rpc_key_root_with(
-        explicit,
-        std::env::var("SENPI_RPC_KEY_ROOT").ok().as_deref(),
-        default_root,
-    )
+    rpc_key_root_with(explicit, &maho_core::config::current_env(), default_root)
 }
-/// [`rpc_key_root`] with the environment value passed in.
+/// [`rpc_key_root`] with the environment passed in.
 pub fn rpc_key_root_with(
     explicit: Option<&std::path::Path>,
-    env_root: Option<&str>,
+    env: &HashMap<String, String>,
     default_root: Option<&std::path::Path>,
 ) -> std::path::PathBuf {
     if let Some(explicit) = explicit {
@@ -55,33 +52,19 @@ pub fn rpc_key_root_with(
     if let Ok(scoped) = RPC_KEY_ROOT.try_with(Clone::clone) {
         return scoped;
     }
-    env_root
+    maho_core::brand::env_value("RPC_KEY_ROOT", env)
         .filter(|root| !root.trim().is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| default_root.map(ToOwned::to_owned))
-        .unwrap_or_else(default_key_root)
+        .unwrap_or_else(|| default_key_root(env))
 }
-/// This profile's agent dir, read the way a client resolves it without a settings manager.
-fn default_key_root() -> std::path::PathBuf {
-    for name in [
-        "OMO_CODING_AGENT_DIR",
-        "SENPI_CODING_AGENT_DIR",
-        "PI_CODING_AGENT_DIR",
-    ] {
-        if let Ok(value) = std::env::var(name)
-            && !value.trim().is_empty()
-        {
-            return std::path::absolute(value.trim())
-                .unwrap_or_else(|_| std::path::PathBuf::from(value.trim()));
-        }
-    }
-    let home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
-    for path in [home.join(".omo/agent"), home.join(".omo")] {
-        if path.join("settings.json").exists() {
-            return path;
-        }
-    }
-    home.join(".senpi/agent")
+/// This profile's agent dir, where a host of this profile publishes its key records.
+fn default_key_root(env: &HashMap<String, String>) -> std::path::PathBuf {
+    let cwd = std::env::current_dir()
+        .map_or_else(|_| ".".to_owned(), |cwd| cwd.to_string_lossy().into_owned());
+    let agent_dir =
+        maho_core::config::get_agent_dir_with(&cwd, &maho_core::config::home_dir(), env);
+    std::path::absolute(&agent_dir).unwrap_or_else(|_| agent_dir.into())
 }
 const PROBE_REQUEST_ID: &str = "ensure-host-probe";
 #[derive(Default)]
@@ -101,6 +84,30 @@ pub fn read_answer(text: &str) -> Option<Value> {
             .cloned()
             .unwrap_or_else(|| serde_json::json!({})),
     )
+}
+/// The probe's answer among the lines of `stream`; `None` when the stream ends without one.
+#[cfg(any(windows, test))]
+async fn read_probe_answer(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<Value> {
+    use crate::jsonl::{JsonlLineReader, LineRecord};
+    use tokio::io::AsyncReadExt;
+    let mut lines = JsonlLineReader::default();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let size = stream.read(&mut chunk).await.ok()?;
+        if size == 0 {
+            return None;
+        }
+        let answer = lines
+            .push(&chunk[..size])
+            .into_iter()
+            .find_map(|record| match record {
+                LineRecord::Line(line) => read_answer(&line),
+                LineRecord::Oversized => None,
+            });
+        if answer.is_some() {
+            return answer;
+        }
+    }
 }
 pub async fn connect_and_ask(socket_path: &str, request: &Value, timeout_ms: u64) -> ProbeOutcome {
     connect_and_ask_with_secret(socket_path, None, request, timeout_ms).await
@@ -139,7 +146,7 @@ pub async fn connect_and_ask_with_secret(
     }
     #[cfg(windows)]
     {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let secret: Vec<u8> = match secret {
             Some(secret) => secret.to_vec(),
             None => {
@@ -179,23 +186,8 @@ pub async fn connect_and_ask_with_secret(
                 .write_all(crate::jsonl::serialize_json_line(request).ok()?.as_bytes())
                 .await
                 .ok()?;
-            let mut buffer = String::new();
-            let mut chunk = [0u8; 8192];
-            loop {
-                let size = stream.read(&mut chunk).await.ok()?;
-                if size == 0 {
-                    return None;
-                }
-                buffer.push_str(&String::from_utf8_lossy(&chunk[..size]));
-                while let Some(newline) = buffer.find('\n') {
-                    let line = buffer[..newline].to_owned();
-                    buffer.drain(..=newline);
-                    if let Some(answer) = read_answer(&line) {
-                        outcome.answer = Some(answer);
-                        return Some(());
-                    }
-                }
-            }
+            outcome.answer = Some(read_probe_answer(&mut stream).await?);
+            Some(())
         })
         .await;
         outcome
@@ -499,6 +491,21 @@ mod tests {
             Some(serde_json::json!({}))
         );
     }
+    #[tokio::test]
+    async fn an_answer_split_inside_a_character_is_read_whole() {
+        use tokio::io::AsyncReadExt;
+        let reply = "{\"type\":\"agent_start\"}\n{\"id\":\"ensure-host-probe\",\"success\":true,\"data\":{\"name\":\"한글\"}}\n";
+        let inside = reply.find('글').expect("character") + 1;
+        let (first, second) = reply.as_bytes().split_at(inside);
+        // A chained reader ends its first read at the end of the first part.
+        let mut stream = first.chain(second);
+        assert_eq!(
+            read_probe_answer(&mut stream).await,
+            Some(serde_json::json!({"name": "한글"}))
+        );
+        let mut cut_off = first;
+        assert_eq!(read_probe_answer(&mut cut_off).await, None);
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn actual_socket_ignores_broadcast_and_unrelated_reply() {
@@ -530,30 +537,56 @@ mod tests {
         );
         serve.await.unwrap();
     }
+    fn env_of(entries: &[(&str, &str)]) -> HashMap<String, String> {
+        entries
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+    #[test]
+    fn key_root_follows_the_agent_dir_and_root_of_this_product() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = |name: &str| temp.path().join(name).to_string_lossy().into_owned();
+        let (own, legacy, root) = (path("own"), path("legacy"), path("root"));
+        let mut env = env_of(&[
+            ("SENPI_CODING_AGENT_DIR", legacy.as_str()),
+            ("MAHO_CODING_AGENT_DIR", own.as_str()),
+        ]);
+        assert_eq!(
+            rpc_key_root_with(None, &env, None),
+            std::path::Path::new(&own)
+        );
+        env.insert("MAHO_RPC_KEY_ROOT".to_owned(), root.clone());
+        assert_eq!(
+            rpc_key_root_with(None, &env, None),
+            std::path::Path::new(&root)
+        );
+    }
     #[tokio::test]
     async fn key_root_prefers_explicit_then_scope_then_env_then_default() {
         use std::path::Path;
+        let root_env = |value: &str| env_of(&[("SENPI_RPC_KEY_ROOT", value)]);
         assert_eq!(
             rpc_key_root_with(
                 Some(Path::new("/flag")),
-                Some("/env"),
+                &root_env("/env"),
                 Some(Path::new("/d"))
             ),
             Path::new("/flag")
         );
         assert_eq!(
-            rpc_key_root_with(None, Some("/env"), Some(Path::new("/d"))),
+            rpc_key_root_with(None, &root_env("/env"), Some(Path::new("/d"))),
             Path::new("/env")
         );
         assert_eq!(
-            rpc_key_root_with(None, Some(" "), Some(Path::new("/d"))),
+            rpc_key_root_with(None, &root_env(" "), Some(Path::new("/d"))),
             Path::new("/d")
         );
         let scoped = with_rpc_key_root("/scope".into(), async {
             tokio::task::yield_now().await;
             (
-                rpc_key_root_with(None, Some("/env"), None),
-                rpc_key_root_with(Some(Path::new("/client")), Some("/env"), None),
+                rpc_key_root_with(None, &root_env("/env"), None),
+                rpc_key_root_with(Some(Path::new("/client")), &root_env("/env"), None),
             )
         })
         .await;
@@ -563,11 +596,11 @@ mod tests {
         let (a, b) = tokio::join!(
             with_rpc_key_root("/root-a".into(), async {
                 tokio::task::yield_now().await;
-                rpc_key_root_with(None, None, None)
+                rpc_key_root_with(None, &HashMap::new(), None)
             }),
             with_rpc_key_root("/root-b".into(), async {
                 tokio::task::yield_now().await;
-                rpc_key_root_with(None, None, None)
+                rpc_key_root_with(None, &HashMap::new(), None)
             })
         );
         assert_eq!(

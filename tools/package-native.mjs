@@ -68,7 +68,8 @@
 //   --force                overwrite an existing non-empty staging directory
 //   --verify-only <dir>    verify an existing staging directory against its manifest
 //   --refresh-executables <dir>  recompute manifest.executables hashes/sizes/modes after in-place code signing, then verify
-//   --self-test            run the deterministic fixture self-test
+//   --self-test            run the deterministic fixture self-test, and check the skill files of this
+//                          checkout's assets/omo-latest against its manifest
 //
 // The script never writes to a real install path: --output is mandatory and must be named
 // explicitly, so nothing is staged unless an operator asks for it. Exit 0 = pass, 1 = failure,
@@ -452,15 +453,17 @@ async function resolveLatestSkillSources(overlay) {
 			errors.push(`skill ${name} file set differs from its declaration: on-disk=[${onDisk.join(", ")}] declared=[${declaredSorted.join(", ")}]`);
 			continue;
 		}
-		// A declared sha256 binds the shipped bytes to the recorded identity. A mismatch is a
-		// corrupted overlay and refuses the run; a null hash is simply not yet bound.
+		// A declared size and sha256 bind the shipped bytes to the recorded identity. A mismatch is a
+		// corrupted or stale overlay and refuses the run; a missing value is simply not yet bound.
 		const mismatched = [];
 		for (const entry of declared) {
-			if (typeof entry.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(entry.sha256)) continue;
-			if ((await sha256(join(directory, entry.path))) !== entry.sha256) mismatched.push(entry.path);
+			const file = join(directory, entry.path);
+			const staleSize = typeof entry.bytes === "number" && (await stat(file)).size !== entry.bytes;
+			const bound = typeof entry.sha256 === "string" && /^[0-9a-f]{64}$/.test(entry.sha256);
+			if (staleSize || (bound && (await sha256(file)) !== entry.sha256)) mismatched.push(entry.path);
 		}
 		if (mismatched.length > 0) {
-			errors.push(`skill ${name} files disagree with their recorded sha256: ${mismatched.join(", ")}`);
+			errors.push(`skill ${name} files disagree with their recorded bytes or sha256: ${mismatched.join(", ")}`);
 			continue;
 		}
 		resolved.set(name, { directory, root: `${LATEST_ASSETS_DIR}/${SKILLS_DIR}` });
@@ -1151,7 +1154,7 @@ async function selfTest() {
 			const base = join(overlaySkills, name);
 			const files = [];
 			for (const rel of await listFiles(base, { skillTree: true })) {
-				files.push({ path: rel, sha256: await sha256(join(base, rel)) });
+				files.push({ path: rel, bytes: (await stat(join(base, rel))).size, sha256: await sha256(join(base, rel)) });
 			}
 			return files;
 		};
@@ -1260,8 +1263,11 @@ async function selfTest() {
 		await expectReject("an undeclared file in a skill tree is refused", stage(stageArgs(join(root, "extra-file"))), "file set differs from its declaration");
 		await rm(join(overlaySkills, "alpha", "extra.md"));
 		await writeFile(join(overlaySkills, "beta", "references/note.md"), "tampered\n");
-		await expectReject("a file whose bytes disagree with its sha256 is refused", stage(stageArgs(join(root, "tampered"))), "disagree with their recorded sha256");
+		await expectReject("a file whose bytes disagree with its sha256 is refused", stage(stageArgs(join(root, "tampered"))), "disagree with their recorded bytes or sha256");
 		await writeFile(join(overlaySkills, "beta", "references/note.md"), "note overlay\n");
+		const wrongSize = (await declaredFor("beta")).map((entry) => ({ ...entry, bytes: entry.path === "references/note.md" ? entry.bytes + 1 : entry.bytes }));
+		await writeOverlay({ skills: { ...Object.fromEntries(await Promise.all(names.map(async (name) => [name, await declaredFor(name)]))), beta: wrongSize } });
+		await expectReject("a file whose size disagrees with its declared bytes is refused", stage(stageArgs(join(root, "wrong-size"))), "recorded bytes or sha256: references/note.md");
 		await writeOverlay();
 		// The destination is cleared only after every input validates, so a refused run leaves an
 		// existing stage intact even under --force.
@@ -1384,6 +1390,8 @@ async function selfTest() {
 		const realOverlay = await readLatestOverlay(join(realRepo, LATEST_ASSETS_DIR));
 		check("the repository overlay declares a selection of skills", realOverlay.names.length > 0 && realOverlay.names.length === Object.keys(realOverlay.declared).length);
 		check("the repository overlay selects the browser skill it declares a runtime for", realOverlay.browserRuntime === null || realOverlay.names.includes(realOverlay.browserRuntime.skill));
+		const staleOverlay = await resolveLatestSkillSources(realOverlay).then(() => "", (error) => ` (${error.message})`);
+		check(`the repository overlay declares the bytes of every skill file${staleOverlay}`, staleOverlay === "");
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}

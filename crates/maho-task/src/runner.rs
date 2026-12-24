@@ -278,7 +278,9 @@ fn windows_argument_units(arg: &str) -> usize {
 async fn stop(child: &mut tokio::process::Child) -> Option<ExitStatus> {
     if let Some(pid) = child.id() {
         // Off the runtime threads: on Windows this waits until the tree is ended.
-        let _ = tokio::task::spawn_blocking(move || terminate(pid)).await;
+        if let Ok(Err(error)) = tokio::task::spawn_blocking(move || terminate(pid)).await {
+            maho_ext_api::diagnostic(&format!("task process {pid} was not told to stop: {error}"));
+        }
     }
     if let Ok(status) = tokio::time::timeout(STOP_GRACE, child.wait()).await {
         return status.ok();

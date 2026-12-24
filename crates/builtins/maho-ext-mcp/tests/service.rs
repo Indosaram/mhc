@@ -393,7 +393,7 @@ async fn two_services_share_the_transport_and_detach_independently() {
     first.connect_server("shared").await.unwrap();
     let pid = first_connection.get_root_pid().unwrap();
     first.dispose().await.unwrap();
-    assert!(maho_ext_mcp::process_tree::is_process_alive(pid).await);
+    assert!(maho_ext_mcp::process_tree::is_process_alive(pid));
     second.connect_server("shared").await.unwrap();
     assert_eq!(second_connection.get_root_pid(), Some(pid));
     let env = BTreeMap::from([("MCP_TEST_OWNER".into(), "changed".into())]);
@@ -407,7 +407,7 @@ async fn two_services_share_the_transport_and_detach_independently() {
     ));
     second.dispose().await.unwrap();
     registry.dispose().await.unwrap();
-    assert!(!maho_ext_mcp::process_tree::is_process_alive(pid).await);
+    assert!(!maho_ext_mcp::process_tree::is_process_alive(pid));
 }
 #[tokio::test]
 async fn attach_returns_at_the_startup_race_deadline_while_a_hung_connect_is_still_pending() {

@@ -2,6 +2,7 @@
 
 pub mod abort;
 pub mod abort_signals;
+pub mod agent_dir;
 pub mod assistant_capture;
 pub mod assistant_capture_record;
 pub mod assistant_message_frame;

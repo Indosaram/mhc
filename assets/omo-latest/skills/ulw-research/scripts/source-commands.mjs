@@ -101,7 +101,11 @@ function runCommand(argvJson, cwd) {
 	}
 	if (!cwd || cwd === true) throw new CliError("--command needs --cwd DIR")
 	const proc = spawnSync(argv[0], argv.slice(1), { cwd: resolve(cwd), shell: false, maxBuffer: 64 * 1024 * 1024 })
-	if (proc.error) throw new CliError(`--command could not start: ${proc.error.message}`)
+	if (proc.error) {
+		// npm, npx and similar are .cmd files on Windows, and only a shell starts those.
+		const hint = process.platform === "win32" && ["ENOENT", "EINVAL"].includes(proc.error.code) ? " (if it is a .cmd script such as npx: use the .exe, or run it through node)" : ""
+		throw new CliError(`--command could not start ${argv[0]}: ${proc.error.message}${hint}`)
+	}
 	const receipt = { argv, cwd: resolve(cwd), exit_status: proc.status, stdout_sha256: sha256Of(proc.stdout), stderr_sha256: sha256Of(proc.stderr) }
 	return { path: `command:${argv.join(" ")}`, raw: proc.stdout, kind: "command", receipt }
 }

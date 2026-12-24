@@ -478,13 +478,15 @@ impl LaneLaunch {
 }
 
 /// Start `mhc memory run-lane` in its own process group with null stdio, so the run outlives this
-/// session (§8.2).
+/// session (§8.2). On Windows it also gets a hidden console of its own: closing a console ends
+/// every process attached to it, and without any console each program the run starts would open a
+/// window.
 fn launch_detached(launch: &LaneLaunch) {
     let Ok(executable) = std::env::current_exe() else {
         crate::engine::warn("memory lane: the current executable is unknown");
         return;
     };
-    let mut command = std::process::Command::new(executable);
+    let mut command = std::process::Command::new(&executable);
     command
         .args(launch.args())
         .stdin(std::process::Stdio::null())
@@ -492,8 +494,26 @@ fn launch_detached(launch: &LaneLaunch) {
         .stderr(std::process::Stdio::null());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    if let Err(error) = command.spawn() {
-        crate::engine::warn(&format!("memory lane launch: {error}"));
+    #[cfg(windows)]
+    {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(
+            &mut command,
+            CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+        );
+    }
+    match command.spawn() {
+        Ok(mut child) => {
+            // An exited child that nobody waits for keeps its pid, and the run would look alive.
+            std::thread::spawn(move || {
+                let _status = child.wait();
+            });
+        }
+        Err(error) => crate::engine::warn(&format!(
+            "memory lane launch: {}: {error}",
+            executable.display()
+        )),
     }
 }
 

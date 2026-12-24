@@ -203,14 +203,7 @@ pub fn register(
                         if !ctx.has_ui { anyhow::bail!("/claude-account add requires an interactive UI."); }
                         require_provider_consent(&ctx.agent_dir)?;
                         use maho_ai::auth::types::{AuthInteraction, ProviderAuthInteraction};
-                        let interaction: Arc<dyn AuthInteraction> = Arc::new(maho_ext_builtin_loose::oauth_login_interaction::ExtensionLoginInteraction::new(ctx.ui.clone(), ctx.mode, crate::oauth_login::PROVIDER_NAME.into(), Some(PROVIDER), Arc::new(|url| {
-                            let url=url.to_owned();
-                            tokio::spawn(async move {
-                                let (program,args)=match std::env::consts::OS {"macos"=>("open",vec![url]),"windows"=>("rundll32",vec!["url.dll,FileProtocolHandler".into(),url]),_=>("xdg-open",vec![url])};
-                                let result=tokio::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().await;
-                                if !result.is_ok_and(|status|status.success()) {maho_ext_api::diagnostic("OAuth browser launcher failed; use the displayed authorization URL.");}
-                            });
-                        })));
+                        let interaction: Arc<dyn AuthInteraction> = Arc::new(maho_ext_builtin_loose::oauth_login_interaction::ExtensionLoginInteraction::new(ctx.ui.clone(), ctx.mode, crate::oauth_login::PROVIDER_NAME.into(), Some(PROVIDER), maho_ext_builtin_loose::oauth_login_interaction::platform_open_browser()));
                         let signal = interaction.signal().ok_or_else(|| anyhow::anyhow!("Login cancellation is not available"))?;
                         let interaction = ProviderAuthInteraction::new(signal, interaction);
                         runtime.assert_active()?;

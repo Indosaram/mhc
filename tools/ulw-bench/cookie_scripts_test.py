@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Tests for the ultimate-browsing cookie scripts, on synthetic browser databases.
 
-Run: uv run --python 3.12 --with cryptography python -B tools/ulw-bench/cookie_scripts_test.py
+Run: uv run --no-project --python 3.12 --with cryptography python -B tools/ulw-bench/cookie_scripts_test.py
 """
 from __future__ import annotations
 
@@ -241,6 +241,16 @@ class MainTests(TempDirCase):
         code, stderr, output = self.run_main(script.CookieDatabaseLocked("locked"))
         self.assertEqual((code, stderr.strip()), (1, "locked"))
         self.assertFalse(output.exists())
+
+
+class InjectTests(unittest.TestCase):
+    def test_node_error_text_is_read_as_utf8(self) -> None:
+        failing = "process.stderr.write(Buffer.from([0xc3, 0xa9, 0xff])); process.exitCode = 1"
+        with (
+            mock.patch.object(script, "_CDP_SET_COOKIES_SCRIPT", failing),
+            self.assertRaisesRegex(RuntimeError, "^\u00e9\ufffd$"),
+        ):
+            script.inject_cookies([], 9242)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ Open the journal's "Artifacts to revert" list. Walk it top to bottom. Check each
 
 ### Standard revert operations
 
-Most sessions create some combination of these artifacts. The commands below are the defaults — your journal should have the exact commands for this session.
+Most sessions create some combination of these artifacts. The commands below are the defaults — your journal should have the exact commands for this session. The tmux steps apply only if you used tmux.
 
 ```bash
 # --- Temporary source edits (instrumentation statements, debug prints) ---
@@ -28,12 +28,9 @@ rm -f /tmp/debug-*.*
 ls /tmp/debug-*.* 2>/dev/null                    # confirm gone (ls returns non-zero when no match)
 
 # --- Background processes (debugger-attached runtimes) ---
-pkill -f 'node --inspect' || true
-pkill -f 'python -m pdb' || true
-pkill -f 'debugpy' || true
-pkill -f 'dlv' || true
-pkill -f 'gdb' || true
-pkill -f 'lldb' || true
+# Stop only the PIDs recorded in the journal. Matching by name (pkill -f gdb) also kills other people's sessions.
+ps -o pid=,command= -p <pid>                     # still the process you started? then:
+kill <pid>
 
 # --- Debug-relevant ports confirmed free ---
 lsof -iTCP:9229 -sTCP:LISTEN -nP 2>/dev/null     # Node inspector default
@@ -55,6 +52,23 @@ rm -f ./core ./core.* ~/core.*
 
 # --- Playwright trace files ---
 rm -rf playwright-report/ test-results/
+```
+
+On Windows, use PowerShell for the steps above that have no Git Bash equivalent:
+
+```powershell
+# --- Background processes: find by command line, then stop only the ones you started ---
+Get-CimInstance Win32_Process | Where-Object CommandLine -Match 'node.*--inspect|debugpy|dlv' | Select-Object ProcessId, CommandLine
+Stop-Process -Id <pid>
+
+# --- Debug-relevant ports confirmed free (no output means free) ---
+Get-NetTCPConnection -State Listen -LocalPort 9229, 5678, 2345, 9999 -ErrorAction SilentlyContinue
+
+# --- Env var overrides in the current shell ---
+Remove-Item Env:RUST_LOG, Env:DEBUG -ErrorAction SilentlyContinue
+
+# --- Temp fixtures ---
+Remove-Item "$env:TEMP\debug-*"
 ```
 
 ### The verify command

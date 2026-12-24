@@ -493,6 +493,75 @@ async fn shutdown_cancels_a_session_start_attach_waiting_for_the_service() {
     assert!(log.contains("without a result"), "{log}");
 }
 
+/// A text `-p` run cannot show `/mcp`, so it names each server that could not start while it still
+/// runs, and its end does not repeat them. JSON mode reports nothing here, as before.
+#[tokio::test]
+async fn a_text_print_run_names_each_server_that_could_not_start() {
+    let stderr = crate::modern_schema_validation::Warnings::capture().await;
+    for (mode, expected) in [(ExtensionMode::Print, 1), (ExtensionMode::Json, 0)] {
+        stderr.text.lock().unwrap().clear();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("mcp.json"),
+            json!({"mcpServers":{
+                "gone-a":{"command":"mhc-no-such-mcp-a"},
+                "gone-b":{"command":"mhc-no-such-mcp-b"},
+                "gone-off":{"command":"mhc-no-such-mcp-off","enabled":false},
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let (api, service, mut ctx) = session_start_setup(root.path());
+        ctx.mode = mode;
+        (api.registered.handlers[&EventKind::SessionStart][0])(&mut session_start_event(), &ctx)
+            .await
+            .expect("session_start starts the attach");
+        (api.registered.handlers[&EventKind::BeforeAgentStart][0])(&mut turn_event(), &ctx)
+            .await
+            .expect("the turn goes on");
+        let connects = service.lock().await.deferred_attach();
+        assert_eq!(
+            connects.wait(std::time::Duration::from_secs(30)).await,
+            maho_ext_mcp::startup_race::McpStartupRaceResult::Settled
+        );
+        if mode == ExtensionMode::Print {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while !["gone-a", "gone-b"]
+                    .iter()
+                    .all(|name| stderr.text.lock().unwrap().contains(name))
+                {
+                    stderr.written.notified().await;
+                }
+            })
+            .await
+            .expect("both servers are named before the run ends");
+        }
+        let mut shutdown = ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+            reason: SessionReason::Quit,
+            target_session_file: None,
+            signal: None,
+        });
+        (api.registered.handlers[&EventKind::SessionShutdown][0])(&mut shutdown, &ctx)
+            .await
+            .expect("shutdown succeeds");
+        let text = stderr.text.lock().unwrap().clone();
+        for name in ["a", "b"] {
+            let start = format!("MCP server gone-{name} failed during connect: ");
+            let command = format!("command not found: mhc-no-such-mcp-{name}; Install the command");
+            let named = text
+                .lines()
+                .filter(|line| line.starts_with(&start) && line.contains(&command))
+                .count();
+            assert_eq!(named, expected, "{mode:?}: {text}");
+        }
+        assert_eq!(
+            text.matches("gone-").count(),
+            2 * expected,
+            "{mode:?}: {text}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn direct_before_agent_start_does_not_reattach_after_attach_failure() {
     let root = tempfile::tempdir().unwrap();

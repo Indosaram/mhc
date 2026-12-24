@@ -1,5 +1,6 @@
 //! Port of senpi `packages/coding-agent/src/core/dynamic-prompt/workstation.ts`.
 
+use maho_ai::utils::pi_user_agent::os_release;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -191,31 +192,6 @@ fn windows_cpu_model() -> Option<String> {
     })
 }
 
-/// `os.release()` on Windows: `<major>.<minor>.<build>` from `ver`
-/// (`Microsoft Windows [Version 10.0.22631.4317]` -> `10.0.22631`).
-fn windows_release() -> Option<String> {
-    let output = std::process::Command::new("cmd")
-        .args(["/c", "ver"])
-        .output()
-        .ok()?;
-    parse_windows_ver(&String::from_utf8_lossy(&output.stdout))
-}
-
-fn parse_windows_ver(text: &str) -> Option<String> {
-    let version = text
-        .split("Version")
-        .nth(1)?
-        .trim()
-        .trim_end_matches(']')
-        .trim();
-    let parts: Vec<&str> = version.split('.').take(3).collect();
-    (!parts.is_empty()
-        && parts
-            .iter()
-            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit())))
-    .then(|| parts.join("."))
-}
-
 fn terminal_name() -> Option<String> {
     let program = std::env::var("TERM_PROGRAM")
         .ok()
@@ -265,25 +241,6 @@ fn os_type() -> &'static str {
         "linux" => "Linux",
         _ => "Unknown",
     }
-}
-
-/// `os.release()`: the kernel release, from `/proc/sys/kernel/osrelease` on Linux.
-fn os_release() -> String {
-    if cfg!(target_os = "linux")
-        && let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-    {
-        return release.trim().to_string();
-    }
-    if cfg!(windows) {
-        return windows_release().unwrap_or_default();
-    }
-    if let Ok(output) = std::process::Command::new("uname").arg("-r").output() {
-        let release = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !release.is_empty() {
-            return release;
-        }
-    }
-    String::new()
 }
 
 static CACHED_FACTS: LazyLock<WorkstationFacts> = LazyLock::new(collect_workstation_facts_uncached);
@@ -422,15 +379,6 @@ pub fn build_workstation_section(options: &BuildWorkstationSectionOptions) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn windows_ver_output_maps_to_the_node_release() {
-        assert_eq!(
-            parse_windows_ver("\r\nMicrosoft Windows [Version 10.0.22631.4317]\r\n").as_deref(),
-            Some("10.0.22631")
-        );
-        assert_eq!(parse_windows_ver("no version here"), None);
-    }
 
     fn facts() -> WorkstationFacts {
         WorkstationFacts {

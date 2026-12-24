@@ -9,7 +9,9 @@ autotests = false
 
 [dependencies]
 maho-config = { path = "../maho-config" }
-# Clears the git variables a store must not inherit.
+# `/palace` opens its page with the shared launcher (`utils::open_browser`).
+maho-core = { path = "../maho-core" }
+# Clears the git variables a store must not inherit, and tells whether the holder of a lock still runs.
 maho-support = { path = "../maho-support" }
 maho-ext-api = { path = "../maho-ext-api" }
 maho-ext-host = { path = "../maho-ext-host" }
@@ -30,14 +32,9 @@ chrono = { workspace = true, features = ["clock", "std"] }
 unicode-normalization.workspace = true
 unicode-general-category.workspace = true
 
-# Process liveness for stale-lock recovery: `kill(pid, 0)` on unix and `OpenProcess` on Windows, and
-# the free-space check of `/memory doctor` (`statvfs`, unix only). All are safe wrappers, so this crate
-# keeps the workspace's `unsafe_code = "forbid"`.
+# The free-space check of `/memory doctor` (`statvfs`).
 [target.'cfg(unix)'.dependencies]
-nix = { version = "=0.30.1", features = ["signal", "process", "fs"] }
-
-[target.'cfg(windows)'.dependencies]
-winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"] }
+nix = { version = "=0.30.1", features = ["fs"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

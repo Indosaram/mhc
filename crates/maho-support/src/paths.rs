@@ -93,6 +93,34 @@ pub fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
+/// `normalizeWindowsShellPath`: convert Git Bash/MSYS/Cygwin/WSL drive paths.
+pub fn normalize_windows_shell_path(file_path: &str) -> String {
+    if !file_path.starts_with('/') || file_path.starts_with("//") || file_path.contains('\\') {
+        return file_path.to_owned();
+    }
+    let rest = file_path.strip_prefix('/').unwrap_or(file_path);
+    let rest = rest
+        .strip_prefix("mnt/")
+        .or_else(|| rest.strip_prefix("cygdrive/"))
+        .unwrap_or(rest);
+    let Some(drive) = rest.chars().next().filter(|c| c.is_ascii_alphabetic()) else {
+        return file_path.to_owned();
+    };
+    let suffix = &rest[drive.len_utf8()..];
+    if !suffix.is_empty() && !suffix.starts_with('/') {
+        return file_path.to_owned();
+    }
+    let suffix = suffix
+        .strip_prefix('/')
+        .unwrap_or(suffix)
+        .replace('/', "\\");
+    if suffix.is_empty() {
+        format!("{}:\\", drive.to_ascii_uppercase())
+    } else {
+        format!("{}:\\{}", drive.to_ascii_uppercase(), suffix)
+    }
+}
+
 #[cfg(test)]
 mod boundary_tests {
     use super::{is_markdown_file, normalize_lexically};

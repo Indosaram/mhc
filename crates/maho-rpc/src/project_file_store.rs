@@ -150,13 +150,14 @@ fn write_chains() -> &'static Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>
 }
 
 /// Runs `write` after every earlier write queued for `key`; a write queued behind a failed one
-/// still runs.
+/// still runs. Keys that differ only in case share one queue, because on many volumes they name one
+/// file; two files that really differ only in case merely wait for each other.
 pub async fn serialize_write<T, F, Fut>(key: impl Into<PathBuf>, write: F) -> T
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = T>,
 {
-    let key = key.into();
+    let key = PathBuf::from(key.into().to_string_lossy().to_lowercase());
     let lock = {
         let mut map = write_chains()
             .lock()
@@ -232,6 +233,20 @@ mod tests {
         let link = dir.path().join("AGENTS.md");
         std::os::unix::fs::symlink(&target, &link).expect("symlink");
         assert_eq!(read_stored(&link).await.expect("read"), Stored::Refused);
+    }
+
+    #[tokio::test]
+    async fn a_write_waits_for_one_to_the_same_path_in_another_case() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let mut first = std::pin::pin!(serialize_write("/tmp/case/Src/a.md", || async move {
+            rx.await.expect("release");
+        }));
+        let mut second = std::pin::pin!(serialize_write("/tmp/case/src/a.md", || async {}));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        tx.send(()).expect("first writer waits");
+        first.await;
+        second.await;
     }
 
     #[tokio::test]

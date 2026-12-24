@@ -164,33 +164,7 @@ pub fn is_local_path(value: &str) -> bool {
         || trimmed.starts_with("builtin:"))
 }
 
-/// `normalizeWindowsShellPath`: convert Git Bash/MSYS/Cygwin/WSL drive paths.
-pub fn normalize_windows_shell_path(file_path: &str) -> String {
-    if !file_path.starts_with('/') || file_path.starts_with("//") || file_path.contains('\\') {
-        return file_path.to_owned();
-    }
-    let rest = file_path.strip_prefix('/').unwrap_or(file_path);
-    let rest = rest
-        .strip_prefix("mnt/")
-        .or_else(|| rest.strip_prefix("cygdrive/"))
-        .unwrap_or(rest);
-    let Some(drive) = rest.chars().next().filter(|c| c.is_ascii_alphabetic()) else {
-        return file_path.to_owned();
-    };
-    let suffix = &rest[drive.len_utf8()..];
-    if !suffix.is_empty() && !suffix.starts_with('/') {
-        return file_path.to_owned();
-    }
-    let suffix = suffix
-        .strip_prefix('/')
-        .unwrap_or(suffix)
-        .replace('/', "\\");
-    if suffix.is_empty() {
-        format!("{}:\\", drive.to_ascii_uppercase())
-    } else {
-        format!("{}:\\{}", drive.to_ascii_uppercase(), suffix)
-    }
-}
+pub use maho_support::normalize_windows_shell_path;
 
 /// `normalizePath`: trim, unicode-space folding, `@` stripping, `~` expansion, `file:` URLs.
 pub fn normalize_path(input: &str, options: &PathInputOptions) -> String {
@@ -242,10 +216,11 @@ pub fn normalize_path(input: &str, options: &PathInputOptions) -> String {
         }
     }
 
+    // A URL that names no local path is kept as it was written, so an error can name it.
     if normalized.starts_with("file://")
-        && let Some(rest) = normalized.strip_prefix("file://")
+        && let Some(path) = maho_tools::path_utils::file_url_to_path(&normalized)
     {
-        return rest.to_owned();
+        return path.to_string_lossy().into_owned();
     }
 
     normalized
@@ -318,14 +293,31 @@ pub fn format_path_relative_to_cwd_or_absolute(file_path: &str, cwd: &str) -> St
 
 /// `shortenPath`: replace a leading home directory with `~`.
 pub fn shorten_path(path: &str) -> String {
-    if path.is_empty() {
+    shorten_path_in(path, &crate::config::home_dir(), cfg!(windows))
+}
+
+/// [`shorten_path`] for a given home; an empty one shortens nothing. Only a whole folder name counts: `/home/u2` is not in `/home/u`. Windows ignores case and takes both separators.
+pub fn shorten_path_in(path: &str, home: &str, windows: bool) -> String {
+    if path.is_empty() || home.is_empty() {
         return path.to_owned();
     }
-    let home = crate::config::home_dir();
-    match path.strip_prefix(&home) {
-        Some(rest) => format!("~{rest}"),
-        None => path.to_owned(),
+    let is_separator = |c: char| c == '/' || (windows && c == '\\');
+    let mut rest = path.chars();
+    for expected in home.trim_end_matches(is_separator).chars() {
+        let same = rest.next().is_some_and(|actual| {
+            actual == expected
+                || (is_separator(actual) && is_separator(expected))
+                || (windows && actual.to_lowercase().eq(expected.to_lowercase()))
+        });
+        if !same {
+            return path.to_owned();
+        }
     }
+    let rest = rest.as_str();
+    if !(rest.is_empty() || rest.starts_with(is_separator)) {
+        return path.to_owned();
+    }
+    format!("~{rest}")
 }
 
 #[cfg(test)]
@@ -488,5 +480,45 @@ mod tests {
         let home = crate::config::home_dir();
         assert_eq!(shorten_path(&format!("{home}/x")), "~/x");
         assert_eq!(shorten_path("/other"), "/other");
+    }
+
+    #[test]
+    fn only_paths_inside_the_home_are_shortened() {
+        for (path, home, windows, shortened) in [
+            ("/home/u/x", "/home/u", false, "~/x"),
+            ("/home/u", "/home/u", false, "~"),
+            ("/home/u2", "/home/u", false, "/home/u2"),
+            ("/home/u2/x", "/home/u", false, "/home/u2/x"),
+            ("/home/U/x", "/home/u", false, "/home/U/x"),
+            ("/home", "/home/u", false, "/home"),
+            ("/home/u/x", "/home/u/", false, "~/x"),
+            ("/etc/x", "/", false, "~/etc/x"),
+            ("", "/", false, ""),
+            ("/etc/x", "", false, "/etc/x"),
+            (r"C:\Users\u\x", r"C:\Users\u", true, r"~\x"),
+            (r"c:/users/U/x", r"C:\Users\u", true, "~/x"),
+            (r"C:\Users\Größe\x", r"c:\users\GRÖßE", true, r"~\x"),
+            (r"C:\Users\u2", r"C:\Users\u", true, r"C:\Users\u2"),
+        ] {
+            assert_eq!(shorten_path_in(path, home, windows), shortened, "{path}");
+        }
+    }
+
+    #[test]
+    fn file_urls_are_decoded_and_others_are_kept() {
+        let normalize = |url: &str| normalize_path(url, &PathInputOptions::default());
+        let (url, path) = if cfg!(windows) {
+            ("file:///C:/a%20b", r"C:\a b")
+        } else {
+            ("file:///a%20b", "/a b")
+        };
+        assert_eq!(normalize(url), path);
+        assert_eq!(
+            resolve_path(url, "base", &PathInputOptions::default()),
+            path
+        );
+        for kept in ["file:///a%zz", "file:///a%00b", "file://remote/a"] {
+            assert_eq!(normalize(kept), kept);
+        }
     }
 }

@@ -17,7 +17,9 @@ use serde_json::Value;
 use crate::git_layout::{GitEntryKind, GitLayoutProbe, resolve_linked_worktree_source};
 use crate::git_status::StatusEntry;
 use crate::identity_layout::{MemoryIdentityPaths, build_identity_paths};
-use crate::lock_acquire::{AcquireError, Liveness, LocalHost, release, try_acquire};
+use crate::lock_acquire::{
+    AcquireError, HeldLock, Liveness, LocalHost, LockState, inspect, try_acquire,
+};
 use crate::lock_record::{CreateLockRecordOptions, LockHost, LockRecord, create_lock_record};
 use crate::store::sha256_hex;
 
@@ -1320,24 +1322,20 @@ pub fn now_iso() -> String {
         .to_string()
 }
 
-/// Same host, and a live process whose start token matches the record.
+/// A live process that is still the one the record names.
 struct HostLiveness;
 
 impl Liveness for HostLiveness {
     fn is_alive(&self, record: &LockRecord) -> bool {
         use crate::stale_holder::{
-            ProcessLiveness, ReflectionLockProbe, SystemReflectionLockProbe,
+            ProcessLiveness, SystemReflectionLockProbe, recorded_process_liveness,
         };
-        match SystemReflectionLockProbe.pid_liveness(record.pid) {
-            ProcessLiveness::Dead => false,
-            ProcessLiveness::Unknown => true,
-            ProcessLiveness::Alive => {
-                record.process_start == "unavailable"
-                    || crate::host_identity::SystemLockHost
-                        .process_start(record.pid)
-                        .is_none_or(|start| start == record.process_start)
-            }
-        }
+        recorded_process_liveness(
+            record.pid,
+            Some(&record.process_start),
+            Some(&record.created_at),
+            &SystemReflectionLockProbe,
+        ) != ProcessLiveness::Dead
     }
 }
 
@@ -1349,17 +1347,13 @@ impl LocalHost for ThisHost {
     }
 }
 
-/// A held file lock, released on drop.
-pub struct WriterGuard {
-    path: PathBuf,
-    nonce: String,
+/// Judge the lock file at `path` by the rules [`acquire_lock`] reclaims by, without taking it.
+pub(crate) fn lock_state(path: &Path) -> std::io::Result<Option<LockState>> {
+    inspect(path, &HostLiveness, &ThisHost, SystemTime::now())
 }
 
-impl Drop for WriterGuard {
-    fn drop(&mut self) {
-        let _ignored = release(&self.path, &self.nonce);
-    }
-}
+/// A held file lock, released on drop.
+pub type WriterGuard = HeldLock;
 
 /// Take the first free of `count` machine-wide slot locks `<dir>/slot-<k>.lock` without waiting;
 /// `None` when every slot has a live holder. Dead holders are reclaimed by [`try_acquire`].
@@ -1418,12 +1412,7 @@ pub fn acquire_lock(path: &Path, purpose: &str, wait: Duration) -> Result<Writer
         .map_err(|error| error.to_string())?;
     loop {
         match try_acquire(path, &record, &HostLiveness, &ThisHost, SystemTime::now()) {
-            Ok(()) => {
-                return Ok(WriterGuard {
-                    path: path.to_path_buf(),
-                    nonce: record.nonce,
-                });
-            }
+            Ok(guard) => return Ok(guard),
             Err(AcquireError::Contention(contention)) => {
                 if Instant::now() >= deadline {
                     return Err(format!("memory is busy: {contention}"));
@@ -1599,6 +1588,40 @@ mod tests {
     #[test]
     fn blocking_in_place_runs_inline_without_a_runtime() {
         assert_eq!(blocking_in_place(|| 7), 7);
+    }
+
+    #[test]
+    fn a_lock_is_reclaimed_when_its_pid_now_belongs_to_another_process() {
+        let host = crate::host_identity::SystemLockHost;
+        let mut left =
+            create_lock_record(&host, "test", CreateLockRecordOptions::default()).expect("record");
+        let own = left.process_start.clone();
+        let (scheme, _) = own.split_once(':').expect("scheme");
+        for (start, created_at, reclaimed) in [
+            (format!("{scheme}:earlier"), now_iso(), true),
+            (own.clone(), now_iso(), false),
+            ("another-scheme:earlier".to_owned(), now_iso(), false),
+            // Written by a version that could not tell the start on this system.
+            (
+                "unavailable".to_owned(),
+                "2020-01-01T00:00:00.000Z".to_owned(),
+                true,
+            ),
+            ("unavailable".to_owned(), now_iso(), false),
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("memory-write.lock");
+            left.process_start = start;
+            left.created_at = created_at;
+            assert!(crate::lock_acquire::publish(&path, &left, &left.nonce).expect("publish"));
+            assert_eq!(
+                acquire_lock(&path, "test", Duration::ZERO).is_ok(),
+                reclaimed,
+                "{} {}",
+                left.process_start,
+                left.created_at
+            );
+        }
     }
 
     #[test]

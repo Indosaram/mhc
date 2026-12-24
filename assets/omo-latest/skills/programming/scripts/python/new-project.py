@@ -105,6 +105,8 @@ def main(
     lib: bool = typer.Option(False, "--lib", help="Create as publishable library (uv init --lib)"),
 ) -> None:
     """Create a new Python project with ultra-strict config."""
+    # The last line holds a check mark a legacy code page (cp949, cp1252) cannot print.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     project_dir = path / name
 
     if project_dir.exists():
@@ -113,14 +115,14 @@ def main(
 
     # Run uv init
     cmd = ["uv", "init", "--lib" if lib else "--app", str(project_dir)]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
         rprint(f"[red]uv init failed:[/red] {result.stderr}")
         raise SystemExit(1)
 
     # Read existing pyproject.toml
     pyproject_path = project_dir / "pyproject.toml"
-    content = pyproject_path.read_text()
+    content = pyproject_path.read_text(encoding="utf-8")
 
     # Remove the default [dependency-groups] if uv init created one
     # (we'll replace it with our strict version)
@@ -141,7 +143,7 @@ def main(
     # Append strict tool config
     content += TOOL_CONFIG
 
-    pyproject_path.write_text(content)
+    pyproject_path.write_text(content, encoding="utf-8")
 
     # Add dev dependencies
     subprocess.run(
@@ -156,7 +158,7 @@ def main(
     (tests_dir / "__init__.py").touch()
 
     # Overwrite .gitignore
-    (project_dir / ".gitignore").write_text(GITIGNORE)
+    (project_dir / ".gitignore").write_text(GITIGNORE, encoding="utf-8")
 
     # Create py.typed marker for libraries
     if lib:
