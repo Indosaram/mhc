@@ -472,6 +472,7 @@ mod shell_lifecycle_tests {
                     signal: AbortSignal::default(),
                     timeout: None,
                     env: Some(maho_support::utf8_env().into_iter().collect()),
+                    non_utf8_env: Vec::new(),
                     session_id: None,
                 },
             ),

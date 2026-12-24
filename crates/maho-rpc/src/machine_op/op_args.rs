@@ -229,6 +229,7 @@ pub fn shell_args(a: &Args) -> Result<ExecRequest, ArgsError> {
         cwd: opt(a.get("cwd"), non_empty, "cwd")?.map(PathBuf::from),
         env: opt(a.get("env"), env, "env")?,
         env_mode: EnvMode::Overlay,
+        non_utf8_env: Vec::new(),
         shell: None,
         timeout_ms: timeout_ms.map(Some),
         on_output: None,

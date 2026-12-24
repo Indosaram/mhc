@@ -43,6 +43,9 @@ pub struct BashExecOptions {
     pub signal: AbortSignal,
     pub timeout: Option<f64>,
     pub env: Option<BTreeMap<String, String>>,
+    /// The inherited variables that `env` cannot hold (`env_scrub::non_utf8_env`). Only a command that
+    /// starts on this machine with exactly `env` gets them.
+    pub non_utf8_env: Vec<(String, std::ffi::OsString)>,
     /// Session identifier; local host may attest the spawned shell to it.
     pub session_id: Option<String>,
 }
@@ -248,6 +251,10 @@ impl BashOperations for MachineShellOperations {
                 cwd: Some(cwd.to_path_buf()),
                 env,
                 env_mode: self.host.env_mode,
+                non_utf8_env: match self.host.env_mode {
+                    EnvMode::Exact => options.non_utf8_env,
+                    EnvMode::Overlay => Vec::new(),
+                },
                 shell,
                 timeout_ms: Some(timeout_ms),
                 on_output: Some(on_output),

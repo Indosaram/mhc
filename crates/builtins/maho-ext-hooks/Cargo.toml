@@ -30,6 +30,7 @@ dirs = { workspace = true }
 chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 
 [dev-dependencies]
+maho-support = { path = "../../maho-support", features = ["test-env"] }
 maho-test-support = { path = "../../maho-test-support", features = ["sdk"] }
 maho-ext-host = { path = "../../maho-ext-host" }
 tokio = { version = "=1.52.3", features = ["test-util"] }

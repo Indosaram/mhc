@@ -91,7 +91,7 @@ pub fn spawn_internal_process(
         .args(args)
         .current_dir(cwd)
         .env_clear()
-        .envs(maho_support::non_utf8_env())
+        .envs(maho_support::non_utf8_env(|_| true))
         .envs(env)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

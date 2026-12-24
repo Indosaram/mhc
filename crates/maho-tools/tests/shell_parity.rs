@@ -528,3 +528,43 @@ async fn spawn_hook_cannot_reintroduce_scrubbed_secrets() {
     .await;
     assert!(!env.contains_key("GITHUB_TOKEN"));
 }
+
+/// Both reach the command as this process has them, or not at all: `DATA` is no secret, `DB_PASSWORD` is.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_value_that_is_not_utf8_reaches_bash_unless_its_name_is_scrubbed() {
+    use maho_support::test_env::{has_not_utf8_variables, report_command};
+    if !has_not_utf8_variables(concat!(
+        module_path!(),
+        "::a_value_that_is_not_utf8_reaches_bash_unless_its_name_is_scrubbed"
+    )) {
+        return;
+    }
+    let run = |env_passthrough: Option<Vec<String>>| async move {
+        let tool = create_bash_tool_definition(
+            ".".into(),
+            BashToolOptions {
+                env_passthrough,
+                ..Default::default()
+            },
+        );
+        let result = (tool.execute)(ToolCall {
+            id: "not-utf8",
+            params: json!({"command": report_command("DATA", "DB_PASSWORD")}),
+            signal: AbortSignal::default(),
+            on_update: None,
+            context: None,
+        })
+        .await
+        .expect("bash ran");
+        result.structured_content.expect("structured result")["output"].clone()
+    };
+    assert_eq!(run(Some(vec![])).await, "data|none");
+    assert_eq!(
+        run(Some(vec!["DB_PASSWORD".into()])).await,
+        "data|p\u{fffd}"
+    );
+    let names = maho_support::non_utf8_env(|_| true);
+    assert!(names.iter().any(|(name, _)| name == "DATA"));
+    assert!(names.iter().all(|(name, _)| !name.starts_with("NAME_")));
+}

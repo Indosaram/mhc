@@ -1342,7 +1342,7 @@ impl NodeExecutionEnv {
             .unwrap_or(true);
         process.current_dir(&cwd).env_clear();
         if inherit_env {
-            process.envs(maho_support::non_utf8_env());
+            process.envs(maho_support::non_utf8_env(|_| true));
         }
         process
             .envs(get_shell_env(

@@ -211,6 +211,7 @@ pub struct JsInstall<'a> {
     pub recorded_specs: &'a [String],
     pub cwd: &'a Path,
     pub env: &'a HashMap<String, String>,
+    pub non_utf8_env: &'a [(String, std::ffi::OsString)],
     pub signal: &'a maho_ext_api::AbortSignal,
     pub on_output: Option<&'a InstallOutput>,
 }
@@ -271,6 +272,7 @@ pub async fn run_js_install(input: JsInstall<'_>) -> Result<(), EnvironmentError
         ))
         .current_dir(input.cwd)
         .env_clear()
+        .envs(input.non_utf8_env.iter().map(|(name, value)| (name, value)))
         .envs(input.env)
         .env("npm_config_ignore_scripts", "true")
         .env("npm_config_global", "false")

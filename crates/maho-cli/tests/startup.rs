@@ -743,6 +743,70 @@ mod not_utf8 {
         }
     }
 
+    /// A first start, its host child, and both after a handoff take the same variables: `LC_X` is on the
+    /// daemon's list, `DB_PASSWORD` is not, and a name that is not UTF-8 cannot be on it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn every_host_process_gets_only_allowed_variables_that_are_not_utf8() {
+        async fn host(home: &std::path::Path, args: &[&str]) -> Output {
+            let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+                .arg("host")
+                .args(args)
+                .arg("--json")
+                .current_dir(home)
+                .env_clear()
+                .env("HOME", home)
+                .env("MAHO_CODING_AGENT_DIR", home.join("agent"))
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("LC_X", OsStr::from_bytes(b"\xff"))
+                .env("DB_PASSWORD", OsStr::from_bytes(b"p\xff"))
+                .env(OsStr::from_bytes(b"LC_\xff"), "x")
+                .stdin(Stdio::null())
+                .output();
+            tokio::time::timeout(std::time::Duration::from_secs(90), child)
+                .await
+                .expect("the host command ended")
+                .expect("run the host command")
+        }
+        /// The environments of the supervisor a host command named and of its children.
+        fn environments(output: &Output) -> Result<Vec<Vec<Vec<u8>>>, String> {
+            let failed = || format!("{output:?}");
+            let reply: serde_json::Value =
+                serde_json::from_slice(&output.stdout).map_err(|_| failed())?;
+            let pid = reply["pid"].as_u64().ok_or_else(failed)?;
+            let pid = u32::try_from(pid).map_err(|_| failed())?;
+            let children = crate::session_runtime_worker::children(pid);
+            if children.is_empty() {
+                return Err(format!("no host child: {}", failed()));
+            }
+            [pid]
+                .into_iter()
+                .chain(children)
+                .map(|pid| -> Result<Vec<Vec<u8>>, String> {
+                    let environment = std::fs::read(format!("/proc/{pid}/environ"))
+                        .map_err(|error| format!("{pid}: {error}"))?;
+                    let entries = environment.split(|byte| *byte == 0);
+                    Ok(entries.map(<[u8]>::to_vec).collect())
+                })
+                .collect()
+        }
+        let home = tempfile::tempdir().expect("home");
+        std::fs::create_dir(home.path().join("agent")).expect("agent folder");
+        let started = environments(&host(home.path(), &["ensure"]).await);
+        let replaced = environments(&host(home.path(), &["handoff"]).await);
+        // Before any check, so that a failed one leaves no host behind.
+        let stopped = host(home.path(), &["stop", "--force"]).await;
+        for environments in [started, replaced] {
+            for environment in environments.expect("a ready host and its child") {
+                assert!(environment.contains(&b"LC_X=\xff".to_vec()));
+                assert!(!environment.iter().any(|entry| {
+                    entry.starts_with(b"DB_PASSWORD=") || entry.starts_with(b"LC_\xff=")
+                }));
+            }
+        }
+        assert!(stopped.status.success(), "{stopped:?}");
+    }
+
     #[tokio::test]
     async fn an_argument_that_is_not_utf8_is_named() {
         let output = mhc(&[OsStr::new("-p"), OsStr::from_bytes(b"a\xffb")]).await;

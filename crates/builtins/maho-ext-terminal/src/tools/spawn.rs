@@ -4,6 +4,7 @@ use maho_tools::bash_sandbox::{BashSandboxMode, prepare_dirs, wrap_argv};
 use maho_tools::definition::ToolError;
 use maho_tools::shell::{MSYS_LOGIN_SHELL_ENV, ShellConfig, ShellKind};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -67,19 +68,24 @@ pub fn command_options(
     cwd: Option<&Path>,
     policy: &ShellPolicy,
 ) -> std::io::Result<ShellLaunch> {
-    command_options_with_env(command, cwd, policy, (policy.shell_env)())
+    let non_utf8_env = policy.non_utf8_env();
+    command_options_with_env(command, cwd, policy, (policy.shell_env)(), non_utf8_env)
 }
 
-/// [`command_options`] from an environment that was built elsewhere.
+/// [`command_options`] from an environment that was built elsewhere: its text variables, and the ones
+/// whose value is not UTF-8.
 pub fn command_options_with_env(
     command: &str,
     cwd: Option<&Path>,
     policy: &ShellPolicy,
     env: BTreeMap<String, String>,
+    non_utf8_env: Vec<(String, OsString)>,
 ) -> std::io::Result<ShellLaunch> {
     let shell = maho_tools::shell::get_shell_config(policy.shell_path.as_deref())
         .map_err(std::io::Error::other)?;
-    launch_for(command, cwd, policy, env, shell, TargetOs::current())
+    let mut launch = launch_for(command, cwd, policy, env, shell, TargetOs::current())?;
+    launch.options.non_utf8_env = non_utf8_env;
+    Ok(launch)
 }
 
 fn launch_for(

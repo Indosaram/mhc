@@ -258,6 +258,7 @@ pub async fn execute_configured_bash_with_context(
             Some(&launch.cwd),
             policy,
             launch.env.clone(),
+            launch.non_utf8_env.clone(),
         ),
         None => super::spawn::command_options(
             command,

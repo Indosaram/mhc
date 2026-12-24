@@ -373,10 +373,8 @@ pub fn start_host(
             ))
             .collect();
         let configure = |command: &mut tokio::process::Command| {
+            crate::host_spawn_environment::set_host_environment(command, env);
             command
-                .env_clear()
-                .envs(maho_support::non_utf8_env())
-                .envs(env)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(stderr);

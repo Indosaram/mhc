@@ -114,16 +114,7 @@ pub fn resolve_spawn_context(
     shell_env: Option<&ShellEnvProvider>,
 ) -> Result<BashSpawnContext, ToolError> {
     let mut env: BTreeMap<_, _> = shell_env.map_or_else(BTreeMap::new, |provider| provider());
-    for key in [
-        "PI_SESSION_ID",
-        "PI_SESSION_FILE",
-        "PI_SESSION_CWD",
-        "PI_GOAL_STORE_FILE",
-        "PI_PROVIDER",
-        "PI_MODEL",
-        "PI_REASONING_LEVEL",
-        "OMO_BROWSER_ENGINE",
-    ] {
+    for key in crate::env_scrub::SESSION_ENV {
         env.remove(key);
     }
     if expose && let Some(context) = context {
@@ -333,6 +324,9 @@ pub fn create_shell_tool_core(
                     signal: call.signal,
                     timeout: input.timeout,
                     env: env_opt,
+                    non_utf8_env: crate::env_scrub::non_utf8_env(
+                        options.env_passthrough.as_deref(),
+                    ),
                     session_id,
                 },
             );

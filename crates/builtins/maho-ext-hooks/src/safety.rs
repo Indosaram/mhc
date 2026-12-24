@@ -3,6 +3,7 @@ pub use crate::output_bounds::*;
 use crate::plugin_manifest::{is_contained, normalize_path};
 use crate::types::{ExecutableHookHandler, HookDiagnostic, HookSourceScope, SupportedHookEvent};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 pub const DEFAULT_HOOK_TIMEOUT_SECONDS: f64 = 600.0;
 
 /// Where Windows programs keep their settings and find each other; npm and gh fail without them.
@@ -60,14 +61,23 @@ pub fn build_hook_environment(
     env
 }
 
-/// The variables a hook gets from this process: a fixed list and the ones the user allows.
-fn inherited_hook_environment(
-    source_env: &BTreeMap<String, String>,
-    passthrough: &[String],
-    windows: bool,
-) -> BTreeMap<String, String> {
-    let mut env = BTreeMap::new();
-    let keys = [
+/// The inherited variables whose value is not UTF-8, by the same list; `build_hook_environment` cannot
+/// hold them and wins over them.
+pub(crate) fn non_utf8_hook_environment(passthrough: &[String]) -> Vec<(String, OsString)> {
+    maho_support::non_utf8_env(|name| {
+        inherited_hook_names(passthrough, cfg!(windows)).any(|key| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case(key)
+            } else {
+                name == key
+            }
+        })
+    })
+}
+
+/// The names a hook gets from this process: a fixed list and the ones the user allows.
+fn inherited_hook_names(passthrough: &[String], windows: bool) -> impl Iterator<Item = &str> {
+    const KEYS: [&str; 14] = [
         "PATH",
         "HOME",
         "USER",
@@ -84,12 +94,20 @@ fn inherited_hook_environment(
         "USERPROFILE",
     ];
     let windows_keys: &[&str] = if windows { &WINDOWS_PROFILE_KEYS } else { &[] };
-    for key in keys
-        .iter()
+    KEYS.iter()
         .chain(windows_keys)
         .copied()
         .chain(passthrough.iter().map(String::as_str))
-    {
+}
+
+/// The variables of `source_env` with those names.
+fn inherited_hook_environment(
+    source_env: &BTreeMap<String, String>,
+    passthrough: &[String],
+    windows: bool,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for key in inherited_hook_names(passthrough, windows) {
         let value = if windows {
             source_env
                 .iter()

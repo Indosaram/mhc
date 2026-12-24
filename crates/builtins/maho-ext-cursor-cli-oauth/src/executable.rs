@@ -146,6 +146,7 @@ pub(crate) fn cursor_agent_command(
     command
         .args(entry_point)
         .env_clear()
+        .envs(crate::environment::non_utf8_environment())
         .envs(crate::environment::cursor_agent_environment(
             home,
             environment,
@@ -432,6 +433,24 @@ mod tests {
         .await
         .expect("version");
         assert_eq!(version, "2026.08.11-e8db854");
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_value_that_is_not_utf8_reaches_cursor_agent_only_by_an_allowed_name() {
+        use maho_support::test_env::{has_not_utf8_variables, report_command};
+        if !has_not_utf8_variables(concat!(
+            module_path!(),
+            "::a_value_that_is_not_utf8_reaches_cursor_agent_only_by_an_allowed_name"
+        )) {
+            return;
+        }
+        let output = cursor_agent_command(Path::new("/bin/sh"), "/", &BTreeMap::new())
+            .arg("-c")
+            .arg(report_command("FORCE_COLOR", "DATA"))
+            .output()
+            .await
+            .expect("run");
+        assert_eq!(output.stdout, b"data|none");
     }
     #[cfg(unix)]
     #[tokio::test]

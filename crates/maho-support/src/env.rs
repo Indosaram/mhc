@@ -33,12 +33,17 @@ fn utf8_folders(path: &OsStr) -> Option<String> {
     (!kept.is_empty()).then_some(kept)
 }
 
-/// The pairs of the process environment that are not UTF-8, which a map from [`utf8_env`] cannot
-/// hold. A child that gets this process's environment through such a map after `env_clear()` needs
-/// them too; add them before the map, which wins where both name a variable (`PATH`).
-pub fn non_utf8_env() -> Vec<(OsString, OsString)> {
+/// The variables of this process whose value is not UTF-8, which a map from [`utf8_env`] cannot hold.
+/// A child that starts from an empty environment and gets such a map needs them as well; add them
+/// before the map, which wins where both name a variable (`PATH`).
+///
+/// `keep` is the rule the map was filtered with. It judges names, so a variable whose name is not
+/// UTF-8 cannot be judged and is left out.
+pub fn non_utf8_env(keep: impl Fn(&str) -> bool) -> Vec<(String, OsString)> {
     std::env::vars_os()
-        .filter(|(key, value)| key.to_str().is_none() || value.to_str().is_none())
+        .filter(|(_, value)| value.to_str().is_none())
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value)))
+        .filter(|(name, _)| keep(name))
         .collect()
 }
 

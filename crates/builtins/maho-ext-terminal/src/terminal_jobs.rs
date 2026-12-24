@@ -46,6 +46,8 @@ pub struct TerminalJobArgs {
     pub tool_call_id: String,
     pub cwd: String,
     pub env: HashMap<String, String>,
+    /// The variables this process hands on although their value is not UTF-8.
+    pub non_utf8_env: Vec<String>,
     pub shell_path: Option<String>,
     /// Why the server could not load the shell settings; the command is refused.
     pub policy_error: Option<String>,
@@ -87,6 +89,12 @@ pub fn parse_args(value: &Value) -> Result<TerminalJobArgs, ToolChildJobError> {
         env: env
             .iter()
             .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
+            .collect(),
+        non_utf8_env: field("nonUtf8Env")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|name| name.as_str().map(str::to_owned))
             .collect(),
         shell_path: field("shellPath")
             .and_then(Value::as_str)
@@ -440,6 +448,9 @@ async fn run_job(
                 .iter()
                 .map(|(name, value)| (name.clone(), value.clone()))
                 .collect::<BTreeMap<_, _>>(),
+            non_utf8_env: maho_support::non_utf8_env(|name| {
+                args.non_utf8_env.iter().any(|kept| kept == name)
+            }),
             cwd: args.cwd.clone().into(),
         };
         let policy = ShellPolicy {

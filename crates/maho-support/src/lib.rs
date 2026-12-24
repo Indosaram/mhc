@@ -21,6 +21,8 @@ pub mod misc;
 pub mod paths;
 pub mod process_probe;
 pub mod program;
+#[cfg(all(feature = "test-env", unix))]
+pub mod test_env;
 pub mod text;
 
 pub use atomic::{

@@ -25,4 +25,5 @@ tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "pr
 nix = { version = "=0.28.0", features = ["signal"] }
 
 [dev-dependencies]
+maho-support = { path = "../maho-support", features = ["test-env"] }
 tempfile = { workspace = true }

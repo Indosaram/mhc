@@ -41,6 +41,19 @@ pub fn build_claude_cli_environment(
     environment
 }
 
+/// The inherited variables whose value is not UTF-8, for every child of this extension beside its text
+/// environment, which wins. No lane may get a credential, a host redirect or Node's own switches this
+/// way. A `CLAUDE_CONFIG_DIR` stays: an account with its own dir has it pinned in the text environment.
+pub(crate) fn non_utf8_environment() -> Vec<(String, std::ffi::OsString)> {
+    maho_support::non_utf8_env(|name| {
+        name == "CLAUDE_CONFIG_DIR"
+            || !(crate::auth_environment::is_managed_auth_name(name)
+                || HOST_REDIRECT_NAMES.contains(&name)
+                || INHERITED_CREDENTIAL_DESCRIPTORS.contains(&name)
+                || matches!(name, "NODE_OPTIONS" | "DEBUG" | "DEBUG_CLAUDE_AGENT_SDK"))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,5 +98,47 @@ mod tests {
                 .collect::<BTreeMap<_, _>>(),
             environment
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_value_that_is_not_utf8_reaches_claude_unless_it_is_a_credential() {
+        use maho_support::test_env::{has_not_utf8_variables, report_command};
+        use std::os::unix::fs::PermissionsExt;
+        if !has_not_utf8_variables(concat!(
+            module_path!(),
+            "::a_value_that_is_not_utf8_reaches_claude_unless_it_is_a_credential"
+        )) {
+            return;
+        }
+        let directory = tempfile::tempdir().expect("directory");
+        let claude = directory.path().join("claude");
+        let seen = directory.path().join("seen");
+        let script = format!(
+            "#!/bin/sh\n{{ {}; }} | tee '{}'\n",
+            report_command("DATA", "ANTHROPIC_API_KEY"),
+            seen.display()
+        );
+        std::fs::write(&claude, script).expect("script");
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700))
+            .expect("permissions");
+        let environment = BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
+
+        let run = crate::claude_cli_process::ClaudeCliRun {
+            executable: &claude,
+            config_dir: directory.path().to_owned(),
+            parent_env: &environment,
+        };
+        let child = crate::claude_cli_process::spawn_claude_cli(&run, &["auth"], None)
+            .expect("spawn the sign-in");
+        let output = child.wait_with_output().await.expect("output");
+        assert_eq!(output.stdout, b"data|none");
+
+        std::fs::remove_file(&seen).expect("clear");
+        let options = serde_json::json!({ "cwd": directory.path() });
+        let query =
+            crate::sdk_boundary::SdkQueryHandle::spawn(&claude, &options, &environment).await;
+        assert!(query.is_err(), "the script does not speak the protocol");
+        assert_eq!(std::fs::read(&seen).expect("the turn ran"), b"data|none");
     }
 }

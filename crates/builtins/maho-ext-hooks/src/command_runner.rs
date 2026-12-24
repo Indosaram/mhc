@@ -74,11 +74,18 @@ pub async fn run_command_hook(
         options.source_env.unwrap_or(&inherited),
         options.env_passthrough,
     );
+    // An environment the caller gives is complete.
+    let non_utf8_env = if options.source_env.is_none() {
+        crate::safety::non_utf8_hook_environment(options.env_passthrough)
+    } else {
+        Vec::new()
+    };
     let (mut process, without_bash) =
         shell_process(command, handler.config.command_windows.is_some());
     process
         .current_dir(options.cwd)
         .env_clear()
+        .envs(non_utf8_env)
         .envs(env)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -456,6 +463,37 @@ mod tests {
         assert_eq!(result.stderr, "stderr-marker");
         assert_eq!(result.exit_code, Some(7));
         assert!(!result.aborted && !result.timed_out);
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_value_that_is_not_utf8_reaches_a_hook_only_by_an_allowed_name() -> std::io::Result<()>
+    {
+        use maho_support::test_env::{has_not_utf8_variables, report_command};
+        if !has_not_utf8_variables(concat!(
+            module_path!(),
+            "::a_value_that_is_not_utf8_reaches_a_hook_only_by_an_allowed_name"
+        )) {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let hook = handler(&report_command("DATA", "DB_PASSWORD"));
+        let event = json!({"event":"PreToolUse"});
+        let allowed = ["DATA".to_owned()];
+        let given = BTreeMap::new();
+        for (env_passthrough, source_env, expected) in [
+            (&[][..], None, "none|none"),
+            (&allowed[..], None, "data|none"),
+            (&allowed[..], Some(&given), "none|none"),
+        ] {
+            let options = CommandHookRunOptions {
+                env_passthrough,
+                source_env,
+                ..options(dir.path())
+            };
+            let result = run_command_hook(&hook, &event, options).await?;
+            assert_eq!(result.stdout, expected);
+        }
         Ok(())
     }
     #[tokio::test]

@@ -93,6 +93,7 @@ impl PipeFallbackSession {
         }
         command
             .args(&options.args)
+            .envs(options.non_utf8_env.iter().cloned())
             .envs(options.env.iter().cloned())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -309,6 +310,25 @@ mod tests {
             let output = output_of(&launch.options).map_err(std::io::Error::other)?;
             assert_eq!(output, expected);
         }
+        Ok(())
+    }
+    #[test]
+    fn a_value_that_is_not_utf8_reaches_a_pipe_session_unless_its_name_is_scrubbed()
+    -> std::io::Result<()> {
+        use maho_support::test_env::{has_not_utf8_variables, report_command};
+        if !has_not_utf8_variables(concat!(
+            module_path!(),
+            "::a_value_that_is_not_utf8_reaches_a_pipe_session_unless_its_name_is_scrubbed"
+        )) {
+            return Ok(());
+        }
+        let launch = crate::tools::spawn::command_options(
+            &report_command("DATA", "DB_PASSWORD"),
+            None,
+            &crate::settings::ShellPolicy::default(),
+        )?;
+        let output = output_of(&launch.options).map_err(std::io::Error::other)?;
+        assert_eq!(output, "data|none");
         Ok(())
     }
     #[test]

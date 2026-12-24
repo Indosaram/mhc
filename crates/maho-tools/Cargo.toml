@@ -30,6 +30,9 @@ image = { version = "=0.25.10", default-features = false, features = ["png", "jp
 [target.'cfg(unix)'.dependencies]
 nix = { version = "=0.28.0", features = ["signal", "process", "user", "fs"] }
 
+[dev-dependencies]
+maho-support = { path = "../maho-support", features = ["test-env"] }
+
 [lints]
 workspace = true
 

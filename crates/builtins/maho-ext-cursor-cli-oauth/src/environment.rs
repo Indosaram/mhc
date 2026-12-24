@@ -41,6 +41,19 @@ pub(crate) fn roaming_app_data(home: &Path) -> PathBuf {
     home.join("AppData").join("Roaming")
 }
 
+/// The inherited variables whose value is not UTF-8, by the same allowlist; [`cursor_agent_environment`]
+/// cannot hold them and wins over them.
+pub(crate) fn non_utf8_environment() -> Vec<(String, std::ffi::OsString)> {
+    maho_support::non_utf8_env(|name| {
+        CURSOR_AGENT_ENVIRONMENT_PASSTHROUGH.contains(&name)
+            || cfg!(windows)
+                && CURSOR_AGENT_ENVIRONMENT_PASSTHROUGH
+                    .iter()
+                    .chain(&WINDOWS_ENVIRONMENT_PASSTHROUGH)
+                    .any(|allowed| name.eq_ignore_ascii_case(allowed))
+    })
+}
+
 /// Build the complete child environment; never inherit authentication or remote-session markers.
 pub fn cursor_agent_environment(
     home: &str,
