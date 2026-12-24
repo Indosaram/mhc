@@ -491,6 +491,8 @@ mod kill_tests {
             shell.WaitForSingleObject(Some(20_000)),
             Ok(co::WAIT::OBJECT_0)
         );
+        // The shell of Git Bash ends before its fork, which stays in every job, has become ping.
+        output.recv_timeout(LIMIT).expect("ping prints");
         Ok((session, output))
     }
 
