@@ -249,17 +249,31 @@ impl RpcMonitorSource {
         &self,
         options: RegisterRpcMonitorOptions,
     ) -> std::io::Result<(String, String, Vec<String>)> {
-        let (id, monitor_id, start) = self.arm(options)?;
+        let (id, monitor_id, start) = self.arm_as(options, false)?;
         let rows = start.await.map_err(std::io::Error::other)?;
         Ok((id, monitor_id, rows))
     }
 
-    /// The synchronous half of `register`: the record is live (snapshot, pause, settle) at once;
-    /// the returned future joins the endpoints, injects a restore's detached-change lines and
-    /// resolves to the arm-time rows (or `Err` if a remote open rejected, leaving no summary/ended).
+    /// `register` for a restore, which cannot await: the record is live (snapshot, pause, settle) at
+    /// once; the returned future joins the endpoints and injects the detached-change lines. An
+    /// endpoint that does not answer yet is reported and joined later.
     pub fn arm(
         &self,
         options: RegisterRpcMonitorOptions,
+    ) -> std::io::Result<(
+        String,
+        String,
+        impl std::future::Future<Output = Result<Vec<String>, String>> + Send + 'static,
+    )> {
+        self.arm_as(options, true)
+    }
+
+    /// The synchronous half of both: the returned future resolves to the arm-time rows, or to `Err`
+    /// when the watch could not start, leaving no record and no summary/ended.
+    fn arm_as(
+        &self,
+        options: RegisterRpcMonitorOptions,
+        restored: bool,
     ) -> std::io::Result<(
         String,
         String,
@@ -350,7 +364,12 @@ impl RpcMonitorSource {
         (host.changed)();
         let (source, start_id, restored_from) = (weak, id.clone(), options.restored_from);
         let start = async move {
-            let rows = match watch.start().await {
+            let started = if restored {
+                watch.restart().await
+            } else {
+                watch.start().await
+            };
+            let rows = match started {
                 Ok(rows) => rows,
                 Err(error) => {
                     watch.stop();
@@ -461,7 +480,7 @@ mod tests {
                 move |_socket: String,
                       _subscription: Value,
                       observer: RpcObserverHandlers|
-                      -> BoxFuture<Result<RpcObserver, String>> {
+                      -> BoxFuture<std::io::Result<RpcObserver>> {
                     handlers.lock().unwrap().push(observer);
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let _ = tx.send(Ok(
@@ -621,6 +640,38 @@ mod tests {
         let saved = saved.lock().unwrap();
         assert_eq!(saved[0].0, "mon_RPC0000000000001");
         assert_eq!(saved[0].1.statuses["/tmp/h.sock#s1"], "busy");
+        fixture.source.dispose();
+    }
+
+    /// A new watch whose endpoint cannot be opened is refused and leaves nothing behind; a restored
+    /// one survives it and says so once.
+    #[tokio::test]
+    async fn a_failed_first_open_refuses_a_new_watch_and_keeps_a_restored_one() {
+        let fixture = fixture();
+        let mut opts = options(&fixture, None);
+        opts.opener = Some(Arc::new(
+            |_socket: String,
+             _subscription: Value,
+             _observer: RpcObserverHandlers|
+             -> BoxFuture<std::io::Result<RpcObserver>> {
+                Box::pin(async { Err(std::io::Error::other("secret refused")) })
+            },
+        ));
+        let error = fixture.source.register(opts.clone()).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Could not watch any session: /tmp/h.sock: secret refused"
+        );
+        assert!(fixture.source.snapshots().is_empty());
+        assert!(fixture.events.lock().unwrap().is_empty());
+        assert!(fixture.ended.lock().unwrap().is_empty());
+        let (id, _, start) = fixture.source.arm(opts).unwrap();
+        assert_eq!(start.await, Ok(vec![]));
+        assert!(fixture.source.contains(&id));
+        assert_eq!(
+            lines(&fixture),
+            vec!["rpc host not watched: /tmp/h.sock: secret refused"]
+        );
         fixture.source.dispose();
     }
 

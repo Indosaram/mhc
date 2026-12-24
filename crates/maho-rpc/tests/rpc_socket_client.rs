@@ -78,6 +78,28 @@ async fn authenticated_client_sends_secret_before_correlated_protocol_request() 
     .unwrap();
 }
 
+/// A pipe that serves an endpoint's name without its secret is never joined, whether the client finds no secret
+/// or another one.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_pipe_whose_secret_is_missing_or_different_is_not_joined() {
+    use maho_rpc::{
+        host_lifecycle::win32_pipe, rpc_client::connect_windows_pipe, socket_transport,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("unproven.sock");
+    let endpoint = path.to_str().unwrap();
+    let address =
+        socket_transport::resolve_socket_transport_address(endpoint, "win32", None).unwrap();
+    let _unproven = win32_pipe::create_first_instance(&address).unwrap();
+    let missing = connect_windows_pipe(&path, None).await.unwrap_err();
+    assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+    let secret_path = socket_transport::socket_secret_path(endpoint).unwrap();
+    socket_transport::create_socket_secret(std::path::Path::new(&secret_path)).unwrap();
+    let different = connect_windows_pipe(&path, None).await.unwrap_err();
+    assert_eq!(different.kind(), std::io::ErrorKind::NotFound);
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn cancelling_a_sent_open_closes_the_windows_pipe() {

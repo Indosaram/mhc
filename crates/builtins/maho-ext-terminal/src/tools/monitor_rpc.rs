@@ -363,7 +363,7 @@ mod tests {
                 move |_socket: String,
                       _subscription: Value,
                       observer: RpcObserverHandlers|
-                      -> BoxFuture<Result<RpcObserver, String>> {
+                      -> BoxFuture<std::io::Result<RpcObserver>> {
                     handlers.lock().unwrap().push(observer);
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let _ = tx.send(Ok(json!({"data":{"hostInstanceId":"i","hostGeneration":"1",
@@ -418,6 +418,33 @@ mod tests {
         );
         assert_eq!(snapshot[0].deadline_ms, None);
         assert!(registry.stop_rpc("rpc_1"));
+    }
+
+    /// A watch that cannot reach its session is a tool error, not a started monitor.
+    #[tokio::test]
+    async fn a_session_that_cannot_be_reached_is_an_error_and_arms_nothing() {
+        let registry = MonitorRegistry::new(|_| {});
+        let mut unreachable = context(&registry, Arc::default());
+        unreachable.opener = Some(Arc::new(
+            |_socket: String,
+             _subscription: Value,
+             _observer: RpcObserverHandlers|
+             -> BoxFuture<std::io::Result<RpcObserver>> {
+                Box::pin(async { Err(std::io::Error::other("connection refused")) })
+            },
+        ));
+        let (result, created) = create_rpc_monitor(
+            unreachable,
+            &json!({"target":"abc","description":"abc status","persistent":true}),
+        )
+        .await;
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            result.content[0].text,
+            "Could not watch session abc: /tmp/h.sock: connection refused"
+        );
+        assert!(created.is_none());
+        assert!(registry.snapshot().is_empty());
     }
 
     #[tokio::test]
