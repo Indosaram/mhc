@@ -261,6 +261,10 @@ fn a_worker_configuration_keeps_each_extension_switch() {
             ..Default::default()
         },
         Args {
+            no_memory_lanes: true,
+            ..Default::default()
+        },
+        Args {
             no_mcp: true,
             ..Default::default()
         },

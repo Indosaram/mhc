@@ -90,6 +90,7 @@ async fn run_mhc_with(args: &[&str], omo_config: &str, settings: &str) -> (Run, 
             &memory_root,
         )
         .env_remove(maho_memory::engine::LANE_ENV)
+        .env_remove("MNEMOPI_DATA_DIR")
         .env_remove("__PI_INTERNAL_SPAWN")
         .env_remove("OMO_SENPI_DISABLED")
         .args([

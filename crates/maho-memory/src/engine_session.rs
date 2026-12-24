@@ -730,10 +730,16 @@ impl Engine {
         !self.memory_denied()
     }
 
-    /// Whether a lane may run for `session`: its transcript is open to the lanes and is kept on
-    /// disk. A `--no-session` run leaves nothing behind, so no lane reads it or outlives it.
+    /// Whether `session` belongs to a `--no-session` run: it has no file, or such a run started it
+    /// (its own file is only kept for resuming it).
+    fn unsaved(&self, session: &dyn maho_ext_api::SessionManager) -> bool {
+        session.session_file().is_none() || self.lane_permissions().no_memory_lanes
+    }
+
+    /// Whether a lane may run for `session`: its transcript is open to the lanes and is saved. A
+    /// `--no-session` run leaves nothing behind, so no lane reads it or outlives it.
     fn lanes_run_for(&self, session: &dyn maho_ext_api::SessionManager) -> bool {
-        self.lanes_allowed() && session.session_file().is_some()
+        self.lanes_allowed() && !self.unsaved(session)
     }
 
     fn warn_off_once(&self, ctx: &ExtensionContext) {
@@ -1508,7 +1514,7 @@ impl Engine {
         raw: &str,
     ) -> Result<String, String> {
         let mut selection = crate::run_scope::parse(raw, dream)?;
-        if ctx.session_manager.session_file().is_none() {
+        if self.unsaved(ctx.session_manager.as_ref()) {
             return Err("Memory: a session that is not saved starts no memory run.".to_owned());
         }
         let entries = conversation_of(ctx).entries;
@@ -2262,6 +2268,24 @@ mod tests {
         assert!(engine.lanes_run_for(&session));
         let denied = Engine::new(dir.path(), &view).with_role(denied_role());
         assert!(!denied.lanes_run_for(&session));
+        // A child of an unsaved run has a file of its own, and its lanes stay closed all the same.
+        let sender = Arc::new(maho_ext_api::ExtensionApi::new(
+            maho_ext_api::LoadedExtension::new(
+                "<memory-test>",
+                dir.path().to_path_buf(),
+                maho_ext_api::SourceInfo::default(),
+            ),
+            maho_ext_api::ExtensionSessionProfile::default(),
+            maho_ext_api::EventBus::default(),
+            maho_ext_api::ExtensionRuntime::default(),
+        ));
+        engine.attach_sender(Arc::clone(&sender));
+        assert!(engine.lanes_run_for(&session), "a child of a saved session");
+        sender.set_flag(
+            maho_ext_api::NO_MEMORY_LANES_FLAG,
+            maho_ext_api::FlagValue::Boolean(true),
+        );
+        assert!(!engine.lanes_run_for(&session));
     }
 
     #[test]

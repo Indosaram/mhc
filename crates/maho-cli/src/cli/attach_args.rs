@@ -54,6 +54,11 @@ pub fn apply_attach_args(args: &mut Args) {
             "--attach uses the endpoint's session configuration; omit model, prompt configuration and export options",
         );
     }
+    if args.no_memory || args.no_memory_lanes || args.no_mcp {
+        errors.push(
+            "--attach uses the extensions the endpoint's session runs with; omit --no-memory, --no-memory-lanes and --no-mcp",
+        );
+    }
     for message in errors {
         args.diagnostics.push(super::args::Diagnostic {
             error: true,
@@ -96,5 +101,13 @@ mod tests {
             .iter()
             .any(|m| m.contains("cannot be combined with --mode rpc or json"))
         );
+        for flag in ["--no-memory", "--no-memory-lanes", "--no-mcp"] {
+            assert!(
+                diagnostics(&["--attach", "unix:///tmp/a.sock", "--session", "s1", flag])
+                    .iter()
+                    .any(|m| m.contains(flag)),
+                "{flag}"
+            );
+        }
     }
 }

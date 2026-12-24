@@ -34,7 +34,7 @@ pub enum HeldSessionAttachPlan {
 
 fn unapplied_flags(parsed: &Args) -> Vec<String> {
     let mut flags = Vec::new();
-    let checks: [(&str, bool); 26] = [
+    let checks: [(&str, bool); 27] = [
         ("--system-prompt", parsed.system_prompt.is_some()),
         (
             "--append-system-prompt",
@@ -53,6 +53,7 @@ fn unapplied_flags(parsed: &Args) -> Vec<String> {
         ("--extension", !parsed.extensions.is_empty()),
         ("--no-extensions", parsed.no_extensions),
         ("--no-memory", parsed.no_memory),
+        ("--no-memory-lanes", parsed.no_memory_lanes),
         ("--no-mcp", parsed.no_mcp),
         ("--skill", !parsed.skills.is_empty()),
         ("--no-skills", parsed.no_skills),

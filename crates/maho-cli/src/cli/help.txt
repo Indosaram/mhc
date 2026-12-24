@@ -64,6 +64,7 @@ Options:
   --extension, -e <path>         Load an extension file (can be used multiple times)
   --no-extensions, -ne           Disable extension discovery (explicit -e paths still work)
   --no-memory                    Run without the long-term memory engine (no tools, recall or background lanes)
+  --no-memory-lanes              Keep the memory tools but start no background lanes; what a --no-session run starts gets it
   --no-mcp                       Run without MCP servers, including the built-in ones
   --skill <path>                 Load a skill file or directory (can be used multiple times)
   --no-skills, -ns               Disable skills discovery and loading
