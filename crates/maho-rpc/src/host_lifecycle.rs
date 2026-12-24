@@ -506,8 +506,6 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     };
     let (drain_tx, mut drain_rx) = tokio::sync::watch::channel(false);
     let (draining_tx, draining_rx) = tokio::sync::watch::channel(false);
-    // The public entry's identity once publication bound it; release unlinks the entry only while it matches.
-    let bound = std::sync::Arc::new(std::sync::Mutex::new(None));
     // senpi `createPublicProxy` admission authority: created before the teardown so every shutdown path stops it
     // first and flushes its pending refusals before the internal directory is removed.
     let admission = std::sync::Arc::new(crate::host_admission::HostAdmission::new(
@@ -523,7 +521,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         watchers: vec![Box::new(move || child_pid_task.abort())],
         platform,
         public_socket: public_socket.clone(),
-        bound: bound.clone(),
+        bound: Default::default(),
         paths: paths.clone(),
         instance_id: instance_id.clone(),
         internal_dir: internal.dir.clone(),
@@ -663,38 +661,41 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         let launch = &launch;
         let bind_socket = &bind_socket;
         #[cfg(unix)]
-        let bound = bound.clone();
+        let bound = teardown.bound.clone();
         async move {
             // Publish the public endpoint: an ordinary start binds the public name directly; a successor
             // binds its own generation name and adopts the public one by rename.
             #[cfg(unix)]
             let (listener, identity) = {
-                let publish = |identity| {
+                let publish = |own| {
                     *bound
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(identity);
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(own);
                 };
                 // senpi `prepareSocketPath` + `listen`: a dead entry is cleared, a live listener's is never touched.
                 crate::host_lifecycle_proxy::prepare_socket_path(bind_socket).await?;
                 let (listener, identity, scratch) =
                     crate::host_socket_bind::listen_owned(bind_socket)?;
                 // Recorded at once: a failure from here on must not leave the public entry behind.
-                if *bind_socket == public_socket {
-                    publish(identity);
-                }
+                let unpublished = if *bind_socket == public_socket {
+                    publish((identity, scratch));
+                    None
+                } else {
+                    Some((identity, scratch))
+                };
                 // The key record names a listener that exists: published only after the bind succeeded.
                 if let Some(endpoint) = &public_endpoint {
                     endpoint.publish().map_err(std::io::Error::other)?;
                 }
-                if launch.bind_socket.is_some() && *bind_socket != public_socket {
+                if let Some(own) = unpublished {
                     crate::socket_ownership::adopt_public_socket(
                         std::path::Path::new(bind_socket),
                         std::path::Path::new(&public_socket),
                         launch.replace_identity,
                     )?;
-                    publish(identity);
+                    publish(own);
                 }
-                ((listener, scratch), Some(identity))
+                (listener, Some(identity))
             };
             // win32: the pipe name derives from the logical path AND the public secret; a named pipe has no entry
             // to rename, so a successor generation cannot adopt the public name (senpi `adoptPublicSocket` finds
@@ -753,9 +754,6 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
                 std::process::exit(exit_code);
             }
         };
-    // The scratch keeps the listener recognizable as this process's, so it lives as long as the supervisor serves.
-    #[cfg(unix)]
-    let (listener, bind_scratch) = listener;
     // win32 publication answers the pipe server together with the address it serves.
     #[cfg(windows)]
     let (listener, public_address) = listener;
@@ -1037,8 +1035,6 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         crate::host_lifecycle_shutdown::perform_shutdown(&mut teardown, &state, &reason, exit_code)
             .await;
     drop(teardown);
-    #[cfg(unix)]
-    drop(bind_scratch);
     if signal_code.is_some() || exit_code != 0 {
         std::process::exit(exit_code);
     }
@@ -1074,6 +1070,12 @@ fn owner_clock_ms() -> f64 {
         .as_secs_f64()
         * 1000.
 }
+/// The public entry a supervisor bound, with the folder it was bound through.
+#[cfg(any(unix, windows))]
+type OwnedEntry = (
+    crate::socket_ownership::SocketFileIdentity,
+    crate::host_socket_bind::BindScratchGuard,
+);
 /// One generation's resources as [`crate::host_lifecycle_shutdown::perform_shutdown`] tears them down.
 #[cfg(any(unix, windows))]
 struct GenerationTeardown {
@@ -1084,7 +1086,9 @@ struct GenerationTeardown {
     platform: &'static str,
     public_socket: String,
     /// The public entry's identity, filled in by startup publication once this supervisor's socket has the public name.
-    bound: std::sync::Arc<std::sync::Mutex<Option<crate::socket_ownership::SocketFileIdentity>>>,
+    /// The scratch keeps the listener recognizable as this process's while it serves, and keeps the identity from passing
+    /// to another socket until the entry is unlinked.
+    bound: std::sync::Arc<std::sync::Mutex<Option<OwnedEntry>>>,
     paths: crate::host_daemon_paths::HostDaemonPaths,
     instance_id: String,
     internal_dir: Option<std::path::PathBuf>,
@@ -1171,16 +1175,18 @@ impl crate::host_lifecycle_shutdown::SupervisorTeardown for GenerationTeardown {
         if let Some(dir) = self.internal_dir.take() {
             let _ = std::fs::remove_dir_all(dir);
         }
-        let bound = *self
+        let bound = self
             .bound
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         crate::socket_ownership::unlink_owned_socket(
             &self.public_socket,
-            bound,
+            bound.as_ref().map(|(identity, _)| *identity),
             self.platform,
             |_| {},
         );
+        drop(bound);
         crate::host_daemon_registration::release_generation(
             &self.paths,
             &self.instance_id,

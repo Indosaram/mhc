@@ -15,6 +15,7 @@ rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled
 maho-agent = { path = "../maho-agent" }
 maho-chord = { path = "../maho-chord" }
 maho-ai = { path = "../maho-ai" }
+maho-support = { path = "../maho-support" }
 sha2 = "=0.10.9"
 futures-util = { version = "=0.3.34", features = ["sink"] }
 tokio = { version = "=1.52.3", features = ["net", "io-util", "io-std", "signal", "sync", "rt", "macros", "time", "fs", "process"] }

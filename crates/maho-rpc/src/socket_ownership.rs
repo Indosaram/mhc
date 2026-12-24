@@ -12,6 +12,8 @@ pub const BIND_SCRATCH_SOCKET: &str = "s";
 pub fn is_bind_scratch_name(name: &str) -> bool {
     name.contains(BIND_SCRATCH_INFIX)
 }
+/// Names one socket entry only while something keeps its inode: the open listener, a link in its `.bind-*` folder (which
+/// also outlives a killed process) or a pin. Once the inode is freed, a new socket can get the same numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SocketFileIdentity {
     pub dev: u64,

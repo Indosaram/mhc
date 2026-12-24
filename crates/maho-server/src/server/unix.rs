@@ -6,6 +6,7 @@ use super::{
     types::{ByteConnection, ServerFuture, ServerHost},
 };
 use crate::protocol::framing::DEFAULT_MAX_FRAME_LENGTH;
+use maho_support::pinned_entry::{PinnedEntry, PinnedEntryState};
 use sha2::{Digest, Sha256};
 use std::{
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
@@ -22,70 +23,47 @@ use tokio::{
     task::JoinSet,
 };
 
-async fn remove_owned_socket(
-    path: &Path,
-    identity: (u64, u64),
-    prefix: &str,
-) -> Result<(), ServerError> {
-    let metadata = match tokio::fs::symlink_metadata(path).await {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    if !metadata.file_type().is_socket() || (metadata.dev(), metadata.ino()) != identity {
-        return Ok(());
-    }
-    let preserved = path
+/// Holds the entry at `path` through a private folder beside it, so that no later socket can pass for it.
+async fn pin_entry(path: &Path) -> Result<Option<PinnedEntry>, ServerError> {
+    let dir = path
         .parent()
         .ok_or_else(|| ServerError::new("internal_error", "Socket has no parent"))?
         .join(format!(
-            "{prefix}-{}",
-            &uuid::Uuid::new_v4().to_string()[..6]
+            "pin-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
         ));
-    match tokio::fs::rename(path, &preserved).await {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    }
-    let moved = tokio::fs::symlink_metadata(&preserved).await?;
-    if moved.file_type().is_socket() && (moved.dev(), moved.ino()) == identity {
-        tokio::fs::remove_file(&preserved).await?;
-        return Ok(());
-    }
-    match tokio::fs::symlink_metadata(path).await {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            tokio::fs::rename(&preserved, path).await?
-        }
-        Ok(_) => {}
-        Err(error) => return Err(error.into()),
-    }
-    Err(ServerError::new(
-        "internal_error",
-        &format!(
-            "Unix listener path changed during cleanup; preserved replacement at {}",
-            preserved.display()
-        ),
-    ))
+    tokio::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .await?;
+    Ok(PinnedEntry::new(path, dir)?)
 }
-async fn remove_stale_socket(path: &Path) -> Result<(), ServerError> {
-    let metadata = match tokio::fs::symlink_metadata(path).await {
-        Ok(metadata) => metadata,
+/// Removes the socket this listener bound. The caller still holds the listener: only an open one keeps another socket
+/// from getting the same `identity`.
+async fn remove_owned_socket(path: &Path, identity: (u64, u64)) -> Result<(), ServerError> {
+    let is_owned = |metadata: &std::fs::Metadata| {
+        metadata.file_type().is_socket() && (metadata.dev(), metadata.ino()) == identity
+    };
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) if is_owned(&metadata) => {}
+        Ok(_) => return Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
-    };
-    if !metadata.file_type().is_socket() {
-        return Err(ServerError::new(
-            "internal_error",
-            "Refusing to remove non-socket Unix listener path",
-        ));
     }
+    if let Some(pinned) = pin_entry(path).await?
+        && is_owned(&pinned.metadata()?)
+    {
+        pinned.remove()?;
+    }
+    Ok(())
+}
+/// Fails when a listener answers at `path`, or may be there.
+async fn refuse_running_listener(path: &Path) -> Result<(), ServerError> {
     match tokio::time::timeout(std::time::Duration::from_secs(1), UnixStream::connect(path)).await {
-        Err(_) | Ok(Ok(_)) => {
-            return Err(ServerError::new(
-                "internal_error",
-                "Unix listener is already running",
-            ));
-        }
+        Err(_) | Ok(Ok(_)) => Err(ServerError::new(
+            "internal_error",
+            "Unix listener is already running",
+        )),
         Ok(Err(error))
             if matches!(
                 error.kind(),
@@ -93,10 +71,42 @@ async fn remove_stale_socket(path: &Path) -> Result<(), ServerError> {
                     | std::io::ErrorKind::NotFound
                     | std::io::ErrorKind::BrokenPipe
                     | std::io::ErrorKind::ConnectionReset
-            ) => {}
-        Ok(Err(error)) => return Err(error.into()),
+            ) =>
+        {
+            Ok(())
+        }
+        Ok(Err(error)) => Err(error.into()),
     }
-    remove_owned_socket(path, (metadata.dev(), metadata.ino()), "stale").await
+}
+async fn remove_stale_socket(path: &Path) -> Result<(), ServerError> {
+    let refuse_other_files = |metadata: &std::fs::Metadata| {
+        if metadata.file_type().is_socket() {
+            return Ok(());
+        }
+        Err(ServerError::new(
+            "internal_error",
+            "Refusing to remove non-socket Unix listener path",
+        ))
+    };
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => refuse_other_files(&metadata)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    refuse_running_listener(path).await?;
+    let Some(pinned) = pin_entry(path).await? else {
+        return Ok(());
+    };
+    refuse_other_files(&pinned.metadata()?)?;
+    // What is held is probed itself: it can be newer than the entry probed above.
+    refuse_running_listener(path).await?;
+    match pinned.remove()? {
+        PinnedEntryState::Pinned | PinnedEntryState::Gone => Ok(()),
+        PinnedEntryState::Replaced => Err(ServerError::new(
+            "internal_error",
+            "Unix listener path changed during cleanup",
+        )),
+    }
 }
 
 pub fn get_unix_socket_path(server_id: &str, directory: &Path) -> Result<PathBuf, ServerError> {
@@ -174,7 +184,8 @@ fn resolve_unix_listener_options(
 struct RunningUnixListener {
     identity: (u64, u64),
     shutdown: watch::Sender<bool>,
-    task: tokio::task::JoinHandle<Result<(), ServerError>>,
+    /// Hands the listener back open, for the removal of its entry.
+    task: tokio::task::JoinHandle<(NetUnixListener, Result<(), ServerError>)>,
 }
 /// Pinned `UnixListener`: a `ServerListener` that publishes one Unix-domain socket and hands
 /// each accepted connection to the owning `Server`.
@@ -267,8 +278,7 @@ impl ServerListener for UnixListener {
             .await;
             tokio::fs::remove_file(&owned).await?;
             if let Err(error) = publication {
-                drop(listener);
-                remove_owned_socket(path, identity, "cleanup").await?;
+                remove_owned_socket(path, identity).await?;
                 return Err(error);
             }
             let (shutdown, mut signal) = watch::channel(false);
@@ -314,11 +324,12 @@ impl ServerListener for UnixListener {
                         }
                     }
                 }
-                if failures.is_empty() {
+                let served = if failures.is_empty() {
                     Ok(())
                 } else {
                     Err(ServerError::new("internal_error", &failures.join("; ")))
-                }
+                };
+                (listener, served)
             });
             *running = Some(RunningUnixListener {
                 identity,
@@ -346,14 +357,14 @@ impl UnixListener {
                 return Ok(());
             };
             listener.shutdown.send_replace(true);
-            let mut failure = listener
-                .task
-                .await
-                .map_err(|e| ServerError::new("internal_error", &e.to_string()))
-                .and_then(|r| r)
-                .err();
-            if let Err(error) = remove_owned_socket(&self.path, listener.identity, "cleanup").await
-            {
+            let (_open, mut failure) = match listener.task.await {
+                Ok((open, served)) => (Some(open), served.err()),
+                Err(error) => (
+                    None,
+                    Some(ServerError::new("internal_error", &error.to_string())),
+                ),
+            };
+            if let Err(error) = remove_owned_socket(&self.path, listener.identity).await {
                 failure = Some(error);
             }
             match failure {
