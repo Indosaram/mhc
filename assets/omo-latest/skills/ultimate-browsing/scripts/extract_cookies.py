@@ -277,7 +277,8 @@ def inject_cookies(cookies: list[CookieRecord], cdp_port: int) -> None:
         ["node", "-e", _CDP_SET_COOKIES_SCRIPT, str(cdp_port)],
         input=json.dumps(payload),
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=15,
     )
     if proc.returncode != 0:

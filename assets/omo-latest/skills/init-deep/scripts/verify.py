@@ -90,9 +90,11 @@ def main():
         reason = check(p)
         lines.append(f"PASS {p}" if reason is None else f"FAIL {p}: {reason}")
     report = "\n".join(lines)
+    # A path or a quoted line can hold characters a legacy code page (cp949, cp1252) cannot print.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     print(report)
     if os.path.isdir(WORK_DIR):
-        with open(os.path.join(WORK_DIR, "verify.txt"), "w") as fh:
+        with open(os.path.join(WORK_DIR, "verify.txt"), "w", encoding="utf-8") as fh:
             fh.write(report + "\n")
     sys.exit(0 if all(l.startswith("PASS") for l in lines) else 1)
 

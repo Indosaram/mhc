@@ -187,7 +187,8 @@ def which_binary() -> Optional[Path]:
                     out = subprocess.run(
                         [str(p), "--version"],
                         capture_output=True,
-                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=5,
                     )
                     if out.returncode != 0 or "ast-grep" not in (out.stdout + out.stderr).lower():
@@ -278,7 +279,7 @@ def require_binary() -> Path:
     err("")
     err("Install via one of:")
     err(f"  bash {skill_root()}/install.sh           # POSIX (auto-detects best method)")
-    err(f"  pwsh {skill_root()}/install.ps1          # Windows")
+    err(f"  powershell -ExecutionPolicy Bypass -File {skill_root()}/install.ps1   # Windows")
     err("")
     err("Or manually:")
     err("  brew install ast-grep                      # macOS / linuxbrew")
@@ -404,7 +405,8 @@ def run_sg(
         return subprocess.run(
             cmd,
             capture_output=capture,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
@@ -590,7 +592,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     binary = resolve_binary()
     if not binary:
         print("ast-grep binary: NOT FOUND")
-        print("  -> run: bash install.sh   (POSIX)  or   pwsh install.ps1   (Windows)")
+        print("  -> run: bash install.sh   (POSIX)  or   powershell -ExecutionPolicy Bypass -File install.ps1   (Windows)")
         return 1
     print(f"ast-grep binary: {binary}")
     proc = run_sg(binary, ["--version"], timeout=5)
@@ -607,7 +609,7 @@ def cmd_install(_args: argparse.Namespace) -> int:
     """Delegate to install.sh / install.ps1 in the skill root."""
     if os.name == "nt":
         installer = skill_root() / "install.ps1"
-        cmd = ["pwsh", "-File", str(installer)]
+        cmd = [shutil.which("pwsh") or "powershell", "-ExecutionPolicy", "Bypass", "-File", str(installer)]
     else:
         installer = skill_root() / "install.sh"
         cmd = ["bash", str(installer)]
@@ -615,7 +617,11 @@ def cmd_install(_args: argparse.Namespace) -> int:
         err(f"installer not found: {installer}")
         return 1
     trace(f"running installer: {' '.join(cmd)}")
-    return subprocess.run(cmd).returncode
+    try:
+        return subprocess.run(cmd).returncode
+    except OSError as error:
+        err(f"cannot start {cmd[0]}: {error}")
+        return 1
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
@@ -748,6 +754,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[list[str]] = None) -> int:
     global _QUIET
+    # Source text can hold characters a legacy code page (cp949, cp1252) cannot print.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = build_parser()
     args = parser.parse_args(argv)
     _QUIET = bool(getattr(args, "quiet", False))

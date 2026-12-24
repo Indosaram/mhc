@@ -243,5 +243,15 @@ class MainTests(TempDirCase):
         self.assertFalse(output.exists())
 
 
+class InjectTests(unittest.TestCase):
+    def test_node_error_text_is_read_as_utf8(self) -> None:
+        failing = "process.stderr.write(Buffer.from([0xc3, 0xa9, 0xff])); process.exitCode = 1"
+        with (
+            mock.patch.object(script, "_CDP_SET_COOKIES_SCRIPT", failing),
+            self.assertRaisesRegex(RuntimeError, "^\u00e9\ufffd$"),
+        ):
+            script.inject_cookies([], 9242)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -205,7 +205,8 @@ def _opencode_text(args: list[str]) -> str | None:
             [binary, *args],
             check=False,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=OPENCODE_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.TimeoutExpired):

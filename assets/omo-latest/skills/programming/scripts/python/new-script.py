@@ -77,6 +77,8 @@ def main(
     py: str = typer.Option("3.13", "--py", help="Minimum Python version."),
 ) -> None:
     """Generate a new PEP 723 script with all boilerplate pre-filled."""
+    # The last line holds a check mark a legacy code page (cp949, cp1252) cannot print.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     filename = f"{name}.py" if not name.endswith(".py") else name
     stem = filename.removesuffix(".py")
 
@@ -101,7 +103,7 @@ def main(
     )
 
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(content)
+    dest.write_text(content, encoding="utf-8")
 
     # Make executable on Unix
     if sys.platform != "win32":

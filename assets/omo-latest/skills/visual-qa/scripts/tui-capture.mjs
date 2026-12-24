@@ -14,8 +14,8 @@
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SKILL_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -58,14 +58,12 @@ function parseArgs(argv) {
 
 // Resolution order: (1) the skill dir's node_modules, (2) tools/golden/node_modules
 // found by walking up from cwd, (3) the bun install cache ($BUN_INSTALL/install/cache,
-// else $HOME/.bun/install/cache), highest @xterm/headless@* version, (4) node_modules
+// else ~/.bun/install/cache), highest @xterm/headless@* version, (4) node_modules
 // dirs above this script, then NODE_PATH. Only on-disk packages count, so Bun's
 // auto-install never fetches anything.
 function bunCacheCandidate() {
-	const home = process.env.HOME;
-	const cache = process.env.BUN_INSTALL ? join(process.env.BUN_INSTALL, "install/cache") : home ? join(home, ".bun/install/cache") : null;
-	const dir = cache && join(cache, "@xterm");
-	if (!dir || !existsSync(dir)) return null;
+	const dir = join(process.env.BUN_INSTALL || join(homedir(), ".bun"), "install/cache/@xterm");
+	if (!existsSync(dir)) return null;
 	const version = (name) => name.slice("headless@".length).split("@")[0].split(/[.-]/).map((n) => Number.parseInt(n, 10) || 0);
 	const newer = (x, y) => { for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) > (y[i] ?? 0); return false; };
 	let best = null;
@@ -90,7 +88,7 @@ function loadHeadless() {
 		const cached = bunCacheCandidate();
 		if (cached) candidates.push(cached);
 		walkUp(dirname(fileURLToPath(import.meta.url)), rel);
-		for (const dir of (process.env.NODE_PATH ?? "").split(":").filter(Boolean)) candidates.push(join(dir, "@xterm/headless/package.json"));
+		for (const dir of (process.env.NODE_PATH ?? "").split(delimiter).filter(Boolean)) candidates.push(join(dir, "@xterm/headless/package.json"));
 	}
 	for (const pkg of candidates) {
 		if (existsSync(pkg)) return createRequire(pkg)(dirname(pkg)).Terminal;
@@ -198,9 +196,19 @@ function startOfflineModel() {
 
 function sha256Of(command) {
 	const first = command.trim().split(/\s+/)[0];
-	const path = first && (first.includes("/") ? resolve(first) : Bun.which(first));
+	const path = first && (first.includes("/") || first.includes(sep) ? resolve(first) : Bun.which(first));
 	if (!path || !existsSync(path)) return null;
 	return { path, sha256: createHash("sha256").update(readFileSync(path)).digest("hex") };
+}
+
+// How to start --command: through sh, or through cmd.exe on Windows.
+function shellSpawn(command) {
+	if (process.platform === "win32") {
+		// With /s cmd.exe removes the outer quotes only, so the command must reach it unescaped.
+		return { cmd: [process.env.ComSpec ?? "cmd.exe", "/d", "/s", "/c", `"${command}"`], windowsVerbatimArguments: true };
+	}
+	// Simple commands are exec'd so signals reach the TUI itself, not a wrapper shell.
+	return { cmd: ["sh", "-c", /[;&|<>()`$\n]/.test(command) ? command : `exec ${command}`] };
 }
 
 async function main() {
@@ -245,9 +253,8 @@ async function main() {
 			});
 		};
 		const env = { ...process.env, TERM: "xterm-256color", COLORTERM: "truecolor", LANG: process.env.LANG || "C.UTF-8", ...(offline?.env ?? {}) };
-		// Simple commands are exec'd so signals reach the TUI itself, not a wrapper shell.
-		const script = /[;&|<>()`$\n]/.test(opts.command) ? opts.command : `exec ${opts.command}`;
-		const proc = Bun.spawn(["sh", "-c", script], {
+		const proc = Bun.spawn({
+			...shellSpawn(opts.command),
 			cwd: offline?.cwd ?? process.cwd(), env,
 			terminal: {
 				cols: opts.cols, rows: opts.rows,
@@ -283,7 +290,9 @@ async function main() {
 		try { proc.terminal?.close(); } catch (e) { teardown.errors.push(`terminal: ${e}`); }
 		if (offline) {
 			await offline.server.stop(true);
-			rmSync(offline.home, { recursive: true, force: true });
+			try {
+				rmSync(offline.home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+			} catch (e) { teardown.errors.push(`scratch home: ${e}`); } // Windows: still in use by a program that is ending
 			teardown.scratchRemoved = !existsSync(offline.home);
 		}
 		meta.teardown = teardown;

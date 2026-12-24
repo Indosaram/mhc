@@ -75,7 +75,8 @@ def _run_node_template(template: str, args: dict, timeout: int = 90) -> tuple[in
             input=json.dumps(args),
             cwd=TEMPLATES_DIR,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
         return proc.returncode, proc.stdout, proc.stderr

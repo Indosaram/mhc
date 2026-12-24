@@ -23,4 +23,6 @@ if __name__ == "__main__":
         found = ".".join(str(part) for part in sys.version_info[:3])
         _ = sys.stderr.write(f"find-agent-sessions requires Python 3.11 or newer (found {found}); run it with python3.11+ or `uv run`.\n")
         raise SystemExit(2)
+    # Session text can hold characters a legacy code page (cp949, cp1252) cannot print.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     _ = runpy.run_module("agent_sessions.cli", run_name="__main__")
