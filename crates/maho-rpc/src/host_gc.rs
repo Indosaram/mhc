@@ -412,7 +412,18 @@ async fn socket_silence(socket: &str) -> Result<&'static str, &'static str> {
         Ok(Err(error)) => match error.kind() {
             std::io::ErrorKind::NotFound => Some("socket_absent"),
             std::io::ErrorKind::ConnectionRefused => match std::fs::symlink_metadata(socket) {
-                Ok(metadata) => metadata.file_type().is_socket().then_some("socket_refused"),
+                Ok(metadata) if metadata.file_type().is_socket() => {
+                    // macOS refuses a live listener's client too, when its backlog is full.
+                    let state = crate::socket_ownership::socket_entry_listener_state(
+                        socket,
+                        std::env::consts::OS,
+                        crate::socket_ownership::lsof_socket_holders,
+                    )
+                    .await;
+                    (state.verdict != crate::socket_ownership::ListenerVerdict::Live)
+                        .then_some("socket_refused")
+                }
+                Ok(_) => None,
                 Err(error) => {
                     (error.kind() == std::io::ErrorKind::NotFound).then_some("socket_absent")
                 }
@@ -711,6 +722,28 @@ mod tests {
         assert!(result.removed.is_empty());
         assert_eq!(result.kept[0].reason, "reachable");
         assert!(paths.dir.exists());
+    }
+    /// macOS refuses a connect to a full backlog as if nobody listened; `listen_owned` keeps the name lsof reports.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_listener_with_a_full_backlog_keeps_its_endpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("full.sock");
+        let _listener = crate::host_socket_bind::listen_owned(socket.to_str().unwrap()).unwrap();
+        let mut clients = Vec::new();
+        let full = loop {
+            assert!(clients.len() < 1024, "the backlog never filled");
+            match tokio::net::UnixStream::connect(&socket).await {
+                Ok(client) => clients.push(client),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(full.kind(), std::io::ErrorKind::ConnectionRefused);
+        let paths = endpoint(temp.path(), &socket.to_string_lossy());
+        let result = gc_host_endpoints(temp.path(), &HostGcOptions::default()).await;
+        assert!(result.removed.is_empty());
+        assert_eq!(result.kept[0].reason, "reachable");
+        assert!(socket.exists() && paths.dir.exists());
     }
     #[tokio::test]
     async fn a_live_generation_is_kept_and_an_unnamed_directory_is_unknown_identity() {

@@ -327,7 +327,6 @@ pub mod mcp_presenter_bindings;
 pub mod mcp_presenter_bootstrap;
 pub mod mcp_presenter_control;
 pub mod mcp_presenter_control_commands;
-pub mod mcp_presenter_control_start;
 pub mod mcp_presenter_enrollment;
 pub mod mcp_presenter_form_group;
 pub mod mcp_presenter_forms;
