@@ -561,7 +561,7 @@ async fn a_host_refuses_the_socket_of_a_live_listener_and_leaves_it_alone() {
     let error = error.to_string();
     for part in [
         format!("{listen}: address already in use by a live server"),
-        format!("host stop --socket \"{listen}\""),
+        format!("`mhc host stop --socket \"{listen}\"`"),
     ] {
         assert!(error.contains(&part), "{error}");
     }

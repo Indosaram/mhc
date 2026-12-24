@@ -171,7 +171,7 @@ pub(crate) fn address_in_use(socket_path: &str, evidence: &str) -> std::io::Erro
         std::io::ErrorKind::AddrInUse,
         format!(
             "{socket_path}: address already in use by a live server ({evidence}). Listen on another address, or end that server first; a shared host ends with `{} host stop --socket \"{socket_path}\"`.",
-            maho_core::config::app_name()
+            maho_core::config::app_command()
         ),
     )
 }
