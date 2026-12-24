@@ -7075,7 +7075,7 @@ impl HostListener {
         let address =
             crate::socket_transport::resolve_socket_transport_address(path, "win32", secret)
                 .map_err(std::io::Error::other)?;
-        let server = crate::host_lifecycle::win32_pipe::create_first_instance(&address)?;
+        let server = crate::host_lifecycle::win32_pipe::listen_first(path, &address)?;
         Ok((Self { address, server }, None))
     }
     async fn accept(&mut self) -> std::io::Result<HostStream> {
