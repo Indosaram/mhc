@@ -82,6 +82,9 @@ pub mod internal_process;
 pub mod kill_guard_command;
 #[path = "lane38_process_boundary_probe.rs"]
 pub mod lane38_process_boundary_probe;
+#[cfg(unix)]
+#[path = "launcher.rs"]
+pub mod launcher;
 #[path = "list_models.rs"]
 pub mod list_models;
 #[path = "management_http.rs"]
