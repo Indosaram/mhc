@@ -134,12 +134,13 @@ mod windows {
         ]
         .map(String::from);
         let cwd = std::env::temp_dir();
+        let timeout_ms = 60_000;
         let exec = exec_command(
             "cmd.exe",
             &args,
             &cwd,
             ExecOptions {
-                timeout_ms: Some(60_000),
+                timeout_ms: Some(timeout_ms),
                 ..Default::default()
             },
         );
@@ -148,12 +149,14 @@ mod windows {
                 .await
                 .expect("the grandchild must start")
                 .expect("accept the grandchild");
-            // From here the clock jumps to the next timer: the timeout comes now, never before.
+            // The timeout comes now, never before. A paused clock does not move by itself here: the
+            // reads of the child's pipes are blocking tasks, and those hold it.
             tokio::time::pause();
+            tokio::time::advance(Duration::from_millis(timeout_ms)).await;
+            tokio::time::resume();
             stream
         };
         let (result, mut stream) = tokio::join!(exec, grandchild);
-        tokio::time::resume();
         assert!(result.killed);
         let end = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut [0; 1]))
             .await
