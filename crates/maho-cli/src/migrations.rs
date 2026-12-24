@@ -213,7 +213,8 @@ pub fn migrate_auth_to_auth_json(
         })
         .collect();
     if moved.is_ok() && !api_keys.is_empty() {
-        moved = step(api_keys, &|| remove_api_keys(&settings));
+        let moving = api_keys.clone();
+        moved = step(api_keys, &|| remove_api_keys(&settings, &moving));
     }
     if let Err(error) = moved {
         warnings.push(format!(
@@ -273,7 +274,7 @@ fn move_credentials(
     let auth = agent.join("auth.json");
     let moving = agent.join(MOVING);
     let storage = maho_core::auth_storage::FileAuthStorageBackend::new(&auth.to_string_lossy());
-    let added = storage.with_lock(|current| {
+    let action = |current: Option<&str>| {
         let mut stored: Map<String, Value> = match current.map(str::trim) {
             None | Some("") => Map::new(),
             Some(text) => serde_json::from_str(text).map_err(|error| error.to_string())?,
@@ -315,29 +316,45 @@ fn move_credentials(
         };
         let added = added.into_iter().map(|legacy| legacy.provider).collect();
         Ok((added, next))
-    })?;
-    match fs::remove_file(&moving) {
+    };
+    // Still under the lock: a start between the two would find the note and, after a sign-out, sign in again.
+    storage.with_lock_then(action, || match fs::remove_file(&moving) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
             Err(format!("{}: {error}", moving.display()))
         }
-        _ => Ok(added),
-    }
+        _ => Ok(()),
+    })
 }
 
-fn remove_api_keys(settings: &Path) -> std::io::Result<()> {
-    let Some(mut value) = read_auth_source(settings)? else {
-        return Ok(());
-    };
-    let Some(object) = value.as_object_mut() else {
-        return Ok(());
-    };
-    if let Some(keys) = object.get_mut("apiKeys").and_then(Value::as_object_mut) {
-        keys.retain(|_, key| !key.is_string());
-        if keys.is_empty() {
-            object.remove("apiKeys");
+/// Takes the keys in `moved` out of the settings. A key that was added or changed since they were read stays for
+/// the next start.
+fn remove_api_keys(settings: &Path, moved: &[Legacy]) -> std::io::Result<()> {
+    let mut parsed = Ok(());
+    maho_core::settings_manager::with_path_lock(&settings.to_string_lossy(), &mut |current| {
+        let mut value: Value = match serde_json::from_str(current?) {
+            Ok(value) => value,
+            Err(error) => {
+                parsed = Err(error);
+                return None;
+            }
+        };
+        let keys = value.get_mut("apiKeys")?.as_object_mut()?;
+        let before = keys.len();
+        keys.retain(|provider, key| {
+            !moved
+                .iter()
+                .any(|legacy| legacy.provider == *provider && legacy.credential["key"] == *key)
+        });
+        if keys.len() == before {
+            return None;
         }
-    }
-    maho_support::replace_file(settings, &serde_json::to_vec_pretty(&value)?, None)
+        if keys.is_empty() {
+            value.as_object_mut()?.remove("apiKeys");
+        }
+        Some(format!("{value:#}"))
+    })
+    .map_err(std::io::Error::other)?;
+    Ok(parsed?)
 }
 
 pub fn migrate_sessions_from_agent_root(agent: &Path) -> std::io::Result<()> {
@@ -659,6 +676,60 @@ mod tests {
             read_json(&agent.path().join("auth.json")).expect("auth.json"),
             serde_json::json!({})
         );
+    }
+
+    #[test]
+    fn only_the_moved_keys_leave_the_settings() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let settings = agent.path().join("settings.json");
+        let moved: Vec<Legacy> = [("groq", "gsk"), ("openai", "old")]
+            .map(|(provider, key)| Legacy {
+                provider: provider.to_owned(),
+                credential: serde_json::json!({"type": "api_key", "key": key}),
+            })
+            .into();
+        // Changed since the keys were read: openai has a new key, xai is new.
+        fs::write(
+            &settings,
+            r#"{"apiKeys":{"groq":"gsk","openai":"new","xai":"x"},"theme":"dark"}"#,
+        )
+        .expect("settings.json");
+        remove_api_keys(&settings, &moved).expect("removed");
+        assert_eq!(
+            read_json(&settings).expect("settings.json"),
+            serde_json::json!({"apiKeys": {"openai": "new", "xai": "x"}, "theme": "dark"})
+        );
+    }
+
+    /// Another process that saves its settings must not lose them, nor bring the key back.
+    #[test]
+    fn keys_do_not_leave_settings_that_another_process_has_locked() {
+        const KEYS: &str = r#"{"apiKeys":{"groq":"gsk"}}"#;
+        let agent = tempfile::tempdir().expect("agent dir");
+        let path = |name: &str| agent.path().join(name);
+        fs::write(path("settings.json"), KEYS).expect("settings.json");
+        let held = maho_core::lockfile_policy::acquire_lock_sync(
+            &path("settings.json").to_string_lossy(),
+            0,
+        )
+        .expect("lock");
+
+        let (result, warnings) = migrate(agent.path());
+        assert!(result.expect("startup goes on").is_empty());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(
+            fs::read_to_string(path("settings.json")).expect("kept"),
+            KEYS
+        );
+        assert_eq!(
+            fs::read_to_string(path("auth.json")).expect("auth.json"),
+            "{}"
+        );
+
+        drop(held);
+        let (result, warnings) = migrate(agent.path());
+        assert_eq!(result.expect("migrated"), ["groq"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]

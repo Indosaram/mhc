@@ -30,7 +30,7 @@ mhc 开箱即默认采用保护隐私与安全的保守策略。所有与上游�
 - **遥测默认关闭。** 除非明确开启，否则不会向外发送任何使用数据、提示词、路径或归因标头。开启后，仅发送不敏感的运行时指标（工具耗时、模型名、错误码；绝不发送文件内容或提示词）。如需开启，请在 `~/.omo/omo.jsonc` 中配置 `"telemetry": { "enabled": true }`，或在 `~/.omo/agent/settings.json` 中配置 `"enableInstallTelemetry": true`。
 - **从不收集 GeoIP。** 即使开启遥测，也始终强制禁用 IP 地理位置解析（`$geoip_disable: true`）。
 - **人物画像默认关闭。** 长期记忆会提取项目与主用户的事实，但第三方人物画像（`people/<slug>/`）默认关闭；如需启用，可在 `~/.omo/omo.jsonc` 中配置 `"memory": { "people": { "enabled": true } }`。
-- **可选的 guarded 权限预设。** 默认预设与 OmO 相同，为 `full-access`。在 `settings.json` 中设置 `"permissionPreset": "guarded"`（或传 `--permission-preset guarded`）后，工具可自由访问项目目录与 mhc 自有目录（`~/.omo/agent`、会话、记忆）；在交互模式下，访问外部路径、凭据文件（`auth.json`）或系统临时目录根路径会提示用户确认；在非交互模式（`-p`）或子智能体任务中，外部访问会被拒绝并给出覆盖提示。
+- **可选的 guarded 权限预设。** 默认预设与 OmO 相同，为 `full-access`。在 `settings.json` 中设置 `"permissionPreset": "guarded"`（或传 `--permission-preset guarded`）后，工具可自由访问项目目录与 mhc 自有目录（`~/.omo/agent`、会话、记忆）；在交互模式下，访问外部路径、凭据文件（`auth.json` 及其旁边的旧凭据文件）或系统临时目录根路径会提示用户确认；在非交互模式（`-p`）或子智能体任务中，外部访问会被拒绝并给出覆盖提示。
 - **敏感环境变量清理。** 模型运行的命令（bash、后台会话、监视器及 eval 内核）看不到疑似密钥的变量，例如 `GH_TOKEN`、`*_TOKEN`、`*_API_KEY`、`*_SECRET`、`*_AUTH`、`DATABASE_URL`，因此仅靠 `GH_TOKEN` 登录的 `gh` 在其中处于未登录状态。可在 `settings.json` 中用 `"bashEnvPassthrough": ["GH_TOKEN"]` 放行指定变量，或用 `"bashEnvScrub": false` 关闭清理。若设置无法加载，bash、后台和监视器命令会被拒绝执行。
 - **可选 bash 沙箱。** 支持在 Linux（`bwrap`）和 macOS（`sandbox-exec`）上为 Shell 命令启用操作系统级写隔离保护；在 `settings.json` 中配置 `"bashSandbox": "auto"` 或 `"bashSandbox": "required"`（默认 `"off"`）。沙箱覆盖 bash、后台会话和监视器，不覆盖 eval 内核和 `!` 命令。Windows 没有沙箱，因此 `"required"` 会拒绝所有命令。
 - **桌面控制需手动开启。** 只有在会话中运行 `/computer on` 之后，模型才能操作本机桌面。

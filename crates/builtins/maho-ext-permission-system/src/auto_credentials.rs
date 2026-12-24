@@ -1,6 +1,6 @@
 //! Port of `permission-system/auto-credentials.ts` (senpi 903b8336): the credential-shaped path
 //! names the `auto` preset never approves. Distinct from `external_dir::is_credential_path`, which
-//! guards mhc's own `auth.json` for the `credential_file` permission.
+//! guards mhc's own credential files for the `credential_file` permission.
 
 use regex::Regex;
 use std::sync::LazyLock;
@@ -14,7 +14,7 @@ static CREDENTIAL_PATH_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"(?i)(^|[/\\=])id_(rsa|dsa|ecdsa|ed25519)(\.pub)?$",
         r"(?i)\.(pem|key|p12|pfx|jks|keystore|kdbx|ppk|asc|gpg)$",
         r"(?i)(^|[/\\=])\.?credentials(\.json|\.toml|\.tfrc\.json)?$",
-        r"(?i)(^|[/\\=])auth\.json$",
+        r"(?i)(^|[/\\=])(o?auth|\.?legacy-credentials(-moving)?)\.json(\.migrated)?$",
         r"(?i)(^|[/\\=])(\.[a-z]+_history|fish_history)$",
         r"(?i)(^|[/\\=])\.m2[/\\]settings\.xml$",
         r"(?i)(^|[/\\])Library[/\\]Keychains([/\\]|$)",
