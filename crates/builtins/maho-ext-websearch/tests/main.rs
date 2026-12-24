@@ -17,5 +17,7 @@ mod native_render;
 mod provider_source_config;
 #[path = "public_and_paged_search.rs"]
 mod public_and_paged_search;
+#[path = "socks_proxy.rs"]
+mod socks_proxy;
 #[path = "sync_v2026_11_19_5.rs"]
 mod sync_v2026_11_19_5;

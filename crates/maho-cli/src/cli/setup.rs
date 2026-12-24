@@ -2,6 +2,8 @@
 //! process environment senpi's entry modules assign at startup.
 use std::collections::HashMap;
 
+use maho_core::system_proxy::{SystemProxy, apply_system_proxy};
+
 /// senpi `main.ts` `offlineMode`: `--offline` or a truthy brand-prefixed `OFFLINE`.
 pub fn is_offline_mode(argv: &[String], env: &HashMap<String, String>) -> bool {
     argv.iter().any(|arg| arg == "--offline")
@@ -63,13 +65,15 @@ fn python_pycache_prefix(env: &HashMap<String, String>) -> Option<String> {
 }
 
 /// senpi `main.ts:944-945`: `applyHttpProxySettings(bootstrapSettingsManager.getGlobalSettings().httpProxy)`
-/// over settings created with `projectTrusted: false`.
+/// over settings created with `projectTrusted: false`. The environment wins over the setting, and
+/// `read_system` is asked only when neither names a proxy.
 pub fn bootstrap_http_proxy_env(
     argv: &[String],
     cwd: &str,
     agent_dir: &str,
     home_dir: &str,
     env: &HashMap<String, String>,
+    read_system: impl FnOnce() -> Result<Option<SystemProxy>, String>,
 ) -> Result<HashMap<String, String>, String> {
     let settings =
         maho_core::settings_manager::SettingsManager::create(cwd, agent_dir, home_dir, false);
@@ -84,6 +88,11 @@ pub fn bootstrap_http_proxy_env(
         argv.iter().any(|arg| arg == "--multi-session"),
         &mut next,
     )?;
+    if let Err(error) = apply_system_proxy(&mut next, read_system) {
+        eprintln!(
+            "[proxy] the system proxy settings could not be read, connecting directly: {error}"
+        );
+    }
     Ok(next)
 }
 
@@ -268,6 +277,7 @@ mod tests {
             &agent,
             &home,
             &env(&[("HTTPS_PROXY", "http://existing:1")]),
+            || panic!("the environment names a proxy"),
         )
         .expect("proxy applied");
         assert_eq!(
@@ -278,5 +288,56 @@ mod tests {
             next.get("HTTPS_PROXY").map(String::as_str),
             Some("http://existing:1")
         );
+    }
+
+    #[test]
+    fn environment_beats_setting_beats_system() {
+        let root = tempfile::tempdir().expect("temp root");
+        let path = root.path().to_string_lossy();
+        let settings = root.path().join("settings.json");
+        let system = || {
+            Ok(maho_core::system_proxy::parse_windows_proxy(
+                "system.local:1",
+                "*.corp",
+            ))
+        };
+        let start = |env: &HashMap<String, String>| {
+            bootstrap_http_proxy_env(&[], &path, &path, &path, env, system).expect("proxy applied")
+        };
+        let direct = ".corp,localhost,127.0.0.1,::1";
+
+        std::fs::write(&settings, "{}").expect("settings");
+        assert_eq!(
+            start(&HashMap::new()),
+            env(&[
+                ("HTTP_PROXY", "http://system.local:1"),
+                ("HTTPS_PROXY", "http://system.local:1"),
+                ("NO_PROXY", direct),
+            ])
+        );
+
+        std::fs::write(&settings, r#"{"httpProxy":"http://setting.local:1"}"#).expect("settings");
+        assert_eq!(
+            start(&HashMap::new()),
+            env(&[
+                ("HTTP_PROXY", "http://setting.local:1"),
+                ("HTTPS_PROXY", "http://setting.local:1"),
+            ])
+        );
+
+        let mine = env(&[("all_proxy", "socks5h://mine.local:1")]);
+        assert_eq!(start(&mine), mine);
+    }
+
+    #[test]
+    fn unreadable_system_settings_do_not_stop_the_start() {
+        let root = tempfile::tempdir().expect("temp root");
+        let path = root.path().to_string_lossy();
+        let before = env(&[("KEEP", "1")]);
+        let next = bootstrap_http_proxy_env(&[], &path, &path, &path, &before, || {
+            Err("unreadable".to_owned())
+        })
+        .expect("start goes on");
+        assert_eq!(next, before);
     }
 }

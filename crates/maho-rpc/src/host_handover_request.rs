@@ -81,25 +81,12 @@ fn begin_handover_command_with(
     } else {
         std::env::consts::OS
     };
-    let mut env = std::collections::BTreeMap::<String, String>::new();
-    for (name, value) in std::env::vars() {
-        if crate::host_daemon_env::daemon_env_is_allowed(&name, platform) {
-            env.insert(name, value);
-        }
-    }
-    for (name, value) in &options.env {
-        if !crate::host_daemon_env::daemon_env_is_allowed(name, platform) {
-            continue;
-        }
-        match value {
-            Some(value) => {
-                env.insert(name.clone(), value.clone());
-            }
-            None => {
-                env.remove(name);
-            }
-        }
-    }
+    let env = crate::host_spawn_environment::daemon_environment(
+        &std::env::vars().collect(),
+        &options.env.clone().into_iter().collect(),
+        &std::collections::BTreeMap::new(),
+        platform,
+    );
     let launch = crate::host_launch::default_host_launch(&[])?;
     let engine = maho_core::engine_build_identity::engine_build_identity();
     let mut command = json!({"type":BEGIN_HANDOVER_COMMAND,"operation_id":terms.operation_id,"if_instance_id":terms.if_instance_id,"if_generation":terms.if_generation,"target_runtime_build_id":terms.target_runtime_build_id,"target_engine":{"text":engine.text,"ordinal":engine.ordinal},"launch":{"command":launch.command,"args":launch.args,"reports_startup":true},"host_args":options.host_args,"env":env});

@@ -248,6 +248,7 @@ pub mod stall_warning;
 pub mod startup_branch_join;
 pub mod stop_resume_directive;
 pub mod subscription_limits;
+pub mod system_proxy;
 pub mod telemetry;
 pub mod terminal_settings;
 pub mod thinking_levels;

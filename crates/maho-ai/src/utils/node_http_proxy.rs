@@ -138,7 +138,8 @@ fn get_proxy_for_url(target: &Url, env: Option<&ProviderEnv>) -> String {
     proxy
 }
 
-pub const UNSUPPORTED_PROXY_PROTOCOL_MESSAGE: &str = "Unsupported proxy protocol. SOCKS and PAC proxy URLs are not supported; use an HTTP or HTTPS proxy URL.";
+pub const UNSUPPORTED_PROXY_PROTOCOL_MESSAGE: &str =
+    "Unsupported proxy protocol. Use an http, https, socks5 or socks5h proxy URL.";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProxyUrlError {
@@ -148,7 +149,7 @@ pub enum ProxyUrlError {
     UnsupportedProtocol { protocol: String },
 }
 
-/// Resolves the HTTP(S) proxy for `target_url` from `*_proxy`/`all_proxy`/`no_proxy`.
+/// Resolves the HTTP(S) or SOCKS5 proxy for `target_url` from `*_proxy`/`all_proxy`/`no_proxy`.
 /// An unparseable target yields `Ok(None)`, as in TS.
 pub fn resolve_http_proxy_url_for_target(
     target_url: &str,
@@ -172,7 +173,7 @@ pub fn resolve_http_proxy_url_for_target(
         reason: error.to_string(),
     })?;
     match proxy_url.scheme() {
-        "http" | "https" => Ok(Some(proxy_url)),
+        "http" | "https" | "socks5" | "socks5h" => Ok(Some(proxy_url)),
         other => Err(ProxyUrlError::UnsupportedProtocol {
             protocol: format!("{other}:"),
         }),
@@ -244,20 +245,24 @@ mod tests {
         );
     }
 
-    // node-http-proxy.test.ts: "rejects SOCKS and PAC proxy URLs explicitly"
+    // node-http-proxy.test.ts: "rejects SOCKS and PAC proxy URLs explicitly". mhc accepts SOCKS5.
     #[test]
-    fn rejects_socks_and_pac_proxy_urls_explicitly() {
-        let scoped = env(&[("HTTPS_PROXY", "socks5://proxy.example:1080")]);
-        let error = resolve_http_proxy_url_for_target(
-            "https://bedrock-runtime.us-east-1.amazonaws.com",
-            Some(&scoped),
-        )
-        .expect_err("socks");
-        assert!(
-            error
-                .to_string()
-                .contains(UNSUPPORTED_PROXY_PROTOCOL_MESSAGE)
-        );
+    fn rejects_socks4_and_pac_proxy_urls_explicitly() {
+        for (proxy, protocol) in [
+            ("socks4://proxy.example:1080", "socks4:"),
+            ("pac+http://proxy.example/proxy.pac", "pac+http:"),
+        ] {
+            let scoped = env(&[("HTTPS_PROXY", proxy)]);
+            let error = resolve_http_proxy_url_for_target(
+                "https://bedrock-runtime.us-east-1.amazonaws.com",
+                Some(&scoped),
+            )
+            .expect_err(proxy);
+            assert_eq!(
+                error.to_string(),
+                format!("{UNSUPPORTED_PROXY_PROTOCOL_MESSAGE} Got {protocol}")
+            );
+        }
     }
 
     // node-http-proxy.test.ts: "handles subdomain wildcards, IPv6, and ports in NO_PROXY"
@@ -399,16 +404,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_socks_proxies() {
-        let socks = env(&[
-            ("https_proxy", "socks5://127.0.0.1:1080"),
-            ("no_proxy", "none.invalid"),
-        ]);
-        let error = resolve_http_proxy_url_for_target("https://api.example.com", Some(&socks))
-            .expect_err("socks");
-        assert_eq!(
-            error.to_string(),
-            format!("{UNSUPPORTED_PROXY_PROTOCOL_MESSAGE} Got socks5:")
-        );
+    fn accepts_socks5_proxies() {
+        for proxy in ["socks5://127.0.0.1:1080", "socks5h://127.0.0.1:1080"] {
+            let scoped = env(&[("https_proxy", proxy), ("no_proxy", "none.invalid")]);
+            let resolved =
+                resolve_http_proxy_url_for_target("https://api.example.com", Some(&scoped))
+                    .expect("proxy setting")
+                    .expect("a proxy");
+            assert_eq!(resolved.as_str(), proxy);
+        }
     }
 }
