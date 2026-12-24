@@ -341,7 +341,7 @@ pub async fn run(
         mut transcript,
     } = mount_screen(
         &session,
-        &mode.extension_ui.sender,
+        &mode.extension_ui,
         if fullscreen {
             TuiMode::Fullscreen
         } else {
@@ -708,7 +708,7 @@ pub async fn run(
                     screen.after_terminal_stop(&mut terminal, true);
                     screen.base_mut().reset_for_stop();
                     mouse_enabled = next_mouse_enabled;
-                    let mounted = mount_screen(&session, &mode.extension_ui.sender, next_mode, mode.active_theme().clone(), screen.base().get_show_hardware_cursor(), &right_click_paste, &document_lines, &dock_lines, &rendered);
+                    let mounted = mount_screen(&session, &mode.extension_ui, next_mode, mode.active_theme().clone(), screen.base().get_show_hardware_cursor(), &right_click_paste, &document_lines, &dock_lines, &rendered);
                     (screen, component, transcript) = (mounted.screen, mounted.component, mounted.transcript);
                     fullscreen = next_mode == TuiMode::Fullscreen;
                     screen.base_mut().prepare_start();
@@ -911,7 +911,7 @@ pub async fn run(
         screen.base_mut().finish_stop_output(&mut terminal, true);
         screen.after_terminal_stop(&mut terminal, true);
         screen.base_mut().reset_for_stop();
-        screen = mount_screen(&session, &mode.extension_ui.sender, TuiMode::Regular, mode.active_theme().clone(), show_hardware_cursor, &right_click_paste, &document_lines, &dock_lines, &rendered).screen;
+        screen = mount_screen(&session, &mode.extension_ui, TuiMode::Regular, mode.active_theme().clone(), show_hardware_cursor, &right_click_paste, &document_lines, &dock_lines, &rendered).screen;
         screen.base_mut().set_clear_on_shrink(clear_on_shrink);
         fullscreen = false;
         rendered.borrow_mut().0 = mode.render(usize::from(terminal.columns()));
@@ -1075,19 +1075,15 @@ fn fullscreen_scrollbar(
 
 /// Opens a clicked link; when nothing can open it, the reason and the link are shown as a warning.
 fn link_opener<E: std::fmt::Display>(
-    ui_requests: tokio::sync::mpsc::UnboundedSender<
-        maho_interactive::interactive_extension_ui::UiRequest,
-    >,
+    ui: Arc<maho_interactive::interactive_extension_ui::InteractiveExtensionUi>,
     open: impl Fn(&str) -> Result<(), E> + 'static,
 ) -> maho_tui::tui_alt_screen::OpenUrlFn {
     Rc::new(move |url| {
         if let Err(error) = open(url) {
-            // The channel closes with the interactive mode, when nobody can read the warning.
-            let _ = ui_requests.send(
-                maho_interactive::interactive_extension_ui::UiRequest::Notify(
-                    format!("Could not open the link: {error}. {url}"),
-                    maho_ext_api::NotificationType::Warning,
-                ),
+            maho_ext_api::ExtensionUi::notify(
+                ui.as_ref(),
+                &format!("Could not open the link: {error}. {url}"),
+                maho_ext_api::NotificationType::Warning,
             );
         }
     })
@@ -1098,9 +1094,7 @@ fn link_opener<E: std::fmt::Display>(
 #[allow(clippy::too_many_arguments)]
 fn mount_screen(
     session: &maho_core::agent_session::AgentSession,
-    ui_requests: &tokio::sync::mpsc::UnboundedSender<
-        maho_interactive::interactive_extension_ui::UiRequest,
-    >,
+    ui: &Arc<maho_interactive::interactive_extension_ui::InteractiveExtensionUi>,
     tui_mode: maho_interactive::tui_renderer::TuiMode,
     theme: maho_interactive::theme::Theme,
     show_hardware_cursor: bool,
@@ -1126,25 +1120,25 @@ fn mount_screen(
     // through the platform clipboard (flashing the real outcome) and honors fullscreenCopyOnSelect.
     if let maho_interactive::tui_renderer::InteractiveTui::Fullscreen(alt) = &mut screen {
         alt.set_open_url(Some(link_opener(
-            ui_requests.clone(),
+            ui.clone(),
             crate::utils::open_browser::open_browser,
         )));
         let paste = right_click_paste.clone();
         alt.set_on_right_click_paste(Some(Rc::new(move || paste.set(true))));
-        let ui_requests = ui_requests.clone();
+        let ui = ui.clone();
         alt.set_copy_selection_with_error(Some(Rc::new(move |text: String| {
             let (sender, receiver) = std::sync::mpsc::channel();
-            let ui_requests = ui_requests.clone();
+            let ui = ui.clone();
             std::thread::spawn(move || {
                 let copied = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .map_err(|error| error.to_string())
                     .and_then(|runtime| runtime.block_on(crate::utils::clipboard::copy_text(&text)))
-                    .and_then(|copy| {
+                    .map(|copy| {
                         maho_interactive::interactive_extension_ui::hand_copy_to_terminal(
                             &copy,
-                            &ui_requests,
+                            |request| ui.queue(request),
                         )
                     });
                 // The flash says "Copied!" for `Ok` only; a notice replaces that claim.
@@ -1618,12 +1612,15 @@ mod tests {
 
     #[test]
     fn a_link_that_cannot_be_opened_is_shown_with_the_reason() {
-        use maho_interactive::interactive_extension_ui::UiRequest;
-        let (sender, mut requests) = tokio::sync::mpsc::unbounded_channel();
-        link_opener(sender.clone(), |_| Ok::<(), String>(()))("https://example.com/a");
+        use maho_interactive::interactive_extension_ui::{InteractiveExtensionUi, UiRequest};
+        let (ui, mut requests) = InteractiveExtensionUi::channel(maho_ext_api::Theme::default());
+        let (woken, wakes) = std::sync::mpsc::channel();
+        ui.set_request_wake(Arc::new(move || woken.send(()).expect("count the wake")));
+        link_opener(ui.clone(), |_| Ok::<(), String>(()))("https://example.com/a");
         assert!(requests.try_recv().is_err(), "an opened link shows nothing");
+        assert!(wakes.try_recv().is_err(), "nothing to show, no wake");
 
-        link_opener(sender, |_| Err("xdg-open was not found"))("https://example.com/a");
+        link_opener(ui, |_| Err("xdg-open was not found"))("https://example.com/a");
         match requests.try_recv() {
             Ok(UiRequest::Notify(message, kind)) => {
                 assert_eq!(
@@ -1635,6 +1632,7 @@ mod tests {
             _ => panic!("expected a warning"),
         }
         assert!(requests.try_recv().is_err(), "one click, one warning");
+        wakes.try_recv().expect("the loop is woken to show it");
     }
 
     async fn bounded<T>(work: impl Future<Output = T>) -> T {

@@ -1,8 +1,10 @@
 //! The Windows containment handle for one tool child generation (senpi#3566, plan todo 4): a Job Object the server
 //! creates and keeps, so the child's process tree can be terminated even after the child itself is gone.
 //!
-//! The job is created with `KILL_ON_JOB_CLOSE | BREAKAWAY_OK`: closing the server's handle ends every member, and a
-//! launch that explicitly asked to be detached can leave the job with `CREATE_BREAKAWAY_FROM_JOB`. Membership evidence
+//! `WindowsJob::create` sets `KILL_ON_JOB_CLOSE | BREAKAWAY_OK`: closing the server's handle ends every member, and a
+//! launch that explicitly asked to be detached can leave the job with `CREATE_BREAKAWAY_FROM_JOB`. The launcher uses
+//! `create_without_children` (`KILL_ON_JOB_CLOSE | SILENT_BREAKAWAY_OK`): only the process put in the job ends with it,
+//! and whatever that process starts is outside. Membership evidence
 //! is creation-time (`command_started`); the process-id listing here only confirms, never refutes. Upstream reaches
 //! kernel32 through `bun:ffi`; here `RealKernel32Job` calls it through `windows-sys` (Windows builds only), and every
 //! other platform has no kernel (`load_kernel32_job` is `None`), exactly as upstream on non-win32.

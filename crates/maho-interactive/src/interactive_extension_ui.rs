@@ -93,8 +93,8 @@ pub enum UiRequest {
         private: PrivateDialog,
     },
     Notify(String, NotificationType),
-    /// The OSC 52 sequence of a copy that ran off the render loop, which alone may write to the
-    /// terminal. See [`hand_copy_to_terminal`].
+    /// The OSC 52 sequence of a copy that ran off the render loop, which alone writes to the
+    /// terminal while it runs. See [`hand_copy_to_terminal`].
     ClipboardSequence(String),
     Widget(String, Option<WidgetContent>, ExtensionWidgetOptions),
     Header(Option<ComponentFactory>),
@@ -142,18 +142,27 @@ pub enum UiRequest {
     ResetExtensionUi,
 }
 
-/// Finishes a copy made off the render loop: queues its terminal half and returns the notice to
-/// show instead of a success message, if there is one.
+/// Finishes a copy made off the render loop: sends its terminal half and returns the notice to show
+/// instead of a success message, if there is one. `queue` hands a request to the render loop and
+/// reports whether there is one; print mode has none, and the terminal is then written directly.
 pub fn hand_copy_to_terminal(
     copy: &maho_core::utils::clipboard::TextCopy,
-    requests: &tokio::sync::mpsc::UnboundedSender<UiRequest>,
-) -> Result<Option<String>, String> {
-    if let Some(sequence) = copy.osc52() {
-        requests
-            .send(UiRequest::ClipboardSequence(sequence.to_owned()))
-            .map_err(|_| "Interactive UI request channel is closed".to_owned())?;
+    queue: impl FnOnce(UiRequest) -> bool,
+) -> Option<String> {
+    hand_copy(copy, queue, maho_core::output_guard::write_raw_stdout)
+}
+
+fn hand_copy(
+    copy: &maho_core::utils::clipboard::TextCopy,
+    queue: impl FnOnce(UiRequest) -> bool,
+    write: impl FnOnce(&str),
+) -> Option<String> {
+    if let Some(sequence) = copy.osc52()
+        && !queue(UiRequest::ClipboardSequence(sequence.to_owned()))
+    {
+        write(sequence);
     }
-    Ok(copy.notice().map(str::to_owned))
+    copy.notice().map(str::to_owned)
 }
 
 pub struct InteractiveExtensionUi {
@@ -201,9 +210,15 @@ impl Drop for BlockedHostDialog {
 
 impl InteractiveExtensionUi {
     fn send(&self, request: UiRequest) {
-        if self.sender.send(request).is_ok() {
+        self.queue(request);
+    }
+    /// Queues a request and wakes the host for it. `false` when the interactive mode is gone.
+    pub fn queue(&self, request: UiRequest) -> bool {
+        let queued = self.sender.send(request).is_ok();
+        if queued {
             self.wake_sender();
         }
+        queued
     }
     /// Installs the host's wake callback (the interactive entry's parked-waker signal).
     pub fn set_request_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
@@ -863,8 +878,24 @@ mod tests {
                 true,
             ),
         ] {
-            let (sender, mut requests) = tokio::sync::mpsc::unbounded_channel();
-            assert_eq!(hand_copy_to_terminal(&copy, &sender), Ok(notice));
+            let (ui, mut requests) = InteractiveExtensionUi::channel(Theme::default());
+            let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            ui.set_request_wake(Arc::new({
+                let wakes = wakes.clone();
+                move || {
+                    wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }));
+            let queue = |request| ui.queue(request);
+            let shown = hand_copy(&copy, queue, |_| {
+                panic!("the render loop owns the terminal")
+            });
+            assert_eq!(shown, notice);
+            assert_eq!(
+                wakes.load(std::sync::atomic::Ordering::SeqCst),
+                usize::from(queued),
+                "{copy:?}"
+            );
             match requests.try_recv() {
                 Ok(UiRequest::ClipboardSequence(sequence)) => {
                     assert!(queued, "{copy:?}");
@@ -873,6 +904,17 @@ mod tests {
                 Ok(_) => panic!("{copy:?} queued another request"),
                 Err(_) => assert!(!queued, "{copy:?}"),
             }
+
+            // Without a render loop the terminal is written directly, and the copy stays a success.
+            drop(requests);
+            let mut written = String::new();
+            let shown = hand_copy(
+                &copy,
+                |request| ui.queue(request),
+                |text| written.push_str(text),
+            );
+            assert_eq!(shown, notice);
+            assert_eq!(written, if queued { osc52.as_str() } else { "" });
         }
     }
 

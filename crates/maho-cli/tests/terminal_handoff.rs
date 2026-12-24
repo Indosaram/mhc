@@ -25,6 +25,23 @@ fg
 printf '\nENDED %s;\n' "$?"
 "#;
 
+/// `program` in `home`, with nothing of the user's environment but `PATH`.
+fn isolated(program: &str, home: &Path) -> CommandBuilder {
+    let native = home.join(".omo/agent/omo-senpi/omo-native");
+    std::fs::create_dir_all(&native).expect("isolated omo state");
+    for done in [home.join(".omo"), native] {
+        std::fs::write(done.join("onboarding-completed"), "{}\n")
+            .expect("onboarding already complete");
+    }
+    let mut command = CommandBuilder::new(program);
+    command.env_clear();
+    command.env("PATH", std::env::var_os("PATH").unwrap_or_default());
+    command.env("HOME", home);
+    command.env("TERM", "xterm-256color");
+    command.cwd(home);
+    command
+}
+
 struct Session {
     output: Receiver<Vec<u8>>,
     unread: Vec<u8>,
@@ -35,9 +52,15 @@ struct Session {
 
 impl Session {
     fn start(home: &Path, editor: &str) -> Self {
-        std::fs::create_dir_all(home.join(".omo")).expect("isolated omo state");
-        std::fs::write(home.join(".omo/onboarding-completed"), "{}\n")
-            .expect("onboarding already complete");
+        let mut command = isolated("/bin/sh", home);
+        command.env("VISUAL", editor);
+        command.args(["-c", JOB_SHELL, "sh", env!("CARGO_BIN_EXE_mhc")]);
+        command.args(["--offline", "--no-session", "--no-approve"]);
+        command.args(["--model", "openai/gpt-4o"]);
+        Self::run(command)
+    }
+
+    fn run(command: CommandBuilder) -> Self {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 40,
@@ -46,17 +69,7 @@ impl Session {
                 pixel_height: 0,
             })
             .expect("terminal");
-        let mut command = CommandBuilder::new("/bin/sh");
-        command.env_clear();
-        command.env("PATH", std::env::var_os("PATH").unwrap_or_default());
-        command.env("HOME", home);
-        command.env("TERM", "xterm-256color");
-        command.env("VISUAL", editor);
-        command.cwd(home);
-        command.args(["-c", JOB_SHELL, "sh", env!("CARGO_BIN_EXE_mhc")]);
-        command.args(["--offline", "--no-session", "--no-approve"]);
-        command.args(["--model", "openai/gpt-4o"]);
-        let shell = pair.slave.spawn_command(command).expect("shell");
+        let shell = pair.slave.spawn_command(command).expect("command");
         // The master ends only when no other handle to the terminal is open.
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().expect("reader");
@@ -179,4 +192,28 @@ fn ctrl_c_in_the_external_editor_does_not_end_the_session() {
     .expect("signal");
     session.until("LEFT ");
     assert_eq!(session.until(";"), "0");
+}
+
+/// Print mode has no render loop to hand the sequence to. Linux only: elsewhere the copy would also
+/// replace the clipboard of whoever runs the tests.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_copy_in_print_mode_reaches_the_terminal_of_a_remote_session() {
+    let home = tempfile::tempdir().expect("home");
+    let mut command = isolated(env!("CARGO_BIN_EXE_mhc"), home.path());
+    command.env("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22");
+    command.env("OPENAI_API_KEY", "unused");
+    command.args(["-p", "--offline", "--no-session", "--no-approve"]);
+    command.args(["--model", "openai/gpt-4o"]);
+    command.args(["/todo append copied task", "/todo copy"]);
+    let mut session = Session::run(command);
+    session.until("\x1b]52;c;");
+    let encoded = session.until("\x07");
+    use base64::Engine;
+    let copied = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .expect("base64");
+    let copied = String::from_utf8(copied).expect("text");
+    assert!(copied.contains("copied task"), "{copied}");
+    assert!(session.shell.wait().expect("exit status").success());
 }

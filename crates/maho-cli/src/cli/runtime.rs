@@ -1076,6 +1076,8 @@ pub async fn run(mut parsed: Args, input_end: maho_rpc::rpc_mode::InputEnd) -> R
                 Ok(code)
             }
             AppMode::Print | AppMode::Json => {
+                // Nothing draws here. The closed queue makes a copy write to the terminal itself.
+                drop(widget_requests);
                 session
                     .bind_extensions(maho_core::agent_session::ExtensionBindings {
                         mode: Some(if mode == AppMode::Json {

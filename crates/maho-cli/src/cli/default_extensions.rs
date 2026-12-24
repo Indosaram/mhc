@@ -1059,10 +1059,10 @@ impl Extension for Todo {
                 Box::pin(async move {
                     super::super::utils::clipboard::copy_text(&text)
                         .await
-                        .and_then(|copy| {
+                        .map(|copy| {
                             maho_interactive::interactive_extension_ui::hand_copy_to_terminal(
                                 &copy,
-                                &ui_requests,
+                                |request| ui_requests.send(request).is_ok(),
                             )
                         })
                         .map_err(ExtensionFailure::new)

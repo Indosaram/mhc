@@ -167,11 +167,9 @@ async fn runs_isolated(test: &str, dir: &std::path::Path, exit_code: i32) -> boo
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     for (key, _) in std::env::vars_os() {
-        if key
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("SENPI_RPC_")
-        {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        // An inherited agent folder would win over the one below `HOME`.
+        if name.starts_with("SENPI_RPC_") || name.ends_with("_CODING_AGENT_DIR") {
             command.env_remove(key);
         }
     }

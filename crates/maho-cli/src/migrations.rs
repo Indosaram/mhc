@@ -112,7 +112,7 @@ fn write_json(path: &Path, value: &Value, newline: bool) -> std::io::Result<()> 
     if newline {
         text.push('\n');
     }
-    fs::write(path, text)
+    maho_support::replace_file(path, text.as_bytes(), None)
 }
 /// The JSON of a file an older version kept credentials in, `None` when there is no file. Every error
 /// names the file.
