@@ -444,6 +444,128 @@ async fn login_api_key_saves_credential_and_logout_removes_it() {
     );
 }
 
+const LOGIN_URL: &str = "https://login.example.com/authorize?state=1&scope=2";
+
+/// A browser login that shows its page, waits for the code and then fails.
+struct BrowserLogin;
+
+#[async_trait::async_trait]
+impl maho_ai::auth::types::OAuthAuth for BrowserLogin {
+    fn name(&self) -> &str {
+        "Offline browser login"
+    }
+
+    async fn login(
+        &self,
+        interaction: &maho_ai::auth::types::ProviderAuthInteraction,
+    ) -> anyhow::Result<maho_ai::auth::types::OAuthCredential> {
+        use maho_ai::auth::types::{AuthEvent, AuthPrompt, AuthPromptKind};
+        interaction.notify(AuthEvent::AuthUrl {
+            url: LOGIN_URL.into(),
+            instructions: None,
+        });
+        interaction.notify(AuthEvent::Progress {
+            message: "Waiting for the browser".into(),
+        });
+        interaction
+            .prompt(AuthPrompt {
+                kind: AuthPromptKind::ManualCode {
+                    message: "Paste the code".into(),
+                    placeholder: None,
+                },
+                signal: None,
+            })
+            .await?;
+        anyhow::bail!("this fixture has no credential")
+    }
+
+    async fn refresh(
+        &self,
+        _: &maho_ai::auth::types::OAuthCredential,
+        _: &maho_ai::utils::abort::AbortSignal,
+    ) -> anyhow::Result<maho_ai::auth::types::OAuthCredential> {
+        anyhow::bail!("this fixture cannot refresh")
+    }
+
+    async fn to_auth(
+        &self,
+        _: &maho_ai::auth::types::OAuthCredential,
+    ) -> anyhow::Result<maho_ai::auth::types::ModelAuth> {
+        Ok(Default::default())
+    }
+}
+
+/// Runs [`BrowserLogin`] with an opener that answers `opened`; returns the dialog while it waits
+/// for the code and every URL the whole login opened.
+async fn browser_login(opened: Result<(), String>) -> (String, Vec<String>) {
+    use maho_interactive::interactive_mode::AuthLifecycleEvent;
+    use maho_tui::tui::Component;
+    let (mut mode, _directory, session) = native_mode_with_session_and_provider_retaining_session(
+        None,
+        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+        "faux",
+        "faux-1",
+        false,
+    );
+    session
+        .model_registry()
+        .model_runtime
+        .clone()
+        .register_provider(
+            "faux",
+            maho_core::provider_composer::ProviderConfigInput {
+                oauth: Some(std::sync::Arc::new(BrowserLogin)),
+                ..Default::default()
+            },
+        )
+        .expect("register the browser login");
+    let urls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = urls.clone();
+    mode.set_open_browser_for_test(std::rc::Rc::new(move |url| {
+        seen.borrow_mut().push(url.to_owned());
+        opened.clone()
+    }));
+    let mut events = mode.subscribe_auth_lifecycle();
+    mode.enqueue_submission(
+        &maho_interactive::interactive_mode::internal_command("/login-provider faux oauth"),
+        None,
+    );
+    mode.dispatch_submission().await.expect("login");
+    next_auth_lifecycle_event(&mut mode, &mut events, |event| {
+        matches!(event, AuthLifecycleEvent::PromptReady)
+    })
+    .await;
+    let screen = maho_tools::ansi::strip_ansi(&mode.render(160).join("\n"));
+    mode.handle_input("code");
+    mode.handle_input("\r");
+    next_auth_lifecycle_event(&mut mode, &mut events, |event| {
+        matches!(event, AuthLifecycleEvent::LoginCompleted { .. })
+    })
+    .await;
+    let urls = urls.borrow().clone();
+    (screen, urls)
+}
+
+#[tokio::test]
+async fn a_browser_login_opens_its_page_exactly_once() {
+    let (screen, urls) = browser_login(Ok(())).await;
+    assert_eq!(urls, [LOGIN_URL]);
+    assert!(screen.contains(LOGIN_URL), "{screen}");
+    assert!(!screen.contains("Could not open"), "{screen}");
+}
+
+#[tokio::test]
+async fn a_browser_login_without_an_opener_shows_the_link_and_the_reason() {
+    let (screen, urls) = browser_login(Err("xdg-open was not found".into())).await;
+    assert_eq!(urls, [LOGIN_URL]);
+    assert!(screen.contains(LOGIN_URL), "{screen}");
+    assert!(
+        screen.contains("Could not open the browser: xdg-open was not found."),
+        "{screen}"
+    );
+    assert!(screen.contains("Paste the code"), "{screen}");
+}
+
 struct UnconfirmedChatGptRevocation;
 
 #[async_trait::async_trait]
