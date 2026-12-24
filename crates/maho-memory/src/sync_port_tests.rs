@@ -11,9 +11,14 @@ struct Machine {
 
 fn machine(name: &str) -> Machine {
     let dir = tempfile::tempdir().expect("dir");
+    // The temporary folder of macOS is behind the link /var, and a memory bank refuses links in its path.
+    #[cfg(unix)]
+    let base = dir.path().canonicalize().expect("canonical");
+    #[cfg(not(unix))]
+    let base = dir.path();
     let ctx = SyncContext {
-        root: dir.path().join("memory"),
-        data_dir: dir.path().join("mnemopi"),
+        root: base.join("memory"),
+        data_dir: base.join("mnemopi"),
         machine: name.to_owned(),
     };
     let store = MemoryStore::new(&ctx.root, ID);
