@@ -164,6 +164,18 @@ pub async fn run_public_proxy(
     Ok(())
 }
 
+/// A live server answers on `socket_path`, so no second one starts there: `evidence` says how that was seen.
+#[cfg(any(unix, windows))]
+pub(crate) fn address_in_use(socket_path: &str, evidence: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        format!(
+            "{socket_path}: address already in use by a live server ({evidence}). Listen on another address, or end that server first; a shared host ends with `{} host stop --socket \"{socket_path}\"`.",
+            maho_core::config::app_name()
+        ),
+    )
+}
+
 /// One entry's identity including its change time: a rebind at the same inode still moves ctime.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,12 +257,6 @@ where
     let Some(probed) = stamp_of(socket_path)? else {
         return Ok(());
     };
-    let in_use = |evidence: &str| {
-        std::io::Error::new(
-            std::io::ErrorKind::AddrInUse,
-            format!("{socket_path}: address already in use by a live server ({evidence})."),
-        )
-    };
     // Linux refuses a connect to a regular file too; never remove what is not a socket.
     if !probed.socket {
         return Err(std::io::Error::new(
@@ -263,7 +269,7 @@ where
     let state = listener_state(socket_path.to_owned()).await;
     match state.verdict {
         ListenerVerdict::Gone => return Ok(()),
-        ListenerVerdict::Live => return Err(in_use(&state.evidence)),
+        ListenerVerdict::Live => return Err(address_in_use(socket_path, &state.evidence)),
         ListenerVerdict::Dead => {}
     }
     after_stale_probe().await;
@@ -273,7 +279,10 @@ where
         };
         if (probed.dev, probed.ino, probed.ctime_ns) != (current.dev, current.ino, current.ctime_ns)
         {
-            return Err(in_use("the entry changed after it was probed"));
+            return Err(address_in_use(
+                socket_path,
+                "the entry changed after it was probed",
+            ));
         }
         Ok(true)
     };
@@ -283,7 +292,7 @@ where
     let again = listener_state(socket_path.to_owned()).await;
     match again.verdict {
         ListenerVerdict::Gone => return Ok(()),
-        ListenerVerdict::Live => return Err(in_use(&again.evidence)),
+        ListenerVerdict::Live => return Err(address_in_use(socket_path, &again.evidence)),
         ListenerVerdict::Dead => {}
     }
     if !unchanged()? {

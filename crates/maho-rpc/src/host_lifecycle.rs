@@ -715,7 +715,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
                 // A pipe has no entry to own.
                 let identity = None::<crate::socket_ownership::SocketFileIdentity>;
                 (
-                    (win32_pipe::create_first_instance(&address)?, address),
+                    (win32_pipe::listen_first(bind_socket, &address)?, address),
                     identity,
                 )
             };
@@ -1630,6 +1630,20 @@ pub mod win32_pipe {
             .first_pipe_instance(true)
             .reject_remote_clients(true)
             .create(address)
+    }
+    /// Listens on `address`, the pipe of the logical `socket_path`. Windows answers a name that is served already with
+    /// a bare "access denied", so the refusal is put into the words a used socket path gets on Unix.
+    pub(crate) fn listen_first(
+        socket_path: &str,
+        address: &str,
+    ) -> std::io::Result<NamedPipeServer> {
+        create_first_instance(address).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                crate::host_lifecycle_proxy::address_in_use(socket_path, "its named pipe is served")
+            } else {
+                error
+            }
+        })
     }
     fn next_instance(address: &str) -> std::io::Result<NamedPipeServer> {
         ServerOptions::new()
