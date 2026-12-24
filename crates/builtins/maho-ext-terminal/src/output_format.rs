@@ -1,5 +1,7 @@
+use crate::conpty_text::{EscapeParser, TAB_STOP, Token, char_width};
 use maho_ai::types::{TextAudience, TextContent};
 use maho_tools::truncate::{TruncationOptions, TruncationResult, format_size, truncate_tail};
+use std::collections::VecDeque;
 use std::sync::LazyLock;
 
 pub const TERMINAL_TOOL_MAX_LINES: usize = 2000;
@@ -43,22 +45,129 @@ fn collapse_redraws(line: &str) -> String {
     cells.into_iter().collect()
 }
 
-/// ConPTY re-renders the child's stream and turns a carriage return into a cursor move to column 1
-/// (`ESC[H`, `ESC[<row>;1H`, `ESC[G`). Folding those back into `\r` lets the redraw collapse see the
-/// same overwrites a Unix PTY passes through verbatim.
-#[cfg(windows)]
-static COLUMN_ONE_MOVE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    #[expect(
-        clippy::expect_used,
-        reason = "constant escape pattern is validated by sanitizer tests"
-    )]
-    regex::Regex::new(r"\x1b\[[0-9]*(?:;1?)?[Hf]|\x1b\[1?G").expect("valid cursor move pattern")
-});
+/// The rest of a character or tab that takes more than one column.
+const FILLER: char = '\0';
+/// No terminal has more rows, so no move goes further up.
+const MAX_ROWS_ABOVE: usize = 10_000;
+
+/// One column of a laid out line.
+struct Cell {
+    ch: char,
+    /// Combining marks drawn over the character.
+    marks: String,
+}
+
+impl Cell {
+    const fn new(ch: char) -> Self {
+        Self {
+            ch,
+            marks: String::new(),
+        }
+    }
+}
+
+/// Blank the columns `from..to` of a line, and all of any wide character or tab they cut.
+fn blank(line: &mut [Cell], from: usize, to: usize) {
+    let (mut from, mut to) = (from.min(line.len()), to.min(line.len()));
+    if from == to {
+        return;
+    }
+    while from > 0 && line[from].ch == FILLER {
+        from -= 1;
+    }
+    while to < line.len() && line[to].ch == FILLER {
+        to += 1;
+    }
+    line[from..to].fill_with(|| Cell::new(' '));
+}
+
+/// Put a character of `width` columns into a line.
+fn draw(line: &mut Vec<Cell>, col: usize, ch: char, width: usize) {
+    blank(line, col, col + width);
+    if line.len() < col + width {
+        line.resize_with(col + width, || Cell::new(' '));
+    }
+    line[col] = Cell::new(ch);
+    line[col + 1..col + width].fill_with(|| Cell::new(FILLER));
+}
+
+/// The text `ConptyText` wrote, with its returns to earlier lines and columns carried out. The lines
+/// are not wrapped or limited in number. A move to a row of the screen (`ESC[<row>;1H`), which
+/// `ConptyText` never leaves in, only sets the column, because the row it counts from is unknown.
+pub(crate) fn lay_out(text: &str) -> String {
+    let mut lines = VecDeque::from([Vec::<Cell>::new()]);
+    let (mut row, mut col) = (0usize, 0usize);
+    EscapeParser::default().feed(text, |token| match token {
+        Token::Char('\n') => {
+            row += 1;
+            col = 0;
+            if row == lines.len() {
+                lines.push_back(Vec::new());
+            }
+        }
+        Token::Char('\r') => col = 0,
+        Token::Char('\x08') => col = col.saturating_sub(1),
+        Token::Char('\t') => {
+            let next = (col / TAB_STOP + 1) * TAB_STOP;
+            if col >= lines[row].len() {
+                draw(&mut lines[row], col, '\t', next - col);
+            }
+            col = next;
+        }
+        Token::Char(ch) => match char_width(ch) {
+            0 if ch.is_control() => {}
+            0 => {
+                if col > 0
+                    && let Some(cell) = lines[row].get_mut(col - 1)
+                {
+                    cell.marks.push(ch);
+                }
+            }
+            width => {
+                draw(&mut lines[row], col, ch, width);
+                col += width;
+            }
+        },
+        Token::Csi(csi) => match csi.last {
+            // A piece of a longer output can go back to lines from before it.
+            'A' => {
+                let count = csi.number(0).min(MAX_ROWS_ABOVE);
+                for _ in row..count {
+                    lines.push_front(Vec::new());
+                }
+                row = row.saturating_sub(count);
+            }
+            'G' => col = (csi.number(0) - 1).min(text.len() + MAX_ROWS_ABOVE),
+            'H' | 'f' => col = (csi.number(1) - 1).min(text.len() + MAX_ROWS_ABOVE),
+            'K' if col < lines[row].len() => {
+                let end = lines[row].len();
+                blank(&mut lines[row], col, end);
+                lines[row].truncate(col);
+            }
+            'X' => blank(&mut lines[row], col, col.saturating_add(csi.number(0))),
+            _ => {}
+        },
+        Token::Escape(_) => {}
+    });
+    let mut out = String::with_capacity(text.len());
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        for cell in line {
+            if cell.ch != FILLER {
+                out.push(cell.ch);
+            }
+            out.push_str(&cell.marks);
+        }
+    }
+    out
+}
 
 pub fn sanitize_terminal_output(raw: &str) -> String {
-    #[cfg(windows)]
-    let mut text = COLUMN_ONE_MOVE.replace_all(raw, "\r").into_owned();
-    #[cfg(not(windows))]
+    if cfg!(windows) {
+        return lay_out(raw);
+    }
     let mut text = raw.to_owned();
     for pattern in ESCAPE_PATTERNS.iter() {
         text = pattern.replace_all(&text, "").into_owned();
@@ -212,15 +321,32 @@ mod tests {
             "\u{28fb} done"
         );
     }
-    #[cfg(windows)]
     #[test]
     fn conpty_column_one_moves_collapse_like_carriage_returns() {
         assert_eq!(
-            sanitize_terminal_output(
+            lay_out(
                 "\x1b[36m*\x1b[K\x1b[?25l\x1b[m\x1b[H\x1b[K\x1b[?25h\x1b[36m\x1b[3;1H*\x1b[K\x1b[G\x1b[32mOK \x1b[mfinished\x1b[K\r\n"
             ),
             "OK finished\n"
         );
+    }
+    #[test]
+    fn lay_out_goes_back_to_earlier_lines_and_columns() {
+        assert_eq!(
+            lay_out("one\r\ntwo\r\n\x1b[2AONE\r\n\r\nthree"),
+            "ONE\ntwo\nthree"
+        );
+        assert_eq!(lay_out("abcdef\x1b[3G\x1b[2X"), "ab  ef");
+        assert_eq!(lay_out("abcdef\x1b[3G\x1b[K"), "ab");
+        // A delta that starts after the lines it redraws.
+        assert_eq!(lay_out("c\r\n\x1b[2Ax"), "x\nc\n");
+    }
+    #[test]
+    fn lay_out_counts_columns_of_wide_characters() {
+        assert_eq!(lay_out("한글\x1b[5Gx"), "한글x");
+        assert_eq!(lay_out("한글\x1b[2Gx"), " x글");
+        assert_eq!(lay_out("e\u{301}\x1b[2Gx"), "e\u{301}x");
+        assert_eq!(lay_out("a\tb\x1b[1Gc"), "c\tb");
     }
     #[test]
     fn shorter_redraw_keeps_tail() {
