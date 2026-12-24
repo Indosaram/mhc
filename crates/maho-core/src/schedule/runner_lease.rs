@@ -29,7 +29,7 @@ pub trait ProcessProbes: Sync {
     }
 }
 pub(crate) const PROCESS_START_TOLERANCE_MS: u64 = 3_000;
-pub(crate) const BOOT_INSTANT_TOLERANCE_MS: u64 = 120_000;
+pub const BOOT_INSTANT_TOLERANCE_MS: u64 = 120_000;
 
 pub fn same_process_start(left: u64, right: u64) -> bool {
     left.abs_diff(right) <= PROCESS_START_TOLERANCE_MS
@@ -38,12 +38,12 @@ pub fn same_process_start(left: u64, right: u64) -> bool {
 /// The boot a record was written in, or the one running now. The instant moves when the wall clock is
 /// set; the id does not, but older records do not hold it.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Boot<'a> {
-    pub(crate) at_ms: u64,
-    pub(crate) id: Option<&'a str>,
+pub struct Boot<'a> {
+    pub at_ms: u64,
+    pub id: Option<&'a str>,
 }
 impl Boot<'_> {
-    pub(crate) fn is_same(&self, other: &Boot<'_>) -> bool {
+    pub fn is_same(&self, other: &Boot<'_>) -> bool {
         match (self.id, other.id) {
             (Some(left), Some(right)) => left == right,
             _ => self.at_ms.abs_diff(other.at_ms) <= BOOT_INSTANT_TOLERANCE_MS,
@@ -55,7 +55,7 @@ impl Boot<'_> {
 /// already found the pid alive. On Linux a start is the boot instant plus the time since boot, so both
 /// move together when the clock is set; when the boot id proves that it is one boot, an equal distance
 /// from boot to start is the same process too.
-pub(crate) fn same_process(
+pub fn same_process(
     recorded: (Boot<'_>, u64),
     observed: (Boot<'_>, u64),
     start_tolerance_ms: u64,
