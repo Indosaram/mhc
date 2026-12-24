@@ -303,6 +303,47 @@ fn a_worktree_with_a_path_over_the_windows_limit_is_checked_out() {
 }
 
 #[test]
+fn unstaged_queries_neither_write_the_index_nor_name_touched_files() {
+    let dir = repo();
+    std::fs::write(dir.path().join("binary"), b"a\0b").expect("write");
+    git(dir.path(), &["add", "binary"]);
+    git(dir.path(), &["commit", "-q", "-m", "binary"]);
+    for touched in ["README.md", "binary"] {
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(touched))
+            .expect("open")
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+            .expect("touch");
+    }
+    std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").expect("write");
+    let index = || std::fs::read(dir.path().join(".git/index")).expect("index");
+    let before = index();
+
+    let overview = tools::overview(dir.path(), &json!({"staged": false})).expect("overview");
+    let details = overview.details.expect("details");
+    assert_eq!(details["files"], json!(["a.rs"]));
+    assert_eq!(
+        details["numstat"],
+        json!([{"path": "a.rs", "additions": 0, "deletions": 1}])
+    );
+    for touched in ["README.md", "binary"] {
+        let diff = tools::file_diff(dir.path(), &json!({"files": [touched], "staged": false}))
+            .expect("diff");
+        assert_eq!(text(&diff), "(no diff)");
+    }
+    let repo = Git::new(dir.path());
+    let patch = repo.diff_patch(&[]).expect("patch");
+    let patch = String::from_utf8(patch).expect("utf-8");
+    assert_eq!(patch.matches("diff --git ").count(), 1, "{patch}");
+    assert!(index() == before, "a query rewrote the index");
+
+    // The same query without the setting does write it, so the files above were really touched.
+    git(dir.path(), &["diff", "--stat"]);
+    assert!(index() != before, "the files were not out of date");
+}
+
+#[test]
 fn snapshot_and_patched_trees() {
     let dir = repo();
     let repo = Git::new(dir.path());

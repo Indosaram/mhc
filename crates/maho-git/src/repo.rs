@@ -4,6 +4,7 @@
 //! the query set mirrors the parts of oh-my-pi's `pi-vcs` facade that its task isolation and
 //! agentic-commit tools call (`diffText`, `numstat`, `changedFiles`, `lsFiles`, `logSubjects`,
 //! `readTree`/`writeTree` on a temporary index, `applyPatch`).
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -75,10 +76,19 @@ pub struct ApplyOptions {
     pub check: bool,
 }
 
-/// Settings every command gets. Git for Windows refuses paths over 260 characters without
-/// `core.longpaths`; the setting reaches the git processes a command starts itself.
+/// Settings every command gets. `git diff` rewrites the index, under its lock, when a file was
+/// touched but not changed; it ignores `GIT_OPTIONAL_LOCKS`, only `diff.autoRefreshIndex` stops it.
+/// Git for Windows refuses paths over 260 characters without `core.longpaths`; the setting reaches
+/// the git processes a command starts itself.
 fn config_args(windows: bool) -> Vec<&'static str> {
-    let mut args = vec!["-c", "core.quotepath=false", "-c", "color.ui=false"];
+    let mut args = vec![
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "color.ui=false",
+        "-c",
+        "diff.autoRefreshIndex=false",
+    ];
     if windows {
         args.extend(["-c", "core.longpaths=true"]);
     }
@@ -349,7 +359,31 @@ impl Git {
         if cached {
             args.push("--cached");
         }
-        Ok(split_nul(&self.run(&args)?))
+        let mut files = split_nul(&self.run(&args)?);
+        if !cached && !files.is_empty() {
+            let edited = self.edited_files()?;
+            files.retain(|file| edited.contains(file));
+        }
+        Ok(files)
+    }
+
+    /// Paths whose work tree content or mode differs from the index. Without refreshing the index,
+    /// `git diff --name-only` also names files that were only touched, and `--numstat` the binary
+    /// ones among them; `git status` compares the content.
+    fn edited_files(&self) -> GitResult<HashSet<String>> {
+        let out = self.run(&[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=no",
+            "--no-renames",
+        ])?;
+        // Each entry is `XY path`; Y is the state of the work tree.
+        Ok(split_nul(&out)
+            .iter()
+            .filter(|entry| entry.as_bytes().get(1).is_some_and(|state| *state != b' '))
+            .filter_map(|entry| entry.get(3..).map(str::to_owned))
+            .collect())
     }
 
     /// `git diff --numstat` rows (renames reported under their new path).
@@ -362,7 +396,7 @@ impl Git {
             args.push("--cached");
         }
         let out = self.run(&args)?;
-        Ok(split_nul(&out)
+        let mut rows: Vec<NumstatEntry> = split_nul(&out)
             .into_iter()
             .filter_map(|row| {
                 let mut parts = row.splitn(3, '\t');
@@ -375,7 +409,12 @@ impl Git {
                     removed: removed.parse().ok(),
                 })
             })
-            .collect())
+            .collect();
+        if !cached && !rows.is_empty() {
+            let edited = self.edited_files()?;
+            rows.retain(|row| edited.contains(&row.path));
+        }
+        Ok(rows)
     }
 
     /// Untracked, non-ignored paths (`ls-files --others --exclude-standard`).
