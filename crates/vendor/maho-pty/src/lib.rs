@@ -7,9 +7,9 @@ mod session_input;
 mod session_threads;
 mod signals;
 
-pub use session::{PtyError, PtyExit, PtyResult, PtySession, PtySessionOptions};
 #[cfg(windows)]
 pub use process_tree_windows::{creation_time, terminate_process_tree};
+pub use session::{PtyError, PtyExit, PtyResult, PtySession, PtySessionOptions};
 #[cfg(windows)]
 pub use signals::process_alive;
 
