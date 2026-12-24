@@ -198,43 +198,13 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                 .as_deref(),
             None,
         );
-        // senpi main.ts:1119-1148 `resolveSessionRuntime`: socket hosts run every session in this
-        // process; stdio hosts (and an explicit `--session-runtime worker`) run one isolated worker
-        // process per session.
-        let core = match super::args::resolve_session_runtime(&parsed) {
-            super::args::SessionRuntime::Worker => {
-                let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-                super::host_runtime::create_worker_host_core(
-                    config,
-                    &cwd_text,
-                    parsed.listen.as_deref(),
-                    executable,
-                )
-            }
-            super::args::SessionRuntime::InProcess => {
-                super::host_runtime::create_host_core(config, &cwd_text, parsed.listen.as_deref())
-                    .map_err(|error| error.to_string())?
-            }
-        };
-        // senpi v2026.10.27-2 main.ts hands `presenterBootstrapFd`/`mcpPresenterEnforcement` to
-        // `runMultiSessionHost`: enforcement is host deployment policy, and descriptor 4 is the
-        // inherited enrollment channel the socket host opens its presenter control with.
-        let core = match std::sync::Arc::try_unwrap(core) {
-            Ok(core) => std::sync::Arc::new(
-                core.with_mcp_presenter_enforcement(parsed.mcp_presenter_enforcement)
-                    .with_presenter_bootstrap_fd(parsed.presenter_bootstrap_fd.map(|fd| fd as i32)),
-            ),
-            Err(core)
-                if parsed.presenter_bootstrap_fd.is_none() && !parsed.mcp_presenter_enforcement =>
-            {
-                core
-            }
-            Err(_) => {
-                return Err(
-                    "the rpc host core is shared before its presenter policy is set".to_owned(),
-                );
-            }
-        };
+        let listen = super::host_runtime::host_listen_address(&parsed, &agent_dir);
+        let core = super::host_runtime::create_configured_host_core(
+            &parsed,
+            config,
+            &cwd_text,
+            listen.as_deref(),
+        )?;
         // senpi main.ts:1361-1363: the host polls subscription limits too, unless offline.
         if !(parsed.offline
             || super::shared_host::is_truthy_env_flag(
@@ -250,7 +220,7 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
             );
         }
         maho_core::timings::print_timings();
-        return super::host_runtime::serve_multi_session_host(core, parsed.listen.clone())
+        return super::host_runtime::serve_multi_session_host(core, listen)
             .await
             .map_err(|error| error.to_string());
     }
