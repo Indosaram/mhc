@@ -14,10 +14,11 @@ pub const DIFF_LINE_CAP: usize = 5_000;
 /// Untracked files listed for an untracked directory.
 pub const UNTRACKED_DIR_CAP: usize = 50;
 
-/// Keeps `git diff` from rewriting the index when a file was touched but not changed. That write
-/// takes `.git/index.lock` whatever `--no-optional-locks` says, so a git command of the user or
-/// the agent could fail on the lock.
-const NO_INDEX_REFRESH: [&str; 2] = ["-c", "diff.autoRefreshIndex=false"];
+/// Keeps `git diff` from rewriting an index when a file was touched but not changed. That write
+/// takes `index.lock`, so a git command of the user or the agent could fail on it. The setting
+/// covers the repository itself, where `git diff` ignores the option; the option covers the
+/// `git status` that `git diff` runs in each submodule.
+const NO_INDEX_REFRESH: [&str; 3] = ["--no-optional-locks", "-c", "diff.autoRefreshIndex=false"];
 
 /// Arguments of the status command (porcelain v1, NUL separated, untracked files normal), which
 /// reads the index without locking it.

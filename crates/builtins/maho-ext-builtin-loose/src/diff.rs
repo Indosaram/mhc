@@ -16,8 +16,9 @@ impl FileInfo {
         })
     }
 }
-/// Without `-z` git quotes and escapes names that are not plain ASCII.
-pub const STATUS_ARGS: [&str; 3] = ["status", "--porcelain", "-z"];
+/// Without `-z` git quotes and escapes names that are not plain ASCII. Without
+/// `--no-optional-locks` it locks the index, and another git command can fail on that lock.
+pub const STATUS_ARGS: [&str; 4] = ["--no-optional-locks", "status", "--porcelain", "-z"];
 /// Prints the way from the working directory up to the root of the repository: `../` or nothing.
 pub const TO_ROOT_ARGS: [&str; 2] = ["rev-parse", "--show-cdup"];
 /// Parses the output of [`STATUS_ARGS`].
@@ -153,6 +154,32 @@ mod tests {
         let path = working_path(&git(&sub, &TO_ROOT_ARGS).await, &files[0].file);
         assert_eq!(path, "../한글 이름.txt");
         assert!(sub.join(path).is_file());
+    }
+    #[tokio::test]
+    async fn listing_changes_does_not_rewrite_the_index() {
+        let root = tempfile::tempdir().expect("repository");
+        let file = root.path().join("same.txt");
+        std::fs::write(&file, "same\n").expect("file");
+        git(root.path(), &["init", "--quiet"]).await;
+        git(root.path(), &["add", "."]).await;
+        // Same content with another time: git wants to store the new time in the index.
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .and_then(|file| {
+                file.set_modified(
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000),
+                )
+            })
+            .expect("touch");
+        let index = || std::fs::read(root.path().join(".git").join("index")).expect("index");
+        let before = index();
+        let files = parse_status(&git(root.path(), &STATUS_ARGS).await);
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(index() == before, "/diff rewrote the index");
+        // Without the option the same state does rewrite it.
+        git(root.path(), &["status", "--porcelain", "-z"]).await;
+        assert!(index() != before, "the touched file was not out of date");
     }
     #[test]
     fn cmd_metacharacters_are_unsafe_and_spaces_are_not() {

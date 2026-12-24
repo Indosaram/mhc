@@ -123,11 +123,12 @@ session state; every view is derived from host events, task records and `git`.
   claims only well-formed URLs of its scheme; any other URL goes to the previous handler.
   Malformed escapes, empty values, invalid UTF-8 or unknown kinds are not claimed.
 - Opening `file`: a read-only diff viewer titled with the path. Tracked files use
-  `git --literal-pathspecs diff HEAD -M -- [<from>] <path>`; untracked files diff against
-  `/dev/null` with `--no-index`; an untracked directory lists up to 50 untracked files under it and
-  notes how many more exist. Output is capped at 5000 lines plus a `... N more lines` row. Empty
-  output shows a "no textual change" row; a failed run shows an error row with the exit code. A
-  file that is no longer listed produces an info notice.
+  `git --no-optional-locks -c diff.autoRefreshIndex=false --literal-pathspecs diff HEAD -M --
+  [<from>] <path>`; untracked files diff against `/dev/null` with `--no-index`; an untracked
+  directory lists up to 50 untracked files under it and notes how many more exist. Output is
+  capped at 5000 lines plus a `... N more lines` row. Empty output shows a "no textual change" row;
+  a failed run shows an error row with the exit code. A file that is no longer listed produces an
+  info notice.
 - Opening `agent`: a viewer with a summary card (id, status, host, category, turns, tokens, cost)
   and the task's recorded output; a missing transcript shows a placeholder row; error lines are
   colored as errors.

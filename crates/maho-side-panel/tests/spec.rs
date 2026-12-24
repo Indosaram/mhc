@@ -600,45 +600,66 @@ fn t17_rename_untracked_and_binary_counts() {
 #[test]
 fn panel_git_commands_leave_the_index_and_its_lock_alone() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let repo = dir.path();
-    real_git(repo, &["init", "-q"]);
-    std::fs::write(repo.join("same.txt"), "same\n").expect("write");
+    let library = dir.path().join("library");
+    let repo = &dir.path().join("repo");
+    let commit = |repo: &Path| {
+        real_git(repo, &["add", "."]);
+        let author = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+        real_git(repo, &[&author[..], &["commit", "-q", "-m", "x"]].concat());
+    };
+    for path in [&library, repo] {
+        std::fs::create_dir(path).expect("mkdir");
+        real_git(path, &["init", "-q"]);
+        std::fs::write(path.join("same.txt"), "same\n").expect("write");
+    }
+    commit(&library);
     std::fs::write(repo.join("changed.txt"), "one\n").expect("write");
-    real_git(repo, &["add", "."]);
-    real_git(
-        repo,
-        &[
-            "-c",
-            "user.name=T",
-            "-c",
-            "user.email=t@example.com",
-            "commit",
-            "-q",
-            "-m",
-            "x",
-        ],
-    );
+    let allow_local = ["-c", "protocol.file.allow=always"];
+    let add_submodule = ["submodule", "--quiet", "add", "../library", "sub"];
+    real_git(repo, &[&allow_local[..], &add_submodule].concat());
+    commit(repo);
     std::fs::write(repo.join("changed.txt"), "one\ntwo\n").expect("write");
     // Same content with another time: git wants to store the new time in the index.
-    std::fs::File::options()
-        .write(true)
-        .open(repo.join("same.txt"))
-        .and_then(|file| {
-            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
-        })
-        .expect("touch");
-    let index = || std::fs::read(repo.join(".git").join("index")).expect("index");
-    let before = index();
+    for file in [repo.join("same.txt"), repo.join("sub").join("same.txt")] {
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .and_then(|file| {
+                file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            })
+            .expect("touch");
+    }
+    let git_dirs = [
+        repo.join(".git"),
+        repo.join(".git").join("modules").join("sub"),
+    ];
+    let indexes = || {
+        git_dirs
+            .each_ref()
+            .map(|dir| std::fs::read(dir.join("index")).expect("index"))
+    };
+    let before = indexes();
+    let assert_untouched = || {
+        let after = indexes();
+        assert!(after[0] == before[0], "the panel rewrote the index");
+        assert!(after[1] == before[1], "the panel rewrote a submodule index");
+    };
 
+    let status = || {
+        let status = real_git(repo, &git::status_args());
+        assert_untouched();
+        status
+    };
+    let numstat = |staged| {
+        let numstat = real_git(repo, &git::numstat_args(staged));
+        assert_untouched();
+        numstat
+    };
     let refresh = || {
-        let files = git::merge(
-            &real_git(repo, &git::status_args()),
-            &real_git(repo, &git::numstat_args(true)),
-            &real_git(repo, &git::numstat_args(false)),
-        );
+        let files = git::merge(&status(), &numstat(true), &numstat(false));
         let labels: Vec<String> = files.iter().map(ChangedFile::label).collect();
         assert_eq!(labels, [" M changed.txt +1/-0"]);
-        for path in ["changed.txt", "same.txt"] {
+        for path in ["changed.txt", "same.txt", "sub"] {
             let file = ChangedFile {
                 xy: " M".into(),
                 path: path.into(),
@@ -646,22 +667,28 @@ fn panel_git_commands_leave_the_index_and_its_lock_alone() {
                 counts: None,
             };
             let diff = real_git(repo, &git::diff_args(&file));
+            assert_untouched();
             assert_eq!(diff.contains("+two"), path == "changed.txt", "{diff}");
         }
     };
     refresh();
-    assert!(index() == before, "the panel rewrote the index");
 
-    // Another git command holds the lock.
-    let lock = repo.join(".git").join("index.lock");
-    std::fs::write(&lock, "held").expect("lock");
+    // Other git commands hold the locks.
+    let locks = git_dirs.each_ref().map(|dir| dir.join("index.lock"));
+    for lock in &locks {
+        std::fs::write(lock, "held").expect("lock");
+    }
     refresh();
-    assert_eq!(std::fs::read(&lock).expect("lock is kept"), b"held");
-    std::fs::remove_file(&lock).expect("unlock");
+    for lock in &locks {
+        assert_eq!(std::fs::read(lock).expect("lock is kept"), b"held");
+        std::fs::remove_file(lock).expect("unlock");
+    }
 
-    // Without the options the same state does rewrite the index.
+    // Without the options the same state does rewrite both.
     real_git(repo, &["diff", "--numstat"]);
-    assert!(index() != before, "the touched file was not out of date");
+    let after = indexes();
+    assert!(after[0] != before[0], "the touched file was up to date");
+    assert!(after[1] != before[1], "the submodule file was up to date");
 }
 
 // ---- 18-20: refresh lifecycle -----------------------------------------------------------------
@@ -686,9 +713,9 @@ async fn panel_git_calls_carry_the_options_that_avoid_the_index_lock() {
         calls,
         [
             "--no-optional-locks status --porcelain=v1 -z --untracked-files=normal",
-            "-c diff.autoRefreshIndex=false diff --numstat -z -M --cached",
-            "-c diff.autoRefreshIndex=false diff --numstat -z -M",
-            "-c diff.autoRefreshIndex=false --literal-pathspecs diff HEAD -M -- a.rs",
+            "--no-optional-locks -c diff.autoRefreshIndex=false diff --numstat -z -M --cached",
+            "--no-optional-locks -c diff.autoRefreshIndex=false diff --numstat -z -M",
+            "--no-optional-locks -c diff.autoRefreshIndex=false --literal-pathspecs diff HEAD -M -- a.rs",
         ]
     );
 }
