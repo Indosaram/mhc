@@ -845,7 +845,7 @@ fn identities_skips_an_invalid_identity_directory() {
         return;
     }
     let a = machine("mac-a");
-    let invalid = MemoryStore::new(&a.ctx.root, "...");
+    let invalid = MemoryStore::new(&a.ctx.root, "!!!");
     std::fs::create_dir_all(invalid.paths.repo.join(".git")).expect("mkdir");
 
     let listed = identities(&a.ctx, &Value::Null).expect("identities");
@@ -1283,6 +1283,8 @@ fn a_checkout_with_other_line_endings_is_no_edit() {
                 .args(["-c", "user.name=t", "-c", "user.email=t@t"])
                 .args(args)
                 .current_dir(&repo)
+                // Settings from the caller's environment would win over the repository's.
+                .env_remove("GIT_CONFIG_COUNT")
                 .status()
                 .expect("git");
             assert!(done.success());
