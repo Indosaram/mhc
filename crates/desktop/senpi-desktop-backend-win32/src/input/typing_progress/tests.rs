@@ -96,7 +96,7 @@ fn failed_enter_does_not_count_either_crlf_scalar() {
         "a\r\nb",
         &|| Ok(()),
         |unit| match unit {
-            TextUnit::Char(_) => Ok(()),
+            TextUnit::Char(_) | TextUnit::Tab => Ok(()),
             TextUnit::Enter => Err(DesktopError::input_failed("test failure")),
         },
         &mut || delivered += 1,

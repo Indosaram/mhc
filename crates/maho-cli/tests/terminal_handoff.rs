@@ -205,7 +205,7 @@ fn a_copy_in_print_mode_reaches_the_terminal_of_a_remote_session() {
     command.env("OPENAI_API_KEY", "unused");
     command.args(["-p", "--offline", "--no-session", "--no-approve"]);
     command.args(["--model", "openai/gpt-4o"]);
-    command.args(["/todo append copied task", "/todo copy"]);
+    command.args(["/todo append \"copied task\"", "/todo copy"]);
     let mut session = Session::run(command);
     session.until("\x1b]52;c;");
     let encoded = session.until("\x07");
@@ -214,6 +214,6 @@ fn a_copy_in_print_mode_reaches_the_terminal_of_a_remote_session() {
         .decode(encoded)
         .expect("base64");
     let copied = String::from_utf8(copied).expect("text");
-    assert!(copied.contains("copied task"), "{copied}");
+    assert!(copied.contains("Copied task"), "{copied}");
     assert!(session.shell.wait().expect("exit status").success());
 }

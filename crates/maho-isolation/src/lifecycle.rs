@@ -1035,7 +1035,10 @@ mod tests {
             serde_json::to_vec(&marker).expect("json"),
         )
         .expect("write");
-        assert_eq!(owner::clear_stale(&wt, false), [left.base.clone()]);
+        assert_eq!(
+            owner::clear_stale(&wt, false),
+            std::slice::from_ref(&left.base)
+        );
         check(&left.merged);
 
         let rcopy = crate::iso::backend(crate::iso::BackendKind::Rcopy);

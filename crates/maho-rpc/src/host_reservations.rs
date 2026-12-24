@@ -539,7 +539,15 @@ impl Drop for ZombieChild {
 /// A test child that has exited and was waited for. Keep it while its pid is looked up: on Windows its handle keeps
 /// the pid from being reused.
 #[cfg(test)]
-pub(crate) fn exited_child() -> std::process::Child {
+pub(crate) struct ExitedChild(std::process::Child);
+#[cfg(test)]
+impl ExitedChild {
+    pub(crate) fn id(&self) -> u32 {
+        self.0.id()
+    }
+}
+#[cfg(test)]
+pub(crate) fn exited_child() -> ExitedChild {
     // This test program, listing its tests: it ends by itself on every system.
     let mut child = std::process::Command::new(std::env::current_exe().expect("test program"))
         .arg("--list")
@@ -548,7 +556,7 @@ pub(crate) fn exited_child() -> std::process::Child {
         .spawn()
         .expect("spawn exiting test child");
     assert!(child.wait().expect("wait for test child").success());
-    child
+    ExitedChild(child)
 }
 #[cfg(test)]
 mod tests {
