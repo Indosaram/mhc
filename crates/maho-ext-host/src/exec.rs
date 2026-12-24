@@ -63,7 +63,7 @@ pub async fn exec_command(
         .filter(|ms| *ms > 0)
         .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
     if pre_aborted {
-        terminate(&mut child, group);
+        terminate(&mut child, group).await;
         terminate_deadline = Some(tokio::time::Instant::now() + TERMINATE_GRACE);
     }
     loop {
@@ -93,12 +93,12 @@ pub async fn exec_command(
             }
             () = async { options.signal.as_ref().expect("abort signal").cancelled().await }, if options.signal.is_some() && !killed => {
                 killed = true;
-                terminate(&mut child, group);
+                terminate(&mut child, group).await;
                 terminate_deadline = Some(tokio::time::Instant::now() + TERMINATE_GRACE);
             }
             () = deadline(timeout), if timeout.is_some() && !killed => {
                 killed = true;
-                terminate(&mut child, group);
+                terminate(&mut child, group).await;
                 terminate_deadline = Some(tokio::time::Instant::now() + TERMINATE_GRACE);
             }
             () = deadline(terminate_deadline), if terminate_deadline.is_some() => {
@@ -139,12 +139,19 @@ async fn deadline(deadline: Option<tokio::time::Instant>) {
 
 /// SIGTERM the child's whole group, so descendants that inherited its stdio stop writing too.
 #[cfg(unix)]
-fn terminate(_child: &mut tokio::process::Child, group: Option<u32>) {
+async fn terminate(_child: &mut tokio::process::Child, group: Option<u32>) {
     signal_group(group, nix::sys::signal::Signal::SIGTERM);
 }
 
+/// Ends the child and its descendants. The tree is found through the child, so that goes first.
 #[cfg(not(unix))]
-fn terminate(child: &mut tokio::process::Child, _group: Option<u32>) {
+async fn terminate(child: &mut tokio::process::Child, _group: Option<u32>) {
+    // The id is there only until the child is reaped, so it cannot name another process.
+    if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
+        // A failed task leaves the direct child, which is ended below either way.
+        let _ =
+            tokio::task::spawn_blocking(move || maho_tools::shell::kill_process_tree(pid)).await;
+    }
     let _ = child.start_kill();
 }
 
