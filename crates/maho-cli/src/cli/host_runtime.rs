@@ -1321,6 +1321,49 @@ fn host_close_grace_ms() -> u64 {
     })
 }
 
+/// Where the multi-session host listens; `None` is stdio. senpi `headlessHostOptions`: `--headless` without `--listen`
+/// serves `<agentDir>/rpc/headless.sock`, apart from the shared host's `rpc.sock`.
+pub fn host_listen_address(parsed: &Args, agent_dir: &str) -> Option<String> {
+    parsed.listen.clone().or_else(|| {
+        parsed.headless.then(|| {
+            let socket = Path::new(agent_dir).join("rpc").join("headless.sock");
+            format!("unix://{}", socket.display())
+        })
+    })
+}
+
+/// The host core the command line asks for, serving `listen` ([`host_listen_address`]).
+pub fn create_configured_host_core(
+    parsed: &Args,
+    config: CliRuntimeConfiguration,
+    cwd: &str,
+    listen: Option<&str>,
+) -> Result<Arc<maho_rpc::multi_session_host::HostCore>, String> {
+    // senpi main.ts:1119-1148 `resolveSessionRuntime`: socket hosts run every session in this
+    // process; stdio hosts (and an explicit `--session-runtime worker`) run one isolated worker
+    // process per session.
+    let core = match super::args::resolve_session_runtime(parsed) {
+        super::args::SessionRuntime::Worker => {
+            let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+            create_worker_host_core(config, cwd, listen, executable)
+        }
+        super::args::SessionRuntime::InProcess => {
+            create_host_core(config, cwd, listen).map_err(|error| error.to_string())?
+        }
+    };
+    // senpi v2026.10.27-2 main.ts hands `presenterBootstrapFd`/`mcpPresenterEnforcement` to
+    // `runMultiSessionHost`: enforcement is host deployment policy, and descriptor 4 is the
+    // inherited enrollment channel the socket host opens its presenter control with.
+    // `headlessHostOptions` adds `sessionOwner: "machine"`.
+    let core = Arc::into_inner(core)
+        .ok_or("the rpc host core is shared before its launch policy is set")?;
+    Ok(Arc::new(
+        core.with_machine_ownership(parsed.headless)
+            .with_mcp_presenter_enforcement(parsed.mcp_presenter_enforcement)
+            .with_presenter_bootstrap_fd(parsed.presenter_bootstrap_fd.map(|fd| fd as i32)),
+    ))
+}
+
 /// Serve the shared host (senpi `runMultiSessionHost`).
 pub async fn serve_multi_session_host(
     core: std::sync::Arc<maho_rpc::multi_session_host::HostCore>,

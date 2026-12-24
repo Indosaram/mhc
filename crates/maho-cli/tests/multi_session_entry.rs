@@ -2,16 +2,18 @@
 //! CLI configuration it is built from, the per-open profile mapping the host factory applies, and
 //! the shared host the entry actually serves.
 use maho_cli::cli::args::{Args, Mode};
+use maho_cli::cli::host_runtime::{
+    CliRuntimeConfiguration, host_listen_address, open_profile_session_manager,
+};
 #[cfg(any(unix, windows))]
-use maho_cli::cli::host_runtime::create_host_core;
-use maho_cli::cli::host_runtime::{CliRuntimeConfiguration, open_profile_session_manager};
+use maho_cli::cli::host_runtime::{create_configured_host_core, create_host_core};
 use maho_core::agent_session_runtime::AgentSessionLaunchProfile;
 use maho_core::project_trust::AppMode;
 #[cfg(any(unix, windows))]
 use maho_rpc::host_watchdog::HostWatchdogConfig;
 #[cfg(any(unix, windows))]
 use maho_rpc::multi_session_host::{
-    HostShutdownSignals, run_multi_session_host_with_signals_and_ready,
+    HostCore, HostShutdownSignals, run_multi_session_host_with_signals_and_ready,
 };
 use maho_rpc::session_registry::RpcSessionLaunchProfile;
 #[cfg(any(unix, windows))]
@@ -54,6 +56,28 @@ fn multi_session_rpc_arguments_build_an_rpc_configuration() {
     assert_eq!(config.agent_dir, "/tmp/agent");
     assert!(parsed.multi_session);
     assert_eq!(parsed.listen.as_deref(), Some("unix:///tmp/host.sock"));
+}
+
+#[test]
+fn a_headless_host_listens_on_its_own_socket_unless_the_command_line_names_an_address() {
+    let agent = std::path::Path::new("agent");
+    let address = |headless: bool, listen: Option<&str>| {
+        let parsed = Args {
+            headless,
+            listen: listen.map(str::to_owned),
+            ..Default::default()
+        };
+        host_listen_address(&parsed, &agent.to_string_lossy())
+    };
+    let default = format!(
+        "unix://{}",
+        agent.join("rpc").join("headless.sock").display()
+    );
+    assert_eq!(address(true, None), Some(default));
+    for explicit in ["unix:///tmp/own.sock", "stdio://"] {
+        assert_eq!(address(true, Some(explicit)).as_deref(), Some(explicit));
+    }
+    assert_eq!(address(false, None), None);
 }
 
 #[test]
@@ -136,6 +160,11 @@ async fn runs_isolated(test: &str, dir: &std::path::Path, exit_code: i32) -> boo
             "--nocapture",
         ])
         .env(ISOLATED_DIR, dir)
+        // A session the child opens reads and writes nothing of the user's, and the host's stdin is at its end.
+        .env("HOME", dir)
+        .env("USERPROFILE", dir)
+        .env("PI_OFFLINE", "1")
+        .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     for (key, _) in std::env::vars_os() {
         if key
@@ -184,6 +213,16 @@ async fn start_host(
         empty_exit_ms: watchdog.is_none().then_some(2_000.0),
         watchdog,
     };
+    serve(core, listen, signals).await
+}
+
+/// Serves `core` on `listen`; answers once it listens.
+#[cfg(any(unix, windows))]
+async fn serve(
+    core: std::sync::Arc<HostCore>,
+    listen: &str,
+    signals: HostShutdownSignals,
+) -> tokio::task::JoinHandle<std::io::Result<()>> {
     let (ready, listening) = tokio::sync::oneshot::channel();
     let served = tokio::spawn(run_multi_session_host_with_signals_and_ready(
         core,
@@ -246,6 +285,197 @@ async fn a_cli_built_host_answers_the_protocol_and_exits_on_its_empty_window() {
             "the host removes the endpoint it bound"
         );
     }
+}
+
+/// The host `mhc --headless` builds for the agent folder `dir`, and the address it serves.
+#[cfg(any(unix, windows))]
+fn headless_core(dir: &std::path::Path) -> (std::sync::Arc<HostCore>, String) {
+    let cwd = dir.to_string_lossy().into_owned();
+    let parsed = Args {
+        mode: Some(Mode::Rpc),
+        multi_session: true,
+        headless: true,
+        no_extensions: true,
+        ..Default::default()
+    };
+    let listen = host_listen_address(&parsed, &cwd).expect("a headless host has an address");
+    let config = CliRuntimeConfiguration::from_parsed(&parsed, &cwd, &cwd, AppMode::Rpc);
+    let core =
+        create_configured_host_core(&parsed, config, &cwd, Some(&listen)).expect("headless core");
+    (core, listen)
+}
+
+/// Sends `commands` over one connection to the host of the agent folder `dir` and hangs up; answers their responses.
+#[cfg(any(unix, windows))]
+async fn converse(
+    dir: &std::path::Path,
+    socket: &std::path::Path,
+    commands: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
+    #[cfg(unix)]
+    let mut client = maho_rpc::host_probe::with_rpc_key_root(
+        dir.to_path_buf(),
+        maho_rpc::host_probe::authenticated_host_socket(
+            &socket.to_string_lossy(),
+            &serde_json::json!({}),
+            120_000,
+            None,
+        ),
+    )
+    .await
+    .expect("connect to the host")
+    .0;
+    #[cfg(windows)]
+    let mut client = {
+        // The secret beside the logical path authenticates a pipe client.
+        let _ = dir;
+        maho_rpc::rpc_client::RpcSocketClient::connect(socket)
+            .await
+            .expect("connect to the host")
+    };
+    let mut answers = Vec::new();
+    for command in commands {
+        #[cfg(unix)]
+        let answer = client.request(command.clone()).await;
+        #[cfg(windows)]
+        let answer = client.request(command.clone(), false, |_| {}, |_| {}).await;
+        let answer = answer.expect("the host answered");
+        assert_eq!(answer["success"], true, "{answer}");
+        answers.push(answer);
+    }
+    answers
+}
+
+/// The child's stdin is at its end, as in `mhc --headless </dev/null`.
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn a_headless_host_serves_its_default_socket_and_keeps_a_session_whose_client_left() {
+    let temp = tempfile::tempdir().unwrap();
+    if !runs_isolated(
+        "a_headless_host_serves_its_default_socket_and_keeps_a_session_whose_client_left",
+        temp.path(),
+        0,
+    )
+    .await
+    {
+        return;
+    }
+    let dir = isolated_dir();
+    let (core, listen) = headless_core(&dir);
+    let served = serve(core, &listen, HostShutdownSignals::default()).await;
+    let socket = dir.join("rpc").join("headless.sock");
+    let cwd = dir.to_string_lossy();
+    let answers = converse(
+        &dir,
+        &socket,
+        &[
+            serde_json::json!({"type":"open_session","cwd":cwd}),
+            serde_json::json!({"type":"open_session","cwd":cwd,"retain_on_disconnect":false}),
+            // Answered once the sessions of this connection are released.
+            serde_json::json!({"type":"detach_connection"}),
+        ],
+    )
+    .await;
+    let listed = converse(
+        &dir,
+        &socket,
+        &[serde_json::json!({"type":"list_sessions","include_workers":true})],
+    )
+    .await;
+    let rows = listed[0]["data"]["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "only the declined session ended: {listed:?}");
+    assert_eq!(rows[0]["sessionId"], answers[0]["data"]["sessionId"]);
+    assert_eq!(rows[0]["attachments"], 0);
+    assert!(!served.is_finished());
+    served.abort();
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn a_headless_host_outlives_the_empty_window() {
+    let temp = tempfile::tempdir().unwrap();
+    if !runs_isolated("a_headless_host_outlives_the_empty_window", temp.path(), 0).await {
+        return;
+    }
+    let dir = isolated_dir();
+    let (core, listen) = headless_core(&dir);
+    let signals = HostShutdownSignals {
+        watchdog: None,
+        empty_exit_ms: Some(100.0),
+    };
+    let headless = serve(core, &listen, signals).await;
+    // A host its clients own, started later and with a longer window, tells when the first one's is over.
+    let other = dir.join("other.sock").to_string_lossy().into_owned();
+    let client_owned = start_host(&dir, &other, None).await;
+    assert!(exited(client_owned).await.is_ok());
+    assert!(!headless.is_finished(), "the host left for being empty");
+    converse(
+        &dir,
+        &dir.join("rpc").join("headless.sock"),
+        &[serde_json::json!({"type":"list_sessions"})],
+    )
+    .await;
+    headless.abort();
+}
+
+/// The real command line. Windows publishes no file once its pipe listens, so there the hosts above stand for it.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_headless_command_answers_on_its_socket_after_its_stdin_ended() {
+    use maho_cli::utils::fs_watch::{close_watcher, watch_with_error_handler};
+    use std::process::Stdio;
+    let home = tempfile::tempdir().unwrap();
+    let agent = home.path().join("agent");
+    let rpc = agent.join("rpc");
+    std::fs::create_dir_all(&rpc).unwrap();
+    std::fs::create_dir_all(home.path().join(".omo")).unwrap();
+    std::fs::write(home.path().join(".omo/onboarding-completed"), "{}\n").unwrap();
+    // The socket enters the folder once the host listens.
+    let (published, mut names) = tokio::sync::mpsc::unbounded_channel();
+    let watcher = watch_with_error_handler(
+        &rpc,
+        move |_, name| {
+            let _ = published.send(name);
+        },
+        || panic!("watch error"),
+        false,
+    );
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .env("MAHO_CODING_AGENT_DIR", &agent)
+        .current_dir(home.path())
+        .args(["--headless", "--offline", "--no-extensions"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start the headless host");
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            tokio::select! {
+                status = child.wait() => panic!("the host ended: {status:?}"),
+                name = names.recv() => {
+                    if name.expect("the watcher runs").as_deref() == Some("headless.sock") {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("the host published its socket");
+    close_watcher(watcher);
+    converse(
+        &agent,
+        &rpc.join("headless.sock"),
+        &[serde_json::json!({"type":"list_sessions"})],
+    )
+    .await;
+    assert!(child.try_wait().unwrap().is_none(), "the host still runs");
+    child.kill().await.unwrap();
 }
 
 /// A socket whose host was killed is replaced, and the folder it lies in belongs to the user.

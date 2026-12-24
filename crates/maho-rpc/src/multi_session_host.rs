@@ -235,6 +235,8 @@ pub struct HostCore {
     handover_answering: std::sync::atomic::AtomicUsize,
     /// Woken whenever a `begin_handover` answer was delivered.
     handover_answered: tokio::sync::Notify,
+    /// senpi `MultiSessionHostOptions.sessionOwner: "machine"` ([`Self::with_machine_ownership`]).
+    machine_owned: bool,
 }
 /// senpi `HostCoreGate`'s state: the idle handover, this host's endpoint (a `begin_handover` naming another agent
 /// dir is refused), and the runtime build id `get_protocol_info` reports.
@@ -407,6 +409,7 @@ impl HostCore {
             sessionless_requests: std::sync::atomic::AtomicUsize::new(0),
             handover_answering: std::sync::atomic::AtomicUsize::new(0),
             handover_answered: tokio::sync::Notify::new(),
+            machine_owned: false,
         }
     }
     /// Installs the conditional idle handover (senpi `runSocketHost` `canHandOver`): the operation judges idleness
@@ -675,6 +678,12 @@ impl HostCore {
         tool_runtime: crate::host_capabilities::ToolRuntimeKind,
     ) -> Self {
         self.tool_runtime = tool_runtime;
+        self
+    }
+    /// A machine-owned host (senpi `sessionOwner: "machine"`, the headless engine) keeps every session it opens through a
+    /// client disconnect, unless the open asks for `retain_on_disconnect: false`, and never exits for being empty.
+    pub fn with_machine_ownership(mut self, machine_owned: bool) -> Self {
+        self.machine_owned = machine_owned;
         self
     }
     /// Host deployment policy; never derived from client capabilities or project settings (senpi
@@ -1668,6 +1677,13 @@ impl HostCore {
             );
             return Ok(());
         }
+        let delegated = self
+            .connection_roles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_delegated(connection);
+        let value =
+            crate::open_retention::with_open_retention(value, delegated, self.machine_owned);
         if crate::multi_session_host_p9::handle_extended_host_command(self, connection, &value)
             .await
             .map_err(|e| e.to_string())?
@@ -6628,6 +6644,35 @@ done"#
         assert!(!core.attachments.lock().unwrap().owns(Some("gone"), "s"));
     }
     #[tokio::test]
+    async fn a_machine_owned_host_keeps_a_session_whose_client_left_unless_the_open_declined() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, mut disposed) = gated_core(temp.path());
+        let core = std::sync::Arc::into_inner(core).expect("the only holder");
+        let core = std::sync::Arc::new(core.with_machine_ownership(true));
+        let mut client = peer(&core, "c");
+        let mut opened = Vec::new();
+        for (id, retain) in [("kept", None), ("declined", Some(false))] {
+            let mut open = serde_json::json!({"id":id,"type":"open_session","cwd":temp.path()});
+            if let Some(retain) = retain {
+                open["retain_on_disconnect"] = retain.into();
+            }
+            core.handle(Some("c"), &open.to_string()).await.unwrap();
+            let reply = reply_to(&mut client, id).await;
+            assert_eq!(reply["success"], true, "{reply}");
+            opened.push(reply["data"]["sessionId"].as_str().unwrap().to_owned());
+        }
+        // What `serve_socket_connection` does once the socket is gone.
+        core.unregister_connection("c");
+        core.release_retained_attachments("c").await;
+        assert!(core.release_connection("c").await.is_empty());
+        assert!(core.has_session(&opened[0]).await);
+        assert!(!core.has_session(&opened[1]).await);
+        tokio::time::timeout(std::time::Duration::from_secs(10), disposed.recv())
+            .await
+            .expect("the declined session ends in time")
+            .expect("the dispose hook ran");
+    }
+    #[tokio::test]
     async fn attachment_commands_refuse_without_a_live_identity_or_an_attachment() {
         let core = idle_core();
         let mut client = peer(&core, "c");
@@ -7135,6 +7180,7 @@ async fn run_socket_host(
         watchdog,
         empty_exit_ms,
     } = signals;
+    let empty_exit_ms = empty_exit_ms.filter(|_| !core.machine_owned);
     // A host without a supervisor binds its own public socket, so it also keeps that endpoint's registry record.
     #[cfg(unix)]
     let bare = watchdog.is_none();
