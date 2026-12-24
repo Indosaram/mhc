@@ -172,7 +172,7 @@ pub fn busy_legacy_host_detail(pid: u32, socket: &str, sessions: Option<usize>) 
     format!(
         "pid {pid} ({socket}) holds {}; run `{} host stop --drain --socket {socket}` to let it finish that work and exit, then retry",
         describe_sessions(sessions),
-        maho_core::config::app_name()
+        maho_core::config::app_command()
     )
 }
 
