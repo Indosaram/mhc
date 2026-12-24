@@ -231,17 +231,14 @@ fn a_copy_in_print_mode_reaches_the_terminal_of_a_remote_session() {
     assert!(session.shell.wait().expect("exit status").success());
 }
 
-/// While the UI runs, only its own writer reaches the terminal: stdout leads to the debug log. The
-/// two copies take different ways there, /copy on the render loop and /todo copy off it.
+/// The real `mhc` with a saved session, whose answer is "the stored answer", open in its UI.
 #[cfg(target_os = "linux")]
-#[test]
-fn a_copy_in_the_terminal_ui_reaches_the_terminal() {
-    let home = tempfile::tempdir().expect("home");
-    let mut command = isolated(env!("CARGO_BIN_EXE_mhc"), home.path());
+fn stored_session(home: &Path) -> Session {
+    let mut command = isolated(env!("CARGO_BIN_EXE_mhc"), home);
     let entries = [
         serde_json::json!({
             "type": "session", "version": 3, "id": "copied-session",
-            "timestamp": "2026-01-01T00:00:00.000Z", "cwd": home.path(),
+            "timestamp": "2026-01-01T00:00:00.000Z", "cwd": home,
         }),
         serde_json::json!({
             "type": "message", "id": "aaaaaaa1", "parentId": null,
@@ -262,7 +259,7 @@ fn a_copy_in_the_terminal_ui_reaches_the_terminal() {
             },
         }),
     ];
-    let file = home.path().join("copied.jsonl");
+    let file = home.join("copied.jsonl");
     std::fs::write(&file, entries.map(|entry| format!("{entry}\n")).concat()).expect("session");
     command.env("OPENAI_API_KEY", "unused");
     command.args(["--offline", "--no-approve", "--model", "openai/gpt-4o"]);
@@ -270,6 +267,16 @@ fn a_copy_in_the_terminal_ui_reaches_the_terminal() {
     command.arg(&file);
     let mut session = Session::run(command);
     session.until("the stored answer");
+    session
+}
+
+/// While the UI runs, only its own writer reaches the terminal: stdout leads to the debug log. The
+/// two copies take different ways there, /copy on the render loop and /todo copy off it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_copy_in_the_terminal_ui_reaches_the_terminal() {
+    let home = tempfile::tempdir().expect("home");
+    let mut session = stored_session(home.path());
 
     session.send("/copy\r");
     assert_eq!(session.copied(), "the stored answer");
@@ -279,4 +286,33 @@ fn a_copy_in_the_terminal_ui_reaches_the_terminal() {
     session.send("/todo copy all\r");
     let copied = session.copied();
     assert!(copied.contains("Copied task"), "{copied}");
+}
+
+/// A library or a child writes to the descriptors themselves. Linux only: `/proc` opens what
+/// another process has there.
+#[cfg(target_os = "linux")]
+#[test]
+fn native_output_while_the_ui_runs_goes_to_the_log_and_the_exit_hint_to_the_terminal() {
+    let home = tempfile::tempdir().expect("home");
+    let mut session = stored_session(home.path());
+    let mhc = session.shell.process_id().expect("process id");
+    let mut logs = Vec::new();
+    for fd in [1, 2] {
+        let descriptor = format!("/proc/{mhc}/fd/{fd}");
+        logs.push(std::fs::read_link(&descriptor).expect("descriptor"));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&descriptor)
+            .expect("open descriptor")
+            .write_all(format!("native line {fd}\n").as_bytes())
+            .expect("native write");
+    }
+
+    session.send("\x04");
+    let shown = session.until("To resume this session:");
+    assert!(!shown.contains("native line"), "{}", shown.escape_debug());
+    for (fd, log) in [1, 2].into_iter().zip(logs) {
+        let text = std::fs::read_to_string(&log).expect("log");
+        assert!(text.contains(&format!("native line {fd}\n")), "{log:?}");
+    }
 }

@@ -10,8 +10,7 @@ use crate::log_file_rotation::rotate_log_if_needed;
 use crate::sensitive_output::redact_sensitive_output;
 
 /// DIVERGENCE(senpi hidden-stdout-log.ts): upstream appends to the debug log forever (112 MB seen
-/// in the field). An entry that would pass this size moves the log to `<log>.1` first, the way the
-/// session, config-reload and MCP logs rotate.
+/// in the field). An entry that would pass this size moves the log's content to `<log>.1` first.
 const MAX_DEBUG_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
 /// senpi `appendDebugLogEntry(header, text)`.

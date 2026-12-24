@@ -17,6 +17,7 @@
 //! injectable `StderrFdSyscalls` becomes the [`StdioFdSlot`] trait.
 
 use std::fs::OpenOptions;
+use std::io::Write;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -33,12 +34,18 @@ pub trait StdioFdSlot {
     fn point_at(&self, source: BorrowedFd<'_>) -> rustix::io::Result<()>;
 }
 
+/// `dup(fd)` that no child inherits: a saved descriptor would hand every child the terminal, or keep
+/// a caller's pipe open for as long as a background child lives. Never one of the standard slots.
+fn private_duplicate(fd: BorrowedFd<'_>) -> rustix::io::Result<OwnedFd> {
+    rustix::io::fcntl_dupfd_cloexec(fd, 3)
+}
+
 /// fd 2.
 pub struct StderrSlot;
 
 impl StdioFdSlot for StderrSlot {
     fn dup(&self) -> rustix::io::Result<OwnedFd> {
-        rustix::io::dup(rustix::stdio::stderr())
+        private_duplicate(rustix::stdio::stderr())
     }
     fn point_at(&self, source: BorrowedFd<'_>) -> rustix::io::Result<()> {
         rustix::stdio::dup2_stderr(source)
@@ -50,9 +57,11 @@ pub struct StdoutSlot;
 
 impl StdioFdSlot for StdoutSlot {
     fn dup(&self) -> rustix::io::Result<OwnedFd> {
-        rustix::io::dup(rustix::stdio::stdout())
+        private_duplicate(rustix::stdio::stdout())
     }
     fn point_at(&self, source: BorrowedFd<'_>) -> rustix::io::Result<()> {
+        // What `std` still buffers belongs to where the slot points now.
+        let _ = std::io::stdout().flush();
         rustix::stdio::dup2_stdout(source)
     }
 }
@@ -101,6 +110,7 @@ pub fn redirect_stderr_fd(log_path: &Path) -> Option<StderrFdRedirect<StderrSlot
 fn write_all(fd: BorrowedFd<'_>, mut bytes: &[u8]) {
     while !bytes.is_empty() {
         match rustix::io::write(fd, bytes) {
+            Err(rustix::io::Errno::INTR) => {}
             Ok(0) | Err(_) => return,
             Ok(written) => bytes = &bytes[written..],
         }
@@ -148,6 +158,14 @@ pub fn redirected_terminal_size() -> Option<(u16, u16)> {
         .unwrap_or_else(PoisonError::into_inner);
     let size = rustix::termios::tcgetwinsize(active.as_ref()?.as_fd()).ok()?;
     Some((size.ws_col, size.ws_row))
+}
+
+/// Whether the stdout the active redirect saved is a terminal; `None` while fd 1 is not redirected.
+pub fn redirected_stdout_is_terminal() -> Option<bool> {
+    let active = ACTIVE_TERMINAL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    active.as_ref().map(rustix::termios::isatty)
 }
 
 /// senpi `redirectStdoutFd`, over any slot with a given terminal duplicate: point the slot at

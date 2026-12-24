@@ -4,7 +4,7 @@
 //! stderr observer). Rust cannot patch `std::io::stdout`, so crate code and hosts write through
 //! [`stdout_write`] / [`stderr_write`], whose current writer can be swapped like the JS property.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::sync::{Arc, Mutex};
 
 pub type StreamWrite = Arc<dyn Fn(&str) + Send + Sync>;
@@ -77,6 +77,16 @@ pub fn set_stdout_writer(next: StreamWrite) -> StreamWrite {
 
 pub fn stdout_write(text: &str) {
     stdout_writer()(text);
+}
+
+/// `process.stdout.isTTY`: whether [`stdout_write`] reaches a terminal. While the TUI runs, fd 1
+/// itself is the debug log.
+pub fn stdout_is_terminal() -> bool {
+    #[cfg(unix)]
+    if let Some(terminal) = crate::fd_redirect::redirected_stdout_is_terminal() {
+        return terminal;
+    }
+    std::io::stdout().is_terminal()
 }
 
 /// `console.log`: writes the text plus a newline to stdout.
