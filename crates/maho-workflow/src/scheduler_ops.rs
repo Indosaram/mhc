@@ -114,6 +114,15 @@ fn foreign_run() -> WorkflowError {
     )
 }
 
+/// The error of a cancelled node; it names a child that could not be stopped.
+fn cancelled_error(message: &str, stopped: Result<(), String>) -> NodeError {
+    let message = match stopped {
+        Ok(()) => message.to_owned(),
+        Err(refused) => format!("{message}; {refused}"),
+    };
+    NodeError::new(codes::TASK_CANCELLED, message)
+}
+
 fn node_missing(id: &str) -> WorkflowError {
     WorkflowError::new("node_not_found", format!("the run has no node \"{id}\""))
         .with_nodes(vec![id.to_owned()])
@@ -410,11 +419,10 @@ impl WorkflowScheduler {
             if node.state.is_terminal() {
                 continue;
             }
-            if let Some(task) = node.task_id.as_deref().filter(|_| node.state.is_active()) {
-                self.executor.cancel(task);
-            }
+            let task = node.task_id.as_deref().filter(|_| node.state.is_active());
+            let stopped = task.map_or(Ok(()), |task| self.executor.cancel(task));
             node.state = NodeState::Cancelled;
-            node.error = Some(NodeError::new(codes::TASK_CANCELLED, message.clone()));
+            node.error = Some(cancelled_error(&message, stopped));
             node.finished_at = Some(now);
         }
         run.status = RunStatus::Cancelled;
@@ -737,8 +745,10 @@ impl WorkflowScheduler {
         }
         for node in run.nodes.values_mut() {
             if node.state.is_active() {
-                if let Some(task) = node.task_id.take() {
-                    self.executor.cancel(&task);
+                if let Some(task) = node.task_id.take()
+                    && let Err(refused) = self.executor.cancel(&task)
+                {
+                    node.error = Some(cancelled_error("the run was paused", Err(refused)));
                 }
                 node.state = NodeState::Paused;
             }
@@ -788,6 +798,7 @@ impl WorkflowScheduler {
             for node in run.nodes.values_mut() {
                 if node.state == NodeState::Paused {
                     node.state = NodeState::Pending;
+                    node.error = None;
                 }
             }
             run.user_paused = false;
@@ -1008,13 +1019,12 @@ impl WorkflowScheduler {
             .get_mut(node_id)
             .ok_or_else(|| node_missing(node_id))?;
         if !node.state.is_terminal() {
-            if let Some(task) = node.task_id.as_deref() {
-                self.executor.cancel(task);
-            }
+            let task = node.task_id.as_deref();
+            let stopped = task.map_or(Ok(()), |task| self.executor.cancel(task));
             node.state = NodeState::Cancelled;
-            node.error = Some(NodeError::new(
-                codes::TASK_CANCELLED,
+            node.error = Some(cancelled_error(
                 "cancelled by the user while the run was paused",
+                stopped,
             ));
             node.finished_at = Some(now_ms());
         }

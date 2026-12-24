@@ -40,6 +40,8 @@ struct FakeExecutor {
     children: Mutex<HashMap<String, watch::Sender<Option<ChildOutcome>>>>,
     starts: mpsc::UnboundedSender<Started>,
     cancelled: Mutex<Vec<String>>,
+    /// The children go on when they are cancelled.
+    refuse_cancel: std::sync::atomic::AtomicBool,
     sent: Mutex<Vec<(String, String)>>,
 }
 
@@ -52,6 +54,7 @@ impl FakeExecutor {
                 children: Mutex::default(),
                 starts: tx,
                 cancelled: Mutex::default(),
+                refuse_cancel: Default::default(),
                 sent: Mutex::default(),
             }),
             rx,
@@ -109,7 +112,10 @@ impl NodeExecutor for FakeExecutor {
         })
     }
 
-    fn cancel(&self, task_id: &str) {
+    fn cancel(&self, task_id: &str) -> Result<(), String> {
+        if self.refuse_cancel.load(Ordering::SeqCst) {
+            return Err(format!("Task {task_id} could not be cancelled"));
+        }
         lock(&self.cancelled).push(task_id.to_owned());
         if let Some(sender) = lock(&self.children).get(task_id) {
             sender.send_if_modified(|outcome| {
@@ -121,6 +127,7 @@ impl NodeExecutor for FakeExecutor {
                 }
             });
         }
+        Ok(())
     }
 
     fn send(&self, task_id: &str, message: &str) -> SendOutcome {
@@ -966,6 +973,38 @@ async fn acceptance_15_cancel_stops_children() {
         assert_eq!(h.state(&run, id), NodeState::Cancelled);
     }
     h.no_pending_start();
+}
+
+#[tokio::test]
+async fn a_child_that_could_not_be_stopped_is_named_in_its_node() {
+    let mut h = harness();
+    h.exec.refuse_cancel.store(true, Ordering::SeqCst);
+    let mut started = Vec::new();
+    for name in ["cancelled", "paused"] {
+        let out = h
+            .scheduler
+            .start(&h.caller, def(name, vec![node("a", &[])]))
+            .expect("start");
+        started.push((out.run.run_id, h.next_start().await.task));
+    }
+    let cancelled = h
+        .scheduler
+        .cancel(&h.caller, Some(&started[0].0), None)
+        .expect("cancel");
+    let paused = h
+        .scheduler
+        .user_pause(&h.caller, Some(&started[1].0))
+        .expect("pause");
+    for (run, task, reason) in [
+        (cancelled, &started[0].1, "the run was cancelled"),
+        (paused, &started[1].1, "the run was paused"),
+    ] {
+        let error = run.nodes["a"].error.clone().expect("error");
+        assert_eq!(
+            error.message,
+            format!("{reason}; Task {task} could not be cancelled")
+        );
+    }
 }
 
 #[tokio::test]
