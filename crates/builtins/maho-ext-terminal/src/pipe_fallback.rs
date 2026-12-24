@@ -37,36 +37,73 @@ pub fn terminate_child_tree(pid: u32, signal: &str) -> PtyResult<&'static str> {
     let pid = nix::unistd::Pid::from_raw(
         i32::try_from(pid).map_err(|error| PtyError::from(std::io::Error::other(error)))?,
     );
-    if killpg(pid, signal).is_ok() {
+    signalled(killpg(pid, signal), || kill(pid, signal))
+        .map_err(|error| PtyError::from(std::io::Error::from(error)))
+}
+
+/// What the signal to the group, or else to the child itself, reached.
+#[cfg(unix)]
+fn signalled(
+    group: nix::Result<()>,
+    direct: impl FnOnce() -> nix::Result<()>,
+) -> nix::Result<&'static str> {
+    use nix::errno::Errno;
+    let Err(refused) = group else {
         return Ok("group");
-    }
-    match kill(pid, signal) {
-        Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok("direct"),
-        Err(error) => Err(PtyError::from(std::io::Error::from(error))),
+    };
+    match direct() {
+        Ok(()) => Ok("direct"),
+        // The child is gone, but what it started refuses. macOS also refuses a signal to a group
+        // whose members are all exiting.
+        Err(Errno::ESRCH) if refused == Errno::EPERM && !cfg!(target_os = "macos") => Err(refused),
+        Err(Errno::ESRCH) => Ok("direct"),
+        Err(error) => Err(error),
     }
 }
 
-#[cfg(not(unix))]
-pub fn terminate_child_tree(pid: u32, _signal: &str) -> PtyResult<&'static str> {
+/// The child of a session as a kill finds it: with everything it started.
+#[derive(Clone, Copy)]
+struct ChildTree {
+    pid: u32,
+    /// Tells the child from a later process with its pid.
     #[cfg(windows)]
-    use std::os::windows::process::CommandExt;
-    let mut killer = Command::new("taskkill.exe");
-    killer
-        .args(["/pid", &pid.to_string(), "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    created: Option<u64>,
+}
+
+impl ChildTree {
+    fn of(child: &Child) -> Self {
+        Self {
+            pid: child.id(),
+            #[cfg(windows)]
+            created: maho_pty::creation_time(child.id()),
+        }
+    }
+
+    /// A process that is already gone is a success; one that refuses is an error.
+    #[cfg(unix)]
+    fn terminate(self, signal: &str) -> PtyResult<()> {
+        terminate_child_tree(self.pid, signal).map(|_| ())
+    }
+
+    /// Windows has no softer end, so every signal is a forced kill. A process that is already gone is
+    /// a success; one that refuses is an error.
     #[cfg(windows)]
-    killer.creation_flags(CREATE_NO_WINDOW);
-    killer.spawn()?;
-    Ok("group")
+    fn terminate(self, _signal: &str) -> PtyResult<()> {
+        let created = self.created.ok_or_else(|| {
+            PtyError::from(std::io::Error::other(format!(
+                "process {} was not killed: the system does not tell when it started",
+                self.pid
+            )))
+        })?;
+        maho_pty::terminate_process_tree(self.pid, created).map_err(PtyError::from)
+    }
 }
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub struct PipeFallbackSession {
-    pid: u32,
+    tree: ChildTree,
     child: Option<Child>,
     stdin: Mutex<Option<ChildStdin>>,
     readers: Vec<JoinHandle<()>>,
@@ -136,7 +173,7 @@ impl PipeFallbackSession {
                 ),
             ))
         })?;
-        let pid = child.id();
+        let tree = ChildTree::of(&child);
         let sink = Arc::new(Mutex::new(on_chunk));
         let mut readers = Vec::new();
         let streams: [Option<Box<dyn Read + Send>>; 2] = [
@@ -174,7 +211,7 @@ impl PipeFallbackSession {
                     && !finished.load(Ordering::SeqCst)
                 {
                     timed_out.store(true, Ordering::SeqCst);
-                    if let Err(error) = terminate_child_tree(pid, "SIGTERM") {
+                    if let Err(error) = tree.terminate("SIGTERM") {
                         maho_ext_api::diagnostic(&format!(
                             "pipe fallback timeout kill failed: {error}"
                         ));
@@ -184,7 +221,7 @@ impl PipeFallbackSession {
             sender
         });
         Ok(Self {
-            pid,
+            tree,
             stdin: Mutex::new(child.stdin.take()),
             child: Some(child),
             readers,
@@ -196,7 +233,7 @@ impl PipeFallbackSession {
     }
 
     pub fn pid(&self) -> u32 {
-        self.pid
+        self.tree.pid
     }
     pub fn write(&self, bytes: &[u8]) -> PtyResult<()> {
         if self.finished.load(Ordering::SeqCst) {
@@ -223,12 +260,22 @@ impl PipeFallbackSession {
         ))))
     }
 
+    /// End the command with everything it started. An error means that something was not killed.
     pub fn kill(&self, signal: &str) -> PtyResult<()> {
+        self.kill_with(|| self.tree.terminate(signal))
+    }
+
+    fn kill_with(&self, terminate: impl FnOnce() -> PtyResult<()>) -> PtyResult<()> {
         if self.finished.load(Ordering::SeqCst) {
             return Ok(());
         }
         self.kill_requested.store(true, Ordering::SeqCst);
-        terminate_child_tree(self.pid, signal).map(|_| ())
+        let result = terminate();
+        if result.is_err() {
+            // Still running, so its own end is not a cancelled one.
+            self.kill_requested.store(false, Ordering::SeqCst);
+        }
+        result
     }
 
     /// Settles like upstream's `close` event: after the child exits AND its stdio pipes are drained.
@@ -260,9 +307,101 @@ impl PipeFallbackSession {
     }
 }
 
+#[cfg(test)]
+mod kill_tests {
+    use super::*;
+    use std::sync::mpsc::Receiver;
+    use std::time::Duration;
+
+    /// The exit of `session`, received with a bound so that a surviving process fails the test.
+    fn exit_of(session: &mut PipeFallbackSession) -> PtyResult<Receiver<PtyResult<PtyExit>>> {
+        let waiter = session.wait_in_background()?;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok(exit) = waiter.join() {
+                let _ = sender.send(exit);
+            }
+        });
+        Ok(receiver)
+    }
+
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn a_refused_kill_is_an_error_and_the_command_goes_on() -> PtyResult<()> {
+        let mut session =
+            PipeFallbackSession::start(&crate::shared::test_sh_options("read value"), |_| {})?;
+        let exit = exit_of(&mut session)?;
+        let refused = || {
+            Err(PtyError::from(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied,
+            )))
+        };
+        assert_eq!(session.kill_with(refused), refused());
+
+        session.write(b"answer\n")?;
+        let exit = exit.recv_timeout(LIMIT).expect("the command ends")?;
+        assert_eq!((exit.exit_code, exit.cancelled), (Some(0), false));
+        // Nothing is left to refuse a kill now.
+        assert_eq!(session.kill_with(refused), Ok(()));
+        Ok(())
+    }
+
+    /// taskkill does not find a tree whose root is gone, and its failure went unnoticed.
+    #[cfg(windows)]
+    #[test]
+    fn a_kill_after_the_shell_exited_ends_what_it_started() -> PtyResult<()> {
+        use winsafe::{HPROCESS, co};
+        let mut session = PipeFallbackSession::start(
+            &PtySessionOptions::new("cmd.exe")
+                .arg("/d")
+                .arg("/c")
+                .arg("start /b ping -n 120 127.0.0.1"),
+            |_| {},
+        )?;
+        let shell = HPROCESS::OpenProcess(co::PROCESS::SYNCHRONIZE, false, session.pid())
+            .expect("the shell");
+        let exit = exit_of(&mut session)?;
+        assert_eq!(
+            shell.WaitForSingleObject(Some(20_000)),
+            Ok(co::WAIT::OBJECT_0)
+        );
+        assert!(exit.try_recv().is_err(), "ping holds the output");
+
+        session.kill("SIGKILL")?;
+
+        let exit = exit.recv_timeout(LIMIT).expect("ping outlived the kill")?;
+        assert!(exit.cancelled);
+        Ok(())
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    /// The shell is gone and a child of another user (sudo) holds the pipes: no test can start one.
+    #[test]
+    fn a_group_that_refuses_is_an_error_after_its_leader_is_gone() {
+        use nix::errno::Errno::{EPERM, ESRCH};
+        let refusal = if cfg!(target_os = "macos") {
+            Ok("direct")
+        } else {
+            Err(EPERM)
+        };
+        for (group, direct, expected) in [
+            (Ok(()), Err(ESRCH), Ok("group")),
+            (Err(ESRCH), Ok(()), Ok("direct")),
+            (Err(ESRCH), Err(ESRCH), Ok("direct")),
+            (Err(EPERM), Err(ESRCH), refusal),
+            (Err(EPERM), Err(EPERM), Err(EPERM)),
+        ] {
+            assert_eq!(
+                signalled(group, || direct),
+                expected,
+                "{group:?} {direct:?}"
+            );
+        }
+    }
     #[test]
     fn forced_flag_values() {
         assert!(should_use_pipe_fallback(Some("1")));

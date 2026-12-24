@@ -887,6 +887,17 @@ impl Team {
     }
 
     fn stop_members(&self, member: Option<&str>, final_status: TeamStatus) -> Vec<String> {
+        self.stop_members_with(member, final_status, |id| self.manager.try_cancel(id))
+    }
+
+    /// A member whose cancel is refused is not stopped: its line says why, and a later stop tries
+    /// again.
+    fn stop_members_with(
+        &self,
+        member: Option<&str>,
+        final_status: TeamStatus,
+        cancel: impl Fn(&str) -> Result<String, String>,
+    ) -> Vec<String> {
         let mut inner = lock(&self.inner);
         let names: Vec<String> = match member {
             Some(member) => match self.select(&inner, member) {
@@ -908,19 +919,21 @@ impl Team {
                 lines.push(format!("{name}: already stopped"));
                 continue;
             }
-            inner.file.members[index].stopped = true;
-            let line = if was_pending {
-                "not started".to_owned()
+            let stopped = if was_pending {
+                Ok("not started".to_owned())
             } else {
                 match entry.task_id.as_deref().and_then(|id| self.manager.get(id)) {
-                    Some(record) if record.status.is_active() => self.manager.cancel(&record.id),
-                    Some(record) => format!("idle ({})", record.status.as_str()),
-                    None => "no task".to_owned(),
+                    Some(record) if record.status.is_active() => cancel(&record.id),
+                    Some(record) => Ok(format!("idle ({})", record.status.as_str())),
+                    None => Ok("no task".to_owned()),
                 }
             };
+            inner.file.members[index].stopped = stopped.is_ok();
+            let line = stopped.unwrap_or_else(|refused| refused);
             lines.push(format!("{name}: {line}"));
         }
-        if inner.file.members.iter().all(|m| m.stopped) {
+        // The time limit ends the team also when a member could not be stopped.
+        if final_status == TeamStatus::TimedOut || inner.file.members.iter().all(|m| m.stopped) {
             inner.file.status = final_status;
         }
         self.persist(&inner);
@@ -1276,6 +1289,50 @@ mod tests {
                 options: Default::default(),
             },
         }
+    }
+
+    /// Nothing is awaited before the last stop, so the member's run is still active at each one.
+    #[tokio::test]
+    async fn a_member_that_could_not_be_stopped_is_stopped_by_the_next_try() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let team = Team::create(
+            manager(dir.path()),
+            "crew",
+            None,
+            vec![member(dir.path(), "a", "work")],
+            TeamLimits::default(),
+            None,
+        )
+        .expect("create");
+        let refuse = |_: &str| Err("refused".to_owned());
+
+        let lines = team.stop_members_with(None, TeamStatus::Stopped, refuse);
+        assert_eq!(lines, ["a: refused"]);
+        assert!(!team.file().members[0].stopped);
+        assert_eq!(team.file().status, TeamStatus::Running);
+
+        let lines = team.stop(None);
+        assert!(lines[0].starts_with("a: Cancelling"), "{lines:?}");
+        assert!(team.file().members[0].stopped);
+        assert_eq!(team.file().status, TeamStatus::Stopped);
+    }
+
+    /// The time limit is final, or the team would run into it again and again.
+    #[tokio::test]
+    async fn the_time_limit_ends_a_team_with_a_member_that_goes_on() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let team = Team::create(
+            manager(dir.path()),
+            "crew",
+            None,
+            vec![member(dir.path(), "a", "work")],
+            TeamLimits::default(),
+            None,
+        )
+        .expect("create");
+        team.stop_members_with(None, TeamStatus::TimedOut, |_| Err("refused".to_owned()));
+        assert_eq!(team.file().status, TeamStatus::TimedOut);
+        assert!(!team.file().members[0].stopped);
     }
 
     /// A notifier that always refuses, recording each update it was handed and signalling the call,

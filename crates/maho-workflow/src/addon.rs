@@ -134,8 +134,8 @@ impl NodeExecutor for TaskExecutor {
         })
     }
 
-    fn cancel(&self, task_id: &str) {
-        self.manager().cancel(task_id);
+    fn cancel(&self, task_id: &str) -> Result<(), String> {
+        self.manager().try_cancel(task_id).map(drop)
     }
 
     fn send(&self, task_id: &str, message: &str) -> SendOutcome {

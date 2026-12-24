@@ -3,7 +3,7 @@
 //! A PTY child on Windows is rarely the process doing the work: Git Bash's `bash.exe` is a launcher
 //! for `usr\bin\bash.exe`, and a shell runs each command as a separate Windows process. A session
 //! normally ends them all through its job (see portable-pty's win/mod.rs). This walk over the process
-//! table replaces the job when the system refused it.
+//! table replaces the job when the system refused it, and for a command that runs on plain pipes.
 
 use crate::signals::classify_terminate_error;
 use std::ffi::c_void;
@@ -148,7 +148,7 @@ pub(crate) fn process_table() -> Vec<(u32, u32)> {
 }
 
 /// When the process `pid` was created, in FILETIME ticks.
-pub(crate) fn creation_time(pid: u32) -> Option<u64> {
+pub fn creation_time(pid: u32) -> Option<u64> {
     Process::open(pid).ok().flatten().map(|process| process.created)
 }
 
@@ -158,7 +158,7 @@ pub(crate) fn creation_time(pid: u32) -> Option<u64> {
 /// A process counts as a child only if it was created no earlier than its parent, so a stale parent
 /// pid that now names a reused process never pulls an unrelated process into the tree. The caller
 /// holds a handle of the root, which keeps the root's own pid from being reused.
-pub(crate) fn terminate_process_tree(root: u32, root_created: u64) -> io::Result<()> {
+pub fn terminate_process_tree(root: u32, root_created: u64) -> io::Result<()> {
     let mut outcome = Ok(());
     // The open handles keep the pids of the tree from being reused during the walk.
     let mut handles = Vec::new();

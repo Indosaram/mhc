@@ -114,6 +114,15 @@ fn foreign_run() -> WorkflowError {
     )
 }
 
+/// The error of a cancelled node; it names a child that could not be stopped.
+fn cancelled_error(message: &str, stopped: Result<(), String>) -> NodeError {
+    let message = match stopped {
+        Ok(()) => message.to_owned(),
+        Err(refused) => format!("{message}; {refused}"),
+    };
+    NodeError::new(codes::TASK_CANCELLED, message)
+}
+
 fn node_missing(id: &str) -> WorkflowError {
     WorkflowError::new("node_not_found", format!("the run has no node \"{id}\""))
         .with_nodes(vec![id.to_owned()])
@@ -410,11 +419,11 @@ impl WorkflowScheduler {
             if node.state.is_terminal() {
                 continue;
             }
-            if let Some(task) = node.task_id.as_deref().filter(|_| node.state.is_active()) {
-                self.executor.cancel(task);
-            }
+            // A paused node has a task only when its child could not be stopped.
+            let task = node.task_id.as_deref();
+            let stopped = task.map_or(Ok(()), |task| self.executor.cancel(task));
             node.state = NodeState::Cancelled;
-            node.error = Some(NodeError::new(codes::TASK_CANCELLED, message.clone()));
+            node.error = Some(cancelled_error(&message, stopped));
             node.finished_at = Some(now);
         }
         run.status = RunStatus::Cancelled;
@@ -446,7 +455,8 @@ impl WorkflowScheduler {
     ///
     /// # Errors
     /// `invalid_arguments`, `run_still_active`, `node_not_found`, `node_not_retryable`,
-    /// `invalid_definition` (a new `prompt` that names an undeclared dependency).
+    /// `invalid_definition` (a new `prompt` that names an undeclared dependency), `task_not_stopped`
+    /// (the child of a cancelled node still refuses to stop).
     pub fn retry(
         self: &Arc<Self>,
         caller: &Caller,
@@ -513,6 +523,21 @@ impl WorkflowScheduler {
                 if run.nodes.get(&id).is_some_and(|n| retryable(n.state)) {
                     chosen.insert(id);
                 }
+            }
+            let running: Vec<String> = chosen
+                .iter()
+                .filter(|id| run.nodes.get(*id).is_some_and(|n| self.child_goes_on(n)))
+                .cloned()
+                .collect();
+            if !running.is_empty() {
+                return Err(WorkflowError::new(
+                    "task_not_stopped",
+                    format!(
+                        "the child of these node(s) could not be stopped and still runs: {}",
+                        running.join(", ")
+                    ),
+                )
+                .with_nodes(running));
             }
             if let Some(prompt) = prompt
                 && let Some(id) = node_ids.as_ref().and_then(|ids| ids.first()).cloned()
@@ -661,7 +686,7 @@ impl WorkflowScheduler {
                 .filter(|id| {
                     run.nodes
                         .get(id.as_str())
-                        .is_some_and(|n| n.state.is_active())
+                        .is_some_and(|n| self.child_goes_on(n))
                 })
                 .cloned()
                 .collect();
@@ -720,6 +745,34 @@ impl WorkflowScheduler {
         Ok((run, rerun))
     }
 
+    /// Whether a new attempt of `node` would run beside its old child. A cancelled node keeps its
+    /// task, so its cancel is tried again: only a child that still refuses goes on.
+    fn child_goes_on(&self, node: &NodeRecord) -> bool {
+        match node.state {
+            NodeState::Paused => node.task_id.is_some(),
+            NodeState::Cancelled => node
+                .task_id
+                .as_deref()
+                .is_some_and(|task| self.executor.cancel(task).is_err()),
+            state => state.is_active(),
+        }
+    }
+
+    /// Stops the child of a paused node. The node keeps the task of a child that could not be
+    /// stopped, and its error names it.
+    fn stop_paused(&self, node: &mut NodeRecord) -> Result<(), String> {
+        let Some(task) = node.task_id.as_deref() else {
+            return Ok(());
+        };
+        if let Err(refused) = self.executor.cancel(task) {
+            node.error = Some(cancelled_error("the run was paused", Err(refused.clone())));
+            return Err(refused);
+        }
+        node.task_id = None;
+        node.error = None;
+        Ok(())
+    }
+
     /// The user-facing stop control: children are cancelled, their nodes become `paused`, and
     /// the run waits for [`Self::user_resume`].
     ///
@@ -736,11 +789,10 @@ impl WorkflowScheduler {
             return Ok(run.clone());
         }
         for node in run.nodes.values_mut() {
-            if node.state.is_active() {
-                if let Some(task) = node.task_id.take() {
-                    self.executor.cancel(&task);
-                }
+            if node.state.is_active() || node.state == NodeState::Paused {
                 node.state = NodeState::Paused;
+                // A refusal stays in the node's error; the resume tries again.
+                let _ = self.stop_paused(node);
             }
         }
         run.status = RunStatus::Paused;
@@ -757,7 +809,8 @@ impl WorkflowScheduler {
     /// dispatch, paused nodes go back to `pending` and scheduling continues.
     ///
     /// # Errors
-    /// `run_not_user_paused`.
+    /// `run_not_user_paused`, `task_not_stopped` (a child that the pause could not stop still
+    /// refuses; the run stays paused).
     pub fn user_resume(
         self: &Arc<Self>,
         caller: &Caller,
@@ -771,6 +824,24 @@ impl WorkflowScheduler {
                     "run_not_user_paused",
                     "the run was not stopped by the user",
                 ));
+            }
+            // The next run of a node must not start beside its old child.
+            let mut refused = Vec::new();
+            for node in run.nodes.values_mut() {
+                if node.state == NodeState::Paused
+                    && let Err(error) = self.stop_paused(node)
+                {
+                    refused.push((node.id.clone(), error));
+                }
+            }
+            if !refused.is_empty() {
+                self.persist(&mut run);
+                let (nodes, errors): (Vec<_>, Vec<_>) = refused.into_iter().unzip();
+                return Err(WorkflowError::new(
+                    "task_not_stopped",
+                    format!("the run stays paused: {}", errors.join("; ")),
+                )
+                .with_nodes(nodes));
             }
             for note in &mut run.guidance {
                 note.frozen = true;
@@ -788,6 +859,7 @@ impl WorkflowScheduler {
             for node in run.nodes.values_mut() {
                 if node.state == NodeState::Paused {
                     node.state = NodeState::Pending;
+                    node.error = None;
                 }
             }
             run.user_paused = false;
@@ -1008,13 +1080,12 @@ impl WorkflowScheduler {
             .get_mut(node_id)
             .ok_or_else(|| node_missing(node_id))?;
         if !node.state.is_terminal() {
-            if let Some(task) = node.task_id.as_deref() {
-                self.executor.cancel(task);
-            }
+            let task = node.task_id.as_deref();
+            let stopped = task.map_or(Ok(()), |task| self.executor.cancel(task));
             node.state = NodeState::Cancelled;
-            node.error = Some(NodeError::new(
-                codes::TASK_CANCELLED,
+            node.error = Some(cancelled_error(
                 "cancelled by the user while the run was paused",
+                stopped,
             ));
             node.finished_at = Some(now_ms());
         }

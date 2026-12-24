@@ -26,6 +26,7 @@ struct FakeState {
     hold_acks: bool,
     limit: Option<usize>,
     deny_policy: bool,
+    refuse_cancel: bool,
     catalog: ToolCatalog,
 }
 
@@ -130,8 +131,13 @@ impl WorkerHost for Fake {
             .contains_key(task_id)
             .then(|| Self::active(&s, task_id))
     }
-    fn cancel(&self, task_id: &str) {
-        self.s().cancelled.push(task_id.to_owned());
+    fn cancel(&self, task_id: &str) -> Result<(), String> {
+        let mut s = self.s();
+        if s.refuse_cancel {
+            return Err(format!("Task {task_id} could not be cancelled"));
+        }
+        s.cancelled.push(task_id.to_owned());
+        Ok(())
     }
     fn deliver(&self, session: &str, text: String, details: Value, done: DeliveryDone) {
         let hold = {
@@ -962,10 +968,35 @@ async fn acceptance_21_cancel_with_busy_worker() {
             .code,
         "stale_assignment"
     );
-    let again = e.cancel(S, &pool).unwrap();
+    let (again, _) = e.cancel(S, &pool).unwrap();
     assert_eq!(again.revision, record.revision);
     assert_eq!(again.generation, 2);
     assert_eq!(fake.s().cancelled.len(), 1);
+}
+
+#[tokio::test]
+async fn a_worker_that_could_not_be_stopped_is_named_and_tried_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::with(|s| s.refuse_cancel = true);
+    let e = engine(&dir, &fake);
+    let pool = e.create(S, &req("n", PoolMode::KeepAlive)).unwrap().pool_id;
+    e.push(S, &pool, items(&["a"])).unwrap();
+    let task = fake.started_ids()[0].clone();
+    let cancel = || call(&e, &parent(), json!({"op": "cancel", "pool_id": pool})).details;
+    for _ in 0..2 {
+        let answer = cancel();
+        assert_eq!(answer["status"], "cancelled");
+        assert_eq!(
+            answer["not_stopped"],
+            json!([format!("Task {task} could not be cancelled")])
+        );
+    }
+    fake.s().refuse_cancel = false;
+    for _ in 0..2 {
+        assert_eq!(cancel().get("not_stopped"), None);
+    }
+    // Stopped once: a worker that was told to stop is left alone.
+    assert_eq!(fake.s().cancelled, [task]);
 }
 
 #[tokio::test]

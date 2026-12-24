@@ -79,7 +79,11 @@ pub trait WorkerHost: Send + Sync {
     /// `Some(true)` while the worker's run is active, `Some(false)` when it ended, `None` when
     /// the task is unknown.
     fn run_active(&self, task_id: &str) -> Option<bool>;
-    fn cancel(&self, task_id: &str);
+    /// Tells the worker to stop.
+    ///
+    /// # Errors
+    /// The worker was not told to stop and may still run.
+    fn cancel(&self, task_id: &str) -> Result<(), String>;
     /// Queues a `workpool-aggregate` custom message for `session`'s next idle point; the message
     /// triggers a turn.
     fn deliver(&self, session: &str, text: String, details: Value, done: DeliveryDone);
