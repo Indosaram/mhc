@@ -219,17 +219,15 @@ fn environment(api: &ExtensionApi, ctx: &ExtensionContext) -> Environment {
 }
 
 /// Whether the current branch holds the tour's context message. Walks back from the leaf and
-/// stops at the newest one, so only the entries after it are copied.
-// PERF-DIVERGENCE(omo onboarding before_agent_start): upstream scans a copy of the whole branch;
-// the port asks `get_branch_tail` for the suffix up to the newest context message, the same branch
-// `get_branch()` returns.
+/// stops at the newest one; no other entry is copied.
+// PERF-DIVERGENCE(omo onboarding before_agent_start): upstream scans a copy of the whole branch.
 fn branch_has_context(session: &dyn SessionManager) -> bool {
-    let mut found = false;
-    session.get_branch_tail(0, &mut |data: &Value| {
-        found = data.get("customType").and_then(Value::as_str) == Some(CONTEXT_TYPE);
-        found
-    });
-    found
+    !session
+        .get_branch_tail_where(
+            &|data| data.get("customType").and_then(Value::as_str) == Some(CONTEXT_TYPE),
+            &mut |_| true,
+        )
+        .is_empty()
 }
 
 fn report(shared: &Shared, ctx: &ExtensionContext, message: &str) {

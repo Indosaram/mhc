@@ -11,6 +11,7 @@ Native Senpi skills authored directly against the Senpi tool surface (not ported
 | `ulw-loop/` | Goal/QA lifecycle loop; component-owned native source, shipped verbatim. |
 | `ulw-research/` | Claim-graph research orchestration: claims enter `claim-graph.md` as `verified-claims`; unsupported claims stay unresolved/refuted. |
 | `adversarial-plan/` | Adversarial cross-critique planning: five critics argue for three rounds through a team, and only surviving points reach the planner that writes the plan; rounds and handoff must not be skipped. |
+| `test-audit/` | Decides which tests to keep, repair, merge or delete; ported from openclaw (MIT). `CAMPAIGN.md` is for pruning a whole subsystem. |
 | `init-deep/` | Hierarchical AGENTS.md generation via a size-formula dag map-reduce (quick scanners -> high writers, ALWAYS-REDUCE); senpi-local override shadowing the shared-pool copy. |
 | `dag-library/` | Store a dag definition once and re-run it by name; loads through `plugin/runtime/dag/library.js`. |
 | `onboarding/` | Runs a new user's first conversation: tour of what mhc adds (naming only installed skills), optional one-time offers to import another agent's setup, read past sessions (explicit consent before `onboarding_understand`), estimate prompt-caching savings from local mhc logs with `scripts/savings-estimate.mjs`, and propose AGENTS.md only when `scripts/init-deep-gate.mjs` says the repo is eligible. Memory writes need a per-item yes. Clean-room, MIT; tests in `tests/`. |

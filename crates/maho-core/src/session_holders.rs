@@ -15,7 +15,7 @@ use serde_json::Value;
 // does not copy the history to find one assistant message.
 pub fn was_flushed(session_manager: &SessionManager) -> bool {
     let mut found = false;
-    session_manager.visit_history_unmaterialized(&mut |entry| {
+    session_manager.visit_history_fields(Some(&[]), &mut |entry| {
         found = found || is_assistant_message(entry);
     });
     found

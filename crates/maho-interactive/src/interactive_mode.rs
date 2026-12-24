@@ -5030,7 +5030,7 @@ impl InteractiveMode {
         self.session
             .with_session_manager(|manager| {
                 maho_core::cache_stats::collect_cache_misses_visiting(
-                    |visit| manager.visit_history_unmaterialized(visit),
+                    |visit| manager.visit_history_fields(Some(&["usage"]), visit),
                     &prices,
                 )
             })
@@ -5059,7 +5059,7 @@ impl InteractiveMode {
         let miss = self.session.with_session_manager(|manager| {
             maho_core::cache_stats::detect_cache_miss_visiting(
                 |visit| {
-                    manager.visit_history_unmaterialized(&mut |entry| {
+                    manager.visit_history_fields(Some(&["usage"]), &mut |entry| {
                         if !(entry["type"] == "message"
                             && entry["message"]["role"] == "assistant"
                             && entry["message"]["timestamp"] == value["timestamp"]
@@ -7253,7 +7253,7 @@ impl InteractiveMode {
             // message; we visit the history unmaterialized and stop counting at two.
             let message_count = self.session.with_session_manager(|manager| {
                 let mut count = 0_usize;
-                manager.visit_history_unmaterialized(&mut |entry| {
+                manager.visit_history_fields(Some(&[]), &mut |entry| {
                     if count < 2
                         && entry.get("type").and_then(serde_json::Value::as_str) == Some("message")
                     {

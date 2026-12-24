@@ -11501,9 +11501,10 @@ impl AgentSession {
                     "completed"
                 };
                 let can_continue = outcome == "completed";
-                // PERF-DIVERGENCE(senpi agent-session.ts): upstream builds the settle payload
-                // before emitting; it copies the branch and the transcript, so it is built only
-                // when an `agent_before_settle` handler will receive it.
+                // PERF-DIVERGENCE(senpi agent-session.ts): upstream's settle payload also holds the
+                // context entries and messages. Here they would be two JSON copies of the
+                // conversation on every turn; a handler reads what it needs from
+                // `ctx.session_manager` instead.
                 let should_continue = self
                     .emit_boundary_with(maho_ext_api::EventKind::AgentBeforeSettle, || {
                         maho_ext_api::ExtensionEvent::AgentBeforeSettle {
@@ -11512,9 +11513,6 @@ impl AgentSession {
                             context: json!({
                                 "outcome": outcome,
                                 "canContinue": can_continue,
-                                "contextEntries": self
-                                    .with_session_manager(|manager| manager.branch(None)),
-                                "contextMessages": self.messages(),
                                 "pendingMessages": [],
                             }),
                         }

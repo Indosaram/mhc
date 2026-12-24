@@ -745,7 +745,7 @@ pub fn activity_entries(session: &dyn maho_ext_api::SessionManager) -> Vec<Value
 
 /// Whether an entry, in its resident form, may make an activity line. It reads only the short
 /// `type` and `message.role` fields, which are never resident tokens.
-fn is_activity_message(entry: &Value) -> bool {
+pub(crate) fn is_activity_message(entry: &Value) -> bool {
     entry.get("type").and_then(Value::as_str) == Some("message")
         && matches!(
             entry.pointer("/message/role").and_then(Value::as_str),

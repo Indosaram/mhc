@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use maho_core::paths::canonicalize_path;
+use maho_core::session_summary_cache::clear_session_summary_cache;
 use maho_tui::components::input::{Input, InputOptions};
 use maho_tui::components::text::Text;
 use maho_tui::keybindings::KeybindingsManager;
@@ -1103,6 +1104,17 @@ pub struct SessionSelectorComponent {
     pending: Rc<RefCell<Option<PendingAction>>>,
 }
 
+// PERF-DIVERGENCE(senpi session-summary-cache.ts): upstream keeps up to 64 MiB of other sessions'
+// text for the life of the process; here it goes with the picker, and a reopened picker reads the
+// on-disk summary index instead. Same rows.
+impl Drop for SessionSelectorComponent {
+    fn drop(&mut self) {
+        // Disconnected first: a load that finishes from here on fails to send and clears the cache.
+        self.load_rx = mpsc::channel().1;
+        clear_session_summary_cache();
+    }
+}
+
 impl SessionSelectorComponent {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -1337,11 +1349,15 @@ impl SessionSelectorComponent {
                     });
                 };
             let sessions = loaded_sessions(loader(Some(&mut on_progress)));
-            let _ = tx.send(LoadUpdate::Finished {
+            let sent = tx.send(LoadUpdate::Finished {
                 scope,
                 seq,
                 sessions,
             });
+            if sent.is_err() {
+                // The picker closed during the load, so its own release ran too early for this one.
+                clear_session_summary_cache();
+            }
             if let Some(finished) = finished {
                 let _ = finished.send(());
             }
@@ -1841,6 +1857,47 @@ mod tests {
                 .contains("CANNOT-DELETE-ACTIVE"),
             "a list error must reach the header status line"
         );
+    }
+
+    #[test]
+    fn closing_the_picker_releases_the_session_summaries() {
+        use maho_core::session_summary_cache::{
+            read_cached_session_summary, session_summary_cache_size,
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("a.jsonl");
+        std::fs::write(
+            &path,
+            "{\"type\":\"session\",\"id\":\"s1\",\"timestamp\":\"2020-01-01T00:00:00.000Z\"}\n",
+        )
+        .expect("session file");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let _entered = runtime.enter();
+        let path = path.to_string_lossy().into_owned();
+        let loader: SessionsLoader = Box::new(move |_progress| {
+            read_cached_session_summary(&path).expect("summary");
+            vec![loaded_session()]
+        });
+        let mut component = SessionSelectorComponent::new(
+            &theme(),
+            keybindings(),
+            loader,
+            idle_loader(),
+            Box::new(|_| {}),
+            Box::new(|| {}),
+            Box::new(|| {}),
+            Box::new(|| {}),
+            None,
+            None,
+            None,
+            None,
+        );
+        component.wait_for_load();
+        assert_eq!(session_summary_cache_size(), 1);
+        drop(component);
+        assert_eq!(session_summary_cache_size(), 0);
     }
 
     /// The loader thread builds each row's search text, so the first non-empty query only

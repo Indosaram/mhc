@@ -40,6 +40,8 @@ struct SessionState {
     warned_size: AtomicBool,
     settles: AtomicU64,
     turn_generation: AtomicU64,
+    /// Signalled after each `turn_generation` step, so an idle timer it outdates ends at once.
+    turn_started: tokio::sync::Notify,
     /// Runs this session launched or reserved, for the completion and health cards.
     tracker: Mutex<crate::cards::CompletionTracker>,
     /// The committed files last read for the projection, with the `HEAD` they were read at.
@@ -47,6 +49,21 @@ struct SessionState {
 }
 
 impl SessionState {
+    /// Counts a new turn and ends the idle timers waiting on an earlier one.
+    fn begin_turn(&self) {
+        self.turn_generation.fetch_add(1, Ordering::Relaxed);
+        self.turn_started.notify_waiters();
+    }
+
+    /// Waits `idle`; whether no turn began since the count was `generation`. A turn that begins
+    /// meanwhile ends the wait.
+    async fn stays_idle(&self, generation: u64, idle: Duration) -> bool {
+        // Created before the count is read, so a turn that begins in between still ends the wait.
+        let turn_started = self.turn_started.notified();
+        self.turn_generation.load(Ordering::Relaxed) == generation
+            && tokio::time::timeout(idle, turn_started).await.is_err()
+    }
+
     /// The store's committed files, read again only when `HEAD` names another commit than at the
     /// last read (a commit's tree never changes).
     fn committed_files(&self) -> Result<Arc<Vec<CommittedFile>>, String> {
@@ -89,8 +106,32 @@ fn process_env() -> BTreeMap<String, String> {
     maho_support::utf8_env().into_iter().collect()
 }
 
+/// The user and assistant text of the session's history: all that the facts, reflection and dream
+/// steps read of it.
+// PERF-DIVERGENCE(memory-engine.md §7.1, §8.1): every settle copied the whole history, tool results
+// included; this materializes one user or assistant message at a time and keeps only its text.
+fn conversation_of(ctx: &ExtensionContext) -> crate::facts_lane::Conversation {
+    let history_len = std::cell::Cell::new(0);
+    let mut entries = Vec::new();
+    ctx.session_manager.for_each_entry_where(
+        &|entry| {
+            history_len.set(history_len.get() + 1);
+            crate::recall_helper::is_activity_message(entry)
+        },
+        &mut |entry| {
+            entries.extend(crate::reflection_lane::conversation_entry(&entry_value(
+                entry,
+            )));
+        },
+    );
+    crate::facts_lane::Conversation {
+        entries,
+        history_len: history_len.get(),
+    }
+}
+
 /// The session's entries as JSON values with their `type` and `id`.
-pub fn entries_of(ctx: &ExtensionContext) -> Vec<Value> {
+fn entries_of(ctx: &ExtensionContext) -> Vec<Value> {
     ctx.session_manager
         .get_entries()
         .into_iter()
@@ -125,28 +166,28 @@ fn session_bound_identity(
     root: &Path,
 ) -> Option<String> {
     let mut latest = None;
-    session.for_each_entry_rev_where(
-        // A missing `type` is accepted because `entry_value` fills it from the entry's kind.
-        &|data| {
-            matches!(
-                data.get("type").and_then(Value::as_str),
-                None | Some("custom")
-            ) && matches!(
-                data.get("customType").and_then(Value::as_str),
-                Some(BINDING_ENTRY_TYPE | LEGACY_BINDING_ENTRY_TYPE)
-            )
-        },
-        &mut |entry| {
-            let value = entry_value(entry);
-            if value.get("type").and_then(Value::as_str) == Some("custom") {
-                latest = Some(value);
-                std::ops::ControlFlow::Break(())
-            } else {
-                std::ops::ControlFlow::Continue(())
-            }
-        },
-    );
+    session.for_each_entry_rev_where(&is_binding_entry, &mut |entry| {
+        let value = entry_value(entry);
+        if value.get("type").and_then(Value::as_str) == Some("custom") {
+            latest = Some(value);
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    });
     bound_identity(latest.iter(), root)
+}
+
+/// Whether an entry, in its resident form, may be a binding entry. A missing `type` is accepted
+/// because `entry_value` fills it from the entry's kind.
+fn is_binding_entry(data: &Value) -> bool {
+    matches!(
+        data.get("type").and_then(Value::as_str),
+        None | Some("custom")
+    ) && matches!(
+        data.get("customType").and_then(Value::as_str),
+        Some(BINDING_ENTRY_TYPE | LEGACY_BINDING_ENTRY_TYPE)
+    )
 }
 
 /// A test session whose `for_each_entry_where` and `for_each_entry_rev_where` give `keep` each
@@ -252,12 +293,12 @@ impl maho_ext_api::SessionManager for ResidentHistory {
 
 /// The session history of one `agent_settled`: read on first use, then shared by the facts,
 /// reflection and idle-dream steps of that settle instead of each reading it again.
-struct SettleHistory<R: FnMut() -> Vec<Value>> {
+struct SettleHistory<T: Clone, R: FnMut() -> T> {
     read: R,
-    entries: Option<Vec<Value>>,
+    entries: Option<T>,
 }
 
-impl<R: FnMut() -> Vec<Value>> SettleHistory<R> {
+impl<T: Clone, R: FnMut() -> T> SettleHistory<T, R> {
     fn new(read: R) -> Self {
         Self {
             read,
@@ -266,17 +307,17 @@ impl<R: FnMut() -> Vec<Value>> SettleHistory<R> {
     }
 
     /// A copy of the history, kept for the later steps.
-    fn snapshot(&mut self) -> Vec<Value> {
+    fn snapshot(&mut self) -> T {
         let Self { read, entries } = self;
         entries.get_or_insert_with(read).clone()
     }
 
     /// The history itself; the next step reads it again unless it is [`Self::restore`]d.
-    fn take(&mut self) -> Vec<Value> {
+    fn take(&mut self) -> T {
         self.entries.take().unwrap_or_else(&mut self.read)
     }
 
-    fn restore(&mut self, entries: Vec<Value>) {
+    fn restore(&mut self, entries: T) {
         self.entries = Some(entries);
     }
 }
@@ -287,18 +328,21 @@ impl<R: FnMut() -> Vec<Value>> SettleHistory<R> {
 async fn settle_reflection(
     state: Arc<SessionState>,
     session: String,
-    entries: Vec<Value>,
+    conversation: crate::facts_lane::Conversation,
     sessions_dir: Option<PathBuf>,
-) -> (Result<Option<ReservationResult>, String>, Vec<Value>) {
+) -> (
+    Result<Option<ReservationResult>, String>,
+    crate::facts_lane::Conversation,
+) {
     crate::facts_lane::off_runtime(move || {
         let settled = crate::reflection_lane::on_settled(
             &state.store,
             &state.config,
             &session,
-            &entries,
+            &conversation.entries,
             sessions_dir.as_deref(),
         );
-        (settled, entries)
+        (settled, conversation)
     })
     .await
 }
@@ -592,14 +636,17 @@ impl Engine {
             return;
         }
         let session = ctx.session_manager.session_id();
-        // Only a resumed count is read from the session, once: its newest persisted entry.
-        let entries = if self.save_reminder.restored(session) {
-            Vec::new()
-        } else {
-            crate::save_reminder::persisted_count(ctx.session_manager.as_ref(), session)
-        };
         self.save_reminder
-            .on_input(session, &entries, input_id, from_person);
+            .on_input(session, &self.resumed_turns(ctx), input_id, from_person);
+    }
+
+    /// The entry a resumed session's user-turn count is restored from; none once it was read.
+    fn resumed_turns(&self, ctx: &ExtensionContext) -> Vec<Value> {
+        let session = ctx.session_manager.session_id();
+        if self.save_reminder.restored(session) {
+            return Vec::new();
+        }
+        crate::save_reminder::persisted_count(ctx.session_manager.as_ref(), session)
     }
 
     /// The disposition of an input: an accepted person input is persisted as an
@@ -687,7 +734,6 @@ impl Engine {
     fn session(
         &self,
         ctx: &ExtensionContext,
-        entries: &[Value],
         append: Option<&maho_ext_api::ExtensionApi>,
     ) -> Result<Arc<SessionState>, String> {
         let session = ctx.session_manager.session_id().to_owned();
@@ -696,7 +742,7 @@ impl Engine {
         }
         self.bind(
             &session,
-            bound_identity(entries.iter(), &self.root),
+            session_bound_identity(ctx.session_manager.as_ref(), &self.root),
             append,
             false,
         )
@@ -725,6 +771,7 @@ impl Engine {
             warned_size: AtomicBool::new(false),
             settles: AtomicU64::new(0),
             turn_generation: AtomicU64::new(0),
+            turn_started: tokio::sync::Notify::new(),
             tracker: Mutex::default(),
             committed: Mutex::default(),
         });
@@ -765,7 +812,11 @@ impl Engine {
         ctx: &ExtensionContext,
         sender: &maho_ext_api::ExtensionApi,
     ) -> Result<Option<String>, String> {
-        let entries = entries_of(ctx);
+        let mut entries = Vec::new();
+        ctx.session_manager
+            .for_each_entry_where(&is_binding_entry, &mut |entry| {
+                entries.push(entry_value(entry));
+            });
         if write_guard::binding_denies(&entries) {
             self.role.deny_memory_writes();
         }
@@ -836,13 +887,8 @@ impl Engine {
             return TurnAdditions::default();
         }
         // PERF-DIVERGENCE(memory engine §4, §6): the hook copies the whole session history up
-        // front; this port copies it only when a step reads it (binding, save reminder, recall).
-        let history = std::cell::OnceCell::new();
-        let entries = || history.get_or_init(|| entries_of(ctx)).as_slice();
-        let state = match self.cached(ctx.session_manager.session_id()).map_or_else(
-            || self.session(ctx, entries(), (!preview).then_some(sender)),
-            Ok,
-        ) {
+        // front; here each step (binding, save reminder, recall) reads only the entries it uses.
+        let state = match self.session(ctx, (!preview).then_some(sender)) {
             Ok(state) => state,
             Err(error) => {
                 ctx.ui
@@ -853,7 +899,7 @@ impl Engine {
         let store = &state.store;
         let mut additions = TurnAdditions::default();
         if !preview {
-            state.turn_generation.fetch_add(1, Ordering::Relaxed);
+            state.begin_turn();
             if let Some(model) = &ctx.model {
                 let available: Vec<String> = ctx
                     .model_registry
@@ -892,7 +938,7 @@ impl Engine {
                     .then(|| {
                         self.save_reminder.due_line(
                             ctx.session_manager.session_id(),
-                            entries(),
+                            &self.resumed_turns(ctx),
                             store,
                             &state.config,
                         )
@@ -958,7 +1004,7 @@ impl Engine {
             ),
         }
         if !preview && trigger == "prompt" && state.config.flag("/recall/enabled", true) {
-            let input = crate::engine_recall::recall_input(entries(), prompt);
+            let input = crate::engine_recall::recall_input(ctx.session_manager.as_ref(), prompt);
             let max_items = usize::try_from(
                 state
                     .config
@@ -1004,7 +1050,7 @@ impl Engine {
         ctx: &ExtensionContext,
         state: &Arc<SessionState>,
         trigger: &'static str,
-        entries: impl FnOnce() -> Vec<Value>,
+        conversation: impl FnOnce() -> crate::facts_lane::Conversation,
     ) -> Option<tokio::task::JoinHandle<FactsOutcome>> {
         // An extraction writes facts and agreements, so a recall-only session never starts one
         // (`memory-surface.md` §0.4, `session-policy.md` §4.6).
@@ -1016,7 +1062,7 @@ impl Engine {
         }
         let model = self.facts_model(ctx, &state.config)?;
         let guard = RunningGuard::try_start(&state.store.identity)?;
-        let entries = entries();
+        let conversation = conversation();
         let session = ctx.session_manager.session_id().to_owned();
         let state = Arc::clone(state);
         let sender = self
@@ -1030,7 +1076,7 @@ impl Engine {
                 &state.store,
                 &state.config,
                 &session,
-                entries,
+                conversation,
                 &model,
                 trigger,
                 Duration::ZERO,
@@ -1046,7 +1092,7 @@ impl Engine {
         }))
     }
 
-    /// `generation` is the turn count when the settle began; `entries` the settle's history.
+    /// `generation` is the turn count when the settle began; `entries` the settle's conversation.
     fn idle_dream(
         &self,
         ctx: &ExtensionContext,
@@ -1064,6 +1110,8 @@ impl Engine {
         let state = Arc::clone(state);
         let session = ctx.session_manager.session_id().to_owned();
         let sessions_dir = ctx.session_manager.get_session_dir();
+        // PERF-DIVERGENCE(memory-engine.md §8.1): the timer ends when a turn outdates it instead of
+        // sleeping out the idle time with the conversation in hand.
         let entries = entries();
         let cwd = self.cwd.clone();
         let permissions = self.lane_permissions();
@@ -1073,8 +1121,10 @@ impl Engine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(minutes * 60)).await;
-            if state.turn_generation.load(Ordering::Relaxed) != generation {
+            if !state
+                .stays_idle(generation, Duration::from_secs(minutes * 60))
+                .await
+            {
                 return;
             }
             let reserved = crate::reflection_lane::request_dream(
@@ -1132,7 +1182,7 @@ impl Engine {
         // A session replacement or reload during the reflection await retires `ctx`, after which
         // its session calls panic; until then it is live.
         let mut live = true;
-        let mut history = SettleHistory::new(|| entries_of(ctx));
+        let mut history = SettleHistory::new(|| conversation_of(ctx));
         let debounce = state
             .config
             .number(
@@ -1190,7 +1240,7 @@ impl Engine {
         if !live {
             return;
         }
-        self.idle_dream(ctx, &state, generation, || history.take());
+        self.idle_dream(ctx, &state, generation, || history.take().entries);
         self.notice_runs(ctx, sender, &state);
         publish_status(ctx, &state.store);
     }
@@ -1321,7 +1371,7 @@ impl Engine {
         }
         let session = ctx.session_manager.session_id().to_owned();
         let (store, config) = if open {
-            let state = self.session(ctx, &entries_of(ctx), Some(sender))?;
+            let state = self.session(ctx, Some(sender))?;
             (state.store.clone(), state.config.clone())
         } else {
             let identity = self.session_identity(ctx);
@@ -1353,7 +1403,7 @@ impl Engine {
     /// Start one facts extraction for the current session now; whether one started.
     pub fn start_facts_now(&self, ctx: &ExtensionContext) -> bool {
         self.cached(ctx.session_manager.session_id())
-            .and_then(|state| self.start_facts(ctx, &state, "retry", || entries_of(ctx)))
+            .and_then(|state| self.start_facts(ctx, &state, "retry", || conversation_of(ctx)))
             .is_some()
     }
 
@@ -1424,9 +1474,9 @@ impl Engine {
         raw: &str,
     ) -> Result<String, String> {
         let mut selection = crate::run_scope::parse(raw, dream)?;
-        let entries = entries_of(ctx);
+        let entries = conversation_of(ctx).entries;
         let state = self
-            .session(ctx, &entries, Some(sender))
+            .session(ctx, Some(sender))
             .map_err(|error| format!("Memory: {error}"))?;
         if !state.config.flag("/reflection/enabled", true) {
             return Err("Memory: reflection is turned off (memory.reflection.enabled).".to_owned());
@@ -1610,7 +1660,7 @@ impl Engine {
                 format!("Memory engine: off ({reason}).")
             };
         }
-        let state = match self.session(ctx, &entries_of(ctx), None) {
+        let state = match self.session(ctx, None) {
             Ok(state) => state,
             Err(error) => return format!("Memory engine: {error}"),
         };
@@ -1938,6 +1988,7 @@ mod tests {
             warned_size: AtomicBool::new(false),
             settles: AtomicU64::new(0),
             turn_generation: AtomicU64::new(0),
+            turn_started: tokio::sync::Notify::new(),
             tracker: Mutex::default(),
             committed: Mutex::default(),
         });
@@ -1971,6 +2022,7 @@ mod tests {
             warned_size: AtomicBool::new(false),
             settles: AtomicU64::new(0),
             turn_generation: AtomicU64::new(0),
+            turn_started: tokio::sync::Notify::new(),
             tracker: Mutex::default(),
             committed: Mutex::default(),
         });
@@ -1996,6 +2048,35 @@ mod tests {
             serde_json::json!({"type": "message", "id": "u1", "message": {"role": "user", "content": "We decided to deploy on Fridays."}}),
             serde_json::json!({"type": "message", "id": "a1", "message": {"role": "assistant", "content": [{"type": "text", "text": "Noted."}]}}),
         ]
+    }
+
+    /// Given an idle timer that has begun to wait, when a turn begins, then the timer ends and lets
+    /// go of what it holds instead of sleeping out the idle time.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_turn_releases_the_idle_timer_it_outdates() {
+        let dir = tempfile::tempdir().expect("dir");
+        let view = serde_json::json!({});
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        let state = SessionState {
+            config: EngineConfig::for_identity(&view, &store.identity),
+            store,
+            reminders: Mutex::default(),
+            reported_omitted: AtomicBool::new(false),
+            warned_size: AtomicBool::new(false),
+            settles: AtomicU64::new(0),
+            turn_generation: AtomicU64::new(0),
+            turn_started: tokio::sync::Notify::new(),
+            tracker: Mutex::default(),
+            committed: Mutex::default(),
+        };
+        let idle = Duration::from_secs(1800);
+        let started = tokio::time::Instant::now();
+        let (stayed, ()) = tokio::join!(state.stays_idle(0, idle), async { state.begin_turn() });
+        assert!(!stayed);
+        assert!(!state.stays_idle(0, idle).await, "already outdated");
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert!(state.stays_idle(1, idle).await);
+        assert_eq!(started.elapsed(), idle);
     }
 
     #[test]
@@ -2103,6 +2184,7 @@ mod tests {
             warned_size: AtomicBool::new(true),
             settles: AtomicU64::new(0),
             turn_generation: AtomicU64::new(0),
+            turn_started: tokio::sync::Notify::new(),
             tracker: Mutex::default(),
             committed: Mutex::default(),
         });
@@ -2133,6 +2215,7 @@ mod tests {
             warned_size: AtomicBool::new(false),
             settles: AtomicU64::new(0),
             turn_generation: AtomicU64::new(0),
+            turn_started: tokio::sync::Notify::new(),
             tracker: Mutex::default(),
             committed: Mutex::default(),
         };
@@ -2300,6 +2383,7 @@ mod tests {
             warned_size: AtomicBool::new(false),
             settles: AtomicU64::new(0),
             turn_generation: AtomicU64::new(0),
+            turn_started: tokio::sync::Notify::new(),
             tracker: Mutex::default(),
             committed: Mutex::default(),
         })
@@ -2330,8 +2414,9 @@ mod tests {
                 None,
             );
             let (settled, returned) =
-                settle_reflection(Arc::clone(&pooled), "s1".to_owned(), entries(), None).await;
-            assert_eq!(returned, entries());
+                settle_reflection(Arc::clone(&pooled), "s1".to_owned(), entries().into(), None)
+                    .await;
+            assert_eq!(returned, entries().into());
             let settled = outline(settled);
             assert_eq!(settled, outline(expected));
             reserved.push(matches!(settled, Ok(Some(_))));
