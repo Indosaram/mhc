@@ -132,6 +132,13 @@ receipts and skill pointers. Core tools (task, memory, LSP, skills, MCP) stay on
 `--omo-senpi-claim-receipt-nudge` (alias of `--claim-receipt-nudge`) shows a notice when an answer
 claims results that no check in the session backs; without it, the verdicts are only recorded.
 
+## Side panel
+
+`{"side_panel": {"enabled": true}}` in `omo.jsonc`, or `--side-panel` for one session, shows a panel
+with the state of the session, its tasks and the changed files. In fullscreen mode it is a column on
+the right, hidden while the terminal is too narrow (`side_panel.min_columns`). In regular mode it is
+a block above the editor. `/side-panel-diff` opens the diff viewer.
+
 ## Session retention
 
 Sessions are kept forever by default. Set `sessionRetentionDays` in `settings.json` to a whole number
