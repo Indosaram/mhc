@@ -4,9 +4,9 @@
 //! is asynchronous: an RPC host runs every session on one loop, so a blocking spawn or backoff
 //! freezes every other session.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::process::Stdio;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use maho_tools::shell::{kill_process_tree, track_detached_child_pid, untrack_detached_child_pid};
@@ -19,27 +19,56 @@ const COMMAND_EXECUTION_BACKOFF_MS: [u64; 2] = [250, 1000];
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const COMMAND_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
-/// The commands that ran into the deadline. None of them is started again in this process: each
-/// start would make the user wait as long, or ask again.
-static TIMED_OUT: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+/// A command and the environment it is given on top of that of the process.
+type Helper = (String, BTreeMap<String, String>);
 
-fn timed_out(command: &str) -> bool {
-    TIMED_OUT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains(command)
+fn helper(command_config: &str, env: Option<&HashMap<String, String>>) -> Helper {
+    (
+        command_config.trim_start_matches('!').to_owned(),
+        env.into_iter()
+            .flatten()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
+    )
 }
 
-/// Why `command_config` has no value when it ran into the deadline, and what to do about it.
-pub(crate) fn command_timeout_report(command_config: &str) -> Option<String> {
-    let command = command_config.trim_start_matches('!');
-    timed_out(command).then(|| {
-        format!(
-            "{command} (it did not finish within {} s, so it was ended and is not started again. Run it in a terminal to see what it waits for, then start {} again)",
-            COMMAND_TIMEOUT.as_secs(),
-            crate::config::app_command()
-        )
-    })
+/// The helpers that ran into the deadline. None of them is started again in this process: each
+/// start would make the user wait as long, or ask again. With another environment the same command
+/// may ask for another account, so it is another helper.
+static TIMED_OUT: LazyLock<Mutex<BTreeSet<Helper>>> = LazyLock::new(Mutex::default);
+
+fn timed_out() -> MutexGuard<'static, BTreeSet<Helper>> {
+    TIMED_OUT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn describe_timeout(command: &str) -> String {
+    format!(
+        "{command} (it did not finish within {} s, so it was ended and is not started again. Run it in a terminal to see what it waits for, then start {} again)",
+        COMMAND_TIMEOUT.as_secs(),
+        crate::config::app_command()
+    )
+}
+
+/// Why `command_config` has no value in `env` when it ran into the deadline, and what to do about it.
+pub(crate) fn command_timeout_report(
+    command_config: &str,
+    env: Option<&HashMap<String, String>>,
+) -> Option<String> {
+    let helper = helper(command_config, env);
+    let known = timed_out().contains(&helper);
+    known.then(|| describe_timeout(&helper.0))
+}
+
+/// The report of every command that ran into the deadline.
+pub(crate) fn command_timeout_reports() -> Vec<String> {
+    let commands: BTreeSet<String> = timed_out()
+        .iter()
+        .map(|(command, _)| command.clone())
+        .collect();
+    commands
+        .iter()
+        .map(|command| describe_timeout(command))
+        .collect()
 }
 
 enum Attempt {
@@ -149,19 +178,16 @@ pub(crate) async fn run_config_command(
     command_config: &str,
     env: Option<&HashMap<String, String>>,
 ) -> Option<String> {
-    let command = command_config.trim_start_matches('!');
-    if timed_out(command) {
+    let helper = helper(command_config, env);
+    if timed_out().contains(&helper) {
         return None;
     }
     for attempt in 0..COMMAND_EXECUTION_MAX_ATTEMPTS {
-        match execute_command_once(command, env).await {
+        match execute_command_once(&helper.0, env).await {
             Attempt::Value(value) => return Some(value),
             Attempt::Failed => {}
             Attempt::TimedOut => {
-                TIMED_OUT
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(command.to_owned());
+                timed_out().insert(helper);
                 return None;
             }
         }
@@ -251,7 +277,10 @@ mod tests {
     async fn a_command_that_timed_out_is_reported_and_not_started_again() {
         let dir = tempfile::tempdir().expect("tempdir");
         let starts = dir.path().join("starts");
-        let child = shell_child(&format!("echo start >>'{}'; ", starts.display()));
+        let child = shell_child(&format!(
+            "[ -z \"$READY\" ] || {{ echo key; exit; }}; echo start >>'{}'; ",
+            starts.display()
+        ));
         let mut run = std::pin::pin!(resolve_config_value_or_throw(
             &child.config,
             "API key",
@@ -267,10 +296,13 @@ mod tests {
         ends(child.ended).await;
         assert!(first.starts_with("Failed to resolve API key from shell command: "));
         assert!(first.contains("did not finish within 30 s"), "{first}");
-        // The second use neither waits nor starts it, also with an environment of its own.
-        let env = HashMap::from([("UNUSED".to_owned(), "x".to_owned())]);
-        let second = resolve_config_value_or_throw(&child.config, "API key", Some(&env)).await;
+        // The second use neither waits nor starts it.
+        let second = resolve_config_value_or_throw(&child.config, "API key", None).await;
         assert_eq!(second, Err(first));
+        // With an environment of its own it is another helper, which may well answer.
+        let env = HashMap::from([("READY".to_owned(), "yes".to_owned())]);
+        let other = resolve_config_value_or_throw(&child.config, "API key", Some(&env)).await;
+        assert_eq!(other.as_deref(), Ok("key"));
         let started = std::fs::read_to_string(&starts).expect("starts");
         assert_eq!(started, "start\n");
     }

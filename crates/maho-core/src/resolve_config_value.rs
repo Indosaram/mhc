@@ -251,7 +251,7 @@ pub async fn resolve_config_value_or_throw(
     match parse_config_value_reference(config) {
         ConfigValueReference::Command(command) => Err(format!(
             "Failed to resolve {description} from shell command: {}",
-            command_timeout_report(&command)
+            command_timeout_report(&command, env)
                 .unwrap_or_else(|| command.trim_start_matches('!').to_owned())
         )),
         ConfigValueReference::Template(_) => {
