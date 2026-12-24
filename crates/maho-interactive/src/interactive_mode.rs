@@ -9041,7 +9041,7 @@ impl InteractiveMode {
             })),
             None,
             Some(filter),
-            std::env::var("HOME").ok(),
+            home_dir(),
         );
         let copies = self.tree_copies.clone();
         selector.on_copy = Some(Box::new(move |text| {
@@ -10240,7 +10240,7 @@ impl InteractiveMode {
                 })),
                 Some(true),
                 self.host_session_file().as_deref(),
-                std::env::var("HOME").ok(),
+                home_dir(),
             )));
             return Ok(true);
         }
@@ -14956,7 +14956,7 @@ impl InteractiveMode {
         });
         crate::components::footer::FooterSnapshot {
             cwd: self.host_cwd(),
-            home: std::env::var("HOME").ok(),
+            home: home_dir(),
             branch: self.footer_data.git_branch(),
             session_name: self.host_session_name(),
             cache_read: cache_read as f64,
@@ -16200,7 +16200,22 @@ fn get_built_in_command_conflict_diagnostics(
     }).collect()
 }
 
+/// The user's home folder as text.
+fn home_dir() -> Option<String> {
+    maho_support::home_dir().map(|home| home.to_string_lossy().into_owned())
+}
+
 pub fn get_path_command_argument(text: &str, command: &str) -> Option<String> {
+    path_command_argument(text, command, home_dir().as_deref(), cfg!(windows))
+}
+
+/// [`get_path_command_argument`] for a given home. Without one, `~` stays as typed.
+fn path_command_argument(
+    text: &str,
+    command: &str,
+    home: Option<&str>,
+    windows: bool,
+) -> Option<String> {
     let args = text.strip_prefix(command)?.strip_prefix(' ')?.trim_start();
     let first = args.chars().next()?;
     let path = if matches!(first, '\'' | '"') {
@@ -16209,15 +16224,13 @@ pub fn get_path_command_argument(text: &str, command: &str) -> Option<String> {
     } else {
         args.split_whitespace().next()?
     };
-    if path == "~" {
-        std::env::var("HOME").ok()
-    } else if let Some(relative) = path.strip_prefix("~/") {
-        std::env::var("HOME")
-            .ok()
-            .map(|home| format!("{home}/{relative}"))
-    } else {
-        Some(path.into())
-    }
+    let below_home = path.strip_prefix('~').filter(|rest| {
+        rest.is_empty() || rest.starts_with('/') || (windows && rest.starts_with('\\'))
+    });
+    Some(match (below_home, home) {
+        (Some(rest), Some(home)) => format!("{home}{rest}"),
+        _ => path.into(),
+    })
 }
 
 /// A single `1`-`9` keystroke, which senpi's question chords treat as an option choice.
@@ -17186,6 +17199,29 @@ impl crate::unknown_command_feedback::UnknownCommandFeedbackTarget for Interacti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_arguments_start_at_the_home_folder() {
+        let home = Some(r"C:\Users\me");
+        for (argument, home, windows, expected) in [
+            ("~/x.html", home, true, r"C:\Users\me/x.html"),
+            (r"~\x.jsonl", home, true, r"C:\Users\me\x.jsonl"),
+            ("~", home, true, r"C:\Users\me"),
+            ("'~/a b.html'", Some("/home/me"), false, "/home/me/a b.html"),
+            // Elsewhere a backslash is part of the name.
+            (r"~\x.jsonl", Some("/home/me"), false, r"~\x.jsonl"),
+            ("~x", Some("/home/me"), false, "~x"),
+            ("~/x.html", None, false, "~/x.html"),
+            ("~", None, true, "~"),
+        ] {
+            assert_eq!(
+                path_command_argument(&format!("/export {argument}"), "/export", home, windows)
+                    .as_deref(),
+                Some(expected),
+                "{argument}"
+            );
+        }
+    }
 
     #[test]
     fn chatgpt_logout_status_warns_only_when_remote_revocation_is_unconfirmed() {
