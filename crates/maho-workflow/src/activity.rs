@@ -148,12 +148,15 @@ impl ActivitySource for DagActivity {
                     .map(|(scheduler, _)| Arc::clone(scheduler)),
             )
         };
-        // Without a scheduler in this process no run of the session is being driven.
-        scheduler.map_or_else(ActivitySnapshot::default, |scheduler| {
-            // Runs first: a run that settles in between is then still listed as active.
-            let runs = scheduler.list(&session_id);
-            dag_snapshot(&runs, &scheduler.awaited_runs(&session_id))
-        })
+        // Without a scheduler in this process no run of the session is being driven or awaited.
+        scheduler.map_or_else(
+            || dag_snapshot(&[], &[]),
+            |scheduler| {
+                // Runs first: a run that settles in between is then still listed as active.
+                let runs = scheduler.list(&session_id);
+                dag_snapshot(&runs, &scheduler.awaited_runs(&session_id))
+            },
+        )
     }
 }
 
