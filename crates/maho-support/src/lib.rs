@@ -19,6 +19,7 @@ pub mod http;
 pub mod jsonc;
 pub mod misc;
 pub mod paths;
+pub mod process_env;
 pub mod process_probe;
 pub mod program;
 #[cfg(all(feature = "test-env", unix))]

@@ -178,6 +178,7 @@ fn ensure_request(
     let launch_profile_id = launch_profile.map_or_else(String::new, |profile| profile.profile_id);
     let start = HostStartOptions {
         env,
+        removed_env: maho_rpc::host_spawn_environment::removed_names(&overrides),
         settings,
         launch_profile_id: launch_profile_id.clone(),
         timeout: std::time::Duration::from_millis(DEFAULT_READINESS_MS),
@@ -278,15 +279,15 @@ pub fn build_host_request(
                     if_instance_id: terms.if_instance_id.clone(),
                     if_generation: terms.if_generation,
                     target_runtime_build_id: terms.target_runtime_build_id.clone(),
-                }
                     allow_downgrade: parsed.allow_downgrade,
+                }
             });
             // mhc has no runtime build id function yet: `None` makes an idle handoff refuse (target_build_mismatch).
             Ok(HostRequest::Handoff {
                 target,
                 options: Box::new(options),
-                env_keys,
                 allow_downgrade: parsed.allow_downgrade,
+                env_keys,
                 handover,
                 client_runtime_build_id: None,
             })

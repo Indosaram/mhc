@@ -47,6 +47,7 @@ tokio = { workspace = true, features = ["io-util", "io-std", "sync", "rt", "macr
 libproc = "=0.14.11"
 
 [dev-dependencies]
+maho-support = { path = "../maho-support", features = ["test-env"] }
 tempfile.workspace = true
 maho-ext-host = { path = "../maho-ext-host" }
 maho-test-support = { path = "../maho-test-support", features = ["sdk"] }

@@ -188,8 +188,13 @@ impl WorkerHost {
         if self.mode != JavaScriptKernelMode::Process
             && let Some(inherited) = options.inherited_env
         {
-            let base: std::collections::HashMap<String, String> =
+            let mut base: std::collections::HashMap<String, String> =
                 maho_ext_api::process_env::vars().into_iter().collect();
+            // The worker started with these too; the given environment is complete without them.
+            for (name, value) in maho_support::non_utf8_env(|_| true) {
+                base.entry(name)
+                    .or_insert_with(|| value.to_string_lossy().into_owned());
+            }
             let (removed_env, inherited_set) =
                 crate::kernels::session_env::inherited_environment_delta(&base, &inherited());
             if !removed_env.is_empty() {

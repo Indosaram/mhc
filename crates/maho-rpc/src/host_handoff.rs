@@ -217,6 +217,7 @@ pub async fn launch_successor(
         crate::host_successor::SuccessorLaunchOptions {
             launch,
             env,
+            removed_env: crate::host_spawn_environment::removed_names(&options.env),
             instance_id,
             generation,
             launch_profile_id: crate::host_successor_profile::successor_launch_profile_id(&options),

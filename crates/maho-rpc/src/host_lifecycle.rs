@@ -403,7 +403,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
                 command
             }
         };
-        crate::host_spawn_environment::set_host_environment(&mut command, child_env);
+        crate::host_spawn_environment::set_host_environment(&mut command, child_env, &[]);
         command
             // POSIX stdin is the key pipe: one write, and its write end stays alive until this supervisor exits.
             // The presenter `/bin/sh` wrapper execs the target in place, so stdin reaches it unchanged.
@@ -472,7 +472,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
             command.args(&spawnable.args);
             command
         };
-        crate::host_spawn_environment::set_host_environment(&mut command, child_env);
+        crate::host_spawn_environment::set_host_environment(&mut command, child_env, &[]);
         command
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

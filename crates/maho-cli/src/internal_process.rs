@@ -54,10 +54,8 @@ pub fn get_internal_process_role() -> Result<Option<InternalProcessRole>, String
 /// descendants do not inherit it. An invalid role is an error and stays set, as upstream throws before the delete.
 /// Removing a variable is only sound while the process is single-threaded (see `maho_process_env`).
 pub fn consume_process_internal_role() -> Result<Option<InternalProcessRole>, String> {
-    let current: std::collections::HashMap<String, String> = maho_support::utf8_env();
-    let mut env: std::collections::BTreeMap<String, String> = current.clone().into_iter().collect();
-    let role = consume_internal_process_role(&mut env)?;
-    maho_process_env::apply(&current, &env.into_iter().collect());
+    let role = get_internal_process_role()?;
+    maho_process_env::remove([INTERNAL_PROCESS_ENV]);
     Ok(role)
 }
 /// senpi `terminateInternalProcess`: force the child to exit (SIGKILL on Unix) and wait until it can no longer take ownership.
@@ -86,12 +84,16 @@ pub fn spawn_internal_process(
         }
         .to_owned(),
     );
+    // The folder variables that `normalize_agent_dir_lane` drops from the text environment.
+    let one_agent_dir = env.contains_key("PI_CODING_AGENT_DIR");
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
     command
         .args(args)
         .current_dir(cwd)
         .env_clear()
-        .envs(maho_support::non_utf8_env(|_| true))
+        .envs(maho_support::non_utf8_env(|name| {
+            !(one_agent_dir && name.ends_with("_CODING_AGENT_DIR"))
+        }))
         .envs(env)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

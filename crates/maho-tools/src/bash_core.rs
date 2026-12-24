@@ -155,12 +155,39 @@ pub fn resolve_spawn_context(
             env.insert("OMO_BROWSER_ENGINE".into(), engine.into());
         }
     }
-    let base_context = BashSpawnContext { command, cwd, env };
-    if let Some(hook) = hook {
-        hook(base_context)
-    } else {
-        Ok(base_context)
+    let mut context = BashSpawnContext {
+        command,
+        cwd,
+        env,
+        non_utf8_env: crate::env_scrub::non_utf8_env(None),
+    };
+    let Some(hook) = hook else {
+        return Ok(context);
+    };
+    let mut shown = Vec::new();
+    // Without `shell_env`, `env` only adds to an environment that this process does not know.
+    if shell_env.is_some() {
+        for (name, value) in &context.non_utf8_env {
+            if !context.env.contains_key(name) {
+                let text = value.to_string_lossy().into_owned();
+                context.env.insert(name.clone(), text.clone());
+                shown.push((name.clone(), text));
+            }
+        }
     }
+    let mut context = hook(context)?;
+    let env = &mut context.env;
+    context
+        .non_utf8_env
+        .retain(|(name, _)| env.contains_key(name));
+    for (name, text) in shown {
+        if env.get(&name) == Some(&text) {
+            env.remove(&name);
+        } else {
+            context.non_utf8_env.retain(|(kept, _)| *kept != name);
+        }
+    }
+    Ok(context)
 }
 
 fn append_status(text: &str, status: &str) -> String {
@@ -216,6 +243,9 @@ pub fn create_shell_tool_core(
             // SAFETY-DIVERGENCE(senpi tools/bash.ts): scrub the FINAL environment, after the spawn hook (`SD-2`).
             if let Some(passthrough) = options.env_passthrough.as_deref() {
                 crate::env_scrub::scrub_secrets(&mut context.env, passthrough);
+                context
+                    .non_utf8_env
+                    .retain(|(name, _)| !crate::env_scrub::is_secret_key(name, passthrough));
             }
 
             // SAFETY-DIVERGENCE(senpi tools/bash.ts): bash runs unconfined; opt-in bwrap/sandbox-exec
@@ -324,9 +354,7 @@ pub fn create_shell_tool_core(
                     signal: call.signal,
                     timeout: input.timeout,
                     env: env_opt,
-                    non_utf8_env: crate::env_scrub::non_utf8_env(
-                        options.env_passthrough.as_deref(),
-                    ),
+                    non_utf8_env: context.non_utf8_env,
                     session_id,
                 },
             );

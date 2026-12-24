@@ -43,6 +43,7 @@ async fn failed_successor_preserves_predecessor_registration_and_socket() {
                 args: vec![],
             },
             env: maho_support::utf8_env(),
+            removed_env: Vec::new(),
             instance_id: "new".into(),
             generation: 1,
             launch_profile_id: "profile".into(),

@@ -66,6 +66,7 @@ async fn early_spawn_failure_reaps_child_and_removes_its_registration() {
         &launch,
         maho_rpc::host_ensure::HostStartOptions {
             env: maho_support::utf8_env(),
+            removed_env: Vec::new(),
             settings,
             launch_profile_id: "profile".into(),
             timeout: std::time::Duration::from_secs(2),
@@ -225,6 +226,7 @@ async fn host_runner_reuse_reports_identity_without_recording_spawn_environment(
         },
         start: maho_rpc::host_ensure::HostStartOptions {
             env: Default::default(),
+            removed_env: Vec::new(),
             settings: maho_rpc::host_daemon_state::HostDaemonSettings {
                 socket: socket.into(),
                 capabilities: vec![],

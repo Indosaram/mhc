@@ -13,6 +13,9 @@ pub struct BashSpawnContext {
     pub command: String,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
+    /// The inherited variables whose value is not UTF-8. While a spawn hook runs, `env` shows them as
+    /// text; one that the hook removes or changes there is dropped here.
+    pub non_utf8_env: Vec<(String, std::ffi::OsString)>,
 }
 
 pub type BashSpawnHook =

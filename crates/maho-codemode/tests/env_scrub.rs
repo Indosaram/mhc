@@ -32,6 +32,14 @@ async fn probe(passthrough: Option<Vec<String>>) -> String {
 }
 
 async fn evaluate(passthrough: Option<Vec<String>>, code: &str) -> String {
+    evaluate_with(passthrough, None, code).await
+}
+
+async fn evaluate_with(
+    passthrough: Option<Vec<String>>,
+    inherited_env: Option<maho_codemode::kernels::session_env::InheritedEnvironment>,
+    code: &str,
+) -> String {
     let _lock = PROBE_LOCK.lock().await;
     let _cleanup = ProbeEnvCleanup;
     maho_ext_api::process_env::set("MAHO_PROBE_HOST_TOKEN", "host-secret");
@@ -51,7 +59,7 @@ async fn evaluate(passthrough: Option<Vec<String>>, code: &str) -> String {
             ("NPM_TOKEN".into(), "overlay-secret".into()),
             ("KEEP_VAR".into(), "kept".into()),
         ])),
-        inherited_env: None,
+        inherited_env,
         kill_guard: false,
         executor: Arc::new(Executor),
         list_tools: None,
@@ -134,5 +142,16 @@ async fn a_value_that_is_not_utf8_reaches_the_eval_child_unless_its_name_is_scru
     assert_eq!(
         evaluate(Some(Vec::new()), types).await,
         "\"string|undefined\""
+    );
+    let given: maho_codemode::kernels::session_env::InheritedEnvironment =
+        Arc::new(|| maho_ext_api::process_env::vars().into_iter().collect());
+    assert_eq!(
+        evaluate_with(Some(Vec::new()), Some(given), types).await,
+        "\"undefined|undefined\""
+    );
+    maho_ext_api::process_env::delete("DATA");
+    assert_eq!(
+        evaluate(Some(Vec::new()), types).await,
+        "\"undefined|undefined\""
     );
 }

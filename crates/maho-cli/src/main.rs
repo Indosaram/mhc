@@ -207,6 +207,10 @@ fn run(mut argv: Vec<String>) -> Result<(), String> {
         &startup_env,
         &maho_cli::cli::setup::startup_process_env(&argv, &startup_env),
     );
+    maho_process_env::remove([
+        maho_core::brand::BRAND_ENV_VAR,
+        maho_cli::cli::session_gateway::HEADLESS_ENV,
+    ]);
     if let Some(result) = run_memory_entry(&argv) {
         return result;
     }

@@ -13,7 +13,8 @@ pub mod mcp_server_registry;
 pub mod mcp_wire;
 pub mod offload;
 pub mod private_dir;
-pub mod process_env;
+/// Process-environment writes made by extensions. They live beside the readers they must win over.
+pub use maho_support::process_env;
 pub mod provider_login_start;
 pub mod settle_observer;
 pub use settle_observer::*;

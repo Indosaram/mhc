@@ -446,7 +446,7 @@ pub(crate) fn get_shell_config(
     })
 }
 
-/// `getShellEnv(baseEnv, extraEnv, inheritEnv)`.
+/// `getShellEnv(baseEnv, extraEnv, inheritEnv)`. A `null` in `extra_env` removes the variable.
 fn get_shell_env(
     base_env: Option<&std::collections::BTreeMap<String, String>>,
     extra_env: Option<&serde_json::Map<String, serde_json::Value>>,
@@ -465,8 +465,14 @@ fn get_shell_env(
     }
     if let Some(extra_env) = extra_env {
         for (key, value) in extra_env {
-            if let Some(value) = value.as_str() {
-                result.insert(key.clone(), value.to_string());
+            match value {
+                serde_json::Value::String(value) => {
+                    result.insert(key.clone(), value.clone());
+                }
+                serde_json::Value::Null => {
+                    result.remove(key);
+                }
+                _ => {}
             }
         }
     }
@@ -1341,13 +1347,18 @@ impl NodeExecutionEnv {
             .and_then(|options| options.inherit_env)
             .unwrap_or(true);
         process.current_dir(&cwd).env_clear();
+        let extra_env = options.as_ref().and_then(|options| options.env.as_ref());
         if inherit_env {
-            process.envs(maho_support::non_utf8_env(|_| true));
+            process.envs(maho_support::non_utf8_env(|name| {
+                extra_env
+                    .and_then(|env| env.get(name))
+                    .is_none_or(|value| !value.is_null())
+            }));
         }
         process
             .envs(get_shell_env(
                 self.shell_env.as_ref(),
-                options.as_ref().and_then(|options| options.env.as_ref()),
+                extra_env,
                 inherit_env,
             ))
             .stdin(if command_from_stdin {

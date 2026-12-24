@@ -80,10 +80,7 @@ pub fn scrub_tool_child_env(env: &mut ProcessEnv) {
 /// `scrubToolChildEnv(process.env)`: removes every internal variable from the real process environment.
 /// Like every process-environment write it must only run while the process is single-threaded (`maho_process_env`).
 pub fn scrub_process_env() {
-    let current = process_env();
-    let mut next = current.clone();
-    scrub_tool_child_env(&mut next);
-    maho_process_env::apply(&current, &next);
+    maho_process_env::remove(INTERNAL_ENV);
 }
 
 static REENTRY: Mutex<Option<String>> = Mutex::new(None);

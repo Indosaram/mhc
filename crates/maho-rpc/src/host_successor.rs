@@ -6,6 +6,8 @@ pub const DEFAULT_HANDOFF_READINESS_MS: u64 = 30_000;
 pub struct SuccessorLaunchOptions {
     pub launch: crate::host_launch::HostLaunch,
     pub env: std::collections::HashMap<String, String>,
+    /// The names the handoff's overrides deleted (`host_spawn_environment::removed_names`).
+    pub removed_env: Vec<String>,
     pub instance_id: String,
     pub generation: u64,
     pub launch_profile_id: String,
@@ -71,8 +73,9 @@ pub async fn start_successor_gated(
         ))
         .collect();
     let env = options.env;
+    let removed_env = options.removed_env;
     let configure = |command: &mut tokio::process::Command| {
-        crate::host_spawn_environment::set_host_environment(command, env);
+        crate::host_spawn_environment::set_host_environment(command, env, &removed_env);
         command
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

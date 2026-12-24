@@ -568,3 +568,53 @@ async fn a_value_that_is_not_utf8_reaches_bash_unless_its_name_is_scrubbed() {
     assert!(names.iter().any(|(name, _)| name == "DATA"));
     assert!(names.iter().all(|(name, _)| !name.starts_with("NAME_")));
 }
+
+/// A spawn hook and `process_env::delete` remove by name, so they must reach a value that no text
+/// environment holds.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_removal_wins_over_a_value_that_is_not_utf8() {
+    use maho_support::test_env::{has_not_utf8_variables, report_command};
+    if !has_not_utf8_variables(concat!(
+        module_path!(),
+        "::a_removal_wins_over_a_value_that_is_not_utf8"
+    )) {
+        return;
+    }
+    let run = |hook: Option<BashSpawnHook>, command: String| async move {
+        let tool = create_bash_tool_definition(
+            ".".into(),
+            BashToolOptions {
+                env_passthrough: Some(vec![]),
+                spawn_hook: hook,
+                ..Default::default()
+            },
+        );
+        let result = (tool.execute)(ToolCall {
+            id: "removal",
+            params: json!({"command": command}),
+            signal: AbortSignal::default(),
+            on_update: None,
+            context: None,
+        })
+        .await
+        .expect("bash ran");
+        result.structured_content.expect("structured result")["output"].clone()
+    };
+    let report = || report_command("DATA", "DB_PASSWORD");
+    let keep: BashSpawnHook = Arc::new(Ok);
+    assert_eq!(run(Some(keep), report()).await, "data|none");
+    let remove: BashSpawnHook = Arc::new(|mut context| {
+        assert!(context.env.remove("DATA").is_some());
+        Ok(context)
+    });
+    assert_eq!(run(Some(remove), report()).await, "none|none");
+    let replace: BashSpawnHook = Arc::new(|mut context| {
+        context.env.insert("DATA".into(), "text".into());
+        Ok(context)
+    });
+    let print = "printf %s \"$DATA\"".to_owned();
+    assert_eq!(run(Some(replace), print).await, "text");
+    maho_support::process_env::delete("DATA");
+    assert_eq!(run(None, report()).await, "none|none");
+}

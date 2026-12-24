@@ -89,9 +89,11 @@ fn identity(paths: &HostDaemonPaths, instance_id: &str, generation: u64) -> Host
 /// Gives a host process exactly `env`, and the variables of this process that the daemon may have
 /// but whose value is not UTF-8, so `env` cannot hold them. The one place for a first start, the host
 /// child of a supervisor and a successor: none of them may keep a variable the others drop.
+/// `removed` are the names an override deleted ([`removed_names`]).
 pub(crate) fn set_host_environment(
     command: &mut tokio::process::Command,
     env: impl IntoIterator<Item = (String, String)>,
+    removed: &[String],
 ) {
     let platform = if cfg!(windows) {
         "win32"
@@ -102,8 +104,22 @@ pub(crate) fn set_host_environment(
         .env_clear()
         .envs(maho_support::non_utf8_env(|name| {
             daemon_env_is_allowed(name, platform)
+                && !removed
+                    .iter()
+                    .any(|removed| maho_support::env::same_name(removed, name))
         }))
         .envs(env);
+}
+
+/// The names that `overrides` deletes (`None`). An environment that holds only text cannot show them.
+pub fn removed_names<'a>(
+    overrides: impl IntoIterator<Item = (&'a String, &'a Option<String>)>,
+) -> Vec<String> {
+    overrides
+        .into_iter()
+        .filter(|(_, value)| value.is_none())
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 fn process_env() -> BTreeMap<String, String> {
@@ -179,6 +195,31 @@ mod tests {
     use super::*;
     use crate::host_daemon_paths::host_daemon_directory_paths;
     use std::path::Path;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_override_that_deletes_a_name_beats_a_value_that_is_not_utf8() {
+        if !maho_support::test_env::has_not_utf8_variables(concat!(
+            module_path!(),
+            "::an_override_that_deletes_a_name_beats_a_value_that_is_not_utf8"
+        )) {
+            return;
+        }
+        let reaches_the_host = |value: Option<Option<String>>| {
+            let overrides: BTreeMap<_, _> = value
+                .map(|value| ("ANTHROPIC_API_KEY".to_owned(), value))
+                .into_iter()
+                .collect();
+            let mut command = tokio::process::Command::new("true");
+            set_host_environment(&mut command, BTreeMap::new(), &removed_names(&overrides));
+            command
+                .as_std()
+                .get_envs()
+                .any(|(name, value)| name == "ANTHROPIC_API_KEY" && value.is_some())
+        };
+        assert!(reaches_the_host(None));
+        assert!(!reaches_the_host(Some(None)));
+    }
 
     #[test]
     fn identity_is_forced_and_transient_names_are_dropped() {
