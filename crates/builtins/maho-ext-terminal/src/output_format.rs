@@ -164,6 +164,20 @@ pub(crate) fn lay_out(text: &str) -> String {
     out
 }
 
+/// The texts in one line of the log, for readers that take the log line by line. The line can go back
+/// to an earlier row, which is not at hand here; what it draws there is a text of its own.
+pub(crate) fn lay_out_line(line: &str) -> Vec<String> {
+    let mut texts = lay_out(line)
+        .split('\n')
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if texts.is_empty() {
+        texts.push(String::new());
+    }
+    texts
+}
+
 pub fn sanitize_terminal_output(raw: &str) -> String {
     if cfg!(windows) {
         return lay_out(raw);

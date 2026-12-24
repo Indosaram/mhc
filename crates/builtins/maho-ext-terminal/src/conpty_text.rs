@@ -139,7 +139,7 @@ pub struct ConptyText {
     /// The lowest row that exists in the text.
     bottom: usize,
     /// Where the text handed out so far stands: a row, and a column of that row's text line. Moves
-    /// are written only when something is drawn, so this can lag behind the cursor.
+    /// up and sideways are written only when something is drawn, so this can lag behind the cursor.
     text_row: usize,
     text_col: usize,
     resized: Option<(u16, u16)>,
@@ -334,7 +334,8 @@ impl ConptyText {
         self.rows[self.row].used = row.used.max(self.col);
     }
 
-    /// Blank the columns `from..to` of the cursor's row; the cursor stays.
+    /// Blank the columns `from..to` of the cursor's row; the cursor stays. The row can hold more than
+    /// `cols` columns after the screen became narrower, so "to the end" is `usize::MAX`.
     fn erase(&mut self, from: usize, to: usize, out: &mut String) {
         let used = self.rows[self.row].used;
         let to = to.min(used);
@@ -357,7 +358,7 @@ impl ConptyText {
         let row = self.row;
         for erased in rows {
             self.row = erased;
-            self.erase(0, self.cols, out);
+            self.erase(0, usize::MAX, out);
         }
         self.row = row;
     }
@@ -372,7 +373,7 @@ impl ConptyText {
                 .for_each(|row| *row = Row::default());
             self.bottom = self.row;
         }
-        self.erase(self.col, self.cols, out);
+        self.erase(self.col, usize::MAX, out);
     }
 
     /// The whole screen was cleared. The text keeps what was on it, as a terminal keeps its
@@ -426,8 +427,8 @@ impl ConptyText {
             'X' => self.erase(self.col, self.col.saturating_add(count), out),
             'K' => match csi.params {
                 "1" => self.erase(0, col + 1, out),
-                "2" => self.erase(0, self.cols, out),
-                _ => self.erase(self.col, self.cols, out),
+                "2" => self.erase(0, usize::MAX, out),
+                _ => self.erase(self.col, usize::MAX, out),
             },
             'J' => match csi.params {
                 "1" => {
@@ -439,6 +440,11 @@ impl ConptyText {
                 _ => self.erase_below(out),
             },
             _ => out.push_str(csi.raw),
+        }
+        // A move down ends the line. Write that now: nothing may follow for a long time, and a
+        // monitor waits for the end of the line.
+        if matches!(csi.last, 'B' | 'E' | 'H' | 'd' | 'f') && self.row > self.text_row {
+            self.settle_row(out);
         }
     }
 }
@@ -572,6 +578,15 @@ mod tests {
         resized.resize(80, 5);
         text.push_str(&resized.feed("\x1b[4;1Hnew"));
         assert_eq!(lay_out(&text), "1\n2\n3\n4\n5\n6\n7\nnew\n");
+    }
+
+    #[test]
+    fn a_line_from_before_the_screen_became_narrower_is_erased_whole() {
+        let mut conpty = ConptyText::new(80, 24);
+        let mut text = conpty.feed("0123456789abcdef");
+        conpty.resize(10, 24);
+        text.push_str(&conpty.feed("\r\x1b[Knew"));
+        assert_eq!(lay_out(&text), "new");
     }
 
     #[test]
