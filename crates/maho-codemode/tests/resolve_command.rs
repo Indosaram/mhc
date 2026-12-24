@@ -49,13 +49,15 @@ fn windows_extension_candidates_prefer_lowercase_before_original() {
 }
 
 #[test]
-fn injected_windows_resolution_uses_host_path_delimiter() {
+fn injected_windows_resolution_splits_path_on_semicolons() {
     let root = tempfile::tempdir().unwrap();
     let first = root.path().join("missing");
     std::fs::write(root.path().join("probe.exe"), "fixture").unwrap();
-    let path = std::env::join_paths([first.as_path(), root.path()]).unwrap();
     let env = std::collections::HashMap::from([
-        ("PATH".into(), path.to_string_lossy().into_owned()),
+        (
+            "PATH".into(),
+            format!("{};{}", first.display(), root.path().display()),
+        ),
         ("PATHEXT".into(), ".EXE".into()),
     ]);
     assert_eq!(
@@ -64,18 +66,56 @@ fn injected_windows_resolution_uses_host_path_delimiter() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
 #[test]
 fn path_directory_trailing_backslash_does_not_add_separator() {
     let root = tempfile::tempdir().unwrap();
-    let expected = root.path().join("folder\\probe.exe");
+    let folder = root.path().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    let expected = folder.join("probe.exe");
     std::fs::write(&expected, "fixture").unwrap();
     let env = std::collections::HashMap::from([
-        ("PATH".into(), format!("{}/folder\\", root.path().display())),
+        ("PATH".into(), format!("{}\\", folder.display())),
         ("PATHEXT".into(), ".EXE".into()),
     ]);
     assert_eq!(
         resolve_command_path("probe", &env, root.path(), true),
         Some(expected)
+    );
+}
+
+#[test]
+fn bun_installed_through_npm_is_started_by_its_own_exe() {
+    let root = tempfile::tempdir().unwrap();
+    // npm writes a shell script beside the .cmd; Windows can start only the latter.
+    for name in ["bun", "bun.cmd"] {
+        std::fs::write(root.path().join(name), "fixture").unwrap();
+    }
+    let shim = root.path().join("bun.cmd");
+    let env = std::collections::HashMap::from([(
+        "Path".into(),
+        root.path().to_string_lossy().into_owned(),
+    )]);
+    let resolve = || resolve_runtime_path("bun", &env, root.path(), true);
+    assert_eq!(resolve(), Some(shim));
+
+    let bin = root.path().join("node_modules").join("bun").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("bun.exe");
+    std::fs::write(&exe, "fixture").unwrap();
+    assert_eq!(resolve(), Some(exe.clone()));
+    assert_eq!(
+        runtime_program("bun", &env, root.path(), true),
+        exe.into_os_string()
+    );
+    assert_eq!(runtime_program("bun", &env, root.path(), false), "bun");
+}
+
+#[test]
+fn a_runtime_that_is_not_found_is_spawned_by_name() {
+    let root = tempfile::tempdir().unwrap();
+    assert_eq!(
+        runtime_program("bun", &Default::default(), root.path(), true),
+        "bun"
     );
 }

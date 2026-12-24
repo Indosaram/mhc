@@ -38,12 +38,22 @@ url = "=2.5.9"
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.6", features = ["process"] }
 
+# The computer's memory (GlobalMemoryStatusEx) in memory_settings.rs.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_System_SystemInformation"] }
+
 [dev-dependencies]
 maho-support = { path = "../maho-support", features = ["test-env"] }
 tempfile = "=3.27.0"
 
-[lints]
-workspace = true
+# Mirrors the workspace lints with unsafe_code = "deny": memory_settings.rs asks Windows for the
+# computer's memory.
+[lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[lints.clippy]
+unwrap_used = "deny"
 
 [[test]]
 name = "integration"

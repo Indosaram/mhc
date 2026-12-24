@@ -154,6 +154,7 @@ impl JsEnvironments {
         let (installer, command) = resolve_js_installer(
             requested_installer.unwrap_or(self.options.settings.js.installer),
             &self.options.env,
+            &self.options.cwd,
         )?;
         let mode = self.state.lock().map_err(EnvironmentError::failed)?.0;
         let root = match mode {

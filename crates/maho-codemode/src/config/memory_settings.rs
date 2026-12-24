@@ -93,10 +93,29 @@ fn total_memory_bytes() -> Option<f64> {
             .ok()?;
         String::from_utf8_lossy(&output.stdout).trim().parse().ok()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        windows_total_memory_bytes()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         None
     }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn windows_total_memory_bytes() -> Option<f64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `status` is a live, writable MEMORYSTATUSEX whose dwLength holds its size, as the
+    // call requires; the call keeps no pointer to it.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (ok != 0).then_some(status.ullTotalPhys as f64)
 }
 
 /// A quarter of total memory, kept within 2-8 GiB.
@@ -246,6 +265,12 @@ mod tests {
         ] {
             assert_eq!(default_memory_ceiling_mb(Some(total)), ceiling);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reports_the_memory_of_the_computer() {
+        assert!(total_memory_bytes().is_some_and(|bytes| bytes >= GIB));
     }
 
     #[test]

@@ -94,7 +94,7 @@ pub struct SubprocessProcess {
 
 impl SubprocessProcess {
     pub fn spawn(
-        command: &str,
+        command: impl AsRef<std::ffi::OsStr>,
         args: &[String],
         cwd: &Path,
         env: &std::collections::HashMap<String, String>,
@@ -103,7 +103,7 @@ impl SubprocessProcess {
         Self::spawn_with_frame_token(command, args, cwd, env, non_utf8_env, None)
     }
     pub fn spawn_with_frame_token(
-        command: &str,
+        command: impl AsRef<std::ffi::OsStr>,
         args: &[String],
         cwd: &Path,
         env: &std::collections::HashMap<String, String>,

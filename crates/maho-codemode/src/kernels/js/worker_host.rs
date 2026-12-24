@@ -144,7 +144,7 @@ impl WorkerHost {
         }
         scrub_host_env(&mut env, env_passthrough);
         let process = SubprocessProcess::spawn(
-            "bun",
+            crate::interpreters::resolve_command::runtime_program("bun", &env, cwd, cfg!(windows)),
             &args,
             cwd,
             &env,

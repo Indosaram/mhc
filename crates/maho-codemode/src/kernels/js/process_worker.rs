@@ -45,7 +45,12 @@ pub async fn spawn_process_worker(
     };
     let token = uuid::Uuid::new_v4().simple().to_string();
     let mut process = SubprocessProcess::spawn_with_frame_token(
-        "bun",
+        crate::interpreters::resolve_command::runtime_program(
+            "bun",
+            &env,
+            options.cwd,
+            cfg!(windows),
+        ),
         &[entry.to_string_lossy().into_owned()],
         options.cwd,
         &env,

@@ -409,3 +409,135 @@ fn managed_copy_rejects_unrecorded_external_links_and_strips_registry_credential
         "registry=https://example.test/path\nstrict-ssl=true\n"
     );
 }
+
+#[tokio::test]
+async fn absolute_links_inside_a_revision_follow_it_into_the_next_one() {
+    use maho_codemode::environments::no_links::assert_built_revision_links;
+    let root = tempfile::tempdir().expect("root");
+    let signal = maho_ext_api::AbortSignal::default();
+    let real = |path: &Path| std::fs::canonicalize(path).expect("canonical path");
+
+    let stage = Arc::new(stage_next_revision(root.path()).expect("stage"));
+    let package = stage.dir.join("package");
+    std::fs::create_dir(&package).expect("package");
+    std::fs::write(package.join("index.js"), "first").expect("module");
+    maho_support::create_dir_link(&package, &stage.dir.join("alias")).expect("link");
+    // A link through the first one, whatever order they are visited in.
+    maho_support::create_dir_link(&stage.dir.join("alias"), &stage.dir.join("alias-of-alias"))
+        .expect("chained link");
+    assert_built_revision_links(&stage.dir).expect("links stay inside");
+    let first = publish_next_revision(stage, &signal)
+        .await
+        .expect("publish first");
+    for link in ["alias", "alias-of-alias"] {
+        assert_eq!(
+            real(&first.dir.join(link)),
+            real(&first.dir.join("package"))
+        );
+    }
+
+    let stage = Arc::new(stage_next_revision(root.path()).expect("next stage"));
+    std::fs::write(stage.dir.join("alias/index.js"), "second").expect("write through the link");
+    assert_eq!(
+        std::fs::read_to_string(first.dir.join("package/index.js")).expect("first module"),
+        "first"
+    );
+    let second = publish_next_revision(stage, &signal)
+        .await
+        .expect("publish second");
+    for link in ["alias", "alias-of-alias"] {
+        assert_eq!(
+            real(&second.dir.join(link)),
+            real(&second.dir.join("package"))
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(second.dir.join("package/index.js")).expect("second module"),
+        "second"
+    );
+}
+
+#[test]
+fn absolute_links_that_leave_a_revision_are_refused() {
+    use maho_codemode::environments::{js_revision_files::remove_entry, no_links::*};
+    let root = tempfile::tempdir().expect("root");
+    let outside = tempfile::tempdir().expect("outside");
+    std::fs::write(outside.path().join("index.js"), "user file").expect("user file");
+    let modules = root.path().join("node_modules");
+    std::fs::create_dir(&modules).expect("modules");
+    let link = modules.join("fixture");
+    maho_support::create_dir_link(outside.path(), &link).expect("link");
+    assert!(assert_built_revision_links(root.path()).is_err());
+
+    // The folder a package was installed from is the one place outside that is allowed...
+    let source = std::fs::canonicalize(outside.path()).expect("source");
+    let sources = std::collections::HashMap::from([("fixture".to_owned(), source)]);
+    assert_link_stays_inside(&link, root.path(), &sources).expect("recorded source");
+    // ...but not through another link of the revision, which a copy would keep using.
+    let hop = root.path().join("hop");
+    maho_support::create_dir_link(outside.path(), &hop).expect("hop");
+    remove_entry(&link).expect("remove link");
+    maho_support::create_dir_link(&hop, &link).expect("chained link");
+    assert!(assert_link_stays_inside(&link, root.path(), &sources).is_err());
+
+    remove_entry(&link).expect("remove chained link");
+    remove_entry(&hop).expect("remove hop");
+    assert!(std::fs::symlink_metadata(&hop).is_err());
+    assert!(outside.path().join("index.js").is_file());
+}
+
+/// Cancelling must also end what the installer's `.cmd` started.
+#[cfg(windows)]
+#[tokio::test]
+async fn cancelling_an_install_ends_the_processes_of_a_cmd_installer() {
+    use tokio::io::AsyncReadExt;
+    let root = tempfile::tempdir().expect("root");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let port = listener.local_addr().expect("address").port();
+    // The grandchild connects and then waits for a byte that never comes.
+    let command = root.path().join("npm.cmd");
+    std::fs::write(
+        &command,
+        format!(
+            "@powershell -NoProfile -Command \"$c = New-Object Net.Sockets.TcpClient('127.0.0.1', {port}); $c.GetStream().ReadByte()\"\r\n"
+        ),
+    )
+    .expect("installer");
+    let signal = maho_ext_api::AbortSignal::default();
+    let cancel = signal.clone();
+    let cwd = root.path().to_path_buf();
+    let install = tokio::spawn(async move {
+        run_js_install(JsInstall {
+            installer: "npm",
+            command: &command,
+            root: &cwd,
+            packages: &["fixture".into()],
+            remove: None,
+            recorded_specs: &[],
+            cwd: &cwd,
+            env: &maho_support::utf8_env(),
+            non_utf8_env: &[],
+            signal: &signal,
+            on_output: None,
+        })
+        .await
+    });
+    let (mut grandchild, _) = tokio::time::timeout(Duration::from_secs(60), listener.accept())
+        .await
+        .expect("grandchild started")
+        .expect("connection");
+    cancel.abort();
+    let error = tokio::time::timeout(Duration::from_secs(30), install)
+        .await
+        .expect("install settled")
+        .expect("join")
+        .expect_err("cancelled");
+    assert_eq!(error.code, "environment_install_cancelled");
+    // Its end closes the connection, or resets it.
+    let end = tokio::time::timeout(Duration::from_secs(30), grandchild.read(&mut [0; 1]))
+        .await
+        .expect("grandchild ended");
+    assert!(matches!(end, Ok(0) | Err(_)));
+}

@@ -9,9 +9,42 @@ pub fn remove_entry(path: &Path) -> Result<(), std::io::Error> {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
             std::fs::remove_dir_all(path)
         }
+        // Windows removes a link to a directory as a directory.
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            std::fs::remove_file(path).or_else(|_| maho_support::remove_dir_link(path))
+        }
         Ok(_) => std::fs::remove_file(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
+    }
+}
+/// Makes `link` a link of the kind `source` is, to `target`. On Windows a directory link becomes a
+/// junction, which needs no right to make symlinks; without that right a file link becomes a copy
+/// of the file.
+pub fn recreate_link(source: &Path, target: &Path, link: &Path) -> Result<(), std::io::Error> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+        if std::fs::symlink_metadata(source)?
+            .file_type()
+            .is_symlink_dir()
+        {
+            // A junction cannot lead to a network share; a symlink can.
+            return maho_support::create_dir_link(target, link)
+                .or_else(|_| symlink_dir(target, link));
+        }
+        match symlink_file(target, link) {
+            Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
+                std::fs::copy(source, link).map(|_| ())
+            }
+            result => result,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = source;
+        maho_support::create_dir_link(target, link)
     }
 }
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
