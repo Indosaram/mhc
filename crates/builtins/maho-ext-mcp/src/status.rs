@@ -32,10 +32,13 @@ pub fn format_unavailable_server(snapshot: &McpServerSnapshot) -> Option<String>
     if snapshot.lifecycle_state == McpLifecycleState::Connection(ServerConnectionState::Connected) {
         return None;
     }
-    // The error may quote the server's own output, so no control character is kept.
+    // The name can come from a project's config and the error may quote the server's own output, so
+    // no control character of either is kept.
+    let name = snapshot.name.replace(char::is_control, "");
     let error = snapshot
         .last_error
         .as_ref()?
+        .replace(&snapshot.name, &name)
         .split(char::is_control)
         .map(str::trim)
         .filter(|part| {
@@ -43,7 +46,7 @@ pub fn format_unavailable_server(snapshot: &McpServerSnapshot) -> Option<String>
         })
         .collect::<Vec<_>>()
         .join("; ");
-    let subject = format!("MCP server {} ", snapshot.name);
+    let subject = format!("MCP server {name} ");
     Some(if error.starts_with(&subject) {
         error
     } else {
@@ -105,4 +108,31 @@ pub fn format_mcp_status(title: &str, rows: &[McpStatusRow]) -> String {
         lines.push(line);
     }
     lines.join("\n")
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unavailable_server_line_keeps_no_control_character() {
+        let name = "ev\u{1b}il\u{7}\nna\u{9b}me";
+        let mut snapshot =
+            crate::service_snapshot::build_mcp_server_snapshot(name, None, None, None, 0.0);
+        for (error, expected) in [
+            (
+                format!("MCP server {name} failed during connect: refused\r\nsee\u{1b}log"),
+                "MCP server evilname failed during connect: refused; see; log",
+            ),
+            (
+                "sign in".to_owned(),
+                "MCP server evilname is not available: sign in",
+            ),
+        ] {
+            snapshot.last_error = Some(error);
+            assert_eq!(
+                format_unavailable_server(&snapshot).as_deref(),
+                Some(expected)
+            );
+        }
+    }
 }
