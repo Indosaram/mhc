@@ -30,10 +30,11 @@ function buildHotspots(
 			const diff = cellDiff[index] ?? 0
 			const total = cellTotal[index] ?? 0
 			if (diff === 0 || total === 0) continue
-			const left = Math.floor((gridX * overlapWidth) / cols)
-			const right = Math.floor(((gridX + 1) * overlapWidth) / cols)
-			const top = Math.floor((gridY * overlapHeight) / rows)
-			const bottom = Math.floor(((gridY + 1) * overlapHeight) / rows)
+			// ceil: diffImages assigns pixel x to cell floor(x * cols / width), so a cell starts at the rounded-up edge.
+			const left = Math.ceil((gridX * overlapWidth) / cols)
+			const right = Math.ceil(((gridX + 1) * overlapWidth) / cols)
+			const top = Math.ceil((gridY * overlapHeight) / rows)
+			const bottom = Math.ceil(((gridY + 1) * overlapHeight) / rows)
 			hotspots.push({
 				gridX,
 				gridY,
