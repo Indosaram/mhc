@@ -47,8 +47,14 @@ pub fn format_unavailable_server(snapshot: &McpServerSnapshot) -> Option<String>
         .collect::<Vec<_>>()
         .join("; ");
     let subject = format!("MCP server {name} ");
+    // The transport and the diagnosis of a failed connect both put this in front.
+    let connect = format!("{subject}failed during connect: ");
+    let error = match error.strip_prefix(&connect) {
+        Some(rest) if rest.starts_with(&connect) => rest,
+        _ => &error,
+    };
     Some(if error.starts_with(&subject) {
-        error
+        error.to_owned()
     } else {
         format!("{subject}is not available: {error}")
     })
@@ -122,6 +128,12 @@ mod tests {
             (
                 format!("MCP server {name} failed during connect: refused\r\nsee\u{1b}log"),
                 "MCP server evilname failed during connect: refused; see; log",
+            ),
+            (
+                format!(
+                    "MCP server {name} failed during connect: MCP server {name} failed during connect: refused"
+                ),
+                "MCP server evilname failed during connect: refused",
             ),
             (
                 "sign in".to_owned(),
