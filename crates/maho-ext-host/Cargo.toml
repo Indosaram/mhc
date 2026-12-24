@@ -19,8 +19,11 @@ tokio = { version = "=1.52.3", features = ["time", "sync", "rt", "macros", "proc
 [target.'cfg(unix)'.dependencies]
 nix = { version = "=0.28.0", features = ["signal"] }
 
+[target.'cfg(not(unix))'.dependencies]
+maho-tools = { path = "../maho-tools" }
+
 [dev-dependencies]
-tokio = { version = "=1.52.3", features = ["test-util"] }
+tokio = { version = "=1.52.3", features = ["test-util", "net"] }
 maho-test-support = { path = "../maho-test-support", features = ["sdk"] }
 maho-core = { path = "../maho-core" }
 serde_json = "=1.0.149"
