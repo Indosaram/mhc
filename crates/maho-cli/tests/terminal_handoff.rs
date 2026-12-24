@@ -196,8 +196,9 @@ fn ctrl_c_in_the_external_editor_does_not_end_the_session() {
     session.send("\x07");
     session.until("EDITING pid=");
     let mhc = session.until(";").parse().expect("process id");
-    // The terminal sends SIGINT to the editor and to mhc, which waits for it.
-    session.send("\x03");
+    // The terminal sends SIGINT to the editor and to mhc, which waits for it. A shell that gets the
+    // signal just before it reads runs its trap only after the read, so the read gets a line too.
+    session.send("\x03\n");
     let editing = session.until(TERMINAL_STARTED);
     assert!(!editing.contains("LEFT "), "{}", editing.escape_debug());
     session.until("exited with code 3; the message was not changed.");

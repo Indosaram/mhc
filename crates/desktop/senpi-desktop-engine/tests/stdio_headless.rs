@@ -189,7 +189,9 @@ fn cancel_answers_a_pending_input_cancelled() {
 /// Starts typing a text that takes several seconds, ends the engine with `end`
 /// and returns the last record of the audit file: how the typing ended.
 fn typing_ended_by(end: impl FnOnce(Engine) -> std::process::ExitStatus) -> Value {
-    let scenario = Scenario::two_displays_with(&json!({"delay_ms": {"type_text": 10}}));
+    let scenario = Scenario::two_displays_with(
+        &json!({"delay_ms": {"type_text": 10}, "announce": "type_text"}),
+    );
     let audit = std::env::temp_dir().join(format!(
         "senpi-desktop-engine-audit-{}-{}.jsonl",
         std::process::id(),
@@ -207,8 +209,8 @@ fn typing_ended_by(end: impl FnOnce(Engine) -> std::process::ExitStatus) -> Valu
         "typeText",
         json!({"target": WINDOW, "text": "x".repeat(8_000)}),
     );
-    // Answered after the request above was read: the typing is under way.
-    engine.invoke("stopPath.status", json!({}));
+    // Typing that did not begin is dropped without a record.
+    engine.call_began();
 
     let status = end(engine);
 

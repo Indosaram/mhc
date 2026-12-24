@@ -41,6 +41,7 @@ pub struct Engine {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     lines: mpsc::Receiver<Value>,
+    errors: mpsc::Receiver<String>,
     /// Id of the next [`Engine::invoke`]; far above the explicit ids tests pick.
     next_id: i64,
 }
@@ -52,7 +53,8 @@ impl Engine {
         command
             .arg("--stdio")
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         for name in ENGINE_ENV {
             command.env_remove(name);
         }
@@ -71,11 +73,22 @@ impl Engine {
                 }
             }
         });
+        let stderr = child.stderr.take().expect("stderr is piped");
+        let (sender, errors) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let line = line.expect("engine errors are UTF-8");
+                eprintln!("{line}");
+                // Read to the end although no test listens: a full pipe would stop the engine.
+                sender.send(line).unwrap_or(());
+            }
+        });
         let stdin = child.stdin.take();
         Self {
             child: Some(child),
             stdin,
             lines,
+            errors,
             next_id: 1_000,
         }
     }
@@ -107,6 +120,16 @@ impl Engine {
         self.lines
             .recv_timeout(HANG_GUARD)
             .expect("engine answers within the hang guard")
+    }
+
+    /// Waits until the fake backend announces a call (scenario key `announce`).
+    pub fn call_began(&self) {
+        while !self
+            .errors
+            .recv_timeout(HANG_GUARD)
+            .expect("the call begins within the hang guard")
+            .starts_with("fake backend: ")
+        {}
     }
 
     /// Sends a request and returns its reply: the next line with an id.
