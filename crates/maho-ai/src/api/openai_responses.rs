@@ -183,7 +183,7 @@ pub(crate) fn responses_stream_error(
 pub(crate) fn responses_transport_error(error: reqwest::Error) -> ResponsesApiError {
     ResponsesApiError::Provider {
         diagnostic: crate::utils::provider_diagnostic_carrier::diagnostic_from_transport(&error),
-        message: error.to_string(),
+        message: crate::utils::http_client::describe_request_error(&error),
         error_cause: None,
     }
 }
@@ -2318,7 +2318,7 @@ async fn drive(
                                         crate::utils::provider_diagnostic_carrier::diagnostic_from_transport(&error);
                                     crate::utils::tool_choice_fallback::HttpFailure {
                                         status: error.status().map(|status| status.as_u16()),
-                                        message: error.to_string(),
+                                        message: crate::utils::http_client::describe_request_error(&error),
                                     }
                                 })?;
                                 if response.status().is_success() {
@@ -2649,7 +2649,7 @@ pub async fn warm_openai_responses_prompt_cache(
             client.post(url).headers(headers).json(&params),
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| crate::utils::http_client::describe_request_error(&error))?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let body = response.text().await.map_err(|error| error.to_string())?;

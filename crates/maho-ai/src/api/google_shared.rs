@@ -1158,7 +1158,9 @@ pub async fn post_stream_generate_content(
         .map_err(|error| GoogleRequestError::Message(error.to_string()))?;
     let response = crate::utils::http_client::send_http_request(builder.body(body))
         .await
-        .map_err(|error| GoogleRequestError::Message(error.to_string()))?;
+        .map_err(|error| {
+            GoogleRequestError::Message(crate::utils::http_client::describe_request_error(&error))
+        })?;
     if !response.status().is_success() {
         return Err(http_error_from_response(response).await);
     }
@@ -1394,7 +1396,7 @@ async fn metadata_server_access_token(
         .timeout(std::time::Duration::from_secs(3)),
     )
     .await
-    .map_err(|error| GoogleRequestError::Message(error.to_string()))?;
+    .map_err(|error| GoogleRequestError::Message(crate::utils::http_client::describe_request_error(&error)))?;
     if !response.status().is_success() {
         return Err(http_error_from_response(response).await);
     }
@@ -1498,7 +1500,9 @@ async fn refresh_authorized_user_token(
             .body(body),
     )
     .await
-    .map_err(|error| GoogleRequestError::Message(error.to_string()))?;
+    .map_err(|error| {
+        GoogleRequestError::Message(crate::utils::http_client::describe_request_error(&error))
+    })?;
     read_token_response(response).await
 }
 
@@ -1523,7 +1527,9 @@ async fn service_account_access_token(
             .body(body),
     )
     .await
-    .map_err(|error| GoogleRequestError::Message(error.to_string()))?;
+    .map_err(|error| {
+        GoogleRequestError::Message(crate::utils::http_client::describe_request_error(&error))
+    })?;
     read_token_response(response).await
 }
 

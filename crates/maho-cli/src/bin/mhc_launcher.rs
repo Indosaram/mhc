@@ -699,7 +699,7 @@ fn launch(mut command: Command, target: &Path) -> Result<i32, String> {
     let _ctrl_shutdown = tokio::signal::windows::ctrl_shutdown().ok();
     // The payload gets inheritable duplicates of the standard handles. Left inheritable, the launcher's
     // own would reach it as well, unknown to it, and through it every process it starts.
-    if let Err(error) = maho_process_env::std_handles::make_std_handles_private() {
+    if let Err(error) = maho_process_env::std_handles::make_inherited_handles_private() {
         warn(&format!(
             "could not keep stdio private from child processes: {error}"
         ));

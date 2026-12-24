@@ -254,7 +254,7 @@ async fn drive(
             .map_err(|_| String::from("Request was aborted"))?,
         None => send.await,
     }
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| crate::utils::http_client::describe_request_error(&error))?;
 
     options
         .request

@@ -1141,8 +1141,10 @@ pub struct InteractiveMode {
     assistant_segment_seen: BTreeMap<usize, AssistantSegmentSeen>,
     widgets: Vec<(String, Box<dyn Component>, maho_ext_api::WidgetPlacement)>,
     pub terminal_title: Option<String>,
-    /// senpi `ui.terminal.write("\x07")` on ask-user question arrival, written by the host on the next frame.
-    pending_bell: bool,
+    /// Bytes for the terminal itself, written by the host on the next frame: the bell of an arriving question
+    /// (senpi `ui.terminal.write("\x07")`) and OSC 52 copies. While the UI runs, the process-wide stdout
+    /// writer leads to the debug log.
+    pending_terminal_writes: String,
     /// senpi `activeToolExecutions` (insertion-ordered) and `activeToolExecutionTerminalTitle`.
     active_tool_executions: Vec<(String, String)>,
     active_tool_execution_terminal_title: Option<String>,
@@ -3334,7 +3336,7 @@ impl InteractiveMode {
             footer: None,
             widgets: Vec::new(),
             terminal_title: None,
-            pending_bell: false,
+            pending_terminal_writes: String::new(),
             markdown_transformers: built_in_markdown_transformers.clone(),
             built_in_markdown_transformers,
             reveal: crate::streaming_reveal::StreamingRevealController::new(smooth, fps, hide),
@@ -6367,9 +6369,11 @@ impl InteractiveMode {
     pub fn take_pending_selection_copy(&mut self) -> bool {
         std::mem::take(&mut self.pending_selection_copy)
     }
-    /// A pending terminal bell (BEL) for the loop that owns the terminal.
-    pub fn take_pending_bell(&mut self) -> bool {
-        std::mem::take(&mut self.pending_bell)
+    /// Sends what waits for the terminal, called by the loop that owns it.
+    pub fn flush_terminal_writes(&mut self, terminal: &mut dyn maho_tui::terminal::Terminal) {
+        if !self.pending_terminal_writes.is_empty() {
+            terminal.write(&std::mem::take(&mut self.pending_terminal_writes));
+        }
     }
     /// senpi: `if (opts?.notifyArrival !== false && settingsManager.getAskUserSettings().bell) terminal.write("\x07")`.
     /// Native questions carry no host `askedAtMs`, so every in-process arrival is new.
@@ -6378,7 +6382,7 @@ impl InteractiveMode {
             .session
             .with_settings_manager(|settings| settings.get_ask_user_settings().bell)
         {
-            self.pending_bell = true;
+            self.pending_terminal_writes.push('\x07');
         }
     }
     /// A `/settings` `tuiMode`/`terminalMouse` change for the host loop (senpi `switchTuiMode`):
@@ -8700,7 +8704,7 @@ impl InteractiveMode {
         match result {
             Ok(copy) => {
                 if let Some(sequence) = copy.osc52() {
-                    maho_tui::process_stdio::stdout_write(sequence);
+                    self.pending_terminal_writes.push_str(sequence);
                 }
                 match (copy.notice(), flash) {
                     (Some(notice), _) => self.show_status(notice.to_owned()),
@@ -14156,7 +14160,7 @@ impl InteractiveMode {
                 NotificationStyle::Info => self.show_status(text),
             },
             UiRequest::ClipboardSequence(sequence) => {
-                maho_tui::process_stdio::stdout_write(&sequence);
+                self.pending_terminal_writes.push_str(&sequence);
             }
             UiRequest::Title(title) => self.terminal_title = Some(title),
             // senpi `themeController.setThemeInstance`: auto-sync stops and the instance is applied.

@@ -534,15 +534,17 @@ fn remove_if_present(file: &Path) -> std::io::Result<()> {
     }
 }
 /// Windows does not delete the lock file while this run holds it open, so the lock file and the directory go after the
-/// release ([`remove_released_directory`]). The state goes first: until the record naming the socket is gone, a removal
+/// release ([`remove_released_directory`]). The first lock ever taken on the file also keeps SQLite's rollback journal
+/// open beside it, which the release deletes. The state goes first: until the record naming the socket is gone, a removal
 /// that failed part-way is finished by a later run.
 #[cfg(windows)]
 fn remove_endpoint_directory(dir: &Path) -> std::io::Result<()> {
     let paths = crate::host_daemon_paths::host_daemon_directory_paths(dir);
+    let journal = paths.lock_file.with_extension("lock-journal");
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path == paths.lock_file || path == paths.endpoint_file {
+        if path == paths.lock_file || path == journal || path == paths.endpoint_file {
             continue;
         }
         if entry.file_type()?.is_dir() {

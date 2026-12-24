@@ -604,6 +604,40 @@ mod unix {
         assert_eq!(mode(installed_file(&fx, NEW_VERSION, "mhc")), 0o755);
     }
 
+    /// Mode 000 stands for a lock file another user made under umask 077. The session holds the version's
+    /// folder instead, and the owner's installer opens the file to everyone for the next one.
+    #[tokio::test]
+    async fn a_session_that_may_not_open_the_lock_file_stops_a_repair() {
+        let fx = fixture();
+        let work = scratch_dir();
+        let package = built(work.path(), "package", probe(NEW_VERSION));
+        expect_ok(&run(installer(&fx, &package)).await, "first install");
+        truncate(&installed_file(&fx, NEW_VERSION, "lsp-daemon"));
+        let lock = fx.root.join("versions").join(format!("{NEW_VERSION}.lock"));
+        let set_mode = |mode| {
+            std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(mode))
+                .expect("lock file mode");
+        };
+        set_mode(0o000);
+        let session =
+            maho_cli::native_update::install::SessionLease::acquire(&fx.root, NEW_VERSION)
+                .expect("the session starts");
+        assert!(session.is_some());
+        set_mode(0o600);
+
+        assert_refused(
+            &run(installer(&fx, &package)).await,
+            &format!("mhc {NEW_VERSION} is damaged but in use; close all mhc sessions"),
+        );
+        let mode = std::fs::metadata(&lock)
+            .expect("lock file")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644);
+        drop(session);
+        expect_ok(&run(installer(&fx, &package)).await, "repair");
+    }
+
     /// macOS has no flock(1); the installer takes the same lock through perl.
     #[tokio::test]
     async fn a_running_updater_stops_the_installer_without_flock() {

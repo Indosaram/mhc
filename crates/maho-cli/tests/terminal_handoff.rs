@@ -1,4 +1,4 @@
-//! Ctrl+Z and the external editor of the real `mhc` in a terminal, under a job-control shell.
+//! Ctrl+Z, the external editor and what the real `mhc` writes to its terminal.
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
@@ -24,6 +24,12 @@ read -r _
 fg
 printf '\nENDED %s;\n' "$?"
 "#;
+/// The bash 3.2 that is `/bin/sh` on macOS does not notice a stopped job when it runs a script.
+const JOB_CONTROL_SH: &str = if cfg!(target_os = "macos") {
+    "/bin/dash"
+} else {
+    "/bin/sh"
+};
 
 /// `program` in `home`, with nothing of the user's environment but `PATH`.
 fn isolated(program: &str, home: &Path) -> CommandBuilder {
@@ -52,7 +58,7 @@ struct Session {
 
 impl Session {
     fn start(home: &Path, editor: &str) -> Self {
-        let mut command = isolated("/bin/sh", home);
+        let mut command = isolated(JOB_CONTROL_SH, home);
         command.env("VISUAL", editor);
         command.args(["-c", JOB_SHELL, "sh", env!("CARGO_BIN_EXE_mhc")]);
         command.args(["--offline", "--no-session", "--no-approve"]);
@@ -123,6 +129,18 @@ impl Session {
                 ),
             }
         }
+    }
+
+    /// The text of the next OSC 52 copy.
+    #[cfg(target_os = "linux")]
+    fn copied(&mut self) -> String {
+        use base64::Engine;
+        self.until("\x1b]52;c;");
+        let encoded = self.until("\x07");
+        let copied = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("base64");
+        String::from_utf8(copied).expect("text")
     }
 }
 
@@ -207,13 +225,57 @@ fn a_copy_in_print_mode_reaches_the_terminal_of_a_remote_session() {
     command.args(["--model", "openai/gpt-4o"]);
     command.args(["/todo append \"copied task\"", "/todo copy"]);
     let mut session = Session::run(command);
-    session.until("\x1b]52;c;");
-    let encoded = session.until("\x07");
-    use base64::Engine;
-    let copied = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .expect("base64");
-    let copied = String::from_utf8(copied).expect("text");
+    let copied = session.copied();
     assert!(copied.contains("Copied task"), "{copied}");
     assert!(session.shell.wait().expect("exit status").success());
+}
+
+/// While the UI runs, only its own writer reaches the terminal: stdout leads to the debug log. The
+/// two copies take different ways there, /copy on the render loop and /todo copy off it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_copy_in_the_terminal_ui_reaches_the_terminal() {
+    let home = tempfile::tempdir().expect("home");
+    let mut command = isolated(env!("CARGO_BIN_EXE_mhc"), home.path());
+    let entries = [
+        serde_json::json!({
+            "type": "session", "version": 3, "id": "copied-session",
+            "timestamp": "2026-01-01T00:00:00.000Z", "cwd": home.path(),
+        }),
+        serde_json::json!({
+            "type": "message", "id": "aaaaaaa1", "parentId": null,
+            "timestamp": "2026-01-01T00:00:01.000Z",
+            "message": {"role": "user", "content": "question", "timestamp": 1},
+        }),
+        serde_json::json!({
+            "type": "message", "id": "aaaaaaa2", "parentId": "aaaaaaa1",
+            "timestamp": "2026-01-01T00:00:02.000Z",
+            "message": {
+                "role": "assistant", "content": [{"type": "text", "text": "the stored answer"}],
+                "api": "openai-responses", "provider": "openai", "model": "gpt-4o",
+                "usage": {
+                    "input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2,
+                    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
+                },
+                "stopReason": "stop", "timestamp": 2,
+            },
+        }),
+    ];
+    let file = home.path().join("copied.jsonl");
+    std::fs::write(&file, entries.map(|entry| format!("{entry}\n")).concat()).expect("session");
+    command.env("OPENAI_API_KEY", "unused");
+    command.args(["--offline", "--no-approve", "--model", "openai/gpt-4o"]);
+    command.arg("--session");
+    command.arg(&file);
+    let mut session = Session::run(command);
+    session.until("the stored answer");
+
+    session.send("/copy\r");
+    assert_eq!(session.copied(), "the stored answer");
+    session.send("/todo append \"copied task\"\r");
+    session.until("Copied task");
+    // The list of subcommands would take the Enter; the extra word, which copy ignores, closes it.
+    session.send("/todo copy all\r");
+    let copied = session.copied();
+    assert!(copied.contains("Copied task"), "{copied}");
 }

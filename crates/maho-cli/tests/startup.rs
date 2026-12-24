@@ -239,7 +239,7 @@ mod windows {
         ];
         if let Ok(role) = std::env::var(ROLE) {
             if role == "payload" {
-                maho_process_env::std_handles::make_std_handles_private()
+                maho_process_env::std_handles::make_inherited_handles_private()
                     .expect("private standard handles");
                 // Not the installed copy: the fixture could not delete that one while it runs.
                 let grandchild = Command::new(std::env::var_os(EXECUTABLE).expect("executable"))

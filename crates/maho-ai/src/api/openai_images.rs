@@ -328,7 +328,7 @@ async fn send_request(
         None => request.send().await,
     }
     .map_err(|error| OpenAiImagesRequestError {
-        message: error.to_string(),
+        message: crate::utils::http_client::describe_request_error(&error),
         status: None,
         headers: reqwest::header::HeaderMap::new(),
         diagnostic: crate::utils::provider_diagnostic_carrier::diagnostic_from_transport(&error),

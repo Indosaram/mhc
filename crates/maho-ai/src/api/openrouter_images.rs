@@ -247,7 +247,7 @@ async fn run_generate(
                 },
                 None => request.send().await,
             }
-            .map_err(|error| OpenRouterImagesRequestError { message: error.to_string(), status: None, headers: reqwest::header::HeaderMap::new() })?;
+            .map_err(|error| OpenRouterImagesRequestError { message: crate::utils::http_client::describe_request_error(&error), status: None, headers: reqwest::header::HeaderMap::new() })?;
             let status = response.status().as_u16();
             let response_headers = headers_to_record(response.headers());
             let error_headers = response.headers().clone();

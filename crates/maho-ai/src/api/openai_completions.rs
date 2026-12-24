@@ -351,7 +351,10 @@ pub(crate) const TRANSPORT_FAILURE_PREFIX: &str = "transport error";
 /// actually explains the failure (connect refused, DNS, TLS, reset) lives in its `source` chain.
 /// Rendering the chain is what makes a dead tunnel distinguishable from a real timeout.
 fn describe_send_failure(error: &reqwest::Error) -> String {
-    let mut text = format!("{TRANSPORT_FAILURE_PREFIX}: {error}");
+    let mut text = format!(
+        "{TRANSPORT_FAILURE_PREFIX}: {}",
+        crate::utils::http_client::describe_request_error(error)
+    );
     let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
     while let Some(cause) = source {
         text.push_str(": ");

@@ -198,6 +198,114 @@ async fn real_print_entry_persists_its_session_with_no_shell_on_path() {
     );
 }
 
+/// A proxy that does not open the connection is named, without its password: the URL of the model says
+/// nothing about what to fix.
+#[tokio::test]
+async fn a_failing_proxy_is_named_in_the_error_of_every_api() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let bind = || tokio::net::TcpListener::bind("127.0.0.1:0");
+    let refusing = bind().await.expect("proxy");
+    let absent = bind().await.expect("free port");
+    let address = |listener: &tokio::net::TcpListener| {
+        listener.local_addr().expect("proxy address").to_string()
+    };
+    let proxies = [
+        (
+            address(&refusing),
+            "the proxy did not open the connection to the server",
+        ),
+        (
+            address(&absent),
+            "nothing accepts connections at this address",
+        ),
+    ];
+    drop(absent);
+    tokio::spawn(async move {
+        loop {
+            let (mut client, _) = refusing.accept().await.expect("accept");
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(client.read_u8().await.expect("request head"));
+            }
+            client
+                .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                .await
+                .expect("refuse");
+        }
+    });
+    let dir = tempfile::tempdir().expect("home");
+    std::fs::create_dir_all(dir.path().join(".omo")).expect("home");
+    std::fs::write(dir.path().join(".omo/onboarding-completed"), "{}\n").expect("home");
+    let agent = dir.path().join("agent");
+    std::fs::create_dir(&agent).expect("agent dir");
+    std::fs::write(
+        agent.join("settings.json"),
+        r#"{"retry":{"enabled":false,"provider":{"maxRetries":0}}}"#,
+    )
+    .expect("settings");
+    let apis = [
+        "openai-completions",
+        "openai-responses",
+        "anthropic-messages",
+        "google-generative-ai",
+        "mistral-conversations",
+    ];
+    let providers: serde_json::Map<String, serde_json::Value> = apis
+        .iter()
+        .map(|api| {
+            let provider = serde_json::json!({
+                "api": api, "baseUrl": "https://model.invalid/v1", "apiKey": "fixture",
+                "models": [{"id": "m", "reasoning": false, "input": ["text"],
+                    "contextWindow": 128000, "maxTokens": 4096}],
+            });
+            (format!("behind-{api}"), provider)
+        })
+        .collect();
+    std::fs::write(
+        agent.join("models.json"),
+        serde_json::json!({ "providers": providers }).to_string(),
+    )
+    .expect("models");
+    for (proxy, reason) in &proxies {
+        for api in apis {
+            let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_mhc"));
+            command
+                .current_dir(dir.path())
+                .env("HOME", dir.path())
+                .env("MAHO_CODING_AGENT_DIR", &agent)
+                .env_remove("__PI_INTERNAL_SPAWN")
+                .env("HTTPS_PROXY", format!("http://user:secret@{proxy}"))
+                .args(["-p", "--offline", "--no-session", "--no-tools"])
+                .args(["--no-extensions", "--model"])
+                .args([&format!("behind-{api}/m"), "hello"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            for name in ["https_proxy", "NO_PROXY", "no_proxy"] {
+                // Windows has one variable for both spellings.
+                if !cfg!(windows) || name != "https_proxy" {
+                    command.env_remove(name);
+                }
+            }
+            if cfg!(windows) {
+                command.env("USERPROFILE", dir.path());
+            }
+            let output = tokio::time::timeout(SAFETY_BOUND, command.output())
+                .await
+                .expect("the run ends")
+                .expect("mhc runs");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{api}: {stderr}");
+            assert!(
+                stderr.contains(&format!("through the proxy http://{proxy}: {reason}")),
+                "{api}: {stderr}"
+            );
+            assert!(!stderr.contains("secret"), "{api}: {stderr}");
+        }
+    }
+}
+
 /// Where a command that the bash tool started in the test below reports to.
 const COMMAND_ADDRESS: &str = "MHC_PRINT_TEST_ADDRESS";
 

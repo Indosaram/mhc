@@ -838,7 +838,7 @@ mod tests {
     fn windows_search_path_appends_pathext_instead_of_replacing_the_extension() {
         // Given: `tool.cmd` on PATH and a PATHEXT of `.CMD;.EXE`.
         let dir = scratch_dir("pathext-append");
-        let script = dir.join("tool.cmd");
+        let script = dir.join("tool.CMD");
         std::fs::write(&script, "@echo off\r\n").expect("script");
         let mut cmd = CommandBuilder::new("tool");
         cmd.env("PATH", dir.as_os_str());
@@ -872,7 +872,7 @@ mod tests {
     fn windows_search_path_skips_a_dotless_pathext_entry_instead_of_panicking() {
         // Given: PATHEXT entries without a leading dot and one non-UTF-8 entry.
         let dir = scratch_dir("pathext-odd");
-        let exe = dir.join("tool.exe");
+        let exe = dir.join("tool.EXE");
         std::fs::write(&exe, b"MZ").expect("exe");
         let mut cmd = CommandBuilder::new("tool");
         cmd.env("PATH", dir.as_os_str());

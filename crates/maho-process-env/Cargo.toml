@@ -16,7 +16,7 @@ path = "src/lib.rs"
 maho-support = { path = "../maho-support" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading"] }
 
 # Mirrors the workspace lints with unsafe_code = "deny": std_handles.rs calls Win32 handle APIs.
 [lints.rust]

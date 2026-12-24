@@ -1,30 +1,27 @@
 //! Opens the connections that reqwest does not: Cursor's HTTP/2 stream and the OpenAI WebSockets. They
 //! follow the proxy rules of every other request and trust the same certificates.
 
-use std::error::Error;
-use std::future::{Ready, ready};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use base64::Engine;
-use http::{HeaderValue, Uri};
-use hyper_util::client::legacy::connect::proxy::Tunnel;
-use hyper_util::rt::TokioIo;
 use percent_encoding::percent_decode_str;
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, lookup_host};
 use tokio_rustls::TlsConnector;
-use tower_service::Service;
 use url::Url;
 
 use crate::types::ProviderEnv;
 use crate::utils::http_client::tls_config;
-use crate::utils::node_http_proxy::{ProxyUrlError, resolve_http_proxy_url_for_target};
+use crate::utils::node_http_proxy::{
+    PROXY_NOT_LISTENING, ProxyUrlError, proxy_name, resolve_http_proxy_url_for_target,
+};
 
 const SOCKS_PORT: u16 = 1080;
+/// Far more than any proxy answers a CONNECT with.
+const MAX_CONNECT_ANSWER: u64 = 16 * 1024;
 
 pub trait ByteStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> ByteStream for T {}
@@ -43,10 +40,35 @@ pub enum DialError {
         /// Without the credentials of the setting.
         proxy: String,
         target: String,
-        source: Box<dyn Error + Send + Sync>,
+        source: io::Error,
     },
     #[error("{0}")]
     Io(#[from] io::Error),
+}
+
+impl DialError {
+    /// Whether another attempt a moment later may get through. A proxy that refuses, or that is not there,
+    /// and a certificate that is not trusted stay as they are.
+    pub fn may_pass(&self) -> bool {
+        match self {
+            Self::NoAddress | Self::ProxySetting(_) => false,
+            Self::Proxy { source, .. } => matches!(
+                source.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::HostUnreachable
+                    | io::ErrorKind::NetworkUnreachable
+                    | io::ErrorKind::NetworkDown
+            ),
+            Self::Io(error) => !matches!(
+                error.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
+            ),
+        }
+    }
 }
 
 /// Connects to `target` through the proxy `env` or the process environment names for it. An `https`
@@ -61,21 +83,23 @@ pub async fn connect(
         Some(proxy) => tunnel(&proxy, &address)
             .await
             .map_err(|source| DialError::Proxy {
-                proxy: format!(
-                    "{}://{}",
-                    proxy.scheme(),
-                    self::address(&proxy).unwrap_or_default()
-                ),
+                proxy: proxy_name(&proxy),
                 target: address,
                 source,
             })?,
-        None => tcp(&address).await?,
+        None => tcp(&*address).await?,
     };
     if matches!(target.scheme(), "https" | "wss") {
         Ok(start_tls(stream, target, alpn).await?)
     } else {
         Ok(stream)
     }
+}
+
+/// The proxy [`connect`] would use for `target`, without its credentials.
+pub fn proxy_in_use(target: &str, env: Option<&ProviderEnv>) -> Option<String> {
+    let proxy = proxy_for(&Url::parse(target).ok()?, env).ok()??;
+    Some(proxy_name(&proxy))
 }
 
 /// `host:port`, with an IPv6 host in brackets.
@@ -99,7 +123,14 @@ fn proxy_for(target: &Url, env: Option<&ProviderEnv>) -> Result<Option<Url>, Pro
     resolve_http_proxy_url_for_target(&target, env)
 }
 
-async fn tcp(address: &str) -> io::Result<BoxedStream> {
+/// A name lookup fails with no error kind of its own. A name server may answer a moment later.
+async fn lookup(address: &str) -> io::Result<impl Iterator<Item = SocketAddr>> {
+    lookup_host(address)
+        .await
+        .map_err(|error| io::Error::new(io::ErrorKind::HostUnreachable, error.to_string()))
+}
+
+async fn tcp(address: impl tokio::net::ToSocketAddrs) -> io::Result<BoxedStream> {
     let stream = TcpStream::connect(address).await?;
     // Only a latency hint: a connection that already failed reports that at its first read.
     let _ = stream.set_nodelay(true);
@@ -121,8 +152,16 @@ async fn start_tls(stream: BoxedStream, url: &Url, alpn: &[&[u8]]) -> io::Result
 }
 
 /// Asks `proxy` for a connection to `target`, a `host:port`.
-async fn tunnel(proxy: &Url, target: &str) -> Result<BoxedStream, Box<dyn Error + Send + Sync>> {
-    let mut stream = tcp(&address(proxy).ok_or(DialError::NoAddress)?).await?;
+async fn tunnel(proxy: &Url, target: &str) -> io::Result<BoxedStream> {
+    let address = address(proxy).ok_or(io::ErrorKind::InvalidInput)?;
+    let addresses: Vec<SocketAddr> = lookup(&address).await?.collect();
+    let mut stream = tcp(&addresses[..]).await.map_err(|error| {
+        if error.kind() == io::ErrorKind::ConnectionRefused {
+            io::Error::new(error.kind(), PROXY_NOT_LISTENING)
+        } else {
+            error
+        }
+    })?;
     if proxy.scheme() == "https" {
         stream = start_tls(stream, proxy, &[]).await?;
     }
@@ -131,14 +170,72 @@ async fn tunnel(proxy: &Url, target: &str) -> Result<BoxedStream, Box<dyn Error 
         // `socks5` resolves the name here, `socks5h` leaves it to the proxy.
         let destination = socks_destination(target, proxy.scheme() == "socks5").await?;
         socks_handshake(&mut stream, credentials, &destination).await?;
-        return Ok(stream);
+    } else {
+        connect_handshake(&mut stream, credentials, target).await?;
     }
-    let mut connect = Tunnel::new(Uri::default(), Connected(Some(TokioIo::new(stream))));
+    Ok(stream)
+}
+
+/// RFC 9110, section 9.3.6. hyper-util's `Tunnel` does not say what the proxy answered.
+async fn connect_handshake(
+    stream: &mut BoxedStream,
+    credentials: Option<(String, String)>,
+    target: &str,
+) -> io::Result<()> {
+    let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
     if let Some((user, password)) = credentials {
         let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
-        connect = connect.with_auth(HeaderValue::from_str(&format!("Basic {token}"))?);
+        request.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
     }
-    Ok(connect.call(target.parse()?).await?.into_inner())
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).await?;
+    stream.flush().await?;
+    // Byte by byte: what follows the empty line belongs to the target.
+    let mut answer = Vec::new();
+    let mut limited = stream.take(MAX_CONNECT_ANSWER);
+    while !answer.ends_with(b"\r\n\r\n") {
+        match limited.read_u8().await {
+            Ok(byte) => answer.push(byte),
+            Err(_) if limited.limit() == 0 => return Err(not_http()),
+            Err(error) => return Err(error),
+        }
+    }
+    let answer = String::from_utf8_lossy(&answer);
+    let status = answer
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("HTTP/1."))
+        .and_then(|line| line.split_once(' '))
+        .map(|(_, status)| status.trim())
+        .ok_or_else(not_http)?;
+    let code: u16 = status
+        .split(' ')
+        .next()
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(not_http)?;
+    match code {
+        200..=299 => Ok(()),
+        // The proxy is busy, or tried and could not reach the target.
+        408 | 429 | 500..=599 => Err(io::Error::new(
+            io::ErrorKind::HostUnreachable,
+            format!("the proxy answered {status}"),
+        )),
+        407 => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("the proxy wants a valid user name and password ({status})"),
+        )),
+        _ => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("the proxy refused the connection ({status})"),
+        )),
+    }
+}
+
+fn not_http() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "the proxy did not answer as an HTTP proxy",
+    )
 }
 
 /// `target`, a `host:port`, as RFC 1928 writes an address: its type, the address and the port.
@@ -146,7 +243,7 @@ async fn socks_destination(target: &str, resolve_here: bool) -> io::Result<Vec<u
     let address = match target.parse::<SocketAddr>() {
         Ok(address) => Some(address),
         Err(_) if resolve_here => Some(
-            lookup_host(target)
+            lookup(target)
                 .await?
                 .min_by_key(SocketAddr::is_ipv6)
                 .ok_or_else(|| io::Error::from(io::ErrorKind::HostUnreachable))?,
@@ -250,10 +347,18 @@ async fn socks_handshake(
             8 => "it does not support this type of address",
             _ => "general failure",
         };
-        return Err(io::Error::other(format!(
-            "the proxy could not connect: {reason} (SOCKS5 reply {})",
-            answer[1]
-        )));
+        let kind = match answer[1] {
+            2 => io::ErrorKind::PermissionDenied,
+            8 => io::ErrorKind::Unsupported,
+            _ => io::ErrorKind::HostUnreachable,
+        };
+        return Err(io::Error::new(
+            kind,
+            format!(
+                "the proxy could not connect: {reason} (SOCKS5 reply {})",
+                answer[1]
+            ),
+        ));
     }
     // The address the proxy connects from, of no use here, precedes the first byte of the target.
     let length = match answer[3] {
@@ -282,27 +387,6 @@ fn credentials(proxy: &Url) -> Option<(String, String)> {
         decode(proxy.username()),
         decode(proxy.password().unwrap_or_default()),
     ))
-}
-
-/// Hands hyper-util's CONNECT handshake the connection to the proxy, which is already open.
-struct Connected(Option<TokioIo<BoxedStream>>);
-
-impl Service<Uri> for Connected {
-    type Response = TokioIo<BoxedStream>;
-    type Error = io::Error;
-    type Future = Ready<io::Result<TokioIo<BoxedStream>>>;
-
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, _: Uri) -> Self::Future {
-        ready(
-            self.0
-                .take()
-                .ok_or_else(|| io::ErrorKind::NotConnected.into()),
-        )
-    }
 }
 
 #[cfg(test)]
@@ -396,20 +480,78 @@ mod tests {
 
     #[tokio::test]
     async fn a_refusing_proxy_is_named_without_its_password() {
-        let (proxy, _head) = connect_proxy("HTTP/1.1 403 Forbidden", None).await;
+        for (answer, reason, may_pass) in [
+            (
+                "HTTP/1.1 403 Forbidden",
+                "the proxy refused the connection (403 Forbidden)",
+                false,
+            ),
+            (
+                "HTTP/1.1 407 Proxy Authentication Required",
+                "the proxy wants a valid user name and password (407 Proxy Authentication Required)",
+                false,
+            ),
+            (
+                "HTTP/1.1 502 Bad Gateway",
+                "the proxy answered 502 Bad Gateway",
+                true,
+            ),
+            (
+                "HTTP/1.1 429 Too Many Requests",
+                "the proxy answered 429 Too Many Requests",
+                true,
+            ),
+            (
+                "SSH-2.0-server",
+                "the proxy did not answer as an HTTP proxy",
+                false,
+            ),
+        ] {
+            let (proxy, _head) = connect_proxy(answer, None).await;
+            let env = env(&[("HTTPS_PROXY", format!("http://user:secret@{proxy}"))]);
+            let error = connect(&url("https://origin.invalid/"), &[], Some(&env))
+                .await
+                .err()
+                .expect("refused");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Connection to origin.invalid:443 through the proxy http://{proxy} failed: {reason}"
+                )
+            );
+            assert_eq!(error.may_pass(), may_pass, "{answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proxy_name_that_does_not_resolve_may_do_so_later() {
+        let env = env(&[("HTTPS_PROXY", "http://proxy.invalid:3128".to_owned())]);
+        let error = connect(&url("https://origin.invalid/"), &[], Some(&env))
+            .await
+            .err()
+            .expect("no such name");
+        assert!(error.to_string().contains("proxy.invalid:3128"), "{error}");
+        assert!(error.may_pass(), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_proxy_that_is_not_running_is_named() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let proxy = listener.local_addr().expect("address");
+        drop(listener);
         let env = env(&[("HTTPS_PROXY", format!("http://user:secret@{proxy}"))]);
         let error = connect(&url("https://origin.invalid/"), &[], Some(&env))
             .await
             .err()
-            .expect("refused")
-            .to_string();
-        assert!(
-            error.starts_with(&format!(
-                "Connection to origin.invalid:443 through the proxy http://{proxy} failed: "
-            )),
-            "{error}"
+            .expect("nothing listens");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Connection to origin.invalid:443 through the proxy http://{proxy} failed: nothing accepts \
+                 connections at this address"
+            )
         );
-        assert!(!error.contains("secret"), "{error}");
+        assert!(!error.may_pass());
     }
 
     #[test]

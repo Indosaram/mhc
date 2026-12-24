@@ -1035,6 +1035,8 @@ mod tests {
             serde_json::to_vec(&marker).expect("json"),
         )
         .expect("write");
+        // `prepare` resolves links, and the temporary folder of macOS is behind one.
+        let wt = canonical(&wt);
         assert_eq!(
             owner::clear_stale(&wt, false),
             std::slice::from_ref(&left.base)

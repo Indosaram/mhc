@@ -35,7 +35,8 @@ impl Hotkey {
         let source = event_source().map_err(|_| StopPathError::Unavailable {
             reason: EVENT_SOURCE_UNAVAILABLE.to_owned(),
         })?;
-        Self::parse_with(chord, &active_layout(&source))
+        let layout = active_layout(&source);
+        Self::parse_with(chord, &layout)
     }
 
     pub(super) fn parse_with(chord: &Chord, layout: LayoutChar<'_>) -> Result<Self, StopPathError> {

@@ -324,12 +324,17 @@ mkdir -p "$install_dir/versions"
 dest="$install_dir/versions/$new"
 version_lock="$dest.lock"
 exec 8>>"$version_lock"
+# An older mhc may have created it under a umask that keeps other users out; only its owner can change that.
+chmod 644 "$version_lock" 2>/dev/null || :
 if [ ! -e "$dest" ]; then
   mv "$pkg" "$dest" || die "cannot install package into $dest"
 elif same_package "$pkg" "$dest"; then
   say "mhc $new is already installed; reusing it."
 elif is_damaged "$dest"; then
   lock_or_die "mhc $new is damaged but in use; close all mhc sessions and run this again" <&8
+  # A session that may not open the lock file holds the folder instead.
+  exec 7<"$dest"
+  lock_or_die "mhc $new is damaged but in use; close all mhc sessions and run this again" <&7
   say "The installed mhc $new is damaged; replacing it."
   damaged="$install_dir/.damaged-$new-${work##*.}"
   mv "$dest" "$damaged" || die "cannot move the damaged package $dest"
@@ -339,7 +344,7 @@ else
   die "version $new already exists with different content; published packages are immutable"
 fi
 # Sessions of this version may start again.
-exec 8>&-
+exec 7<&- 8>&-
 
 previous="$old_previous"
 [ "$had_pointer" = 0 ] || [ "$old_current" = "$new" ] || previous="$old_current"

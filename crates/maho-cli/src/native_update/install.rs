@@ -388,7 +388,7 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 
 /// Locks `version` against all sessions. This process gives up its own lease for it: the version being
 /// repaired is about to become or stay current, which protects it from cleanup.
-fn lock_for_repair(root: &Path, version: &str) -> Result<std::fs::File, String> {
+fn lock_for_repair(root: &Path, version: &str) -> Result<lease::ExclusiveVersion, String> {
     let failed = |error: io::Error| format!("cannot lock mhc {version}: {error}");
     if let Some(own) = OWN_LEASE.get()
         && own.is_for(root, version)

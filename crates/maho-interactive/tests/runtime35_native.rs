@@ -3008,6 +3008,28 @@ async fn answer_list_numbering_and_unknown_numbers_reject_cleanly() {
     drop(second);
 }
 
+#[tokio::test]
+async fn an_arriving_question_rings_the_terminal_once() {
+    let (mut mode, _directory) = native_mode();
+    let (reply, _received) = tokio::sync::oneshot::channel();
+    mode.handle_ui_request(
+        maho_interactive::interactive_extension_ui::UiRequest::Question {
+            request: retained_question("bell", true),
+            options: Default::default(),
+            reply,
+        },
+    );
+    let mut terminal = ScreenTerminal {
+        writes: String::new(),
+        screen: maho_test_support::vterm::VirtualTerminal::new(80, 24),
+        input: None,
+        stopped: false,
+    };
+    mode.flush_terminal_writes(&mut terminal);
+    mode.flush_terminal_writes(&mut terminal);
+    assert_eq!(terminal.writes, "\x07");
+}
+
 fn retained_question(id: &str, wait_for_answer: bool) -> maho_ext_api::QuestionRequest {
     maho_ext_api::QuestionRequest {
         request_id: id.into(),
@@ -7554,12 +7576,6 @@ async fn an_unconfirmed_copy_is_not_reported_as_copied() {
         (true, "Sent to the terminal clipboard; if paste is empty"),
         (false, "Clipboard unavailable: "),
     ] {
-        let written = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-        let sink = written.clone();
-        let previous =
-            maho_tui::process_stdio::set_stdout_writer(std::sync::Arc::new(move |text: &str| {
-                sink.lock().expect("written").push_str(text);
-            }));
         let (mut mode, _directory) = native_mode();
         mode.set_clipboard_for_test(std::sync::Arc::new(FakeClipboard {
             terminal,
@@ -7568,14 +7584,25 @@ async fn an_unconfirmed_copy_is_not_reported_as_copied() {
         mode.queue_tree_copy_for_test(Some("copied row".into()));
         assert!(poll_dispatch(&mut mode).is_ready());
         settle_parked(&mut mode).await;
-        maho_tui::process_stdio::set_stdout_writer(previous);
+        let mut written = ScreenTerminal {
+            writes: String::new(),
+            screen: maho_test_support::vterm::VirtualTerminal::new(80, 24),
+            input: None,
+            stopped: false,
+        };
+        mode.flush_terminal_writes(&mut written);
         let screen = maho_tools::ansi::strip_ansi(&mode.render(200).join("\n"));
         assert!(screen.contains(expected), "{screen}");
         assert!(!screen.contains("Copied selected message"), "{screen}");
         let sequence = maho_core::utils::clipboard::osc52_sequence("copied row").expect("small");
         assert_eq!(
-            written.lock().expect("written").contains(&sequence),
-            terminal
+            written.writes,
+            if terminal { sequence } else { String::new() }
+        );
+        mode.flush_terminal_writes(&mut written);
+        assert_eq!(
+            written.writes.matches("\x1b]52;").count(),
+            usize::from(terminal)
         );
     }
 }

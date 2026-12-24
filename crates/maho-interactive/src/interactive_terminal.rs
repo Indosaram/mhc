@@ -142,9 +142,7 @@ impl InteractiveTerminal {
             .base_mut()
             .set_clear_on_shrink(shrink);
         terminal.set_progress(progress);
-        if self.mode.borrow_mut().take_pending_bell() {
-            terminal.write("\x07");
-        }
+        self.mode.borrow_mut().flush_terminal_writes(terminal);
         terminal.set_title(&title);
         self.renderer.borrow_mut().do_render(terminal);
     }
