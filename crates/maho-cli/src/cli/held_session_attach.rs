@@ -34,7 +34,7 @@ pub enum HeldSessionAttachPlan {
 
 fn unapplied_flags(parsed: &Args) -> Vec<String> {
     let mut flags = Vec::new();
-    let checks: [(&str, bool); 24] = [
+    let checks: [(&str, bool); 26] = [
         ("--system-prompt", parsed.system_prompt.is_some()),
         (
             "--append-system-prompt",
@@ -52,6 +52,8 @@ fn unapplied_flags(parsed: &Args) -> Vec<String> {
         ("--tool-runtime", parsed.tool_runtime.is_some()),
         ("--extension", !parsed.extensions.is_empty()),
         ("--no-extensions", parsed.no_extensions),
+        ("--no-memory", parsed.no_memory),
+        ("--no-mcp", parsed.no_mcp),
         ("--skill", !parsed.skills.is_empty()),
         ("--no-skills", parsed.no_skills),
         ("--prompt-template", !parsed.prompt_templates.is_empty()),
@@ -242,6 +244,22 @@ mod tests {
         assert!(
             matches!(refused, HeldSessionAttachPlan::Refusal(ref msg) if msg.contains("--system-prompt"))
         );
+    }
+
+    /// A held session keeps the memory engine and MCP servers it started with, so both switches are
+    /// refused rather than ignored.
+    #[tokio::test]
+    async fn refuses_the_memory_and_mcp_switches_for_a_held_session() {
+        let args = Args {
+            no_memory: true,
+            no_mcp: true,
+            ..Default::default()
+        };
+        let refused = held_session_attach_plan(&args, Path::new("."), true)
+            .await
+            .expect("refused");
+        assert!(matches!(refused, HeldSessionAttachPlan::Refusal(ref msg)
+                if msg.contains("--no-memory") && msg.contains("--no-mcp")));
     }
 
     #[tokio::test]

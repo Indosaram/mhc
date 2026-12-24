@@ -16,8 +16,8 @@ struct RunLane {
     identity: String,
     cwd: PathBuf,
     facts_session: Option<PathBuf>,
-    /// The launching session's `--exclude-tools`, `--permission-preset` and `--permission`,
-    /// passed on to every model session the lane starts.
+    /// The launching session's `--exclude-tools`, `--permission-preset`, `--permission` and
+    /// `--no-mcp`, passed on to every model session the lane starts.
     permissions: maho_ext_api::ChildPermissions,
 }
 
@@ -57,12 +57,13 @@ impl RunLane {
                     let rules = iter.next().ok_or("--permission needs rules")?;
                     permissions.rules = Some(rules.clone());
                 }
+                "--no-mcp" => permissions.no_mcp = true,
                 other => return Err(format!("unknown run-lane option: {other}")),
             }
         }
         let identity = identity.ok_or_else(|| {
             "usage: mhc memory run-lane --identity <id> [--cwd <dir>] [--facts-session <file>] \
-             [--exclude-tools <a,b>] [--permission-preset <name>] [--permission <rules>]"
+             [--exclude-tools <a,b>] [--permission-preset <name>] [--permission <rules>] [--no-mcp]"
                 .to_string()
         })?;
         Ok(Self {
@@ -82,7 +83,7 @@ const USAGE: &str = "Usage: mhc memory <command>
 Commands:
   status                         Memory engine identity, then banks for this directory and their sizes
   run-lane --identity <id> [--cwd <dir>] [--facts-session <file>] [--exclude-tools <a,b>]
-           [--permission-preset <name>] [--permission <rules>]
+           [--permission-preset <name>] [--permission <rules>] [--no-mcp]
                                  Extract facts from a handed-off session file (when given), then
                                  run the identity's reserved reflection run (and any run it queues)
                                  in the foreground; one line per run: id, trigger, outcome. The
@@ -634,6 +635,7 @@ mod tests {
                 "read-only",
                 "--permission",
                 "bash=deny",
+                "--no-mcp",
             ]),
             std::path::Path::new("/p"),
         )
@@ -646,6 +648,8 @@ mod tests {
                 preset: Some("read-only".to_owned()),
                 rules: Some("bash=deny".to_owned()),
                 exclude_tools: vec!["computer".to_owned(), "computer_*".to_owned()],
+                no_mcp: true,
+                ..maho_ext_api::ChildPermissions::default()
             }
         );
     }

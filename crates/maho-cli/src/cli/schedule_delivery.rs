@@ -379,6 +379,7 @@ mod delivery_failure_tests {
             preset: Some("read-only".into()),
             rules: Some("bash=deny".into()),
             exclude_tools: vec!["computer".into(), "bash".into()],
+            ..ChildPermissions::default()
         });
         assert_eq!(
             delivery_args(&event),

@@ -155,6 +155,17 @@ fn child_permissions_read_the_session_flags_and_fail_on_a_retired_runtime() {
     assert_eq!(read.preset.as_deref(), Some("read-only"));
     assert_eq!(read.rules, None);
     assert_eq!(read.args(), ["--permission-preset", "read-only"]);
+    runtime.set_flag(NO_MEMORY_FLAG, FlagValue::Boolean(true));
+    runtime.set_flag(NO_MCP_FLAG, FlagValue::Boolean(true));
+    assert_eq!(
+        ChildPermissions::read(&runtime).expect("live").args(),
+        [
+            "--permission-preset",
+            "read-only",
+            "--no-memory",
+            "--no-mcp"
+        ]
+    );
     runtime.invalidate("replaced");
     let retired = ChildPermissions::read(&runtime).expect_err("retired");
     assert_eq!(retired.message, "replaced");

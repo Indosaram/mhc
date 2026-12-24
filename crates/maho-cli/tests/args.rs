@@ -85,6 +85,22 @@ fn parses_ne_flag() {
     assert!(value.no_extensions);
 }
 #[test]
+fn parses_the_memory_and_mcp_switches_apart_from_no_extensions() {
+    let switches = |args: &[&str]| parse(args).extension_switches();
+    let only =
+        |no_extensions, no_memory, no_mcp| maho_cli::cli::default_extensions::ExtensionSwitches {
+            no_extensions,
+            no_memory,
+            no_mcp,
+        };
+    assert_eq!(switches(&["--no-memory"]), only(false, true, false));
+    assert_eq!(switches(&["--no-mcp"]), only(false, false, true));
+    assert_eq!(switches(&["--no-extensions"]), only(true, false, false));
+    let value = parse(&["--no-memory", "--no-mcp", "hello"]);
+    assert!(value.unknown_flags.is_empty());
+    assert_eq!(value.messages, ["hello"]);
+}
+#[test]
 fn parses_no_skills_flag() {
     let value = parse(&["--no-skills"]);
     assert!(value.no_skills);

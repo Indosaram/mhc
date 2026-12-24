@@ -797,6 +797,7 @@ async fn given_a_caller_permission_mode_when_a_session_is_started_then_the_launc
         preset: Some("read-only".into()),
         rules: Some("bash=deny".into()),
         exclude_tools: vec!["computer".into(), "bash".into()],
+        ..ChildPermissions::default()
     };
     let mut caller = env(&fx, CALLER);
     caller.caller.permissions = permissions.clone();

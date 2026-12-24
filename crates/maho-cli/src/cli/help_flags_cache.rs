@@ -13,7 +13,7 @@ pub struct HelpFlagsScope {
     pub cwd: PathBuf,
     pub agent_dir: PathBuf,
     pub cli_extension_paths: Vec<PathBuf>,
-    pub no_extensions: bool,
+    pub switches: super::default_extensions::ExtensionSwitches,
     pub project_trusted: bool,
 }
 fn cache_path(scope: &HelpFlagsScope) -> PathBuf {
@@ -22,12 +22,7 @@ fn cache_path(scope: &HelpFlagsScope) -> PathBuf {
 fn scope_key(scope: &HelpFlagsScope) -> String {
     let mut material = vec![
         scope.cwd.to_string_lossy().into_owned(),
-        if scope.no_extensions {
-            "no-extensions"
-        } else {
-            "extensions"
-        }
-        .to_owned(),
+        format!("{:?}", scope.switches),
         if scope.project_trusted {
             "trusted"
         } else {
