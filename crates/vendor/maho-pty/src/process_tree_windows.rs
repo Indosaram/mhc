@@ -3,7 +3,8 @@
 //! A PTY child on Windows is rarely the process doing the work: Git Bash's `bash.exe` is a launcher
 //! for `usr\bin\bash.exe`, and a shell runs each command as a separate Windows process. A session
 //! normally ends them all through its job (see portable-pty's win/mod.rs). This walk over the process
-//! table replaces the job when the system refused it, and for a command that runs on plain pipes.
+//! table replaces the job when the system refused it. It cannot find a process whose parent is gone, so
+//! its success says nothing about those.
 
 use crate::signals::classify_terminate_error;
 use std::ffi::c_void;
@@ -162,13 +163,14 @@ pub fn creation_time(pid: u32) -> Option<u64> {
 /// pid that now names a reused process never pulls an unrelated process into the tree. The caller
 /// holds a handle of the root, which keeps the root's own pid from being reused.
 pub fn terminate_process_tree(root: u32, root_created: u64, refused: &mut Vec<(u32, u64)>) -> io::Result<()> {
-    walk(root, root_created, refused, Process::terminate)
+    walk(root, root_created, refused, Process::open, Process::terminate)
 }
 
 fn walk(
     root: u32,
     root_created: u64,
     refused: &mut Vec<(u32, u64)>,
+    open: impl Fn(u32) -> io::Result<Option<Process>>,
     terminate: impl Fn(&Process) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut outcome = Ok(());
@@ -176,6 +178,7 @@ fn walk(
     let mut handles = Vec::new();
     let mut tree = vec![(root, root_created)];
     let earlier = std::mem::take(refused);
+    let mut unopened = Vec::new();
     let mut end = |pid: u32, process: Process| {
         let ended = terminate(&process);
         if ended.is_err() {
@@ -184,7 +187,7 @@ fn walk(
         handles.push(process);
         ended
     };
-    match Process::open(root) {
+    match open(root) {
         Ok(Some(process)) if process.created == root_created => outcome = end(root, process),
         Ok(_) => {}
         Err(error) => outcome = Err(error),
@@ -193,10 +196,17 @@ fn walk(
         if pid == root {
             continue;
         }
-        if let Ok(Some(process)) = Process::open(pid) {
-            if process.created == created {
+        match open(pid) {
+            Ok(Some(process)) if process.created == created => {
                 outcome = outcome.and(end(pid, process));
                 tree.push((pid, created));
+            }
+            // It ended, and its pid is free or names a stranger.
+            Ok(_) => {}
+            // Something runs under its pid, and nothing says that it is another process.
+            Err(error) => {
+                outcome = outcome.and(Err(error));
+                unopened.push((pid, created));
             }
         }
     }
@@ -210,7 +220,7 @@ fn walk(
                 continue;
             };
             // One that cannot even be looked at may be a stranger with a stale parent pid.
-            let Ok(Some(child)) = Process::open(pid) else {
+            let Ok(Some(child)) = open(pid) else {
                 continue;
             };
             if child.created >= parent_created {
@@ -222,6 +232,7 @@ fn walk(
             break;
         }
     }
+    refused.append(&mut unopened);
     outcome
 }
 
@@ -276,9 +287,16 @@ mod tests {
         };
         let mut refused = Vec::new();
 
-        let first = walk(root.id(), created, &mut refused, refusing);
+        let first = walk(root.id(), created, &mut refused, Process::open, refusing);
         assert!(ended(&shell), "the shell outlived the kill");
-        let second = walk(root.id(), created, &mut refused, refusing);
+        let second = walk(root.id(), created, &mut refused, Process::open, refusing);
+        let closed = |pid| match Process::open(pid)? {
+            Some(process) if process.created == ping.created => {
+                Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED))
+            }
+            opened => Ok(opened),
+        };
+        let unopened = walk(root.id(), created, &mut refused, closed, Process::terminate);
         let ran_on = !ping.exited();
         let third = terminate_process_tree(root.id(), created, &mut refused);
         let ping_ended = ended(&ping);
@@ -287,6 +305,10 @@ mod tests {
 
         assert!(first.is_err());
         assert!(second.is_err(), "a second refusal went unnoticed");
+        assert!(
+            unopened.is_err(),
+            "one that cannot be opened again went unnoticed"
+        );
         assert!(ran_on);
         assert!(third.is_ok());
         assert!(ping_ended, "ping outlived the kill that nothing refused");
