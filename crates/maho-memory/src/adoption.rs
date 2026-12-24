@@ -338,7 +338,7 @@ fn load_ledger(target: &MemoryStore) -> Vec<LedgerEntry> {
                 "memory: the adoption ledger of {} is unreadable ({error}); kept as {LEDGER_FILE}.unreadable",
                 target.identity
             ));
-            let _kept = std::fs::rename(&path, path.with_extension("json.unreadable"));
+            let _kept = maho_support::rename_over(&path, &path.with_extension("json.unreadable"));
             Vec::new()
         }
     }

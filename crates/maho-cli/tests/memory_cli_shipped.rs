@@ -141,6 +141,22 @@ fn the_store_survives_between_separate_processes() {
     assert!(!text.trim().is_empty(), "status printed nothing");
 }
 
+#[cfg(unix)]
+#[test]
+fn the_sync_commands_run_with_a_variable_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let home = Home::new();
+    let output = home
+        .command(home.path())
+        .env("NOT_UTF8", std::ffi::OsStr::from_bytes(b"\xff"))
+        .args(["memory", "sync-identities", "--json"])
+        .output()
+        .expect("mhc");
+    assert!(output.status.success(), "stderr {}", stderr_of(&output));
+    let listed: serde_json::Value = serde_json::from_str(&stdout_of(&output)).expect("json");
+    assert_eq!(listed["identities"], serde_json::json!([]));
+}
+
 #[test]
 fn a_remember_without_text_is_refused_rather_than_storing_an_empty_memory() {
     let home = Home::new();

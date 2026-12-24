@@ -281,7 +281,8 @@ impl SyncArgs {
 fn run_sync_command(command: &str, rest: &[String], cwd: &Path) -> Result<i32, String> {
     use maho_memory::sync_port;
     let args = SyncArgs::parse(command, rest)?;
-    let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let env: std::collections::BTreeMap<String, String> =
+        maho_support::utf8_env().into_iter().collect();
     let root = maho_memory::identity_layout::resolve_memory_root(&env, cwd);
     let ctx = sync_port::SyncContext {
         machine: sync_port::machine_id(&root)?,

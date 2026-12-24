@@ -12,8 +12,8 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 /// Most bytes of output placed in one child prompt or one report, shared by all nodes in it, to
-/// spare the reader's context. Launching does not depend on it: `maho_task::runner` passes a
-/// prompt the command line cannot hold through stdin.
+/// spare the reader's context. Launching does not depend on it: `maho_task::runner` passes every
+/// prompt through stdin.
 pub const INLINE_BYTES: usize = 12 * 1024;
 
 /// One node's final output and the file that holds all of it.
@@ -27,7 +27,7 @@ pub struct NodeOutput {
 impl NodeOutput {
     /// The output cut to `cap` bytes; a cut one says so and names the file.
     fn excerpt(&self, cap: usize) -> String {
-        // NUL cannot be passed in a command-line argument.
+        // A NUL is noise in a prompt.
         let text = self.text.trim().replace('\0', "");
         if text.is_empty() {
             return format!("[node {:?} returned no output]", self.id);
