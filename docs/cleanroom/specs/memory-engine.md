@@ -245,8 +245,9 @@ pin prose.
 
 Every write to `repo/` (tool writes, fact writes, merges, seeding) holds the writer lock
 `locks::memory_writer_lock_path(locks)` through `lock_acquire::with_lock`. Liveness of a recorded
-holder: the same host and a live process whose start token (`host_identity`) equals the record's
-`process_start`; a record whose host differs is never reclaimed (`lock_acquire::freshness`). A
+holder: its OS lock on `<lock>.holder` when the record says it has one; otherwise the same host and a
+live process whose start token (`host_identity`) does not contradict the record's `process_start`, and
+a record whose host differs is never reclaimed (`lock_acquire::freshness`). A
 writer that finds the lock held retries for up to 5 s (25 ms steps are acceptable here: this is a
 cross-process file lock, not a test), then reports contention for that operation.
 

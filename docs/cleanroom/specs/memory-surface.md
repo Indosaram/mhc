@@ -258,7 +258,7 @@ Memory checks (each yields `name`, `level` ∈ `ok|warn|fail`, `detail`):
 | `repository` | `repo/.git` exists | fail: missing; detail names `/memfs init`. If this fails, no other check runs. |
 | `frontmatter` | every `.md` outside `skills/` and `.git` parses with a `description` (reuse `frontmatter` module) | fail: count and `path (reason)` list |
 | `persona` | `system/persona.md` exists | warn: missing |
-| `locks` | no lock record under `locks/` whose host is this host and whose pid is dead (reuse `locks`/`stale_holder`) | warn: list of stale lock files |
+| `locks` | no lock record under `locks/` whose owner is proven dead (`lock_acquire::inspect`, the rules an acquirer reclaims by) | warn: list of stale lock files |
 | `worktrees` | no leftover `runtime/worktrees/*` without an active reservation | warn: list |
 | `reflection-health` | streak (§1.1) < 3 | warn: streak and last failure reason |
 | `tokens` | projected system block estimate (bytes/4) < `memory.compile_warn_tokens` | warn: estimate vs limit |

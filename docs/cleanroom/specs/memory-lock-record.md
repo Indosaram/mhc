@@ -25,6 +25,9 @@ Both are silent corruption, so every field is validated and nothing is defaulted
 | `purpose` | yes | non-empty string |
 | `run_id` | no | may be absent; `null`, `""`, and non-strings rejected |
 | `git_activity_lock` | no | `Some(true)` only for literal `true`; `false` and `"true"` become `None` |
+| `holder_lock` | no | as `git_activity_lock`; the owner keeps the `.holder` lock (`memory-lock-acquire.md`) |
+
+`git_activity_lock` cannot stand in for `holder_lock`: existing records set it without holding any lock.
 
 `run_id: null` is rejected rather than treated as absent. Upstream does the same: a record that
 serialized `null` came from a writer that meant "no run", and accepting it hides the difference

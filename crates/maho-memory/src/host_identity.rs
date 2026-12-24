@@ -6,6 +6,8 @@
 //! the `unknown` direction makes an owner permanently unreclaimable. Both are worse than a name that is
 //! merely imprecise.
 
+use maho_support::process_probe::{ProcessProbe, probe};
+
 use crate::lock_record::LockHost;
 
 pub const UNKNOWN_HOST: &str = "unknown";
@@ -41,10 +43,6 @@ pub fn same_machine_for(recorded: &str, current: &str) -> bool {
     recorded == current || recorded == UNKNOWN_HOST
 }
 
-pub fn same_machine(recorded: &str) -> bool {
-    same_machine_for(recorded, &hostname())
-}
-
 /// The real machine, for callers that need a [`LockHost`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemLockHost;
@@ -77,26 +75,28 @@ impl LockHost for SystemLockHost {
     }
 }
 
+/// Names what the start token of this system measures. Tokens are only compared within one scheme.
+///
+/// The Windows name is not `windows-process-creation-filetime`: another program that shares these
+/// lock files may write that one with a different precision, and two spellings of one start would
+/// read as a reused pid.
+const START_SCHEME: &str = if cfg!(target_os = "macos") {
+    "darwin-start"
+} else if cfg!(windows) {
+    "windows-start"
+} else {
+    "proc-start"
+};
+
 /// A start-time token that distinguishes a live process from a later process that reused its pid.
 ///
-/// Linux exposes it as `stat` field 22 (clock ticks since boot). Anything else returns `None`, and the
-/// record stores `unavailable`: a caller must read that as "cannot prove the owner is gone", never as
-/// "gone".
+/// `None` when the system does not tell. The record then stores `unavailable`: a caller must read that
+/// as "cannot prove the owner is gone", never as "gone".
 fn process_start(pid: u32) -> Option<String> {
-    proc_stat_field(pid, 22).map(|ticks| format!("proc-start:{ticks}"))
-}
-
-/// Field `index` (1-based, as `proc(5)` numbers them) of `/proc/<pid>/stat`.
-///
-/// Field 2 is the executable name in parentheses and may itself contain spaces or parentheses, so the
-/// split starts after the *last* `)` rather than tokenizing the whole line.
-fn proc_stat_field(pid: u32, index: usize) -> Option<String> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_comm = stat.rsplit_once(") ")?.1;
-    after_comm
-        .split(' ')
-        .nth(index.checked_sub(3)?)
-        .map(str::to_string)
+    match probe(pid) {
+        ProcessProbe::Alive { start, .. } => start.map(|token| format!("{START_SCHEME}:{token}")),
+        ProcessProbe::Dead | ProcessProbe::Unknown => None,
+    }
 }
 
 fn kernel_hostname() -> Option<String> {
@@ -134,13 +134,12 @@ mod tests {
 
     #[test]
     fn this_host_matches_itself() {
-        assert!(same_machine(&hostname()));
+        assert!(same_machine_for(&hostname(), &hostname()));
     }
 
     #[test]
     fn the_legacy_unknown_sentinel_matches_any_host() {
         assert!(same_machine_for(UNKNOWN_HOST, "any-host"));
-        assert!(same_machine(UNKNOWN_HOST));
     }
 
     #[test]
@@ -159,27 +158,21 @@ mod tests {
     }
 
     #[test]
-    fn a_process_start_token_is_available_for_this_process_on_linux() {
-        if cfg!(target_os = "linux") {
-            let token = SystemLockHost.process_start(std::process::id());
-            assert!(token.is_some(), "own /proc/<pid>/stat must be readable");
-            assert!(token.unwrap().starts_with("proc-start:"));
-        }
+    fn this_process_has_a_stable_start_token_that_names_its_scheme() {
+        let token = SystemLockHost
+            .process_start(std::process::id())
+            .expect("every supported system tells the start of its own process");
+        let (scheme, value) = token.split_once(':').expect("scheme");
+        assert_eq!(scheme, START_SCHEME);
+        assert!(!value.is_empty());
+        assert_eq!(
+            SystemLockHost.process_start(std::process::id()),
+            Some(token)
+        );
     }
 
     #[test]
     fn a_start_token_is_unavailable_for_a_pid_that_cannot_exist() {
         assert!(SystemLockHost.process_start(u32::MAX).is_none());
-    }
-
-    #[test]
-    fn a_comm_containing_spaces_and_parentheses_does_not_shift_the_field() {
-        let line = format!(
-            "42 (a b) c) {}",
-            (3..40).map(|n| n.to_string()).collect::<Vec<_>>().join(" ")
-        );
-        let after_comm = line.rsplit_once(") ").unwrap().1;
-        let field_22 = after_comm.split(' ').nth(19).unwrap();
-        assert_eq!(field_22, "22");
     }
 }
