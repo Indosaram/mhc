@@ -103,13 +103,14 @@ impl ChildJob {
     }
 }
 
-/// The kills of a child without a job: a walk from parent to child.
+/// The kills of a child so far, each a walk from parent to child beside the end of its job.
 #[cfg(windows)]
 #[derive(Default)]
 struct Walk {
     /// What refused so far, for the next kill.
     refused: Vec<(u32, u64)>,
-    done: bool,
+    /// A kill had no job to end.
+    alone: bool,
 }
 
 impl ChildTree {
@@ -132,7 +133,7 @@ impl ChildTree {
             .walk
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .done;
+            .alone;
         #[cfg(not(windows))]
         false
     }
@@ -144,25 +145,44 @@ impl ChildTree {
     }
 
     /// Windows has no softer end, so every signal is a forced kill. A process that is already gone is
-    /// a success; one that refuses is an error.
+    /// a success; one that refuses is an error, unless the job ends it.
+    ///
+    /// The walk finds what is outside the job, the job what lost its parent. The walk comes first: it
+    /// needs the parents.
     #[cfg(windows)]
     fn terminate(&self, _signal: &str) -> PtyResult<()> {
-        if let Some(job) = &self.job {
-            return job.0.terminate(1).map_err(PtyError::from);
+        let mut walk = self
+            .walk
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let walked = self.walk_tree(&mut walk.refused);
+        let Some(job) = &self.job else {
+            walk.alone = true;
+            return walked;
+        };
+        let members = job.0.member_pids();
+        job.0.terminate(1)?;
+        if walk.refused.is_empty() {
+            return walked;
         }
+        walk.refused
+            .retain(|(pid, _)| !members.contains(&u64::from(*pid)));
+        if walk.refused.is_empty() {
+            Ok(())
+        } else {
+            walked
+        }
+    }
+
+    #[cfg(windows)]
+    fn walk_tree(&self, refused: &mut Vec<(u32, u64)>) -> PtyResult<()> {
         let created = self.created.ok_or_else(|| {
             PtyError::from(std::io::Error::other(format!(
                 "process {} was not killed: the system does not tell when it started",
                 self.pid
             )))
         })?;
-        let mut walk = self
-            .walk
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        walk.done = true;
-        maho_pty::terminate_process_tree(self.pid, created, &mut walk.refused)
-            .map_err(PtyError::from)
+        maho_pty::terminate_process_tree(self.pid, created, refused).map_err(PtyError::from)
     }
 }
 
@@ -430,21 +450,41 @@ mod kill_tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    fn cmd(command: &str) -> PtySessionOptions {
+        PtySessionOptions::new("cmd.exe")
+            .arg("/d")
+            .arg("/c")
+            .arg(command)
+    }
+
+    /// A shell that ends after a second one started ping in the background: cmd.exe, and Git Bash,
+    /// whose runtime lets its programs leave a job that allows it.
+    #[cfg(windows)]
+    fn nested_background_pings() -> Vec<PtySessionOptions> {
+        let mut shells = vec![cmd("cmd /d /c start /b ping -n 120 127.0.0.1")];
+        match crate::tools::spawn::command_options(
+            "bash -c 'ping -n 120 127.0.0.1 &'; true",
+            None,
+            &crate::settings::ShellPolicy::default(),
+        ) {
+            Ok(launch) => shells.push(launch.options),
+            Err(error) => eprintln!("skipped for Git Bash: {error}"),
+        }
+        shells
+    }
+
     /// A session whose shells have all ended while the ping they started prints on. The parent of ping
     /// is a second shell, so no walk from the first one finds it.
     #[cfg(windows)]
-    fn orphaned_ping() -> PtyResult<(PipeFallbackSession, Receiver<Vec<u8>>)> {
+    fn orphaned_ping(
+        options: &PtySessionOptions,
+    ) -> PtyResult<(PipeFallbackSession, Receiver<Vec<u8>>)> {
         use winsafe::{HPROCESS, co};
         let (sender, output) = std::sync::mpsc::channel();
-        let session = PipeFallbackSession::start(
-            &PtySessionOptions::new("cmd.exe")
-                .arg("/d")
-                .arg("/c")
-                .arg("cmd /d /c start /b ping -n 120 127.0.0.1"),
-            move |chunk| {
-                let _ = sender.send(chunk.to_vec());
-            },
-        )?;
+        let session = PipeFallbackSession::start(options, move |chunk| {
+            let _ = sender.send(chunk.to_vec());
+        })?;
         let shell = HPROCESS::OpenProcess(co::PROCESS::SYNCHRONIZE, false, session.pid())
             .expect("the shell");
         assert_eq!(
@@ -467,19 +507,21 @@ mod kill_tests {
     #[cfg(windows)]
     #[test]
     fn a_session_that_is_dropped_leaves_what_its_shell_started() -> PtyResult<()> {
-        let (session, output) = orphaned_ping()?;
-        let left = leftovers(&session);
-        assert!(!left.is_empty());
+        for shell in nested_background_pings() {
+            let (session, output) = orphaned_ping(&shell)?;
+            let left = leftovers(&session);
+            assert!(!left.is_empty(), "ping left the job of {}", shell.command);
 
-        drop(session);
+            drop(session);
 
-        // More than what was on its way: ping prints once a second.
-        while output.try_recv().is_ok() {}
-        for _ in 0..3 {
-            output.recv_timeout(LIMIT).expect("ping prints on");
-        }
-        for (pid, created) in left {
-            maho_pty::terminate_process_tree(pid, created, &mut Vec::new())?;
+            // More than what was on its way: ping prints once a second.
+            while output.try_recv().is_ok() {}
+            for _ in 0..3 {
+                output.recv_timeout(LIMIT).expect("ping prints on");
+            }
+            for (pid, created) in left {
+                maho_pty::terminate_process_tree(pid, created, &mut Vec::new())?;
+            }
         }
         Ok(())
     }
@@ -487,7 +529,8 @@ mod kill_tests {
     #[cfg(windows)]
     #[test]
     fn a_kill_without_a_job_does_not_claim_to_have_reached_everything() -> PtyResult<()> {
-        let (mut session, _output) = orphaned_ping()?;
+        let (mut session, _output) =
+            orphaned_ping(&cmd("cmd /d /c start /b ping -n 120 127.0.0.1"))?;
         let left = leftovers(&session);
         session.tree.job = None;
         assert!(!session.kill_may_have_missed(), "nothing was killed yet");
@@ -504,15 +547,37 @@ mod kill_tests {
     #[cfg(windows)]
     #[test]
     fn a_kill_ends_what_was_started_in_the_background_of_ended_shells() -> PtyResult<()> {
-        let (mut session, _output) = orphaned_ping()?;
-        let exit = exit_of(&mut session)?;
-        assert!(exit.try_recv().is_err(), "ping holds the output");
+        for shell in nested_background_pings() {
+            let (mut session, _output) = orphaned_ping(&shell)?;
+            let exit = exit_of(&mut session)?;
+            assert!(exit.try_recv().is_err(), "ping holds the output");
 
-        session.kill("SIGKILL")?;
+            session.kill("SIGKILL")?;
 
-        let exit = exit.recv_timeout(LIMIT).expect("ping outlived the kill")?;
-        assert!(exit.cancelled);
-        assert!(!session.kill_may_have_missed());
+            let exit = exit
+                .recv_timeout(LIMIT)
+                .unwrap_or_else(|_| panic!("ping outlived the kill of {}", shell.command))?;
+            assert!(exit.cancelled);
+            assert!(!session.kill_may_have_missed());
+        }
+        Ok(())
+    }
+
+    /// The first session gets the job of the second, so its own processes are outside of it.
+    #[cfg(windows)]
+    #[test]
+    fn a_kill_ends_the_job_and_what_is_outside_of_it() -> PtyResult<()> {
+        let start = || PipeFallbackSession::start(&cmd("ping -n 120 127.0.0.1"), |_| {});
+        let (mut outside, mut inside) = (start()?, start()?);
+        outside.tree.job = inside.tree.job.clone();
+        let exits = [exit_of(&mut outside)?, exit_of(&mut inside)?];
+
+        outside.kill("SIGKILL")?;
+
+        for (exit, which) in exits.iter().zip(["outside of the job", "in the job"]) {
+            exit.recv_timeout(LIMIT)
+                .unwrap_or_else(|_| panic!("the process {which} outlived the kill"))?;
+        }
         Ok(())
     }
 }

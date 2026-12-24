@@ -4,8 +4,8 @@
 //! `WindowsJob::create` sets `KILL_ON_JOB_CLOSE | BREAKAWAY_OK`: closing the server's handle ends every member, and a
 //! launch that explicitly asked to be detached can leave the job with `CREATE_BREAKAWAY_FROM_JOB`. The launcher uses
 //! `create_without_children` (`KILL_ON_JOB_CLOSE | SILENT_BREAKAWAY_OK`): only the process put in the job ends with it,
-//! and whatever that process starts is outside. A command on plain pipes uses `holding_until_terminated` (`BREAKAWAY_OK`
-//! only): `terminate` ends every member, closing the handle none. Membership evidence
+//! and whatever that process starts is outside. A command on plain pipes uses `holding_until_terminated` (no
+//! limit): nothing it starts can leave, `terminate` ends every member, closing the handle none. Membership evidence
 //! is creation-time (`command_started`); the process-id listing here only confirms, never refutes. Upstream reaches
 //! kernel32 through `bun:ffi`; here `RealKernel32Job` calls it through `windows-sys` (Windows builds only), and every
 //! other platform has no kernel (`load_kernel32_job` is `None`), exactly as upstream on non-win32.
@@ -117,12 +117,13 @@ impl WindowsJob {
     }
 
     /// Like [`holding`](Self::holding), but the members live on when the job is closed: only
-    /// [`terminate`](Self::terminate) ends them.
+    /// [`terminate`](Self::terminate) ends them. None can leave: the runtime of Git Bash starts every program with
+    /// `CREATE_BREAKAWAY_FROM_JOB` when the job allows it, and only then.
     pub fn holding_until_terminated(
         kernel: Arc<dyn Kernel32Job>,
         pid: u32,
     ) -> Result<WindowsJob, WindowsJobError> {
-        Self::create_with(kernel, JOB_OBJECT_LIMIT_BREAKAWAY_OK)?.with_member(pid)
+        Self::create_with(kernel, 0)?.with_member(pid)
     }
 
     fn with_member(self, pid: u32) -> Result<WindowsJob, WindowsJobError> {
@@ -646,10 +647,10 @@ mod tests {
     }
 
     #[test]
-    fn a_job_until_terminated_ends_nothing_on_close_and_names_a_refused_end() {
+    fn a_job_until_terminated_lets_nothing_leave_or_end_on_close_and_names_a_refused_end() {
         let kernel = with(|k| k.terminate_ok = false);
         let job = WindowsJob::holding_until_terminated(kernel.clone(), 42).unwrap();
-        assert_eq!(kernel.limit_flags(), 0x0800);
+        assert_eq!(kernel.limit_flags(), 0);
         assert_eq!(job.terminate(1).unwrap_err().raw_os_error(), Some(5));
     }
 
