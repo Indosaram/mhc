@@ -4019,12 +4019,16 @@ mod tests {
                 )
                 .expect("set");
         }
-        // The clock is paused, so it jumps to the deadline.
-        let (models, _) = runtime
-            .models
-            .get_available_with_auth(None, None)
-            .await
-            .expect("the list does not fail");
+        // The paused clock does not jump by itself on Windows: tokio reads the output of a child on
+        // a blocking thread there, and waits for it. So the test moves the clock to the deadline.
+        let mut list = std::pin::pin!(runtime.models.get_available_with_auth(None, None));
+        let (models, _) = loop {
+            tokio::select! {
+                biased;
+                list = &mut list => break list.expect("the list does not fail"),
+                () = tokio::time::advance(std::time::Duration::from_secs(1)) => {}
+            }
+        };
         let models: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(models, ["two"]);
         assert!(runtime.get_auth("works").await.expect("resolve").is_some());
