@@ -33,6 +33,11 @@ is a separately authored MIT directive for GPT and DeepSeek V4.1 Flash, not
 bytes copied from oh-my-openagent. `manifest.json.skills.ultrawork` binds both
 files. This does not advance the overlay-wide pin or its historical `mc:H` inventory.
 
+2026-12-23 (cross-platform fixes): skill scripts and instructions were corrected for Windows, macOS and
+non-UTF-8 locales, so the edited files are no longer the upstream bytes. `MIT-SKILLS.md` lists the
+changes to skills taken from lazycodex. In `manifest.json`, `source` names the file an entry was
+derived from; `bytes` and `sha256` describe the file as shipped.
+
 ## License
 
 Every asset in this overlay is MIT. `skills/browser/ATTRIBUTION.md` and the other per-skill

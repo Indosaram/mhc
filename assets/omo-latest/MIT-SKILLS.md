@@ -25,6 +25,16 @@ The `ultrawork` and `ulw-*` rows were added on 2026-10-27 from the same
 lazycodex commit; their manifest entries carry the source
 `lazycodex@75b01747:plugins/omo/skills/<name>/<path> (MIT)`.
 
+Changed again on 2026-12-23 so that they work on Linux, macOS and Windows:
+
+| Skill | Further changes made in mhc |
+| --- | --- |
+| ast-grep | installer runs with PowerShell 5.1 or `pwsh`; UTF-8 input and output; note on the Python program name |
+| coding-agent-sessions | UTF-8 input and output |
+| data-scientist | Git Bash uses the PowerShell uv setup script |
+| debugging | cleanup stops the processes recorded in the journal instead of killing by name; PowerShell steps for Windows |
+| ulw-research | `scripts/source-commands.mjs` names a program that cannot start |
+
 No content from the SUL-1.0 OmO upstream (`assets/omo-latest` previous bytes,
 `oh-my-openagent`) remains in these directories.
 
@@ -78,4 +88,4 @@ mhc adaptations listed above are kept.
 | --- | --- | --- |
 | ast-grep | e809c369 | downloaded `sg` goes to the user cache (`OMO_AST_GREP_BIN_DIR`, else XDG/LOCALAPPDATA `omo-ast-grep/bin`), never the skill dir |
 | coding-agent-sessions | e809c369 | finder runs with `python3 -B` and sets `sys.dont_write_bytecode` before importing its package |
-| ulw-research | e809c369 | scripts and references byte-equal to lazycodex@e809c369; `SKILL.md` follows the new router + `references/research-collection.md` / `research-delivery.md` split with the mhc tool notes (`task`/`team_create`/`workflow`, `mhc ulw-loop`) re-applied in those references; `AGENTS.md` keeps the mhc single-copy notes |
+| ulw-research | e809c369 | scripts and references byte-equal to lazycodex@e809c369 at the sync (`scripts/source-commands.mjs` changed on 2026-12-23); `SKILL.md` follows the new router + `references/research-collection.md` / `research-delivery.md` split with the mhc tool notes (`task`/`team_create`/`workflow`, `mhc ulw-loop`) re-applied in those references; `AGENTS.md` keeps the mhc single-copy notes |
