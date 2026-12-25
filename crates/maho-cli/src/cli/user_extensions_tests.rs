@@ -3,7 +3,7 @@ use maho_core::{
     package_manager::{PathMetadata, ResolvedPaths, ResolvedResource},
 };
 
-use super::{UserExtensionErrorKind, discover};
+use super::{UserExtensionErrorKind, discover, shadow_vendored_builtin_extensions};
 
 fn resource(path: &str, enabled: bool) -> ResolvedResource {
     ResolvedResource {
@@ -192,4 +192,33 @@ fn package_entries_map_to_their_port_beside_the_builtin_and_generated_shims_are_
             .collect::<Vec<_>>(),
         ["<user:pi-ast-grep>", "<user:pi-rules>"]
     );
+}
+
+#[test]
+fn pi_goal_yields_to_the_active_builtin_goal() {
+    let root = tempfile::tempdir().expect("fixture root");
+    let package = root.path().join("git/pi-goal");
+    std::fs::create_dir_all(package.join("src")).expect("package dir");
+    std::fs::write(package.join("package.json"), r#"{"name":"pi-goal"}"#).expect("manifest");
+    std::fs::write(package.join("src/index.ts"), "").expect("entry");
+    let loaded = |disabled: &[&str], source: &str| {
+        let mut goal = resource(&package.join("src/index.ts").to_string_lossy(), true);
+        goal.metadata.source = source.into();
+        let mut paths = ResolvedPaths {
+            extensions: vec![goal],
+            ..Default::default()
+        };
+        shadow_vendored_builtin_extensions(
+            &mut paths.extensions,
+            &crate::cli::default_extensions::BuiltinExtensionSelection {
+                enabled: None,
+                disabled: disabled.iter().map(|id| (*id).to_owned()).collect(),
+            },
+        );
+        discover(&paths).factories.len()
+    };
+
+    assert_eq!(loaded(&[], "settings"), 0);
+    assert_eq!(loaded(&[], "cli"), 0);
+    assert_eq!(loaded(&["goal"], "settings"), 1);
 }
