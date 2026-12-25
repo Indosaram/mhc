@@ -213,8 +213,15 @@ pub const VENDORED_BUILTIN_EXTENSION_PACKAGES: [(&str, &str); 7] = [
     ("codemode", "@code-yeongyu/senpi-codemode"),
 ];
 
+/// The standalone goal port. Builtin `goal` takes over its stored goals, so beside it the port's tools
+/// would answer "no goal" for the goal that the builtin keeps continuing.
+fn is_pi_goal(path: &str) -> bool {
+    matches!(native_resolution(path), NativeResolution::Port(native) if native.id == "pi-goal")
+}
+
 /// senpi `shadowVendoredBuiltinExtensionPaths`: drop non-CLI extension paths whose nearest package
 /// is a vendored copy of an active builtin.
+/// An installed or named `pi-goal` yields to an active builtin `goal` as well (divergence from senpi).
 pub fn shadow_vendored_builtin_extensions(
     resources: &mut Vec<ResolvedResource>,
     selection: &super::default_extensions::BuiltinExtensionSelection,
@@ -224,10 +231,11 @@ pub fn shadow_vendored_builtin_extensions(
         .filter(|(builtin, _)| selection.is_active(builtin))
         .map(|(_, package)| *package)
         .collect();
-    if shadowed.is_empty() {
-        return;
-    }
+    let goal_active = selection.is_active("goal");
     resources.retain(|resource| {
+        if goal_active && is_pi_goal(&resource.path) {
+            return false;
+        }
         resource.metadata.source == "cli"
             || maho_core::package_identity::find_nearest_package_identity(&resource.path)
                 .is_none_or(|identity| !shadowed.contains(&identity.package_name.as_str()))
