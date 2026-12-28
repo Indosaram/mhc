@@ -1,6 +1,4 @@
-mod common;
-
-use common::Tree;
+use crate::common::Tree;
 use maho_config::migrate::lock::LockRecord;
 use maho_config::migrate::plans::{
     CATEGORY_DEEP_MERGE, CODEX_CONFIG_JSONC, HARNESS_NATIVE_RENAME, REASONING_UNIFICATION,

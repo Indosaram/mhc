@@ -1,6 +1,4 @@
-mod common;
-
-use common::Tree;
+use crate::common::Tree;
 use maho_config::ext::hot_reload::touches_protected;
 use maho_config::ext::notices::{ConfigLoader, MigrationRunner, startup_notices};
 use maho_config::ext::*;
