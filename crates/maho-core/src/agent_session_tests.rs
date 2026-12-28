@@ -3307,6 +3307,7 @@ fn excluded_names_and_prefix_patterns_are_withheld_and_recorded() {
 fn a_gemini_model_is_offered_only_the_agy_tools_and_leaving_it_restores_the_rest() {
     let temp = tempfile::tempdir().expect("tempdir");
     let session = bash_excluded_session(&temp);
+    session.state().excluded_tool_names = None;
     for name in ["read", "edit", "run_command", "read_file", "finish", "late"] {
         session.register_tool_definition(
             test_definition(name),
@@ -3333,6 +3334,53 @@ fn a_gemini_model_is_offered_only_the_agy_tools_and_leaving_it_restores_the_rest
 
     switch_to("gpt-6-astra");
     assert_eq!(session.get_active_tool_names(), ["read", "edit", "late"]);
+}
+
+/// Lists that name mhc's tools hold for the agy ones standing in for them.
+#[test]
+fn a_gemini_session_keeps_the_limits_of_its_tool_lists() {
+    let offered = |allowed: Option<&[&str]>| {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let session = bash_excluded_session(&temp);
+        if let Some(allowed) = allowed {
+            let mut state = session.state();
+            state.excluded_tool_names = None;
+            state.allowed_tool_names = Some(allowed.iter().map(|&name| name.to_owned()).collect());
+        }
+        let mut model = test_model();
+        model.id = "gemini-4-neon".to_owned();
+        session.agent.set_model(model);
+        for name in [
+            "read",
+            "bash",
+            "grep",
+            "read_file",
+            "run_command",
+            "write_file",
+        ] {
+            session.register_tool_definition(
+                test_definition(name),
+                empty_source_info(),
+                test_tool(name),
+            );
+        }
+        session.set_active_tools_by_name(vec!["read".into(), "bash".into(), "grep".into()]);
+        session.get_active_tool_names()
+    };
+    assert_eq!(
+        offered(None),
+        ["read_file", "write_file"],
+        "bash is excluded"
+    );
+    assert_eq!(
+        offered(Some(&["read", "bash"])),
+        ["read_file", "run_command"]
+    );
+    assert_eq!(
+        offered(Some(&["read", "grep"])),
+        ["read", "grep"],
+        "a role without a shell keeps its search tools"
+    );
 }
 
 fn bash_excluded_session(temp: &tempfile::TempDir) -> AgentSession {

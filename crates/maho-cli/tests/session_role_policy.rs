@@ -153,6 +153,15 @@ const NOT_AN_EFFECT: &[&str] = &[
     "relocate_session",
     "mcp_list_resources",
     "mcp_read_resource",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "search_web",
+    "update_steps",
+    "ask_question",
+    "read_board",
+    "swarm_wait",
+    "finish",
 ];
 
 /// Whether an exclusion list withholds `name`, with the core's rule (exact name or `prefix*`).

@@ -31,7 +31,7 @@ use std::{
 };
 
 pub use child::paints;
-use maho_ai::agy_tool_wire::{offer_only, uses_agy_tools};
+use maho_ai::agy_tool_wire::offer_only;
 use maho_ai::utils::abort::AbortSignal;
 use maho_ext_api::{
     AgentToolResult, BeforeAgentStartEventResult, ContentBlock, CustomMessage, EventKind,
@@ -321,11 +321,7 @@ fn turn_start(
     event: &maho_ext_api::BeforeAgentStartEvent,
     ctx: &ExtensionContext,
 ) -> Result<EventResult, ExtensionFailure> {
-    if !ctx
-        .model
-        .as_ref()
-        .is_some_and(|model| uses_agy_tools(&model.id))
-    {
+    if !event.offers_agy_tools() {
         return Ok(EventResult::None);
     }
     let system_prompt =

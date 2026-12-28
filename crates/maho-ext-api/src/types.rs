@@ -3137,7 +3137,7 @@ impl BeforeAgentStartEvent {
     /// Whether this turn offers agy's tools (`maho_ai::agy_tool_wire`) and none of mhc's own, so
     /// sections that explain mhc's tools have nothing to explain.
     pub fn offers_agy_tools(&self) -> bool {
-        ["read_file", "manage_task"].iter().all(|name| {
+        ["read_file", "run_command"].iter().any(|name| {
             self.system_prompt_options
                 .tools
                 .iter()

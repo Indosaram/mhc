@@ -36,6 +36,24 @@ pub const AGY_TOOL_NAMES: [&str; 19] = [
     "finish",
 ];
 
+/// The mhc tool an agy tool does the work of: a session's tool lists name mhc's tools, and what they
+/// allow or withhold holds for a Gemini model as well.
+pub fn mhc_counterpart(agy_tool: &str) -> Option<&'static str> {
+    Some(match agy_tool {
+        "read_file" => "read",
+        "write_file" => "write",
+        "edit_file" => "edit",
+        "run_command" | "manage_task" | "run_workflow" => "bash",
+        "update_steps" => "todo",
+        "search_web" => "web_search",
+        "ask_question" => "ask_user_question",
+        "invoke_subagent" | "define_subagent" | "manage_subagents" | "send_message" | "swarm" => {
+            "task"
+        }
+        _ => return None,
+    })
+}
+
 static OWN_TOOLS: OnceLock<Vec<String>> = OnceLock::new();
 
 /// Sets what this process, started as a subagent, is offered; the first call decides.

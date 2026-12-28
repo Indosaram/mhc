@@ -47,9 +47,11 @@ fn agy_command_tools_are_judged_as_bash() {
             json!({"Action":"send_input","TaskId":"t","Input":"rm -rf /etc"}),
         ),
     ] {
-        let requests = parse(name, input);
-        assert_eq!(requests[0].permission, "bash", "{name}");
-        assert_eq!(requests[0].patterns, ["rm -rf /etc"], "{name}");
+        assert_eq!(
+            parse(name, input),
+            parse("bash", json!({"command":"rm -rf /etc"})),
+            "{name}"
+        );
     }
     assert!(parse("manage_task", json!({"Action":"list"})).is_empty());
     assert_eq!(

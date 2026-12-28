@@ -81,6 +81,17 @@ pub const EFFECT_TOOLS: &[&str] = &[
     "omo_desktop_toolkit",
     "omo_browser_bridge",
     "onboarding_understand",
+    // agy's tools for Gemini models; its file tools write through mhc's own, under their policy.
+    "run_command",
+    "run_workflow",
+    "manage_task",
+    "schedule",
+    "send_message",
+    "invoke_subagent",
+    "define_subagent",
+    "manage_subagents",
+    "swarm",
+    "post_message",
 ];
 
 /// Tool families in the effect set, matched by prefix. `thread_` covers the gateway tools that

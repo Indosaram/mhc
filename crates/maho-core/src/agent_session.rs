@@ -17853,11 +17853,27 @@ impl AgentSession {
             && state.displaced_by_agy_tool_names.is_none()
     }
 
+    /// Whether the current model is served agy's tools. A session limited to tools without a shell
+    /// (a read-only role) keeps its own: agy searches files only through its shell.
+    fn serves_agy_tools(&self) -> bool {
+        use maho_ai::agy_tool_wire::{AGY_TOOL_NAMES, uses_agy_tools};
+        uses_agy_tools(&self.agent.model().id)
+            && self
+                .state()
+                .allowed_tool_names
+                .as_ref()
+                .is_none_or(|names| {
+                    names
+                        .iter()
+                        .any(|name| name == "bash" || AGY_TOOL_NAMES.contains(&name.as_str()))
+                })
+    }
+
     /// Swaps between the agy tool set and the session's own tools to match the current model.
     /// Every active-set change passes here, so no extension can add a tool to the agy set.
     fn apply_agy_tool_policy(&self, tool_names: Vec<String>) -> Vec<String> {
-        use maho_ai::agy_tool_wire::{AGY_TOOL_NAMES, offered_tool_names, uses_agy_tools};
-        let gemini = uses_agy_tools(&self.agent.model().id);
+        use maho_ai::agy_tool_wire::{AGY_TOOL_NAMES, offered_tool_names};
+        let gemini = self.serves_agy_tools();
         let mut state = self.state();
         let own = tool_names
             .into_iter()
@@ -17890,8 +17906,7 @@ impl AgentSession {
 
     /// Re-applies the active set after a model change that crosses the agy boundary.
     fn sync_agy_tools_with_model(&self) {
-        let gemini = maho_ai::agy_tool_wire::uses_agy_tools(&self.agent.model().id);
-        if gemini != self.state().displaced_by_agy_tool_names.is_some() {
+        if self.serves_agy_tools() != self.state().displaced_by_agy_tool_names.is_some() {
             self.set_active_tools_by_name(self.get_active_tool_names());
         }
     }
@@ -18105,12 +18120,18 @@ impl AgentSession {
         });
         let mut state = self.state();
         // An exclusion entry ending in `*` withholds every tool name with that prefix.
+        // The lists name mhc's tools, so an agy tool also answers to the one it stands in for.
+        let counterpart = maho_ai::agy_tool_wire::mhc_counterpart(&definition.name);
+        let answers_to =
+            |name: &str| name == definition.name || counterpart.is_some_and(|own| name == own);
         if state.excluded_tool_names.as_ref().is_some_and(|names| {
-            names.contains(&definition.name)
-                || names.iter().any(|name| {
-                    name.strip_suffix('*')
-                        .is_some_and(|prefix| definition.name.starts_with(prefix))
-                })
+            names.iter().any(|name| {
+                answers_to(name)
+                    || name.strip_suffix('*').is_some_and(|prefix| {
+                        definition.name.starts_with(prefix)
+                            || counterpart.is_some_and(|own| own.starts_with(prefix))
+                    })
+            })
         }) {
             state.withheld_excluded_tool_names.insert(definition.name);
             return;
@@ -18118,7 +18139,7 @@ impl AgentSession {
         if state
             .allowed_tool_names
             .as_ref()
-            .is_some_and(|names| !names.contains(&definition.name))
+            .is_some_and(|names| !names.iter().any(|name| answers_to(name)))
         {
             return;
         }
