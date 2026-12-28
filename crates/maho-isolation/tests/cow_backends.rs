@@ -1,10 +1,6 @@
 //! The ported `pi-iso` copy-on-write backends through their public dispatch, and the isolation
 //! lifecycle with a copy-on-write choice. A filesystem the host lacks makes a backend report
 //! `Unavailable`; those cases print why they were skipped instead of passing silently.
-#![cfg_attr(
-    not(target_os = "linux"),
-    allow(unused_imports, dead_code, reason = "several cases are Linux-only")
-)]
 use maho_isolation::iso::{self, BackendKind, IsoError};
 use maho_isolation::{BackendChoice, IsolationSettings, TaskIsolation};
 use maho_task::isolation::WorkspaceIsolation;
@@ -307,7 +303,7 @@ fn a_refused_fuse_overlay_mount_falls_back_with_the_reason() {
                 .expect("PATH");
         let out = Command::new(std::env::current_exe().expect("test binary"))
             .args([
-                "a_refused_fuse_overlay_mount_falls_back_with_the_reason",
+                "cow_backends::a_refused_fuse_overlay_mount_falls_back_with_the_reason",
                 "--exact",
                 "--nocapture",
             ])
@@ -315,10 +311,11 @@ fn a_refused_fuse_overlay_mount_falls_back_with_the_reason() {
             .env("PATH", path)
             .output()
             .expect("run the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        // A name that matches no test also exits 0.
         assert!(
-            out.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
             String::from_utf8_lossy(&out.stderr)
         );
         return;
