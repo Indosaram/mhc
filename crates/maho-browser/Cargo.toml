@@ -38,8 +38,9 @@ workspace = true
 name = "integration"
 path = "tests/main.rs"
 
-# Its tests that drive a fake browser hold a process-wide lock; tests of other files would not take
-# it, so this file keeps a process of its own.
+# The only file that runs the scripted stand-in browser (tests/fixtures/fake_browser.py). It is unix-only
+# through its own `#![cfg(unix)]`, and the lock its tests hold serialises just those tests: no other
+# file of the crate shares that state or needs a process apart from it.
 [[test]]
 name = "fake_browser"
 path = "tests/fake_browser.rs"

@@ -58,8 +58,9 @@ pub struct Fixture {
     pub agent: PathBuf,
 }
 
-/// A scratch directory under cargo's per-target temp dir. Every fixture copies the ~290 MB stripped `mhc`
-/// (and installs it again), which overflows a tmpfs `/tmp` once tests run in parallel.
+/// A scratch directory under cargo's per-target temp dir. Every fixture copies `mhc` (the ~290 MB stripped
+/// binary on Linux, the full binary elsewhere) and installs it again, which overflows a tmpfs `/tmp` once tests
+/// run in parallel.
 pub fn scratch_dir() -> tempfile::TempDir {
     tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("scratch directory")
 }
@@ -552,9 +553,10 @@ fn write_data(package: &Path, rel: &str, bytes: &[u8]) -> Value {
 
 /// Stages a package file at a second path without duplicating its bytes.
 ///
-/// A package holds the ~290 MB stripped binary, and a single test stages it several times: once to
-/// build the package, again to publish a version directory, and (in the installer tests) again as a
-/// flat layout. Copying it at its built size of ~650 MB saturated writeback under a parallel run: one
+/// A package holds the binary (the ~290 MB stripped one on Linux, the full one elsewhere), and a single test
+/// stages it several times: once to build the package, again to publish a version directory, and (in the
+/// installer tests) again as a flat layout. Copying it at its built size of ~650 MB (measured on Linux)
+/// saturated writeback under a parallel run: one
 /// copy_tree spent 29.8 s of a 35 s test, and fifteen tests together ran past nextest's 300 s kill.
 /// A hard link costs microseconds and gives the staged path its own directory entry: it can be
 /// unlinked, renamed and executed independently, and every fixture only reads it, so sharing the

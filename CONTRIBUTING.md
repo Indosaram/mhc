@@ -37,7 +37,9 @@ A crate with a `tests/main.rs` links one integration-test binary, and sets `auto
 cargo does not build a binary per file. A new integration test goes into the crate as a module that
 `tests/main.rs` lists (`mod my_test;`); a file in `tests/` that is not listed there compiles into
 nothing and its tests never run. Add a separate `[[test]]` target only when the test needs a process
-of its own, for example because it replaces process-wide state such as the logger or the environment.
+of its own, for example because it replaces the process-wide stderr writer, changes the working
+directory or swaps the global keybindings. Modules of one binary share a process under plain
+`cargo test`, while nextest runs each test in a process of its own.
 
 ## Porting rules
 
