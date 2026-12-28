@@ -28,7 +28,7 @@ thread_local! {
 
 tokio::task_local! {
     static EXTENSION_EVENT_SIGNAL: maho_ext_api::AbortSignal;
-    /// Set while a prompt that holds `prompt_admission` runs its own before_agent_start handlers.
+    /// Set while a turn that holds `prompt_admission` runs its own before_agent_start handlers.
     static PROMPT_PREPARATION: ();
     static EXTENSION_COMPACTION_PREPARATION: maho_ext_api::CompactionPreparationDetails;
     static NESTED_TOOL_SCOPE: (String, Arc<Mutex<crate::session_record::NestedCallRecorder>>, Arc<AtomicU64>);
@@ -3255,7 +3255,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
             const ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
             let _admission = match session.prompt_admission.try_lock() {
                 Ok(admission) if !session.is_streaming() => Some(admission),
-                // before_agent_start: the prompt preparing this turn holds admission and no run is active yet.
+                // before_agent_start: the turn being prepared holds admission and no run is active yet.
                 _ if PROMPT_PREPARATION.try_with(|_| ()).is_ok() && !session.is_streaming() => None,
                 // An agent-event handler cannot wait: the run it would wait for awaits the handler.
                 _ if EXTENSION_EVENT_SIGNAL.try_with(|_| ()).is_ok() => {
@@ -21967,39 +21967,42 @@ impl AgentSession {
             };
             let base_system_prompt = self.state().base_system_prompt.clone();
             self.prompt_cache_prefix_builds.cancel_all();
-            let before = {
-                let mut runner = self.extension_runner.lock().await.clone();
-                match runner.as_mut() {
-                    Some(runner) => runner
-                        .emit_before_agent_start(maho_ext_api::BeforeAgentStartEvent {
-                            prompt,
-                            images: None,
-                            system_prompt: base_system_prompt,
-                            // senpi deliveryIdOf: only validated session-control metadata proves delivery.
-                            trigger: if message.role == "custom"
-                                && message.custom_type == "session_control_delivery"
-                                && message.details.as_ref().is_some_and(|details| {
-                                    details.get("delivery_id").is_some_and(Value::is_string)
-                                        && details.get("source").and_then(Value::as_str)
-                                            == Some("session_control")
-                                        && matches!(
-                                            details.get("deliverAs").and_then(Value::as_str),
-                                            Some("steer" | "followUp")
-                                        )
-                                }) {
-                                "delivery"
-                            } else {
-                                "extension"
-                            }
-                            .into(),
-                            preview: false,
-                            system_prompt_options: self.extension_system_prompt_options(),
-                        })
-                        .await
-                        .map_err(|error| error.to_string())?,
-                    None => None,
-                }
-            };
+            // A before_agent_start compaction applies under the admission this turn holds.
+            let before = PROMPT_PREPARATION
+                .scope((), async {
+                    let mut runner = self.extension_runner.lock().await.clone();
+                    match runner.as_mut() {
+                        Some(runner) => runner
+                            .emit_before_agent_start(maho_ext_api::BeforeAgentStartEvent {
+                                prompt,
+                                images: None,
+                                system_prompt: base_system_prompt,
+                                // senpi deliveryIdOf: only validated session-control metadata proves delivery.
+                                trigger: if message.role == "custom"
+                                    && message.custom_type == "session_control_delivery"
+                                    && message.details.as_ref().is_some_and(|details| {
+                                        details.get("delivery_id").is_some_and(Value::is_string)
+                                            && details.get("source").and_then(Value::as_str)
+                                                == Some("session_control")
+                                            && matches!(
+                                                details.get("deliverAs").and_then(Value::as_str),
+                                                Some("steer" | "followUp")
+                                            )
+                                    }) {
+                                    "delivery"
+                                } else {
+                                    "extension"
+                                }
+                                .into(),
+                                preview: false,
+                                system_prompt_options: self.extension_system_prompt_options(),
+                            })
+                            .await
+                            .map_err(|error| error.to_string()),
+                        None => Ok(None),
+                    }
+                })
+                .await?;
             if user_abort_generation != self.user_abort_generation.load(Ordering::SeqCst) {
                 return Ok(false);
             }

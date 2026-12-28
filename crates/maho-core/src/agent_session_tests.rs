@@ -21661,6 +21661,104 @@ async fn busy_extension_compaction_waits_for_admission_and_applies() {
 }
 
 #[tokio::test]
+async fn a_custom_message_turn_applies_its_own_before_agent_start_compaction() {
+    // Given a before_agent_start handler that compacts, as the compaction extension does over its threshold
+    let session = retry_session(
+        vec![maho_ai::providers::faux::faux_assistant_message(
+            "done",
+            Default::default(),
+        )],
+        0,
+    );
+    let retained = session.with_session_manager_mut(|manager| {
+        manager.append_message(serde_json::json!({"role":"user","content":"recent","timestamp":0}))
+    });
+    session.rebuild_session_context().expect("history");
+    let first_kept_entry_id = retained["id"].as_str().expect("retained").to_owned();
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let captured = results.clone();
+    let inner = Arc::downgrade(&session.inner);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:wake-compaction>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::BeforeAgentStart,
+        vec![Arc::new(move |_, _| {
+            let actions = SessionExtensionActions(inner.clone());
+            let captured = captured.clone();
+            let first_kept_entry_id = first_kept_entry_id.clone();
+            Box::pin(async move {
+                let applied = maho_ext_api::ExtensionContextActions::apply_compaction(
+                    &actions,
+                    maho_ext_api::CompactionResult {
+                        summary: "digest".to_owned(),
+                        first_kept_entry_id,
+                        tokens_before: 100,
+                        details: None,
+                    },
+                    maho_ext_api::ApplyCompactionOptions {
+                        reason: maho_ext_api::CompactionReason::Extension,
+                        expected_revision: None,
+                        expected_warm_anchor: None,
+                        signal: None,
+                    },
+                )
+                .await?;
+                lock(&captured).push(applied);
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+
+    // When an extension message wakes the session into a turn
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        session.trigger_custom_message_turn(
+            maho_agent::harness::messages::CustomMessage {
+                role: "custom".into(),
+                custom_type: "monitor".into(),
+                content: maho_agent::harness::messages::CustomMessageContent::Text("wake".into()),
+                display: true,
+                details: None,
+                timestamp: 0,
+            },
+            None,
+            session.user_abort_generation.load(Ordering::SeqCst),
+        ),
+    )
+    .await
+    .expect("the turn does not wait for the admission it holds")
+    .expect("custom turn");
+
+    // Then the compaction applied and the turn ran after it
+    assert_eq!(
+        *lock(&results),
+        [maho_ext_api::ApplyCompactionResult::Applied]
+    );
+    let kinds: Vec<_> = session
+        .with_session_manager(|manager| manager.entries())
+        .iter()
+        .filter_map(|entry| match entry["type"].as_str() {
+            Some("compaction") => Some("compaction"),
+            Some("message") if entry["message"]["role"] == "assistant" => Some("assistant"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, ["compaction", "assistant"]);
+    session.dispose().await;
+}
+
+#[tokio::test]
 async fn a_dropped_offloaded_hydrate_leaves_the_transcript_marked_tokenized() {
     let temp = tempfile::tempdir().expect("tempdir");
     let dir = temp.path().to_str().expect("utf8 dir").to_owned();
