@@ -39,6 +39,25 @@ fn stdin_class() {
     );
 }
 #[test]
+fn agy_command_tools_are_judged_as_bash() {
+    for (name, input) in [
+        ("run_command", json!({"CommandLine":"rm -rf /etc"})),
+        (
+            "manage_task",
+            json!({"Action":"send_input","TaskId":"t","Input":"rm -rf /etc"}),
+        ),
+    ] {
+        let requests = parse(name, input);
+        assert_eq!(requests[0].permission, "bash", "{name}");
+        assert_eq!(requests[0].patterns, ["rm -rf /etc"], "{name}");
+    }
+    assert!(parse("manage_task", json!({"Action":"list"})).is_empty());
+    assert_eq!(
+        parse("run_workflow", json!({"Script":"x"}))[0].permission,
+        "run_workflow"
+    );
+}
+#[test]
 fn file_tools() {
     for name in ["edit", "write", "multiedit", "read"] {
         let r = parse(name, json!({"path":"src/index.ts"}));

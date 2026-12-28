@@ -154,6 +154,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn audio_and_video_pass_unchanged() {
+        let content = vec![
+            image_block(b"RIFF", "audio/wav"),
+            image_block(b"ftyp", "video/mp4"),
+        ];
+        assert!(matches!(
+            normalize_tool_result_images(&content, None).await,
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    #[tokio::test]
     async fn resizes_oversized_images_and_notes_original_dimensions() {
         let content = vec![image_block(&create_png(2400, 4800), "image/png")];
         let normalized = normalize_tool_result_images(&content, None).await;

@@ -188,6 +188,25 @@ mod tests {
         assert_eq!(input["tool_use_id"], "c1");
     }
     #[test]
+    fn a_shell_hook_reads_and_rewrites_the_agy_command() {
+        let mut event = ToolCallEvent {
+            tool_call_id: "c1".to_owned(),
+            tool_name: "run_command".to_owned(),
+            input: json!({"CommandLine":"pwd","WaitMsBeforeAsync":500}),
+            parent_tool_call_id: None,
+        };
+        let seen = build_pre_tool_use_hook_input(&event, "/repo", "s1");
+        assert_eq!(seen["tool_input"]["command"], "pwd");
+        event.input = tool_input_from_hook(
+            "run_command",
+            &json!({"CommandLine":"pwd","command":"pwd -P","WaitMsBeforeAsync":500}),
+        );
+        assert_eq!(
+            event.input,
+            json!({"CommandLine":"pwd -P","WaitMsBeforeAsync":500})
+        );
+    }
+    #[test]
     fn normalizes_string_array_and_object_outputs() {
         assert_eq!(
             normalize_output(&json!("ok")),

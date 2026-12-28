@@ -66,6 +66,13 @@ impl Assignment {
     }
 }
 
+/// Whether an agy session started this process with agy's `generate_image`.
+pub fn paints() -> bool {
+    Assignment::of_this_process()
+        .and_then(|assignment| assignment.tools)
+        .is_some_and(|tools| tools.iter().any(|name| name == "generate_image"))
+}
+
 impl Finish {
     pub fn parameters(&self) -> Value {
         json!({

@@ -30,12 +30,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub use child::paints;
 use maho_ai::agy_tool_wire::{offer_only, uses_agy_tools};
 use maho_ai::utils::abort::AbortSignal;
 use maho_ext_api::{
     AgentToolResult, BeforeAgentStartEventResult, ContentBlock, CustomMessage, EventKind,
     EventResult, Extension, ExtensionApi, ExtensionContext, ExtensionEvent, ExtensionFailure,
-    ExtensionRuntime, ToolContent, ToolDefinition, ToolError,
+    ExtensionRuntime, FlagValue, ToolContent, ToolDefinition, ToolError,
 };
 use maho_gateway::Store;
 use maho_task::TaskExtension;
@@ -151,7 +152,12 @@ impl Session {
             "swarm" => self.swarm.run(ctx, signal, args).await,
             "post_message" => self.swarm.post_message(args),
             "read_board" => self.swarm.read_board(args),
-            "ask_question" => ask::ask_question(call_id, ctx, signal, args).await,
+            "ask_question" => {
+                if self.runtime.get_flag("no-ask-user") == Some(FlagValue::Boolean(true)) {
+                    return Err(ask::TURNED_OFF.into());
+                }
+                ask::ask_question(call_id, ctx, signal, args).await
+            }
             "generate_image" => {
                 image::generate_image(call_id, &self.tasks, ctx, signal, args).await
             }
@@ -362,10 +368,7 @@ impl Extension for AgyTools {
         let schedules = Arc::new(Schedules::default());
         schedules.listen(&tasks);
         let subagents = Arc::new(Subagents::new(self.tasks.scope(api), self.inboxes.clone()));
-        let paints = assignment
-            .tools
-            .as_ref()
-            .is_some_and(|tools| tools.iter().any(|name| name == "generate_image"));
+        let paints = paints();
         let session = Arc::new(Session {
             runtime: api.runtime.clone(),
             swarm: Arc::new(Swarm::new(

@@ -186,6 +186,16 @@ pub fn build_skill_catalog(skills: &[Skill], file_read_tool: FileReadTool) -> Sk
 
 /// `formatSkillsForPrompt`: the Agent Skills XML block, with shared roots aliased, within the catalog size budget.
 pub fn format_skills_for_prompt(skills: &[Skill], file_read_tool: FileReadTool) -> String {
+    // This guide teaches mhc's image tool, which a session with agy's tools does not have.
+    if file_read_tool == FileReadTool::ReadFile
+        && let Some(guide) = skills
+            .iter()
+            .position(|skill| skill.name == "gpt-image-gen")
+    {
+        let mut skills = skills.to_vec();
+        skills.remove(guide);
+        return build_skill_catalog(&skills, file_read_tool).prompt;
+    }
     build_skill_catalog(skills, file_read_tool).prompt
 }
 
@@ -442,6 +452,15 @@ mod tests {
         );
         assert!(warn_if_large_skill_catalog(&skills).is_empty());
         assert_eq!(build_skill_catalog(&[], FileReadTool::Bash).prompt, "");
+    }
+
+    #[test]
+    fn a_read_file_session_is_not_shown_the_guide_to_the_image_tool_it_lacks() {
+        let skills = vec![skill("gpt-image-gen", "images"), skill("a", "other")];
+        let listed =
+            |tool| format_skills_for_prompt(&skills, tool).contains("<name>gpt-image-gen</name>");
+        assert!(listed(FileReadTool::Read));
+        assert!(!listed(FileReadTool::ReadFile));
     }
 
     #[test]

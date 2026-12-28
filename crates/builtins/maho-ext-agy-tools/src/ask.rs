@@ -9,6 +9,8 @@ use maho_ext_api::{
 use serde::Deserialize;
 use serde_json::Value;
 
+pub const TURNED_OFF: &str = "asking the user is turned off in this session";
+
 #[derive(Deserialize)]
 struct Args {
     questions: Vec<Asked>,
@@ -35,7 +37,7 @@ pub async fn ask_question(
     }
     let settings = ctx.get_ask_user_settings().map_err(|error| error.message)?;
     if !settings.enabled {
-        return Err("asking the user is turned off in this session".into());
+        return Err(TURNED_OFF.into());
     }
     if !ctx.has_ui || matches!(ctx.mode, ExtensionMode::Print | ExtensionMode::Json) {
         return Err("this session cannot ask a user".into());

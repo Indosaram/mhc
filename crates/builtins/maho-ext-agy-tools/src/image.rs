@@ -3,10 +3,13 @@
 
 use maho_ai::utils::abort::AbortSignal;
 use maho_ext_api::{ContentBlock, ExtensionContext};
+use maho_ext_imagegen::params::DEFAULT_IMAGE_MODEL;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::tasks::Tasks;
+
+const WIDELY_SERVED_MODEL: &str = "gpt-image-2";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -29,6 +32,27 @@ fn size(aspect_ratio: Option<&str>) -> Result<&'static str, String> {
         "16:9" => "2048x1152",
         other => return Err(format!("unsupported aspect ratio {other:?}")),
     })
+}
+
+/// One attempt; the reply's text says why nothing was saved.
+async fn paint(
+    call_id: &str,
+    params: &Value,
+    signal: Option<AbortSignal>,
+    ctx: &ExtensionContext,
+) -> Result<String, String> {
+    let result = maho_ext_imagegen::tool::execute_image(call_id, params, signal, ctx)
+        .await
+        .map_err(|error| error.message)?;
+    Ok(result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 pub async fn generate_image(
@@ -55,18 +79,12 @@ pub async fn generate_image(
     if !args.image_paths.is_empty() {
         params["reference_image_paths"] = json!(args.image_paths);
     }
-    let result = maho_ext_imagegen::tool::execute_image(call_id, &params, signal, ctx)
-        .await
-        .map_err(|error| error.message)?;
-    let text = result
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text(text) => Some(text.text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut text = paint(call_id, &params, signal.clone(), ctx).await?;
+    // agy's tool has no model to choose, so an endpoint that lacks the newest one gets the older.
+    if text.contains(&format!("{DEFAULT_IMAGE_MODEL} is not supported")) {
+        params["model"] = json!(WIDELY_SERVED_MODEL);
+        text = paint(call_id, &params, signal, ctx).await?;
+    }
     // The provider may have answered in another format, which changes the extension.
     let saved = ["png", "jpg", "jpeg", "webp"]
         .iter()

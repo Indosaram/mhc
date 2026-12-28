@@ -3303,6 +3303,38 @@ fn excluded_names_and_prefix_patterns_are_withheld_and_recorded() {
     );
 }
 
+#[test]
+fn a_gemini_model_is_offered_only_the_agy_tools_and_leaving_it_restores_the_rest() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let session = bash_excluded_session(&temp);
+    for name in ["read", "edit", "run_command", "read_file", "finish", "late"] {
+        session.register_tool_definition(
+            test_definition(name),
+            empty_source_info(),
+            test_tool(name),
+        );
+    }
+    let switch_to = |id: &str| {
+        let mut model = test_model();
+        model.id = id.to_owned();
+        session.agent.set_model(model);
+        session.sync_agy_tools_with_model();
+    };
+    switch_to("gpt-6-astra");
+    session.set_active_tools_by_name(vec!["read".into(), "edit".into(), "read_file".into()]);
+    assert_eq!(session.get_active_tool_names(), ["read", "edit"]);
+
+    switch_to("ai-studio/gemini-helium");
+    let offered = ["read_file", "run_command", "finish"];
+    assert_eq!(session.get_active_tool_names(), offered);
+    // What an extension turns on meanwhile waits for the session's own tools to come back.
+    session.set_active_tools_by_name(vec!["read_file".into(), "late".into()]);
+    assert_eq!(session.get_active_tool_names(), offered);
+
+    switch_to("gpt-6-astra");
+    assert_eq!(session.get_active_tool_names(), ["read", "edit", "late"]);
+}
+
 fn bash_excluded_session(temp: &tempfile::TempDir) -> AgentSession {
     let cwd = temp.path().to_string_lossy().into_owned();
     AgentSession::new(AgentSessionConfig {
