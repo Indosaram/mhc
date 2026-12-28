@@ -1,6 +1,5 @@
 //! Acceptance tests for Claude Code settings and plugin hook discovery
 //! (docs/cleanroom/specs/claude-plugin-hooks.md section 7). Test names carry the spec test number.
-#![cfg(feature = "claude-plugins")]
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
