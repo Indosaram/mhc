@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 publish = false
 license = "MIT"
+autotests = false
 
 [dependencies]
 maho-ext-api = { path = "../maho-ext-api" }
@@ -32,3 +33,13 @@ tokio = { workspace = true, features = ["rt", "macros"] }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+# Its tests that drive a fake browser hold a process-wide lock; tests of other files would not take
+# it, so this file keeps a process of its own.
+[[test]]
+name = "fake_browser"
+path = "tests/fake_browser.rs"

@@ -1,6 +1,5 @@
 //! Acceptance test 10 of `docs/cleanroom/specs/git-bash-mcp.md` §8 (W): the real runner on a
 //! Windows host with Git Bash installed.
-#![cfg(windows)]
 
 use maho_git_bash::{Host, Server, ServerOptions, SystemHost, resolve};
 use serde_json::{Value, json};

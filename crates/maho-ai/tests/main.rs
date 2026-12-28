@@ -5,6 +5,10 @@
 pub mod anthropic_replay;
 #[path = "anthropic_tool_references.rs"]
 pub mod anthropic_tool_references;
+#[path = "chatgpt_subscription_placement.rs"]
+pub mod chatgpt_subscription_placement;
+#[path = "chatgpt_subscription_relogin_same_account.rs"]
+pub mod chatgpt_subscription_relogin_same_account;
 #[path = "core_types.rs"]
 pub mod core_types;
 #[path = "cursor_agent_wire.rs"]
@@ -51,6 +55,8 @@ pub mod provider_async_hooks;
 pub mod replay_misc;
 #[path = "replay_support.rs"]
 pub mod replay_support;
+#[path = "siwc_errors.rs"]
+pub mod siwc_errors;
 #[path = "task_13_qa.rs"]
 pub mod task_13_qa;
 #[path = "tool_call_middleware_truncation_e2e.rs"]

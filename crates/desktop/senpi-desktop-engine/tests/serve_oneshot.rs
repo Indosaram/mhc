@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! `--oneshot` clients against an auto-started `--serve` daemon with the fake
 //! backend and a fake live Global listener: the daemon's own session, shared
 //! frames, the stop latch, the user's `--resume`, and the host-only guard.

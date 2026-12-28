@@ -3,6 +3,7 @@ name = "maho-senpi-desktop-engine"
 version.workspace = true
 edition = "2021"
 license = "MIT"
+autotests = false
 
 [[bin]]
 name = "senpi-desktop-engine"
@@ -36,3 +37,7 @@ senpi-desktop-backend-x11 = { package = "maho-senpi-desktop-backend-x11", path =
 
 [target.'cfg(target_os = "windows")'.dependencies]
 senpi-desktop-backend-win32 = { package = "maho-senpi-desktop-backend-win32", path = "../senpi-desktop-backend-win32" }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
