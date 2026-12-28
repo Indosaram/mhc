@@ -9,11 +9,14 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use maho_ai::{types::ImageContent, utils::abort::AbortSignal};
-use maho_ext_api::ContentBlock;
+use maho_ext_api::{ContentBlock, ExtensionContext};
 use serde::Deserialize;
 use tokio::process::Command;
 
-use crate::spreadsheet::{self, SpreadsheetOptions};
+use crate::{
+    spreadsheet::{self, SpreadsheetOptions},
+    transcript::transcribe,
+};
 
 const PAGE_WINDOW: usize = 10;
 const MAX_PAGES: usize = 100;
@@ -421,6 +424,7 @@ pub async fn read(
     path: &Path,
     (kind, mime): (Kind, &str),
     options: Options,
+    ctx: &ExtensionContext,
     signal: Option<&AbortSignal>,
 ) -> Result<Vec<ContentBlock>, String> {
     match kind {
@@ -466,6 +470,7 @@ pub async fn read(
                 path,
                 mime,
                 options.video_options.unwrap_or_default(),
+                ctx,
                 signal,
             )
             .await
@@ -677,6 +682,7 @@ async fn video(
     path: &Path,
     mime: &str,
     options: VideoOptions,
+    ctx: &ExtensionContext,
     signal: Option<&AbortSignal>,
 ) -> Result<Vec<ContentBlock>, String> {
     let fps = options.fps.unwrap_or(1.0);
@@ -699,9 +705,11 @@ async fn video(
     if from > 0 {
         details.push(format!("StartTime={from}"));
     }
+    details.push(format!("EndTime={to}"));
+    if has("frames") {
+        details.push(format!("FPS={fps}"));
+    }
     details.extend([
-        format!("EndTime={to}"),
-        format!("FPS={fps}"),
         format!("MediaResolution={}", resolution.name()),
         format!("ContentLayers=[{}]", layers.join(",")),
     ]);
@@ -742,14 +750,22 @@ async fn video(
             content.push(block(frame, "image/jpeg")?);
         }
     }
-    // The transcript is the service's own; the model hears the speech instead.
     if (has("audio") || has("transcript"))
         && probe(path, "stream=codec_type", signal)
             .await?
             .lines()
             .any(|kind| kind.trim_end_matches(',') == "audio")
     {
-        content.push(clip_audio(path, (from, to), &scratch, signal).await?);
+        let track = clip_audio(path, (from, to), &scratch, signal).await?;
+        if has("transcript") {
+            let text = transcribe(ctx, track.clone(), from, signal).await?;
+            if !text.is_empty() {
+                content.push(ContentBlock::text(text));
+            }
+        }
+        if has("audio") {
+            content.push(track);
+        }
     }
     Ok(content)
 }

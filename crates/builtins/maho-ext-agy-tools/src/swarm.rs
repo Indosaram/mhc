@@ -211,7 +211,9 @@ fn check_name(name: &str) -> Result<(), String> {
         ));
     }
     if name == COORDINATOR || name.starts_with("coordinator-") {
-        return Err(format!("name {name:?} is reserved for the coordinator"));
+        return Err(format!(
+            "{name:?} is the root conversation's roster name and cannot be given to a worker"
+        ));
     }
     Ok(())
 }
@@ -882,9 +884,7 @@ impl Swarm {
     }
 
     fn kill(&self, by: &str, name: Option<&str>) -> Result<String, String> {
-        let name = name
-            .filter(|name| !name.is_empty())
-            .ok_or("name is required")?;
+        let name = name.unwrap_or_default();
         let host = self.host()?;
         let task = with_board(&self.dir(), |board| {
             let member = board.known(name)?;
@@ -913,6 +913,8 @@ impl Swarm {
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| by.to_owned());
         let wanted = args.model.filter(|model| !model.is_empty());
+        // An unknown model is reported before an unknown member.
+        let wanted = wanted.map(|model| resolve(&host, &model)).transpose()?;
         let (model, later) = with_board(&self.dir(), |board| {
             let member = board.known(&name)?;
             if name != by {
@@ -924,7 +926,7 @@ impl Swarm {
                 ));
             }
             let model = match &wanted {
-                Some(model) => resolve(&host, model)?,
+                Some(model) => model.clone(),
                 None if name == by => return Err("model is required".into()),
                 None => board.known(by)?.model.clone(),
             };

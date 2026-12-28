@@ -31,7 +31,14 @@ const GROUP: &str = "agy";
 const WORKFLOW_GROUP: &str = "agy-workflow";
 
 /// mhc tools the agy ones run on. A child may load them; the agy policy keeps them off its list.
-const BACKING: [&str; 4] = ["read", "write", "todo", "web_search"];
+const BACKING: [&str; 6] = [
+    "read",
+    "write",
+    "todo",
+    "web_search",
+    "mcp_list_resources",
+    "mcp_read_resource",
+];
 
 const RESEARCH_TOOLS: &[&str] = &[
     "read_file",
@@ -39,20 +46,20 @@ const RESEARCH_TOOLS: &[&str] = &[
     "run_command",
     "send_message",
     "schedule",
+    "call_mcp_tool",
+    "list_resources",
+    "read_resource",
     "manage_task",
 ];
-/// Tools of a type defined with `define_subagent`; the marked ones only when it may write.
-const DEFINED_TOOLS: &[(&str, bool)] = &[
-    ("send_message", false),
-    ("read_file", false),
-    ("search_web", false),
-    ("schedule", false),
-    ("generate_image", true),
-    ("write_file", true),
-    ("edit_file", true),
-    ("run_command", false),
-    ("manage_task", false),
+/// Tools of every type defined with `define_subagent`, before those its switches add.
+const DEFINED_TOOLS: &[&str] = &[
+    "send_message",
+    "read_file",
+    "search_web",
+    "schedule",
+    "generate_image",
 ];
+const WRITE_TOOLS: &[&str] = &["write_file", "edit_file", "run_command", "manage_task"];
 /// What a child that shares the caller's configuration is not offered: it has no user to ask and
 /// no checklist to show, no board of its own, and `finish` only when it owes a result.
 const NOT_INHERITED: &[&str] = &[
@@ -63,7 +70,7 @@ const NOT_INHERITED: &[&str] = &[
     "swarm_wait",
     "finish",
 ];
-const SUBAGENT_TOOLS: &[&str] = &["invoke_subagent", "define_subagent", "manage_subagents"];
+const SUBAGENT_TOOLS: &[&str] = &["define_subagent", "invoke_subagent", "manage_subagents"];
 const IMAGE_TOOLS: &[&str] = &["generate_image", "read_file", "send_message", "manage_task"];
 
 const RESEARCH_PROMPT: &str = "<Identity>\nYou are a research subagent. Your job is to explore the codebase, read files, and search for information on behalf of the main agent. You have read-only access and cannot make any changes to the codebase. Only use the run_command tool for read-only exploration (e.g. listing directories, reading files, inspecting VCS history); NEVER run commands that write, modify, delete, install, or otherwise change any file or state. Focus on gathering accurate, relevant information and reporting your findings clearly and concisely back to the main agent via the send_message tool.\n</Identity>";
@@ -108,6 +115,8 @@ struct DefineArgs {
     enable_write_tools: bool,
     #[serde(default)]
     enable_subagent_tools: bool,
+    #[serde(rename = "EnableMCPTools", default)]
+    enable_mcp_tools: bool,
 }
 
 #[derive(Deserialize)]
@@ -133,6 +142,8 @@ struct State {
     /// The session whose manager this listens to.
     listening: Option<String>,
     models: Models,
+    /// mhc's MCP tools, which a child's own MCP tools run on.
+    mcp_tools: Vec<String>,
 }
 
 pub struct Subagents {
@@ -177,6 +188,25 @@ fn parent_session() -> Option<String> {
         .filter(|id| !id.trim().is_empty())
 }
 
+/// The tools a defined type is offered, in agy's order.
+fn defined_tools(args: &DefineArgs) -> Vec<&'static str> {
+    let mut tools = DEFINED_TOOLS.to_vec();
+    if args.enable_write_tools {
+        tools.extend(WRITE_TOOLS);
+    }
+    if args.enable_subagent_tools {
+        tools.extend(SUBAGENT_TOOLS);
+    }
+    if args.enable_mcp_tools {
+        tools.push("call_mcp_tool");
+    }
+    tools.extend(["list_resources", "read_resource"]);
+    if !args.enable_write_tools {
+        tools.push("manage_task");
+    }
+    tools
+}
+
 impl Subagents {
     pub fn new(scope: Option<TaskScope>, inboxes: Store) -> Self {
         Self {
@@ -211,14 +241,7 @@ impl Subagents {
                 args.name
             ));
         }
-        let mut tools: Vec<&'static str> = DEFINED_TOOLS
-            .iter()
-            .filter(|(_, writes)| args.enable_write_tools || !writes)
-            .map(|(name, _)| *name)
-            .collect();
-        if args.enable_subagent_tools {
-            tools.extend(SUBAGENT_TOOLS);
-        }
+        let tools = defined_tools(&args);
         let text = format!(
             "Subagent {:?} defined successfully. It can now be invoked via invoke_subagent.",
             args.name
@@ -232,6 +255,10 @@ impl Subagents {
             },
         );
         Ok(text)
+    }
+
+    pub fn set_mcp_tools(&self, names: Vec<String>) {
+        lock(&self.state).mcp_tools = names;
     }
 
     pub fn invoke(
@@ -318,6 +345,7 @@ impl Subagents {
             .iter()
             .cloned()
             .chain(BACKING.map(str::to_owned))
+            .chain(lock(&self.state).mcp_tools.iter().cloned())
             .collect();
         assignment
             .save(&path)
@@ -565,4 +593,31 @@ fn listing(manager: &TaskManager, children: &[TaskRecord]) -> String {
         rows.len(),
         go_json(&Value::Array(rows))
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_defined_type_is_offered_the_tools_its_switches_name_in_agys_order() {
+        let tools = |on: bool| {
+            defined_tools(
+                &serde_json::from_value(serde_json::json!({
+                    "Name": "a", "Description": "d", "SystemPrompt": "p",
+                    "EnableWriteTools": on, "EnableSubagentTools": on, "EnableMCPTools": on,
+                }))
+                .expect("arguments"),
+            )
+            .join(",")
+        };
+        assert_eq!(
+            tools(false),
+            "send_message,read_file,search_web,schedule,generate_image,list_resources,read_resource,manage_task"
+        );
+        assert_eq!(
+            tools(true),
+            "send_message,read_file,search_web,schedule,generate_image,write_file,edit_file,run_command,manage_task,define_subagent,invoke_subagent,manage_subagents,call_mcp_tool,list_resources,read_resource"
+        );
+    }
 }

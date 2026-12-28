@@ -26,6 +26,10 @@ const AGY_INTERNAL_TOOLS: &[&str] = &[
     "search_web",
     "update_steps",
     "ask_question",
+    // The MCP tools they run are authorized as nested calls.
+    "call_mcp_tool",
+    "list_resources",
+    "read_resource",
     "schedule",
     "send_message",
     "define_subagent",

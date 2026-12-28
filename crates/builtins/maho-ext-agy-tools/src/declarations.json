@@ -850,6 +850,72 @@
     }
   },
   {
+    "name": "call_mcp_tool",
+    "description": "Call a lazy-loaded MCP tool. Read the tool's schema file to understand the tool's arguments and usage.",
+    "parameters": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "ServerName": {
+          "type": "string",
+          "description": "Name of the MCP server."
+        },
+        "ToolName": {
+          "type": "string",
+          "description": "Name of the tool to call."
+        },
+        "Arguments": {
+          "type": "object",
+          "description": "Arguments to pass to the tool."
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "ServerName",
+        "ToolName",
+        "Arguments"
+      ]
+    }
+  },
+  {
+    "name": "list_resources",
+    "description": "Lists the available resources from an MCP server.",
+    "parameters": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "ServerName": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the server to list available resources from."
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "ServerName"
+      ]
+    }
+  },
+  {
+    "name": "read_resource",
+    "description": "Retrieves a specified resource's contents.",
+    "parameters": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "ServerName": {
+          "type": "string",
+          "description": "Name of the server to read the resource from."
+        },
+        "Uri": {
+          "type": "string",
+          "description": "Unique identifier for the resource."
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    }
+  },
+  {
     "name": "generate_image",
     "description": "Generate an image, or edit existing images, from a text prompt.",
     "parameters": {

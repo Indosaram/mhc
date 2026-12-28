@@ -14,7 +14,7 @@ static IMAGE_OUTPUT_ID: LazyLock<Regex> =
 
 /// The tools agy 1.6.4 declares to Gemini, in declaration order. The three board tools exist only
 /// once a conversation has a swarm, and `finish` only in a workflow's agent.
-pub const AGY_TOOL_NAMES: [&str; 19] = [
+pub const AGY_TOOL_NAMES: [&str; 22] = [
     "read_file",
     "run_command",
     "manage_task",
@@ -33,6 +33,9 @@ pub const AGY_TOOL_NAMES: [&str; 19] = [
     "read_board",
     "swarm_wait",
     "ask_question",
+    "call_mcp_tool",
+    "list_resources",
+    "read_resource",
     "finish",
 ];
 

@@ -92,6 +92,7 @@ pub const EFFECT_TOOLS: &[&str] = &[
     "manage_subagents",
     "swarm",
     "post_message",
+    "call_mcp_tool",
 ];
 
 /// Tool families in the effect set, matched by prefix. `thread_` covers the gateway tools that

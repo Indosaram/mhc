@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use maho_ext_api::ContentBlock;
+use maho_ext_api::{ContentBlock, ExtensionContext};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
@@ -48,7 +48,7 @@ struct EditArgs {
     edits: Option<Vec<Edit>>,
 }
 
-pub async fn read_file(host: &Host, args: Value) -> Result<Reply, String> {
+pub async fn read_file(host: &Host, ctx: &ExtensionContext, args: Value) -> Result<Reply, String> {
     let args: ReadArgs = parse(args)?;
     let metadata = match tokio::fs::metadata(&args.path).await {
         Ok(metadata) => metadata,
@@ -90,6 +90,7 @@ pub async fn read_file(host: &Host, args: Value) -> Result<Reply, String> {
             Path::new(&args.path),
             (kind, mime),
             args.media,
+            ctx,
             host.signal.as_ref(),
         )
         .await?;
@@ -121,7 +122,69 @@ pub async fn read_file(host: &Host, args: Value) -> Result<Reply, String> {
     Ok(with_notes(body, admitted))
 }
 
-pub async fn write_file(host: &Host, args: Value) -> Result<Reply, String> {
+/// What the model says about a file of the artifact directory.
+struct Artifact<'a> {
+    path: &'a str,
+    metadata: &'a Value,
+}
+
+impl<'a> Artifact<'a> {
+    /// `None` without metadata; blank metadata counts as none.
+    fn of(args: &'a Value, artifacts: &Path) -> Result<Option<Self>, String> {
+        let path = args["Path"].as_str().unwrap_or_default();
+        let metadata = &args["ArtifactMetadata"];
+        if metadata["Summary"]
+            .as_str()
+            .is_none_or(|summary| summary.trim().is_empty())
+        {
+            return Ok(None);
+        }
+        if !Path::new(path).starts_with(artifacts) {
+            return Err(format!(
+                "ArtifactMetadata was provided but {path} is not a valid artifact path; artifacts must be in {}/",
+                artifacts.display()
+            ));
+        }
+        Ok(Some(Self { path, metadata }))
+    }
+
+    /// Keeps the metadata beside the file, as agy does.
+    async fn save(&self) -> Result<(), String> {
+        let record = json!({
+            "summary": self.metadata["Summary"],
+            "updatedAt": jiff::Timestamp::now().to_string(),
+            "requestFeedback": self.metadata["RequestFeedback"],
+            "userFacing": self.metadata["UserFacing"],
+        });
+        tokio::fs::write(
+            format!("{}.metadata.json", self.path),
+            format!("{record:#}"),
+        )
+        .await
+        .map_err(|error| format!("failed to write artifact metadata: {error}"))
+    }
+}
+
+/// `write_file` and `edit_file`, with what they say about an artifact.
+pub async fn change(
+    host: &Host,
+    artifacts: &Path,
+    args: Value,
+    creates: bool,
+) -> Result<Reply, String> {
+    let artifact = Artifact::of(&args, artifacts)?;
+    let reply = if creates {
+        write_file(host, args.clone()).await?
+    } else {
+        edit_file(host, args.clone()).await?
+    };
+    if let Some(artifact) = artifact {
+        artifact.save().await?;
+    }
+    Ok(reply)
+}
+
+async fn write_file(host: &Host, args: Value) -> Result<Reply, String> {
     let args: WriteArgs = parse(args)?;
     if args.overwrite && args.append {
         return Err("Overwrite and Append cannot both be true".into());
@@ -144,7 +207,7 @@ pub async fn write_file(host: &Host, args: Value) -> Result<Reply, String> {
     Ok(with_notes("Created file.".into(), written))
 }
 
-pub async fn edit_file(host: &Host, args: Value) -> Result<Reply, String> {
+async fn edit_file(host: &Host, args: Value) -> Result<Reply, String> {
     let args: EditArgs = parse(args)?;
     if !Path::new(&args.path).exists() {
         return Err("file does not exist".into());
@@ -205,4 +268,29 @@ fn utf8(path: &str, bytes: Vec<u8>) -> Result<String, String> {
 
 fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, String> {
     serde_json::from_value(args).map_err(|error| format!("invalid arguments: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_is_refused_outside_the_artifact_directory_and_ignored_when_blank() {
+        let args = |path: &str, summary: &str| json!({"Path": path, "ArtifactMetadata": {"Summary": summary}});
+        let root = Path::new("/data/artifacts");
+        assert_eq!(
+            Artifact::of(&args("/tmp/a.md", "s"), root).err().as_deref(),
+            Some(
+                "ArtifactMetadata was provided but /tmp/a.md is not a valid artifact path; artifacts must be in /data/artifacts/"
+            )
+        );
+        assert!(matches!(
+            Artifact::of(&args("/tmp/a.md", " "), root),
+            Ok(None)
+        ));
+        assert!(matches!(
+            Artifact::of(&args("/data/artifacts/a.md", "s"), root),
+            Ok(Some(_))
+        ));
+    }
 }

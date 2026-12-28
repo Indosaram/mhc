@@ -159,6 +159,8 @@ const NOT_AN_EFFECT: &[&str] = &[
     "search_web",
     "update_steps",
     "ask_question",
+    "list_resources",
+    "read_resource",
     "read_board",
     "swarm_wait",
     "finish",

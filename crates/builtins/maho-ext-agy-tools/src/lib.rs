@@ -10,6 +10,7 @@ mod edit;
 mod files;
 mod host;
 mod image;
+mod mcp;
 mod media;
 mod models;
 mod output;
@@ -21,6 +22,7 @@ mod steps;
 mod subagents;
 mod swarm;
 mod tasks;
+mod transcript;
 mod validate;
 mod workflow;
 
@@ -31,7 +33,7 @@ use std::{
 };
 
 pub use child::paints;
-use maho_ai::agy_tool_wire::offer_only;
+use maho_ai::agy_tool_wire::{offer_only, offered_tool_names};
 use maho_ai::utils::abort::AbortSignal;
 use maho_ext_api::{
     AgentToolResult, BeforeAgentStartEventResult, ContentBlock, CustomMessage, EventKind,
@@ -108,6 +110,7 @@ struct Session {
     /// Registers the declarations that are only known, or only due, later in the session.
     late: Mutex<ExtensionApi>,
     board_offered: Mutex<bool>,
+    mcp_offered: Mutex<bool>,
 }
 
 /// A tool's reply, and whether the turn ends with it.
@@ -128,9 +131,52 @@ impl Session {
             signal: signal.clone(),
         };
         let text = match name {
-            "read_file" => return Ok((files::read_file(&host, args).await?, false)),
-            "write_file" => return Ok((files::write_file(&host, args).await?, false)),
-            "edit_file" => return Ok((files::edit_file(&host, args).await?, false)),
+            "read_file" => return Ok((files::read_file(&host, ctx, args).await?, false)),
+            "write_file" => {
+                return Ok((
+                    files::change(&host, &self.tasks.dir(), args, true).await?,
+                    false,
+                ));
+            }
+            "edit_file" => {
+                return Ok((
+                    files::change(&host, &self.tasks.dir(), args, false).await?,
+                    false,
+                ));
+            }
+            "call_mcp_tool" => {
+                return Ok((
+                    mcp::call_mcp_tool(
+                        &host,
+                        &self.servers().map_err(|error| error.message)?,
+                        args,
+                    )
+                    .await?,
+                    false,
+                ));
+            }
+            "list_resources" => {
+                return Ok((
+                    mcp::list_resources(
+                        &host,
+                        &self.servers().map_err(|error| error.message)?,
+                        args,
+                    )
+                    .await?,
+                    false,
+                ));
+            }
+            "read_resource" => {
+                return Ok((
+                    mcp::read_resource(
+                        &host,
+                        &self.servers().map_err(|error| error.message)?,
+                        args,
+                    )
+                    .await?,
+                    false,
+                ));
+            }
             "swarm_wait" => {
                 let (text, ends) = self.swarm.wait(args)?;
                 return Ok((Reply::text(text), ends));
@@ -171,6 +217,10 @@ impl Session {
         Ok((Reply::text(text), false))
     }
 
+    fn servers(&self) -> Result<mcp::Servers, ExtensionFailure> {
+        Ok(mcp::servers(self.late().get_all_tools()?))
+    }
+
     fn late(&self) -> std::sync::MutexGuard<'_, ExtensionApi> {
         self.late.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -209,6 +259,35 @@ impl Session {
         }
         *offered = true;
         Ok(())
+    }
+
+    /// Offers the MCP tools once a server has tools, and returns the section that lists them.
+    fn offer_mcp(self: &Arc<Self>, agent_dir: &Path) -> Result<Option<String>, ExtensionFailure> {
+        let servers = self.servers()?;
+        if servers.is_empty() {
+            return Ok(None);
+        }
+        self.subagents.set_mcp_tools(
+            servers
+                .values()
+                .flatten()
+                .map(|(_, tool)| tool.name.clone())
+                .collect(),
+        );
+        let mut offered = self
+            .mcp_offered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !*offered {
+            for name in mcp::MCP_TOOLS {
+                register(&mut self.late(), self, declaration(name))?;
+            }
+            *offered = true;
+        }
+        Ok(offered_tool_names()
+            .contains(&"call_mcp_tool")
+            .then(|| mcp::section(&agent_dir.join("mcp"), &servers))
+            .flatten())
     }
 }
 
@@ -324,8 +403,12 @@ fn turn_start(
     if !event.offers_agy_tools() {
         return Ok(EventResult::None);
     }
-    let system_prompt =
-        skills_note(&ctx.agent_dir).map(|note| format!("{}{note}", event.system_prompt));
+    let notes = [
+        session.offer_mcp(&ctx.agent_dir)?,
+        skills_note(&ctx.agent_dir),
+    ];
+    let notes: String = notes.into_iter().flatten().collect();
+    let system_prompt = Some(format!("{}{notes}", event.system_prompt));
     let mut message = None;
     if !event.preview {
         session.offer_board()?;
@@ -379,12 +462,15 @@ impl Extension for AgyTools {
             finish: assignment.finish,
             late: Mutex::new(own_api()),
             board_offered: Mutex::new(false),
+            mcp_offered: Mutex::new(false),
         });
         let mut declarations: Vec<Declaration> = DECLARATIONS
             .iter()
             .filter(|declaration| {
                 let name = declaration.name.as_str();
-                !BOARD_TOOLS.contains(&name) && (name != "generate_image" || paints)
+                !BOARD_TOOLS.contains(&name)
+                    && !mcp::MCP_TOOLS.contains(&name)
+                    && (name != "generate_image" || paints)
             })
             .cloned()
             .collect();
