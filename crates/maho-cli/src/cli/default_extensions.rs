@@ -140,7 +140,6 @@ pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
                 tasks: Some(super::delegation::extension()),
             },
         ),
-        factory("agy-tools", super::delegation::agy_tools()),
         factory("memory", super::long_term_memory::extension()),
         factory("brand-badge", super::brand_badge::BrandBadge::default()),
         factory("browser", super::browser_automation::extension()),
@@ -419,7 +418,14 @@ pub fn assembled_factories_with_mcp_registry(
     cwd: &std::path::Path,
     agent_dir: &str,
 ) -> Vec<NativeAsyncExtensionFactory> {
-    let mut assembled = factories_with_mcp_registry(widget_sender, parent.clone(), mcp_registry);
+    // First, because the first registration of a name wins: an image subagent's `generate_image` is
+    // agy's, not the image generation builtin's.
+    let mut assembled = async_factories(vec![factory("agy-tools", super::delegation::agy_tools())]);
+    assembled.extend(factories_with_mcp_registry(
+        widget_sender,
+        parent.clone(),
+        mcp_registry,
+    ));
     // Registers nothing unless the session context asks for `supervisor_tools = "work"`.
     assembled.push(super::supervisor_work_tools::supervisor_work_tools_factory());
     // The builtins mount alone; the clean-room config and model-profile extensions
@@ -1592,7 +1598,6 @@ mod mit_tests {
                 "<builtin:lsp>",
                 "<builtin:task>",
                 "<builtin:workpool>",
-                "<builtin:agy-tools>",
                 "<builtin:memory>",
                 "<builtin:brand-badge>",
                 "<builtin:browser>",

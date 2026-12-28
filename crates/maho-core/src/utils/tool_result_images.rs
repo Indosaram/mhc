@@ -1,4 +1,10 @@
 use maho_ai::types::{ContentBlock, ImageContent};
+
+fn is_playable(block: &ContentBlock) -> bool {
+    matches!(block, ContentBlock::Image(image)
+        if ["audio/", "video/"].iter().any(|kind| image.mime_type.starts_with(kind)))
+}
+
 pub async fn normalize_tool_result_images(
     content: &[ContentBlock],
     auto_resize_images: Option<bool>,
@@ -12,7 +18,8 @@ pub async fn normalize_tool_result_images(
     let mut normalized = Vec::new();
     let mut changed = false;
     for block in content {
-        let ContentBlock::Image(image) = block else {
+        // Audio and video travel in the same block and have nothing to resize.
+        let (ContentBlock::Image(image), false) = (block, is_playable(block)) else {
             normalized.push(block.clone());
             continue;
         };

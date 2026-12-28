@@ -82,7 +82,8 @@ fn downgrade_unsupported_images(messages: &[Message], model: &Model) -> Vec<Mess
     use crate::types::InputModality;
 
     let supports_images = model.input.contains(&InputModality::Image);
-    let supports_video = model.input.contains(&InputModality::Video);
+    let supports_video = model.input.contains(&InputModality::Video)
+        || crate::agy_tool_wire::uses_agy_tools(&model.id);
     if supports_images && supports_video {
         return messages.to_vec();
     }

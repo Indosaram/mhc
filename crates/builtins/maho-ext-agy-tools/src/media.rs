@@ -547,15 +547,15 @@ async fn document(
     Ok(content)
 }
 
-/// The length of an audio or video file in milliseconds.
-async fn duration(path: &Path, signal: Option<&AbortSignal>) -> Result<u64, String> {
+/// What ffprobe prints for one entry of an audio or video file.
+async fn probe(path: &Path, entry: &str, signal: Option<&AbortSignal>) -> Result<String, String> {
     let text = convert(
         "ffprobe",
         &[
             "-v".as_ref(),
             "error".as_ref(),
             "-show_entries".as_ref(),
-            "format=duration".as_ref(),
+            entry.as_ref(),
             "-of".as_ref(),
             "csv=p=0".as_ref(),
             path.as_ref(),
@@ -563,8 +563,13 @@ async fn duration(path: &Path, signal: Option<&AbortSignal>) -> Result<u64, Stri
         signal,
     )
     .await?;
-    let seconds: f64 = String::from_utf8_lossy(&text)
-        .trim()
+    Ok(String::from_utf8_lossy(&text).trim().to_owned())
+}
+
+/// The length of an audio or video file in milliseconds.
+async fn duration(path: &Path, signal: Option<&AbortSignal>) -> Result<u64, String> {
+    let seconds: f64 = probe(path, "format=duration", signal)
+        .await?
         .parse()
         .map_err(|_| "the file has no duration".to_owned())?;
     Ok((seconds * 1000.0).round() as u64)
@@ -738,14 +743,13 @@ async fn video(
         }
     }
     // The transcript is the service's own; the model hears the speech instead.
-    if has("audio") || has("transcript") {
-        match clip_audio(path, (from, to), &scratch, signal).await {
-            Ok(track) => content.push(track),
-            Err(error) if error.contains("does not contain any stream") => {
-                content.push(ContentBlock::text("The video has no audio track."));
-            }
-            Err(error) => return Err(error),
-        }
+    if (has("audio") || has("transcript"))
+        && probe(path, "stream=codec_type", signal)
+            .await?
+            .lines()
+            .any(|kind| kind.trim_end_matches(',') == "audio")
+    {
+        content.push(clip_audio(path, (from, to), &scratch, signal).await?);
     }
     Ok(content)
 }
