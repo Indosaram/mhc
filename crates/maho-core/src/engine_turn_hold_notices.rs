@@ -1,7 +1,9 @@
 //! Port of senpi packages/coding-agent/src/core/engine-turn-hold-notices.ts.
 //!
-//! Durable notice custody, retaining only the latest model payload for each source. Session entries are
-//! untyped JSON, matching session_manager.
+//! Durable notice custody. DIVERGENCE(senpi): senpi keeps only the latest model payload of a source, which drops
+//! every earlier completion while reporting it delivered; here each payload stays until the model consumes it, and
+//! a source's payloads are released together as one message. Session entries are untyped JSON, matching
+//! session_manager.
 
 use serde_json::{Map, Value, json};
 
@@ -11,8 +13,28 @@ pub type WarnFn = Box<dyn Fn(&str) + Send + Sync>;
 #[derive(Debug, Clone, Default)]
 struct HeldWake {
     notice_ids: Vec<String>,
-    message: Option<Value>,
+    messages: Vec<(String, Value)>,
     items: Vec<(String, Value)>,
+}
+
+/// One message carrying every held payload's content in order; the other fields are the latest payload's.
+fn merge_payloads(payloads: &[(String, Value)]) -> Option<Value> {
+    let (_, latest) = payloads.last()?;
+    let mut merged = latest.clone();
+    if payloads.len() > 1
+        && let Some(object) = merged.as_object_mut()
+    {
+        let blocks = payloads
+            .iter()
+            .flat_map(|(_, payload)| match payload.get("content") {
+                Some(Value::Array(blocks)) => blocks.clone(),
+                Some(Value::String(text)) => vec![json!({"type": "text", "text": text})],
+                _ => Vec::new(),
+            })
+            .collect();
+        object.insert("content".into(), Value::Array(blocks));
+    }
+    Some(merged)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,13 +97,7 @@ impl EngineTurnHoldNotices {
                     for (_, wake) in this.wakes.iter_mut() {
                         wake.notice_ids.retain(|id| !ids.contains(&id.as_str()));
                         wake.items.retain(|(id, _)| !ids.contains(&id.as_str()));
-                        if !wake
-                            .notice_ids
-                            .iter()
-                            .any(|id| !wake.items.iter().any(|(item, _)| item == id))
-                        {
-                            wake.message = None;
-                        }
+                        wake.messages.retain(|(id, _)| !ids.contains(&id.as_str()));
                     }
                     this.wakes.retain(|(_, wake)| !wake.notice_ids.is_empty());
                 }
@@ -233,14 +249,10 @@ impl EngineTurnHoldNotices {
                 .collect();
             if source != "goal"
                 && !notice_ids.is_empty()
-                && let Some(message) = &wake.message
+                && let Some(mut message) = merge_payloads(&wake.messages)
             {
-                let mut message = message.clone();
                 if source == "monitor" {
-                    let prefix = format!(
-                        "{} automatic monitor wakes held. Latest event:\n",
-                        notice_ids.len()
-                    );
+                    let prefix = format!("{} automatic monitor wakes held:\n", notice_ids.len());
                     if let Some(object) = message.as_object_mut() {
                         let content = match object.get("content") {
                             Some(Value::String(text)) => Value::String(format!("{prefix}{text}")),
@@ -299,13 +311,7 @@ impl EngineTurnHoldNotices {
         let wake = &mut self.wakes[index].1;
         wake.notice_ids.retain(|id| !notice_ids.contains(id));
         wake.items.retain(|(id, _)| !notice_ids.contains(id));
-        if !wake
-            .notice_ids
-            .iter()
-            .any(|id| !wake.items.iter().any(|(item, _)| item == id))
-        {
-            wake.message = None;
-        }
+        wake.messages.retain(|(id, _)| !notice_ids.contains(id));
         if wake.notice_ids.is_empty() {
             self.wakes.remove(index);
         }
@@ -316,7 +322,7 @@ impl EngineTurnHoldNotices {
         let sources: Vec<String> = self
             .wakes
             .iter()
-            .filter(|(_, w)| w.message.is_none())
+            .filter(|(_, w)| w.messages.is_empty())
             .map(|(s, _)| s.clone())
             .collect();
         for source in sources {
@@ -357,7 +363,7 @@ impl EngineTurnHoldNotices {
             if notice.get("itemId").is_some() {
                 wake.items.push((id.to_owned(), message.clone()));
             } else {
-                wake.message = Some(message.clone());
+                wake.messages.push((id.to_owned(), message.clone()));
             }
         }
     }
@@ -443,10 +449,33 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(
             messages[0].message["content"],
-            "1 automatic monitor wakes held. Latest event:\nev"
+            "1 automatic monitor wakes held:\nev"
         );
         let log = log.lock().map(|l| l.clone()).unwrap_or_default();
         assert!(log[0].1.get("message").is_none());
+    }
+
+    #[test]
+    fn every_held_payload_of_a_source_is_released() {
+        let (_, append) = recorder();
+        let mut n = EngineTurnHoldNotices::new(&[], append, Box::new(|_| {}));
+        n.note("task-result", 1, Some(json!({"content": "first"})));
+        n.note(
+            "task-result",
+            1,
+            Some(json!({"content": [{"type": "text", "text": "second"}]})),
+        );
+        let held = n.messages();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].notice_ids.len(), 2);
+        assert_eq!(
+            held[0].message["content"],
+            json!([{"type": "text", "text": "first"}, {"type": "text", "text": "second"}])
+        );
+        // Consuming one payload keeps the other.
+        let first = held[0].notice_ids[0].clone();
+        assert!(n.consume("task-result", 1, Some(&[first])));
+        assert_eq!(n.messages()[0].message["content"][0]["text"], "second");
     }
 
     #[test]

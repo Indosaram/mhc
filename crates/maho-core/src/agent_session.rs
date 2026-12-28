@@ -35,6 +35,42 @@ tokio::task_local! {
     static NESTED_TOOL_QUEUE_HELD: bool;
     static HELD_COMMAND_SESSION: String;
 }
+/// Settles a custom message as undelivered when the task carrying it is dropped or returns early.
+struct UndeliveredGuard {
+    pending: Option<(
+        AgentSession,
+        maho_agent::harness::messages::CustomMessage,
+        maho_ext_api::MessageDeliveryReceipt,
+    )>,
+    reason: &'static str,
+}
+
+impl UndeliveredGuard {
+    fn new(
+        session: &AgentSession,
+        message: &maho_agent::harness::messages::CustomMessage,
+        receipt: maho_ext_api::MessageDeliveryReceipt,
+        reason: &'static str,
+    ) -> Self {
+        Self {
+            pending: Some((session.clone(), message.clone(), receipt)),
+            reason,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.pending = None;
+    }
+}
+
+impl Drop for UndeliveredGuard {
+    fn drop(&mut self) {
+        if let Some((session, message, receipt)) = self.pending.take() {
+            session.settle_undelivered_receipt(&message, &receipt, self.reason.to_owned());
+        }
+    }
+}
+
 struct HeldInputReservation {
     session: AgentSession,
     ids: Vec<String>,
@@ -1621,6 +1657,8 @@ pub struct AgentSessionInner {
     transcript_write_failures: Mutex<crate::transcript_write_failures::TranscriptWriteFailures>,
     work_obligations: Mutex<Option<crate::work_obligations::SessionWorkObligations>>,
     custody_run_id: Mutex<String>,
+    /// Receipts of queued messages that wake the model; see `track_queued_wake_receipt`.
+    queued_wakes: Mutex<Vec<maho_ext_api::MessageDeliveryReceipt>>,
     queued_custom_receipts: Mutex<
         Vec<(
             maho_agent::harness::messages::CustomMessage,
@@ -5716,6 +5754,7 @@ impl AgentSession {
                 work_obligations: Mutex::new(None),
                 custody_run_id: Mutex::new(uuid::Uuid::new_v4().to_string()),
                 queued_custom_receipts: Mutex::new(Vec::new()),
+                queued_wakes: Mutex::new(Vec::new()),
                 pending_session_recoveries: Mutex::new(Vec::new()),
                 p8: Default::default(),
             }),
@@ -9743,7 +9782,8 @@ impl AgentSession {
             && !was_mid_run
             && (had_retry_backoff || had_compaction_or_pending || had_cleared_queues);
         self.user_abort_generation.fetch_add(1, Ordering::SeqCst);
-        lock(&self.settled_delivery).cancel();
+        let cancelled = lock(&self.settled_delivery).cancel();
+        drop(cancelled);
         self.state().user_aborted = true;
         self.state().abort_source = Some(maho_ext_api::AbortSource::User);
         if let Some(signal) = self.state().extension_event_signal.as_ref() {
@@ -19189,7 +19229,8 @@ impl AgentSession {
             before();
         }
         self.monitor_generation.fetch_add(1, Ordering::SeqCst);
-        lock(&self.settled_delivery).cancel();
+        let cancelled = lock(&self.settled_delivery).cancel();
+        drop(cancelled);
         self.audit_queued_custom_receipts("session invalidated before custom message delivery");
         if let Some(runner) = self.extension_runner.lock().await.as_ref() {
             runner.invalidate("This extension ctx is stale after session replacement or reload.");
@@ -20153,7 +20194,8 @@ impl AgentSession {
         let generation = self.user_abort_generation.load(Ordering::SeqCst);
         let runtime_generation = self.monitor_generation.load(Ordering::SeqCst);
         let epoch = self.settlement_epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        lock(&self.settled_delivery).begin(generation);
+        let cancelled = lock(&self.settled_delivery).begin(generation);
+        drop(cancelled);
         // Match senpi's _settlingWithBackgroundWork (agent-session.ts:1896/1905): the ctx idle gate
         // reports busy for the agent_settled window only while background wake sources are active,
         // and the flag is restored on every exit path via the guard, as senpi does in its `finally`.
@@ -20180,6 +20222,7 @@ impl AgentSession {
         let batch =
             lock(&self.settled_delivery).finish(self.user_abort_generation.load(Ordering::SeqCst));
         drop(settling);
+        drop(batch.cancelled);
         for action in batch.actions {
             action();
         }
@@ -20214,6 +20257,9 @@ impl AgentSession {
             }
             // Run settlement is a settle point even when a deferred turn takes over above.
             session.settle_input_release().await;
+            if session.settled_idle(runtime_generation, epoch) {
+                session.deliver_undelivered_wakes().await;
+            }
         });
     }
 
@@ -21607,7 +21653,12 @@ impl AgentSession {
                 let deferred_generation = self.monitor_generation.load(Ordering::SeqCst);
                 let deferred_abort_generation = self.user_abort_generation.load(Ordering::SeqCst);
                 let deferred_guard = receipt.clone().map(|receipt| {
-                    maho_ext_api::MessageDeliveryGuard::new(
+                    if options.trigger_turn {
+                        self.register_wake(&message, &receipt);
+                    }
+                    UndeliveredGuard::new(
+                        self,
+                        &message,
                         receipt,
                         "deferred custom message dropped before settlement",
                     )
@@ -21630,14 +21681,7 @@ impl AgentSession {
                                 claim.resolve(
                                     crate::agent_settled_delivery::DeferredTurnDisposition::FinishedWithoutStart,
                                 );
-                                if let Some(receipt) = &deferred_receipt {
-                                    receipt.resolve_failed(
-                                        "deferred custom message cancelled before settlement",
-                                    );
-                                }
-                                if let Some(guard) = &mut delivery_guard {
-                                    guard.disarm();
-                                }
+                                // The guard settles the receipt as it drops.
                                 return;
                             }
                             claim.resolve(
@@ -21675,14 +21719,6 @@ impl AgentSession {
                                 .load(Ordering::SeqCst)
                                 != deferred_abort_generation
                         {
-                            if let Some(receipt) = &deferred_receipt {
-                                receipt.resolve_failed(
-                                    "deferred custom message cancelled before settlement",
-                                );
-                            }
-                            if let Some(guard) = &mut delivery_guard {
-                                guard.disarm();
-                            }
                             return;
                         }
                         if let Some(guard) = &mut delivery_guard {
@@ -21731,7 +21767,7 @@ impl AgentSession {
         let retry_backoff = self.state().retry_abort_controller.is_some();
         if (self.is_streaming() || self.is_compacting() || retry_backoff) && options.trigger_turn {
             if let Some(receipt) = receipt {
-                self.track_queued_custom_receipt(message, receipt);
+                self.track_queued_wake_receipt(message, receipt);
             }
             match options.deliver_as {
                 Some(maho_ext_api::DeliverAs::FollowUp) => self.agent.follow_up(agent_message),
@@ -21744,10 +21780,12 @@ impl AgentSession {
             self.state().pending_custom_messages.push(message);
         } else if options.trigger_turn {
             if let Some(receipt) = receipt.clone() {
-                self.track_queued_custom_receipt(message.clone(), receipt);
+                self.track_queued_wake_receipt(message.clone(), receipt);
             }
             let mut delivery_guard = receipt.clone().map(|receipt| {
-                maho_ext_api::MessageDeliveryGuard::new(
+                UndeliveredGuard::new(
+                    self,
+                    &message,
                     receipt,
                     "custom message turn dropped before settlement",
                 )
@@ -21823,6 +21861,99 @@ impl AgentSession {
         lock(&self.queued_custom_receipts).push((message, receipt));
     }
 
+    /// Tracks a message sent to wake the model. Unlike a plain queued message it is never dropped: when its
+    /// delivery fails, `settle_undelivered_receipt` takes it into durable custody.
+    fn track_queued_wake_receipt(
+        &self,
+        message: maho_agent::harness::messages::CustomMessage,
+        receipt: maho_ext_api::MessageDeliveryReceipt,
+    ) {
+        self.register_wake(&message, &receipt);
+        self.track_queued_custom_receipt(message, receipt);
+    }
+
+    fn register_wake(
+        &self,
+        message: &maho_agent::harness::messages::CustomMessage,
+        receipt: &maho_ext_api::MessageDeliveryReceipt,
+    ) {
+        if crate::input_origin::custom_turn_origin(&message.custom_type) != InputOrigin::Engine
+            || crate::engine_turn_hold::engine_wake_source(&message.custom_type) == "goal"
+        {
+            return;
+        }
+        let mut wakes = lock(&self.queued_wakes);
+        wakes.retain(|wake| wake.outcome().is_none() && !wake.same_delivery(receipt));
+        wakes.push(receipt.clone());
+    }
+
+    /// Settles a receipt whose message left the queue unwritten. A wake (a finished job, a monitor event, a
+    /// subagent result) goes into the session's notice custody, which outlives this process and is delivered by
+    /// the next input or idle point; only then does its producer hear "delivered".
+    fn settle_undelivered_receipt(
+        &self,
+        message: &maho_agent::harness::messages::CustomMessage,
+        receipt: &maho_ext_api::MessageDeliveryReceipt,
+        reason: String,
+    ) {
+        let is_wake = {
+            let mut wakes = lock(&self.queued_wakes);
+            let index = wakes.iter().position(|wake| wake.same_delivery(receipt));
+            index.map(|index| wakes.remove(index)).is_some()
+        };
+        if receipt.outcome().is_some() {
+            return;
+        }
+        if is_wake && let Ok(payload) = serde_json::to_value(message) {
+            let source = crate::engine_turn_hold::engine_wake_source(&message.custom_type);
+            self.engine_turn_hold
+                .lock()
+                .keep_undelivered(&source, payload);
+            receipt.resolve_delivered();
+            return;
+        }
+        receipt.resolve_failed(reason);
+    }
+
+    /// Delivers wakes left in custody while nothing is paused. A pause keeps them for its own release, and a
+    /// user abort keeps them until the person's next prompt has run.
+    ///
+    /// Boxed: the turn it starts settles into this again.
+    fn deliver_undelivered_wakes(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            {
+                let state = self.state();
+                if state.user_aborted || state.disposed {
+                    return;
+                }
+            }
+            let wakes = {
+                let hold = self.engine_turn_hold.lock();
+                if hold.held() || hold.releasing() {
+                    return;
+                }
+                hold.messages()
+            };
+            for wake in wakes {
+                match self
+                    .send_released_wake(wake.message, wake.source, wake.notice_ids)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(error) => {
+                        self.emit(AgentSessionEvent::ContinuationError {
+                            error_message: error,
+                        });
+                        return;
+                    }
+                }
+            }
+        })
+    }
+
     fn settle_queued_custom_receipt(
         &self,
         message: &maho_agent::harness::messages::CustomMessage,
@@ -21837,16 +21968,19 @@ impl AgentSession {
         };
         if let Some(receipt) = receipt {
             match outcome {
-                Ok(()) => receipt.resolve_delivered(),
-                Err(reason) => receipt.resolve_failed(reason),
+                Ok(()) => {
+                    lock(&self.queued_wakes).retain(|wake| !wake.same_delivery(&receipt));
+                    receipt.resolve_delivered();
+                }
+                Err(reason) => self.settle_undelivered_receipt(message, &receipt, reason),
             }
         }
     }
 
     fn fail_all_queued_custom_receipts(&self, reason: &str) {
         let receipts: Vec<_> = std::mem::take(&mut *lock(&self.queued_custom_receipts));
-        for (_, receipt) in receipts {
-            receipt.resolve_failed(reason.to_owned());
+        for (message, receipt) in receipts {
+            self.settle_undelivered_receipt(&message, &receipt, reason.to_owned());
         }
     }
 
@@ -21871,12 +22005,12 @@ impl AgentSession {
                 if still_queued {
                     index += 1;
                 } else {
-                    failed.push(receipts.remove(index).1);
+                    failed.push(receipts.remove(index));
                 }
             }
         }
-        for receipt in failed {
-            receipt.resolve_failed(reason.to_owned());
+        for (message, receipt) in failed {
+            self.settle_undelivered_receipt(&message, &receipt, reason.to_owned());
         }
     }
 
@@ -22605,7 +22739,8 @@ impl AgentSession {
         if let Some(tracker) = self.deadline_tracker.get() {
             tracker.disarm();
         }
-        lock(&self.settled_delivery).cancel();
+        let cancelled = lock(&self.settled_delivery).cancel();
+        drop(cancelled);
         self.fail_all_queued_custom_receipts("session disposed before custom message delivery");
         // senpi `dispose`: nothing may title a session that no longer exists.
         self.state().session_title_pending = None;
