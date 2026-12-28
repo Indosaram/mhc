@@ -31,6 +31,14 @@ sleep or poll: await the exact event with a bounded timeout. `scripts/verify-loc
 `x86_64-pc-windows-gnu` target and mingw-w64 gcc are installed, for Windows, and the whole nextest
 suite on your own machine; GitHub Actions is disabled for this repository (see [AGENTS.md](AGENTS.md)).
 
+## Integration test targets
+
+A crate with a `tests/main.rs` links one integration-test binary, and sets `autotests = false` so
+cargo does not build a binary per file. A new integration test goes into the crate as a module that
+`tests/main.rs` lists (`mod my_test;`); a file in `tests/` that is not listed there compiles into
+nothing and its tests never run. Add a separate `[[test]]` target only when the test needs a process
+of its own, for example because it replaces process-wide state such as the logger or the environment.
+
 ## Porting rules
 
 - One senpi TypeScript file maps to one Rust module, keeping names and order.
