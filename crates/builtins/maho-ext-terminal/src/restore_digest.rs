@@ -43,7 +43,7 @@ pub struct Orphan {
     pub action: OrphanAction,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MonitorRestoreResult {
     pub monitor_id: String,
@@ -62,11 +62,12 @@ pub struct MonitorRestoreResult {
     pub orphan: Option<Orphan>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundRestoreResult {
     pub id: String,
     pub command: String,
-    /// `running` or `exited`.
+    /// `running`, `exited` (it died with its process), or the status recorded when it ended before the
+    /// restart (`notify::exit_status`).
     pub outcome: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub pid: Option<u32>,
@@ -178,6 +179,12 @@ fn sentence_entry(result: &MonitorRestoreResult) -> String {
 fn background_entry(session: &BackgroundRestoreResult) -> String {
     if session.outcome == "exited" {
         return format!("{} exited", session.id);
+    }
+    if session.outcome != "running" {
+        return format!(
+            "{} \"{}\" finished before the restart ({})",
+            session.id, session.command, session.outcome
+        );
     }
     let pid = session
         .pid
@@ -312,22 +319,20 @@ pub fn create_digest_slot() -> DigestSlot {
     DigestSlot::default()
 }
 
-/// `deliverRestoreDigest`: false (message stays pending) while no model is bound. The caller
-/// posts the returned custom message through `sendMessage` with the returned options.
+/// `deliverRestoreDigest`: false (message stays pending) while no model is bound or when `send`
+/// reports that the session refused the message. The user is told once it is accepted, so a retry
+/// does not notify twice.
 pub fn deliver_restore_digest(
     has_model: bool,
     notify: Option<&dyn Fn(&str)>,
     message: &RestoreDigestMessage,
-    mut send: impl FnMut(maho_ext_api::CustomMessage, maho_ext_api::SendMessageOptions),
+    mut send: impl FnMut(maho_ext_api::CustomMessage, maho_ext_api::SendMessageOptions) -> bool,
 ) -> bool {
     if !has_model {
         return false;
     }
-    if let Some(notify) = notify {
-        notify(&message.content);
-    }
     let actionable = message.details.actionable;
-    send(
+    let accepted = send(
         maho_ext_api::CustomMessage {
             custom_type: RESTORE_DIGEST_CUSTOM_TYPE.to_owned(),
             content: vec![maho_tools::definition::ToolContent::text(
@@ -345,7 +350,10 @@ pub fn deliver_restore_digest(
             }),
         },
     );
-    true
+    if accepted && let Some(notify) = notify {
+        notify(&message.content);
+    }
+    accepted
 }
 
 fn monitor_line(result: &MonitorRestoreResult) -> NoticeLine {
@@ -473,6 +481,12 @@ mod tests {
                     outcome: "exited".into(),
                     pid: None,
                 },
+                BackgroundRestoreResult {
+                    id: "bash_3".into(),
+                    command: "make".into(),
+                    outcome: "exited_2".into(),
+                    pid: None,
+                },
             ],
             downtime_ms: 90_000.0,
             ..Default::default()
@@ -480,7 +494,7 @@ mod tests {
         let message = build_restore_digest(&digest, 2, RestoreDigestOutcome::Decided, None);
         assert_eq!(
             message.content,
-            "Terminal state after restart (offline up to 1m): restored 2 - mon_1 \"watch\" (rechecked), mon_3 \"watch\" (respawned, orphan pid 9 killed); lost 1 - mon_2 \"watch\" (no restore handler); attached elsewhere 1 - mon_4 \"watch\"; background: bash_1 \"sleep 9\" still running (pid 5, output not captured), bash_2 exited."
+            "Terminal state after restart (offline up to 1m): restored 2 - mon_1 \"watch\" (rechecked), mon_3 \"watch\" (respawned, orphan pid 9 killed); lost 1 - mon_2 \"watch\" (no restore handler); attached elsewhere 1 - mon_4 \"watch\"; background: bash_1 \"sleep 9\" still running (pid 5, output not captured), bash_2 exited, bash_3 \"make\" finished before the restart (exited_2)."
         );
         assert!(message.details.actionable);
         assert_eq!(
@@ -567,11 +581,10 @@ mod tests {
             true,
             None,
             &message,
-            |custom, options| sent.push((
-                custom.custom_type,
-                options.trigger_turn,
-                options.deliver_as
-            ))
+            |custom, options| {
+                sent.push((custom.custom_type, options.trigger_turn, options.deliver_as));
+                true
+            }
         ));
         assert_eq!(
             sent,
@@ -605,7 +618,10 @@ mod tests {
             true,
             Some(&notify),
             &message,
-            |custom, options| sent.push((custom, options))
+            |custom, options| {
+                sent.push((custom, options));
+                true
+            }
         ));
         assert_eq!(*notified.borrow(), vec![message.content.clone()]);
         assert_eq!(sent.len(), 1);

@@ -32,6 +32,11 @@ pub struct TerminalManifestWriter {
     pending: BTreeMap<String, TerminalManifestCheckpoint>,
     /// Shared so a live rpc watch can checkpoint without the writer lock (`rpc_checkpoint_sink`).
     pending_rpc: std::sync::Arc<std::sync::Mutex<BTreeMap<String, TerminalManifestRpcCheckpoint>>>,
+    /// What restores found gone and the model has not been told yet (`owe_restore`).
+    unreported: UnreportedRestore,
+    /// Reports the model has, left out of every later write. Shared like `pending_rpc`: a delivery
+    /// receipt settles on any thread, also while this writer is locked or detached.
+    settled: SettledReports,
     pub persist_failure: Option<SidecarError>,
     /// Where a restored rpc watch looks for endpoints (upstream `CheckpointedRpcRestoreDeps.agentDir`);
     /// `None` is `getAgentDir()`.
@@ -41,6 +46,7 @@ pub struct TerminalManifestWriter {
     /// Test seam for `reapBeforeRespawn` (upstream `RestartableCommandDeps.reapOrphan`).
     pub reap_orphan: Option<ReapOrphan>,
 }
+pub type SettledReports = std::sync::Arc<std::sync::Mutex<Vec<OwedReport>>>;
 /// `reapBeforeRespawn(runtime, monitorId)`.
 pub type ReapOrphan = std::sync::Arc<
     dyn Fn(
@@ -63,6 +69,8 @@ impl TerminalManifestWriter {
             backgrounds: IndexMap::new(),
             pending: BTreeMap::new(),
             pending_rpc: Default::default(),
+            unreported: UnreportedRestore::default(),
+            settled: Default::default(),
             persist_failure: None,
             rpc_agent_dir: None,
             reaped: BTreeMap::new(),
@@ -270,8 +278,9 @@ impl TerminalManifestWriter {
         &self.session_id
     }
     /// Upstream SF-2 `seedFromDisk`: a reload generation's fresh writer starts from the manifest
-    /// the previous generation wrote (its unsuspended entries and background sessions), so the
-    /// first post-reload write keeps the pre-reload watches. An unreadable manifest seeds nothing.
+    /// the previous generation wrote (its unsuspended entries, background sessions and undelivered
+    /// restore report), so the first post-reload write keeps the pre-reload watches. An unreadable
+    /// manifest seeds nothing.
     pub async fn seed_from_disk(&mut self) {
         let Ok(Some(state)) = self.read_restore_state().await else {
             return;
@@ -284,6 +293,7 @@ impl TerminalManifestWriter {
         for background in state.background_sessions {
             self.backgrounds.insert(background.id.clone(), background);
         }
+        self.unreported = state.unreported;
     }
     /// The session's terminal state dir (`<sessionDir>/extensions/terminal`) the store lives in.
     pub fn terminal_dir(&self) -> Option<&std::path::Path> {
@@ -297,6 +307,20 @@ impl TerminalManifestWriter {
     /// adopts only a watch still live after the grace), so the next persist leaves it out.
     pub fn forget_restored(&mut self, monitor_id: &str) {
         self.entries.shift_remove(monitor_id);
+    }
+    /// Owes the model what a restore found gone until its digest is delivered: a quit or crash before
+    /// that leaves it to the next start's digest. A revived watch is not owed, because the next start
+    /// restores and reports it again.
+    pub fn owe_restore(&mut self, digest: &crate::restore_digest::RestoreDigestInput) {
+        self.unreported = UnreportedRestore {
+            monitors: digest
+                .results
+                .iter()
+                .filter(|result| !matches!(result.outcome.as_str(), "restored" | "muted"))
+                .cloned()
+                .collect(),
+            background_sessions: digest.background_sessions.clone(),
+        };
     }
     /// Upstream `persistRestored`: rewrite a readable manifest to the restore's truth at once, so a
     /// watch that did not come back is never re-run by a later start.
@@ -513,8 +537,10 @@ impl TerminalManifestWriter {
             .map(|session| crate::restore::RestoredBackground {
                 id: session.id.clone(),
                 command: session.command.clone(),
+                outcome: session.outcome.clone(),
             })
             .collect();
+        digest.unreported = state.unreported;
         digest
     }
     /// The `checkpointed-rpc` handler (`durable_rpc`): the watch is armed under the registry now
@@ -556,6 +582,17 @@ impl TerminalManifestWriter {
         snapshot: &[crate::monitor_registry::MonitorSnapshotEntry],
         now: f64,
     ) -> Result<(), String> {
+        if self.sync_monitor_state(snapshot)? {
+            self.persist(now).await;
+        }
+        Ok(())
+    }
+    /// [Self::observe_monitor_state] for a caller that writes the manifest next; whether anything
+    /// changed.
+    pub fn sync_monitor_state(
+        &mut self,
+        snapshot: &[crate::monitor_registry::MonitorSnapshotEntry],
+    ) -> Result<bool, String> {
         let mut live = BTreeMap::new();
         for entry in snapshot {
             let id=entry.monitor_id.as_deref().filter(|id|!id.is_empty()).ok_or_else(||format!("terminal manifest writer saw a monitor snapshot entry without a stable monitorId (runtime id {}); surfacing instead of silently skipping it",entry.id))?;
@@ -585,10 +622,7 @@ impl TerminalManifestWriter {
             }
             true
         });
-        if changed {
-            self.persist(now).await;
-        }
-        Ok(())
+        Ok(changed)
     }
     pub fn schedule_checkpoint(&mut self, id: &str, checkpoint: TerminalManifestCheckpoint) {
         self.pending.insert(id.to_owned(), checkpoint);
@@ -628,13 +662,35 @@ impl TerminalManifestWriter {
             }
         }
     }
+    /// Where a delivery receipt marks the report it settles (no writer lock taken).
+    pub fn settled_reports(&self) -> SettledReports {
+        self.settled.clone()
+    }
+    /// Forgets every report the model has by now; whether there was one.
+    fn absorb_settled(&mut self) -> bool {
+        let settled = std::mem::take(
+            &mut *self
+                .settled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let mut forgot = false;
+        for report in settled {
+            forgot |= match report {
+                OwedReport::BackgroundExit(id) => self.backgrounds.shift_remove(&id).is_some(),
+                OwedReport::Restore => !std::mem::take(&mut self.unreported).is_empty(),
+            };
+        }
+        forgot
+    }
     pub async fn flush(&mut self, now: f64) {
+        let settled = self.absorb_settled();
         let rpc_pending = !self
             .pending_rpc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_empty();
-        if !self.pending.is_empty() || rpc_pending {
+        if settled || !self.pending.is_empty() || rpc_pending {
             self.absorb_pending();
             self.persist(now).await;
         }
@@ -656,6 +712,7 @@ impl TerminalManifestWriter {
             .clear();
         self.entries.clear();
         self.backgrounds.clear();
+        self.unreported = UnreportedRestore::default();
         self.store.clear();
         match tokio::fs::remove_file(self.store.file_path()).await {
             Ok(()) => {}
@@ -678,21 +735,27 @@ impl TerminalManifestWriter {
                 id: id.to_owned(),
                 command: command.to_owned(),
                 started_at_ms,
+                outcome: None,
             },
         );
         self.persist(now).await;
     }
-    pub async fn record_background_exit(&mut self, id: &str, now: f64) {
-        if self.backgrounds.shift_remove(id).is_some() {
+    /// Records how a background session ended. It stays in the manifest until its completion notice is
+    /// delivered (`OwedReport::BackgroundExit`), so a crash before that leaves it to the next start.
+    pub async fn record_background_exit(&mut self, id: &str, outcome: String, now: f64) {
+        if let Some(session) = self.backgrounds.get_mut(id) {
+            session.outcome = Some(outcome);
             self.persist(now).await;
         }
     }
     async fn persist(&mut self, now: f64) {
+        self.absorb_settled();
         let state = TerminalManifest {
             version: TERMINAL_MANIFEST_VERSION,
             session_id: self.session_id.clone(),
             monitors: self.entries.values().cloned().collect(),
             background_sessions: self.backgrounds.values().cloned().collect(),
+            unreported: self.unreported.clone(),
             updated_at: now,
         };
         let result = match serde_json::to_value(state) {
@@ -703,6 +766,29 @@ impl TerminalManifestWriter {
             self.persist_failure = Some(error);
         }
     }
+}
+/// Takes a delivered `report` out of a manifest file no writer holds.
+pub fn forget_report(file: &std::path::Path, report: &OwedReport) -> std::io::Result<()> {
+    let raw = match std::fs::read(file) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        raw => raw?,
+    };
+    let mut manifest: TerminalManifest = serde_json::from_slice(&raw)?;
+    let forgot = match report {
+        OwedReport::BackgroundExit(id) => {
+            let recorded = manifest.background_sessions.len();
+            manifest
+                .background_sessions
+                .retain(|session| session.id != *id);
+            manifest.background_sessions.len() < recorded
+        }
+        OwedReport::Restore => !std::mem::take(&mut manifest.unreported).is_empty(),
+    };
+    if !forgot {
+        return Ok(());
+    }
+    let contents = format!("{}\n", serde_json::to_string_pretty(&manifest)?);
+    maho_support::replace_file(file, contents.as_bytes(), None)
 }
 pub struct CheckpointDebouncer {
     writer: std::sync::Arc<tokio::sync::Mutex<TerminalManifestWriter>>,

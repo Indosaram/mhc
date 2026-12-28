@@ -10,9 +10,11 @@ use crate::monitor_wake_undo::{RemovedSlice, WakeUndo, WakeUndoTarget};
 use std::collections::BTreeSet;
 pub const MONITOR_NOTIFICATION_CUSTOM_TYPE: &str = "senpi-monitor:notification";
 const QUEUE_OVERHEAD_CHARS: usize = 512;
-/// How many times one wake is handed to the host (admission refusals and settled failures both
-/// count) before its lines are dropped with one terminal diagnostic instead of requeued again.
+/// How many times in a row the host may fail a wake (admission refusals and settled failures both
+/// count) on the rate-limit cadence before the retries back off.
 const MONITOR_DELIVERY_ATTEMPTS: u32 = 3;
+/// The longest wait between two retries of a wake the host keeps refusing.
+const MONITOR_RETRY_BACKOFF_MAX_MS: f64 = 300_000.0;
 /// Wake rate (and burst) of a paced monitor; `None` leaves the monitor unpaced.
 pub type WakesPerHour = Box<dyn Fn(&str) -> Option<f64> + Send>;
 fn identity(event: &MonitorEvent) -> (&str, &str, &str) {
@@ -48,10 +50,22 @@ pub struct MonitorNotifier {
     sender: tokio::sync::mpsc::UnboundedSender<NotifierAction>,
     task: tokio::task::JoinHandle<()>,
 }
+/// What a retired notifier still had queued, for the next notifier of the same monitors.
+#[derive(Default)]
+pub struct MonitorBacklog {
+    events: Vec<MonitorEvent>,
+    overflow: indexmap::IndexMap<String, crate::monitor_overflow::MonitorOverflow>,
+}
 enum NotifierAction {
     Event(MonitorEvent),
     Activity,
     Resume(Vec<String>),
+    /// Starts the queue from an earlier notifier's lines; sent before the first event.
+    Adopt(MonitorBacklog),
+    /// Sends every queued line now ([flush_all]).
+    Flush,
+    /// Ends the loop, answering with the lines it still has queued.
+    Retire(tokio::sync::oneshot::Sender<MonitorBacklog>),
     /// What the delivery receipt of wake `wake` settled to, pushed back by its receipt waiter.
     Settled {
         wake: u64,
@@ -126,6 +140,29 @@ impl MonitorNotifier {
         self.sender
             .send(NotifierAction::Resume(ids))
             .map_err(|error| error.to_string())
+    }
+    /// Takes over what [Self::retire] handed back, before this notifier hears its first event.
+    pub fn adopt(&self, backlog: MonitorBacklog) -> Result<(), String> {
+        self.sender
+            .send(NotifierAction::Adopt(backlog))
+            .map_err(|error| error.to_string())
+    }
+    /// Stops the notifier and returns the lines it had not sent yet. A wake whose receipt is still
+    /// outstanding is not among them: the session holds that message and delivers it.
+    pub async fn retire(self) -> MonitorBacklog {
+        let (reply, backlog) = tokio::sync::oneshot::channel();
+        match self.sender.send(NotifierAction::Retire(reply)) {
+            Ok(()) => backlog.await.unwrap_or_default(),
+            // The loop already ended, on a stale context.
+            Err(_) => MonitorBacklog::default(),
+        }
+    }
+    /// Sends everything still queued, at once, and stops the notifier: for a session that is
+    /// ending, where neither a later pass nor a next notifier would send it.
+    pub async fn finish(self) {
+        // Refused only when the loop already ended, on a stale context.
+        let _ = self.sender.send(NotifierAction::Flush);
+        self.retire().await;
     }
 }
 /// Hands one wake to the host and settles the queue on its answer: a refusal puts the wake back
@@ -223,7 +260,15 @@ fn deliver_checked(
             // whole-snapshot rollback is exact here.
             queue.rollback(checkpoint);
             if queue.attempt_failed() {
-                give_up(queue, &monitor_ids, &offered_pause_ids, &error, report);
+                back_off(
+                    queue,
+                    now,
+                    settings,
+                    &monitor_ids,
+                    &offered_pause_ids,
+                    &error,
+                    report,
+                );
             } else {
                 queue.defer_retry(now + settings.rate_limit_ms);
                 report(&format!(
@@ -243,18 +288,25 @@ fn report_pause_not_applied(pause_ids: &[String], report: &dyn Fn(&str)) {
         ));
     }
 }
-/// The last allowed attempt failed (the caller already put the take back): the wake is NOT
-/// requeued. Every pending line of its monitors - inline and overflow, including lines queued
-/// while the attempt was outstanding - is dropped, and exactly one terminal diagnostic says so.
-fn give_up(
+/// The host failed [MONITOR_DELIVERY_ATTEMPTS] wakes in a row or more (the caller already put the
+/// take back). The lines stay queued, because nothing else tells the model about them, and each
+/// further retry waits twice as long as the one before, up to [MONITOR_RETRY_BACKOFF_MAX_MS].
+/// Only the first of these failures is reported; a commit ends the run of failures.
+fn back_off(
     queue: &mut MonitorDeliveryQueue,
+    now: f64,
+    settings: &crate::settings::MonitorDeliverySettings,
     monitor_ids: &[String],
     pause_ids: &[String],
     reason: &str,
     report: &dyn Fn(&str),
 ) {
-    queue.retry_attempts = 0;
-    queue.drop_lines(monitor_ids);
+    let repeats = queue.retry_attempts - MONITOR_DELIVERY_ATTEMPTS;
+    let longest = MONITOR_RETRY_BACKOFF_MAX_MS.max(settings.rate_limit_ms);
+    queue.defer_retry(now + (settings.rate_limit_ms * f64::from(repeats + 1).exp2()).min(longest));
+    if repeats > 0 {
+        return;
+    }
     let pause = if pause_ids.is_empty() {
         String::new()
     } else {
@@ -264,7 +316,7 @@ fn give_up(
         )
     };
     report(&format!(
-        "monitor wake for {} dropped after {MONITOR_DELIVERY_ATTEMPTS} delivery attempts: {reason}{pause}",
+        "monitor wake for {} failed {MONITOR_DELIVERY_ATTEMPTS} times in a row; its lines stay queued and are retried less and less often: {reason}{pause}",
         monitor_ids.join(", ")
     ));
 }
@@ -273,7 +325,7 @@ fn give_up(
 /// ignored with a diagnostic, never undone.
 ///
 /// `Failed` undoes exactly what the wake took ([MonitorDeliveryQueue::undo_wake]) and defers the
-/// retry; on the last allowed attempt it drops the wake instead. Neither runs the commit hook.
+/// retry, for longer once the failures pile up ([back_off]). It never runs the commit hook.
 fn settle(
     queue: &mut MonitorDeliveryQueue,
     wake: u64,
@@ -299,7 +351,7 @@ fn settle(
             queue.retry_attempts = 0;
             apply_commit(commit, &pending.pause_ids);
             report(&format!(
-                "monitor wake for {} not yet read by the model after {}s: the session still holds it for the running turn's next request; later wakes stop waiting for it and it is not resent",
+                "monitor wake for {} not yet read by the model after {}s: the session still holds it and delivers it with its next request or prompt, also after a restart; later wakes stop waiting for it",
                 pending.monitor_ids.join(", "),
                 crate::notify::RECEIPT_ABANDON_AFTER.as_secs()
             ));
@@ -307,8 +359,10 @@ fn settle(
         crate::notify::DeliveryOutcome::Failed(reason) => {
             queue.undo_wake(pending.undo);
             if queue.attempt_failed() {
-                give_up(
+                back_off(
                     queue,
+                    now,
+                    settings,
                     &pending.monitor_ids,
                     &pending.pause_ids,
                     &reason,
@@ -325,6 +379,42 @@ fn settle(
         }
     }
     true
+}
+/// Hands the host every line still queued, because its session is ending and no later pass comes. It
+/// waits for nothing: not for the rate limit, a pacing token, a retry or an outstanding receipt. The
+/// wake that receipt belongs to has left the queue, so it is not sent again. No monitor is paused
+/// over the wake budget, since none of them runs on.
+fn flush_all(
+    queue: &mut MonitorDeliveryQueue,
+    now: f64,
+    settings: &crate::settings::MonitorDeliverySettings,
+    send: &MonitorSend,
+) {
+    let settings = crate::settings::MonitorDeliverySettings {
+        rate_limit_ms: 0.0,
+        wake_budget: f64::INFINITY,
+        ..settings.clone()
+    };
+    queue.retry_not_before = None;
+    queue.rate_of = None;
+    while let Some(injection) = queue.flush(now, &settings) {
+        let monitor_ids = wake_monitor_ids(&injection.details).join(", ");
+        let settled = move |outcome: Result<(), String>| {
+            if let Err(reason) = outcome {
+                maho_ext_api::diagnostic(&format!(
+                    "monitor wake for {monitor_ids} was not delivered before its session ended: {reason}"
+                ));
+            }
+        };
+        match (**send)(injection) {
+            Ok(admission) => {
+                if let Some(receipt) = admission.receipt {
+                    receipt.on_settled(settled);
+                }
+            }
+            Err(error) => settled(Err(error)),
+        }
+    }
 }
 /// Runs the commit hook for a committed wake (also with no pause ids: the call marks the commit).
 fn apply_commit(commit: Option<&MonitorCommit>, pause_ids: &[String]) {
@@ -394,6 +484,25 @@ fn spawn_notifier_loop(
                 }
                 Some(NotifierAction::Activity) => queue.note_activity(),
                 Some(NotifierAction::Resume(ids)) => queue.resume(&ids),
+                Some(NotifierAction::Adopt(backlog)) => {
+                    queue.events = backlog.events;
+                    queue.overflow.restore(backlog.overflow);
+                    deadline = Some(after(settings.coalesce_window_ms));
+                }
+                Some(NotifierAction::Flush) => {
+                    if available() {
+                        let now = epoch.elapsed().as_secs_f64() * 1000.0;
+                        flush_all(&mut queue, now, &settings, &send);
+                    }
+                }
+                Some(NotifierAction::Retire(reply)) => {
+                    // A caller that stopped waiting has nobody left to hand the lines to.
+                    let _ = reply.send(MonitorBacklog {
+                        overflow: queue.overflow.snapshot(),
+                        events: queue.events,
+                    });
+                    return;
+                }
                 Some(NotifierAction::Settled { wake, outcome }) => {
                     let now = epoch.elapsed().as_secs_f64() * 1000.0;
                     // Only a settle that freed the slot reschedules; a stale one leaves the
@@ -438,8 +547,8 @@ pub struct MonitorDeliveryQueue {
     next_wake_id: u64,
     /// The single wake whose receipt is outstanding. See [PendingCommit] for the ordering rules.
     pending_commit: Option<PendingCommit>,
-    /// Failed attempts of the wake being retried (admission refusals and settled failures);
-    /// reset by every commit, by a give-up, and by `dispose`. See [MONITOR_DELIVERY_ATTEMPTS].
+    /// Wakes the host failed in a row (admission refusals and settled failures); reset by every
+    /// commit and by `dispose`. See [MONITOR_DELIVERY_ATTEMPTS].
     retry_attempts: u32,
     /// Bumped by every `note_activity` (and so every `resume`): a wake undo rewinds the wake
     /// streak only if no activity was noted since the wake was taken.
@@ -532,18 +641,10 @@ impl MonitorDeliveryQueue {
         self.pending_commit = None;
         self.retry_attempts = 0;
     }
-    /// Counts one failed attempt; true when it was the last allowed one, so the wake is dropped.
+    /// Counts one failed attempt; true once there were enough in a row for the retries to back off.
     fn attempt_failed(&mut self) -> bool {
         self.retry_attempts += 1;
         self.retry_attempts >= MONITOR_DELIVERY_ATTEMPTS
-    }
-    /// Drops every pending line (queued and overflowed) of `ids`.
-    fn drop_lines(&mut self, ids: &[String]) {
-        self.events
-            .retain(|event| !ids.iter().any(|id| id == identity(event).0));
-        for id in ids {
-            self.overflow.delete(id);
-        }
     }
     /// Puts back exactly what one wake took (see `monitor_wake_undo`), leaving every line, overflow
     /// count and stamp that arrived since untouched.
@@ -1895,55 +1996,49 @@ mod tests {
         assert!(retried.content.contains("inline"), "the taken line is back");
     }
 
-    /// BOUNDED regression: a host that refuses every wake is tried exactly
-    /// [MONITOR_DELIVERY_ATTEMPTS] times, then the lines are dropped with one terminal diagnostic
-    /// instead of being retried forever; a later committed wake resets the count.
+    /// LOSS regression: a host that refuses every wake never costs its lines. Past
+    /// [MONITOR_DELIVERY_ATTEMPTS] the retries back off to [MONITOR_RETRY_BACKOFF_MAX_MS] with one
+    /// diagnostic in all, and the wake that is finally admitted resets the count.
     #[tokio::test(start_paused = true)]
-    async fn an_always_refusing_host_costs_a_bounded_number_of_attempts() {
+    async fn an_always_refusing_host_is_retried_ever_less_often_and_keeps_the_lines() {
         let settings = crate::settings::TERMINAL_SETTINGS_DEFAULTS.monitor;
         let (_open, settled) = settle_channel();
         let diagnostics = std::cell::RefCell::new(Vec::<String>::new());
         let report = |line: &str| diagnostics.borrow_mut().push(line.to_owned());
-        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counted = calls.clone();
         let refusing: MonitorSend =
-            std::sync::Arc::new(move |_: MonitorInjection| -> MonitorSendResult {
-                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::sync::Arc::new(|_: MonitorInjection| -> MonitorSendResult {
                 Err("host refused".to_owned())
             });
         let mut queue = MonitorDeliveryQueue::default();
-        queue.notify(line("doomed"), 0.0, &settings);
+        queue.notify(line("stubborn"), 0.0, &settings);
         let mut now = 0.0;
-        for _ in 0..10 {
-            if deliver(
+        let mut waits = vec![];
+        for _ in 0..9 {
+            deliver(
                 &mut queue, now, &settings, &refusing, None, &settled, &report,
             )
-            .is_none()
-            {
-                break;
-            }
-            now += settings.rate_limit_ms;
+            .expect("a due wake is tried");
+            let wait = queue
+                .next_delay(now, &settings)
+                .expect("the line stays queued");
+            assert!(
+                queue.flush(now + wait - 1.0, &settings).is_none(),
+                "not tried before its retry is due"
+            );
+            waits.push(wait);
+            now += wait;
         }
         assert_eq!(
-            calls.load(std::sync::atomic::Ordering::SeqCst),
-            MONITOR_DELIVERY_ATTEMPTS as usize
+            waits.iter().map(|wait| wait / 1000.0).collect::<Vec<_>>(),
+            [5.0, 5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 300.0, 300.0]
         );
-        let terminal = diagnostics
-            .borrow()
-            .iter()
-            .filter(|line| line.contains("dropped after"))
-            .count();
-        assert_eq!(terminal, 1, "exactly one terminal diagnostic");
-        assert!(queue.pending_ids().is_empty(), "the lines were dropped");
-        assert_eq!(queue.retry_attempts, 0);
-        // One more refusal counts again; a Delivered commit then resets the count.
-        queue.notify(line("next"), now, &settings);
-        deliver(
-            &mut queue, now, &settings, &refusing, None, &settled, &report,
-        )
-        .expect("refused wake");
-        assert_eq!(queue.retry_attempts, 1);
-        now += settings.rate_limit_ms;
+        assert_eq!(
+            diagnostics.borrow().len(),
+            MONITOR_DELIVERY_ATTEMPTS as usize,
+            "{:?}",
+            diagnostics.borrow()
+        );
+        assert!(diagnostics.borrow()[2].contains("its lines stay queued"));
         let wake = deliver(
             &mut queue,
             now,
@@ -1964,36 +2059,82 @@ mod tests {
             &report,
         ));
         assert_eq!(queue.retry_attempts, 0, "a commit resets the count");
+        assert!(queue.pending_ids().is_empty(), "the line went out");
     }
 
-    /// Settled failures count toward the same cap: the third `Failed` drops the wake once, and
-    /// never invokes the commit hook.
+    /// The same through the running loop: the wake lands once the host stops refusing it.
     #[tokio::test(start_paused = true)]
-    async fn settled_failures_count_toward_the_attempt_cap() {
+    async fn a_wake_refused_past_the_attempt_cap_is_still_delivered() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let refused = AtomicU32::new(0);
+        let (sender, mut injections) = tokio::sync::mpsc::unbounded_channel();
+        let notifier = MonitorNotifier::new(
+            crate::settings::TERMINAL_SETTINGS_DEFAULTS.monitor,
+            move |injection| {
+                if refused.fetch_add(1, Ordering::SeqCst) <= MONITOR_DELIVERY_ATTEMPTS {
+                    return Err("host refused".to_owned());
+                }
+                admit(&sender, injection)
+            },
+        );
+        notifier.notify_event(line("stubborn")).unwrap();
+        let injection = next(&mut injections, "the retried wake").await;
+        assert!(injection.content.contains("stubborn"));
+    }
+
+    /// LOSS regression: a session that ends does not wait for the retry of a refused wake. Its lines
+    /// go out at once, and pause nobody even when that one wake uses up the budget.
+    #[tokio::test(start_paused = true)]
+    async fn finish_sends_the_lines_that_wait_for_a_retry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let settings = crate::settings::MonitorDeliverySettings {
+            wake_budget: 1.0,
+            ..crate::settings::TERMINAL_SETTINGS_DEFAULTS.monitor
+        };
+        let refuse = AtomicBool::new(true);
+        let (sender, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let notifier = MonitorNotifier::new(settings, move |injection| {
+            let admission = admit(&sender, injection);
+            if refuse.swap(false, Ordering::SeqCst) {
+                return Err("host refused".to_owned());
+            }
+            admission
+        });
+        notifier.notify_event(line("stubborn")).unwrap();
+        next(&mut attempts, "the refused wake").await;
+        let refused_at = tokio::time::Instant::now();
+        notifier.finish().await;
+        assert_eq!(tokio::time::Instant::now(), refused_at);
+        let injection = attempts.try_recv().expect("the lines are sent");
+        assert!(injection.content.contains("stubborn"));
+        assert!(injection.pause_ids.is_empty());
+        assert!(attempts.try_recv().is_err(), "once");
+    }
+
+    /// Settled failures count the same way: past the cap the retries back off, the lines stay
+    /// queued and the commit hook never runs.
+    #[tokio::test(start_paused = true)]
+    async fn settled_failures_back_off_too_and_keep_the_lines() {
         let settings = crate::settings::TERMINAL_SETTINGS_DEFAULTS.monitor;
         let (_open, settled) = settle_channel();
         let (commit, commits) = counting_commit();
         let diagnostics = std::cell::RefCell::new(Vec::<String>::new());
         let report = |line: &str| diagnostics.borrow_mut().push(line.to_owned());
         let mut queue = MonitorDeliveryQueue::default();
-        queue.notify(line("doomed"), 0.0, &settings);
+        queue.notify(line("stubborn"), 0.0, &settings);
         let mut now = 0.0;
-        let mut attempts = 0;
-        while let Some(wake) = deliver(
-            &mut queue,
-            now,
-            &settings,
-            &pending_send(),
-            Some(&commit),
-            &settled,
-            &report,
-        ) {
-            attempts += 1;
-            assert!(
-                attempts <= MONITOR_DELIVERY_ATTEMPTS,
-                "retried past the cap"
-            );
-            settle(
+        for _ in 0..=MONITOR_DELIVERY_ATTEMPTS {
+            let wake = deliver(
+                &mut queue,
+                now,
+                &settings,
+                &pending_send(),
+                Some(&commit),
+                &settled,
+                &report,
+            )
+            .expect("a due wake is tried");
+            assert!(settle(
                 &mut queue,
                 wake,
                 crate::notify::DeliveryOutcome::Failed("queue cleared".to_owned()),
@@ -2001,18 +2142,19 @@ mod tests {
                 &settings,
                 Some(&commit),
                 &report,
-            );
-            now += settings.rate_limit_ms;
+            ));
+            now += queue
+                .next_delay(now, &settings)
+                .expect("the line stays queued");
         }
-        assert_eq!(attempts, MONITOR_DELIVERY_ATTEMPTS);
+        assert_eq!(now, 40_000.0, "5 s, 5 s, 10 s, then 20 s");
         assert_eq!(commits.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let terminal = diagnostics
-            .borrow()
-            .iter()
-            .filter(|line| line.contains("dropped after"))
-            .count();
-        assert_eq!(terminal, 1);
-        assert!(queue.pending_ids().is_empty());
+        assert_eq!(
+            diagnostics.borrow().len(),
+            MONITOR_DELIVERY_ATTEMPTS as usize,
+            "{:?}",
+            diagnostics.borrow()
+        );
     }
 
     #[tokio::test(start_paused = true)]

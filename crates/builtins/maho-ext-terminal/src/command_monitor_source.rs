@@ -180,9 +180,6 @@ impl CommandMonitor {
             summary,
         })
     }
-    pub fn dispose(&mut self) {
-        self.settled = true;
-    }
 }
 
 #[cfg(test)]

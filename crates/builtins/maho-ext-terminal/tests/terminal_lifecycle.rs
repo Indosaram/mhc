@@ -781,3 +781,259 @@ async fn shutdown_publishes_an_empty_monitor_wake_source_after_a_live_monitor() 
         "shutdown leaves no stale monitor wake count"
     );
 }
+
+/// The wakes one generation of the extension hands to its session, each answered with this receipt.
+struct Wakes(
+    tokio::sync::mpsc::UnboundedSender<CustomMessage>,
+    MessageDeliveryReceipt,
+);
+impl ExtensionActions for Wakes {
+    fn send_message(
+        &self,
+        message: CustomMessage,
+        _: SendMessageOptions,
+    ) -> Result<(), ExtensionFailure> {
+        self.0
+            .send(message)
+            .map_err(|error| ExtensionFailure::new(error.to_string()))
+    }
+    fn send_message_with_receipt(
+        &self,
+        message: CustomMessage,
+        options: SendMessageOptions,
+    ) -> Result<MessageDeliveryReceipt, ExtensionFailure> {
+        self.send_message(message, options)?;
+        Ok(self.1.clone())
+    }
+    fn send_user_message(
+        &self,
+        _: UserMessageContent,
+        _: SendUserMessageOptions,
+    ) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn append_entry(&self, _: &str, _: Option<JsonValue>) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn get_all_tools(&self) -> Result<Vec<ToolInfo>, ExtensionFailure> {
+        Ok(vec![])
+    }
+}
+
+/// The text of one wake.
+fn wake_text(wake: &CustomMessage) -> &str {
+    let ToolContent::Text { text, .. } = &wake.content[0] else {
+        panic!("expected a text wake: {wake:?}");
+    };
+    text
+}
+
+/// [`context_for`] with a model bound: without one no wake is sent.
+fn context_with_model(dir: &Path, id: &'static str) -> ExtensionContext {
+    let mut ctx = context_for(dir, id);
+    ctx.model = Some(
+        maho_ai::models_generated::get_builtin_model("google", "gemini-2.5-flash")
+            .expect("catalog model")
+            .clone(),
+    );
+    ctx
+}
+
+/// LOSS regression: the lines a monitor notifier still had queued when the session reloaded are
+/// sent by the next generation's notifier, once.
+#[tokio::test]
+async fn monitor_lines_queued_at_a_reload_are_sent_by_the_next_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context_with_model(dir.path(), "terminal-reload-queued-lines");
+    let set_coalesce_window = |ms: u32| {
+        std::fs::write(
+            dir.path().join("settings.json"),
+            serde_json::json!({"terminal":{"monitorCoalesceWindowMs":ms}}).to_string(),
+        )
+        .expect("write settings");
+    };
+    // The old notifier holds the lines far longer than the reload takes to come.
+    set_coalesce_window(60_000);
+    let old = api(dir.path());
+    let (sender, mut old_wakes) = tokio::sync::mpsc::unbounded_channel();
+    old.runtime
+        .bind(Arc::new(Wakes(sender, MessageDeliveryReceipt::delivered())));
+    let (ended_sender, mut ended) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = old.events.on(
+        maho_ext_terminal::shared::TERMINAL_MONITOR_ENDED_EVENT,
+        Arc::new(move |_| ended_sender.send(()).expect("ended listener")),
+    );
+    start(&old, &ctx, SessionReason::Startup).await;
+    (monitor_tool(&old).execute)(maho_tools::definition::ToolCall {
+        id: "queued",
+        params: serde_json::json!({"description":"one line","command":"echo before-the-reload"}),
+        signal: Default::default(),
+        on_update: None,
+        context: None,
+    })
+    .await
+    .expect("monitor starts");
+    // The ended event comes after the watch's lines and its summary reached the notifier.
+    tokio::time::timeout(std::time::Duration::from_secs(10), ended.recv())
+        .await
+        .expect("the watch ends in time")
+        .expect("ended event");
+    shutdown(&old, &ctx, SessionReason::Reload).await;
+    assert!(
+        old_wakes.try_recv().is_err(),
+        "the lines were still queued at the reload"
+    );
+
+    set_coalesce_window(1);
+    let reloaded = api(dir.path());
+    let (sender, mut wakes) = tokio::sync::mpsc::unbounded_channel();
+    reloaded
+        .runtime
+        .bind(Arc::new(Wakes(sender, MessageDeliveryReceipt::delivered())));
+    start(&reloaded, &ctx, SessionReason::Reload).await;
+    let wake = tokio::time::timeout(std::time::Duration::from_secs(10), wakes.recv())
+        .await
+        .expect("the queued lines are sent after the reload")
+        .expect("wake");
+    let text = wake_text(&wake);
+    assert!(text.contains("before-the-reload"), "{text}");
+    assert!(text.contains("watcher completed"), "{text}");
+    shutdown(&reloaded, &ctx, SessionReason::Quit).await;
+    assert!(wakes.try_recv().is_err(), "the lines are sent once");
+}
+
+/// Runs the registered tool `name` of `api` and returns the details of its result.
+#[cfg(unix)]
+async fn call_tool(api: &ExtensionApi, name: &str, params: serde_json::Value) -> serde_json::Value {
+    let tool = api
+        .registered
+        .tools
+        .iter()
+        .find(|tool| tool.definition.name == name)
+        .expect("registered tool");
+    (tool.definition.execute)(maho_tools::definition::ToolCall {
+        id: name,
+        params,
+        signal: Default::default(),
+        on_update: None,
+        context: None,
+    })
+    .await
+    .expect("the tool call succeeds")
+    .details
+    .unwrap_or_default()
+}
+
+/// LOSS regression: what a monitor notifier still had queued when the session ended is sent by the
+/// shutdown handler, once: inline lines, the lines beyond a wake's cap (their file is written only
+/// while the watch is registered) and the summary of a watch that ended. The wake the session already
+/// holds is not sent again, and the watch the quit kills adds nothing: the next start reports it.
+/// The commands need a Unix terminal: `stty`, and lines longer than a Windows console is wide.
+#[cfg(unix)]
+#[tokio::test]
+async fn monitor_lines_queued_at_a_quit_are_sent_once_before_the_watches_are_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context_with_model(dir.path(), "terminal-quit-queued-lines");
+    std::fs::write(
+        dir.path().join("settings.json"),
+        serde_json::json!({"terminal":{
+            "monitorCoalesceWindowMs":1,
+            "monitorMaxLinesPerInjection":1,
+            "monitorMaxCharsPerInjection":1024,
+        }})
+        .to_string(),
+    )
+    .expect("write settings");
+    let api = api(dir.path());
+    let (sender, mut wakes) = tokio::sync::mpsc::unbounded_channel();
+    // No receipt ever settles, like behind a long turn: the first wake holds back every later line.
+    api.runtime
+        .bind(Arc::new(Wakes(sender, MessageDeliveryReceipt::pending())));
+    let (fired_sender, mut fired) = tokio::sync::mpsc::unbounded_channel();
+    let _fires = api.events.on(
+        maho_ext_terminal::shared::TERMINAL_MONITOR_STATE_EVENT,
+        Arc::new(move |state| {
+            fired_sender
+                .send(state["monitors"][0]["fireCount"].clone())
+                .expect("state listener");
+        }),
+    );
+    let (ended_sender, mut ended) = tokio::sync::mpsc::unbounded_channel();
+    let _ends = api.events.on(
+        maho_ext_terminal::shared::TERMINAL_MONITOR_ENDED_EVENT,
+        Arc::new(move |_| ended_sender.send(()).expect("ended listener")),
+    );
+    let limit = std::time::Duration::from_secs(10);
+    start(&api, &ctx, SessionReason::Startup).await;
+
+    let live = call_tool(
+        &api,
+        "monitor",
+        serde_json::json!({
+            "description":"live",
+            "command":"stty -echo; echo line-one; read go; printf 'line-two-%0450d\\nline-three\\nline-four\\n' 0; cat",
+            "persistent":true,
+        }),
+    )
+    .await;
+    let first = tokio::time::timeout(limit, wakes.recv())
+        .await
+        .expect("the first line wakes the session")
+        .expect("wake");
+    assert!(wake_text(&first).contains("line-one"));
+    call_tool(
+        &api,
+        "bash_input",
+        serde_json::json!({"bash_id":live["bash_id"],"input":"go"}),
+    )
+    .await;
+    // A watch counts a line and hands it to the notifier in one step, and this runtime has one
+    // thread: once the fourth line is counted, all four have reached the notifier.
+    tokio::time::timeout(limit, async {
+        while fired.recv().await.expect("state stream") != 4 {}
+    })
+    .await
+    .expect("the live watch prints in time");
+    let done = call_tool(
+        &api,
+        "monitor",
+        serde_json::json!({"description":"done","command":"printf 'line-five-%0450d\\n' 0"}),
+    )
+    .await;
+    // The ended event comes after the watch's lines and its summary reached the notifier.
+    tokio::time::timeout(limit, ended.recv())
+        .await
+        .expect("the watch ends in time")
+        .expect("ended event");
+    assert!(wakes.try_recv().is_err(), "the rest is still queued");
+
+    shutdown(&api, &ctx, SessionReason::Quit).await;
+    let sent = std::iter::from_fn(|| wakes.try_recv().ok()).collect::<Vec<_>>();
+    let text = sent.iter().map(wake_text).collect::<Vec<_>>().join("\n");
+    assert_eq!(
+        sent.len(),
+        2,
+        "the long lines do not fit in one wake: {text}"
+    );
+    for (line, times) in [("line-one", 0), ("line-two", 1), ("line-five", 1)] {
+        assert_eq!(text.matches(line).count(), times, "{line}: {text}");
+    }
+    let overflow = maho_ext_terminal::monitor_overflow_file::monitor_overflow_path(
+        &state_dir(dir.path()),
+        live["monitor_id"].as_str().expect("monitor id"),
+    );
+    assert_eq!(
+        std::fs::read_to_string(overflow).expect("overflow file"),
+        "line-three\nline-four\n"
+    );
+    let kinds_of = |watch: &serde_json::Value| {
+        sent.iter()
+            .filter_map(|wake| wake.details.as_ref()?["monitors"].as_array())
+            .flatten()
+            .filter(|monitor| monitor["id"] == watch["bash_id"])
+            .map(|monitor| monitor["kinds"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kinds_of(&live), [serde_json::json!(["line"])]);
+    assert_eq!(kinds_of(&done), [serde_json::json!(["line", "summary"])]);
+}

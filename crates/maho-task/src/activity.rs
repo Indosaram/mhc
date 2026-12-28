@@ -62,7 +62,7 @@ pub struct ActivitySnapshot {
     pub waiting: Vec<WakeItem>,
     /// One mark per child a print run stays up for (`awaitedCount`), because its notice will wake
     /// this session. A mark changes with the child's progress, so progress is published too.
-    /// `None`: the source never holds a print run and publishes no count.
+    /// `None`: no session is followed, and no count is published.
     pub awaited: Option<Vec<String>>,
 }
 
@@ -499,9 +499,12 @@ fn task_counts(status: TaskStatus, held: bool) -> BackgroundTaskStatus {
 }
 
 /// The task units and waiting children of `session_id` in `manager`. A child stays waited for
-/// until its run left the manager, which happens after its result was handed to the parent.
+/// until its run left the manager, which happens after its result was handed to the parent. A print
+/// run stays up for the same children, each marked with its turns so far, but for none while the
+/// session is held: their results then wait for the release and wake nobody.
 pub fn task_snapshot(manager: &TaskManager, session_id: &str) -> ActivitySnapshot {
     let mut snapshot = ActivitySnapshot::default();
+    let mut awaited = Vec::new();
     let held = manager.is_held();
     for record in manager.list() {
         if !counted(&record, session_id) {
@@ -509,6 +512,9 @@ pub fn task_snapshot(manager: &TaskManager, session_id: &str) -> ActivitySnapsho
         }
         let active = record.status.is_active();
         if active || manager.live_here(&record.id) {
+            if !held {
+                awaited.push(format!("{}:{}", record.id, record.turns.unwrap_or(0)));
+            }
             snapshot.waiting.push(WakeItem {
                 id: record.id.clone(),
                 description: record.display_label().to_owned(),
@@ -521,6 +527,7 @@ pub fn task_snapshot(manager: &TaskManager, session_id: &str) -> ActivitySnapsho
             active,
         });
     }
+    snapshot.awaited = Some(awaited);
     snapshot
 }
 
@@ -897,6 +904,33 @@ mod tests {
                 .position(|e| e == "wake:0")
                 .expect("wake:0");
         assert!(delivered < drained, "{order:?}");
+    }
+
+    /// `awaitedCount`: a print run stays up for a background task until its result went out, hears
+    /// of each turn the child takes, and is not kept up by a held session.
+    #[tokio::test]
+    async fn a_print_run_awaits_background_tasks_until_their_result_is_delivered() {
+        let mut h = harness();
+        let record = h.start("A", "hold a", true);
+        h.wake_where(|payload| payload["awaitedCount"] == 1).await;
+        // The run resets the counters when it starts, so the progress comes after that.
+        h.status_where(|tally| tally.running == 1).await;
+        h.manager
+            .update(&record.id, |stored| stored.turns = Some(1))
+            .expect("progress");
+        h.wake_where(|payload| payload["awaitedCount"] == 1).await;
+        h.manager.hold(1);
+        let held = h.wake_where(|payload| payload["awaitedCount"] == 0).await;
+        assert_eq!(held["activeCount"], 1);
+        assert!(h.manager.release(1));
+        h.wake_where(|payload| payload["awaitedCount"] == 1).await;
+        h.runner.release.add_permits(1);
+        let drained = h.wake_where(|payload| payload["awaitedCount"] == 0).await;
+        assert_eq!(drained["activeCount"], 0);
+        assert!(
+            lock(&h.order).contains(&format!("delivered:{}", record.id)),
+            "drained before the result went out"
+        );
     }
 
     /// §3.4 test 3 (task side) and the shutdown rule.

@@ -253,6 +253,7 @@ Owner: Phase 2 task (Phase 1 materialises defaults, config.md §6.4)
 - `task.max_depth` : integer (minimum=0) default=1
 - `task.residency_max_children` : integer (minimum=0) or const "unlimited" default="unlimited" (deprecated: no effect in this build, a startup notice names it; task-integration.md §16)
 - `task.ttl_ms` : integer (exclusiveMinimum=0) default=86400000
+- `task.stall_notice_ms` : integer (minimum=0) default=1800000
 - `task.resident_idle_timeout_ms` : integer (minimum=1, maximum=9007199254740991.0) default=900000 (deprecated: no effect in this build, a startup notice names it; task-integration.md §16)
 - `task.state_dir` : string
 - `task.reattach_on_reconcile` : boolean (alias of `task.resume_children`; an explicit `resume_children` wins)

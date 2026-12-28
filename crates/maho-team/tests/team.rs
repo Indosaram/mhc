@@ -2,17 +2,18 @@
 use maho_lsp::hooks::HookChain;
 use maho_task::runner::BoxFuture;
 use maho_task::{
-    CancelToken, ModelChoice, Notifier, RunOutcome, RunSpec, SpawnRequest, StateDir, TaskManager,
+    CancelToken, ModelChoice, RunOutcome, RunSpec, SpawnRequest, StateDir, TaskManager,
     TaskManagerOptions, TaskObserver, TaskRecord, TaskRunner, TaskSettings, TaskStatus,
     bundled_agents,
 };
+use maho_team::team::{attach_lead, retry_updates};
 use maho_team::{MemberSpec, Team, TeamLimits, TeamStatus};
 #[cfg(unix)]
 use maho_team::{PaneMode, PaneObserver, PaneSettings, Placement, TmuxBackend};
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -100,7 +101,7 @@ fn member(dir: &Path, name: &str, task: &str) -> MemberSpec {
             group: None,
             pane: None,
             quiet: false,
-            owner_session: None,
+            owner_session: Some(lead(dir)),
             root_session: None,
             owner_kind: None,
             options: Default::default(),
@@ -110,25 +111,35 @@ fn member(dir: &Path, name: &str, task: &str) -> MemberSpec {
 
 type Inbox = Arc<Mutex<Vec<String>>>;
 
-/// Fires once per accepted notice, so a test awaits the notice itself instead of polling the inbox.
-/// The sender lives beside the inbox and is dropped with the test's scope.
+/// Fires once per notice, so a test awaits the notice itself instead of polling the inbox.
 #[derive(Clone, Default)]
 struct NoticeSignal(Arc<tokio::sync::Notify>);
 
-/// A notifier that also signals each accepted notice. The signal fires only AFTER the push, so a
-/// woken test always observes the message it was waiting for.
-fn signalling_notifier() -> (Notifier, Inbox, NoticeSignal) {
+/// The session that leads the teams in `dir`: every test has its own.
+fn lead(dir: &Path) -> String {
+    dir.to_string_lossy().into_owned()
+}
+
+/// Attaches the lead of `dir`. It records every update it is handed, refuses it while `refusing` is
+/// set, and signals only AFTER both, so a woken test never acts on an update still under way.
+fn attach(dir: &Path, refusing: &Arc<AtomicBool>) -> (Inbox, NoticeSignal) {
     let inbox: Inbox = Arc::default();
     let signal = NoticeSignal::default();
-    let sink = Arc::clone(&inbox);
-    let wake = signal.clone();
-    let notifier: Notifier = Arc::new(move |kind: &str, text: &str, _details| {
-        assert_eq!(kind, maho_team::UPDATE_MESSAGE_TYPE);
-        lock(&sink).push(text.to_owned());
-        wake.0.notify_waiters();
-        Ok(())
-    });
-    (notifier, inbox, signal)
+    let (sink, wake, refuse) = (Arc::clone(&inbox), signal.clone(), Arc::clone(refusing));
+    attach_lead(
+        &lead(dir),
+        Arc::new(move |text, _details, done| {
+            done(if refuse.load(Ordering::SeqCst) {
+                Err("session is switching".to_owned())
+            } else {
+                Ok(())
+            });
+            lock(&sink).push(text);
+            wake.0.notify_one();
+        }),
+        Arc::new(|| {}),
+    );
+    (inbox, signal)
 }
 
 /// Fires when the manager records a task as cancelled. The observer hook runs after the manager has
@@ -161,7 +172,7 @@ impl TaskObserver for CancelledSignal {
     }
 }
 
-/// Awaits `check` against the inbox, waking on each accepted notice instead of polling.
+/// Awaits `check` against the inbox, waking on each notice instead of polling.
 async fn await_notice(signal: &NoticeSignal, what: &str, check: impl Fn() -> bool) {
     for _ in 0..64 {
         if check() {
@@ -180,7 +191,7 @@ async fn await_notice(signal: &NoticeSignal, what: &str, check: impl Fn() -> boo
 async fn parallel_limit_updates_and_settled_notice() {
     let dir = tempfile::tempdir().expect("tmp");
     let (manager, runner) = manager(dir.path(), Vec::new());
-    let (notifier, inbox, signal) = signalling_notifier();
+    let (inbox, signal) = attach(dir.path(), &Arc::default());
     let limits = TeamLimits {
         max_parallel: 2,
         ..TeamLimits::default()
@@ -196,7 +207,6 @@ async fn parallel_limit_updates_and_settled_notice() {
         Some("shared goal".into()),
         members,
         limits,
-        Some(notifier),
     )
     .expect("create");
     let file = team.file();
@@ -251,7 +261,7 @@ async fn parallel_limit_updates_and_settled_notice() {
 async fn wait_collects_without_notices_and_messages_resume() {
     let dir = tempfile::tempdir().expect("tmp");
     let (manager, runner) = manager(dir.path(), Vec::new());
-    let (notifier, inbox, signal) = signalling_notifier();
+    let (inbox, signal) = attach(dir.path(), &Arc::default());
     let members = vec![
         member(dir.path(), "a", "slow a"),
         member(dir.path(), "b", "quick b"),
@@ -262,7 +272,6 @@ async fn wait_collects_without_notices_and_messages_resume() {
         None,
         members,
         TeamLimits::default(),
-        Some(notifier),
     )
     .expect("create");
     // Queued while busy.
@@ -327,15 +336,8 @@ async fn timeout_stop_and_limits() {
         max_parallel: 1,
         ..TeamLimits::default()
     };
-    let team = Team::create(
-        Arc::clone(&manager),
-        "hold",
-        None,
-        members,
-        limits.clone(),
-        None,
-    )
-    .expect("create");
+    let team =
+        Team::create(Arc::clone(&manager), "hold", None, members, limits.clone()).expect("create");
     let text = team
         .wait(None, Duration::from_millis(300), &CancelToken::default())
         .await
@@ -352,7 +354,6 @@ async fn timeout_stop_and_limits() {
             None,
             vec![member(dir.path(), "x", "y")],
             limits.clone(),
-            None
         )
         .unwrap_err()
         .contains("still running")
@@ -377,7 +378,7 @@ async fn timeout_stop_and_limits() {
         ..TeamLimits::default()
     };
     assert!(
-        Team::create(Arc::clone(&manager), "big", None, too_many, small, None)
+        Team::create(Arc::clone(&manager), "big", None, too_many, small)
             .unwrap_err()
             .contains("at most 2")
     );
@@ -388,13 +389,12 @@ async fn timeout_stop_and_limits() {
             None,
             vec![member(dir.path(), "a", "x")],
             limits.clone(),
-            None
         )
         .is_err()
     );
     let dup = vec![member(dir.path(), "a", "x"), member(dir.path(), "a", "y")];
     assert!(
-        Team::create(Arc::clone(&manager), "dup", None, dup, limits, None)
+        Team::create(Arc::clone(&manager), "dup", None, dup, limits)
             .unwrap_err()
             .contains("Duplicate")
     );
@@ -404,7 +404,7 @@ async fn timeout_stop_and_limits() {
 async fn wall_clock_limit_stops_the_team() {
     let dir = tempfile::tempdir().expect("tmp");
     let (manager, _runner) = manager(dir.path(), Vec::new());
-    let (notifier, inbox, signal) = signalling_notifier();
+    let (inbox, signal) = attach(dir.path(), &Arc::default());
     let limits = TeamLimits {
         max_wall_clock: Duration::from_millis(200),
         ..TeamLimits::default()
@@ -415,7 +415,6 @@ async fn wall_clock_limit_stops_the_team() {
         None,
         vec![member(dir.path(), "a", "block")],
         limits,
-        Some(notifier),
     )
     .expect("create");
     // The notice is emitted by the same driver pass that sets `TimedOut`, so awaiting the notice
@@ -427,45 +426,166 @@ async fn wall_clock_limit_stops_the_team() {
     assert_eq!(team.file().status, TeamStatus::TimedOut);
 }
 
-/// A refused update used to be dropped: the driver printed nothing, the lead never saw the
-/// notice, and nothing retried it. The driver must hand it over again on a later pass.
+/// A refused update is kept for the lead's next chance, but not past the run it tells of: a member
+/// that a message sent on has a newer one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refused_update_is_retried_until_delivered() {
+async fn a_refused_update_of_an_earlier_run_is_not_sent_again() {
     let dir = tempfile::tempdir().expect("tmp");
     let (manager, _runner) = manager(dir.path(), Vec::new());
-    let inbox: Inbox = Arc::default();
-    let sink = Arc::clone(&inbox);
-    let refusals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let budget = Arc::clone(&refusals);
-    let signal = NoticeSignal::default();
-    let wake = signal.clone();
-    let notifier: Notifier = Arc::new(move |kind: &str, text: &str, _details| {
-        assert_eq!(kind, maho_team::UPDATE_MESSAGE_TYPE);
-        // Refuse the first two attempts of every message, then accept.
-        if budget.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
-            return Err("session is switching".to_owned());
-        }
-        lock(&sink).push(text.to_owned());
-        wake.0.notify_waiters();
-        Ok(())
-    });
-    let limits = TeamLimits {
-        max_wall_clock: Duration::from_millis(200),
-        ..TeamLimits::default()
-    };
-    let _team = Team::create(
+    let refusing = Arc::new(AtomicBool::new(true));
+    let (inbox, signal) = attach(dir.path(), &refusing);
+    let team = Team::create(
         Arc::clone(&manager),
-        "retry",
+        "crew",
         None,
-        vec![member(dir.path(), "a", "block")],
-        limits,
-        Some(notifier),
+        vec![member(dir.path(), "a", "quick a")],
+        TeamLimits::default(),
     )
     .expect("create");
-    await_notice(&signal, "retried notice", || {
-        lock(&inbox).iter().any(|t| t.contains("wall-clock limit"))
+    let finished = || {
+        lock(&inbox)
+            .iter()
+            .any(|t| t.contains("all 1 members finished"))
+    };
+    await_notice(&signal, "the refused updates", finished).await;
+    lock(&inbox).clear();
+    refusing.store(false, Ordering::SeqCst);
+
+    team.message("a", "again").expect("message");
+    retry_updates(&lead(dir.path()));
+    await_notice(&signal, "the updates of run 2", finished).await;
+    let told = lock(&inbox).clone();
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(
+        told[0].contains("a completed (task crew-a, run 2)"),
+        "{told:?}"
+    );
+}
+
+/// An aborted `team_wait` returned nothing, so what it covered is announced after all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aborted_wait_leaves_its_results_to_the_updates() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let (manager, _runner) = manager(dir.path(), Vec::new());
+    let (inbox, signal) = attach(dir.path(), &Arc::default());
+    let members = vec![
+        member(dir.path(), "a", "quick a"),
+        member(dir.path(), "b", "block b"),
+    ];
+    let team = Team::create(
+        Arc::clone(&manager),
+        "crew",
+        None,
+        members,
+        TeamLimits::default(),
+    )
+    .expect("create");
+    let cancel = CancelToken::default();
+    let (waiting_team, token) = (Arc::clone(&team), cancel.clone());
+    let waiting = tokio::spawn(async move {
+        waiting_team
+            .wait(None, Duration::from_secs(10), &token)
+            .await
+    });
+    manager
+        .wait("crew-a", Some(Duration::from_secs(5)))
+        .await
+        .expect("a settled");
+    cancel.cancel();
+    assert_eq!(waiting.await.expect("wait task"), Err("aborted".to_owned()));
+    await_notice(&signal, "the result the wait did not return", || {
+        lock(&inbox)
+            .iter()
+            .any(|t| t.contains("a completed (task crew-a, run 1)"))
     })
     .await;
+    team.stop(None);
+}
+
+/// `task_send` to a member's task starts a run past the team. The task is quiet, so nobody but the
+/// team reports it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_started_without_the_team_is_announced() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let (manager, _runner) = manager(dir.path(), Vec::new());
+    let (inbox, signal) = attach(dir.path(), &Arc::default());
+    Team::create(
+        Arc::clone(&manager),
+        "crew",
+        None,
+        vec![member(dir.path(), "a", "quick a")],
+        TeamLimits::default(),
+    )
+    .expect("create");
+    await_notice(&signal, "settled notice", || {
+        lock(&inbox)
+            .iter()
+            .any(|t| t.contains("all 1 members finished"))
+    })
+    .await;
+    manager
+        .resume("crew-a", Some("again"), true)
+        .expect("resume");
+    await_notice(&signal, "update for the second run", || {
+        lock(&inbox)
+            .iter()
+            .any(|t| t.contains("a completed (task crew-a, run 2)"))
+    })
+    .await;
+}
+
+/// A pending member that cannot start is reported by name and does not take the ones behind it
+/// along. One that cannot start with the team ends the creation, and what had started with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn members_that_cannot_start_are_reported() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let cancelled = CancelledSignal::default();
+    let (manager, _runner) = manager(dir.path(), vec![Arc::new(cancelled.clone())]);
+    let (inbox, signal) = attach(dir.path(), &Arc::default());
+    // No isolation backend is configured here.
+    let broken = || {
+        let mut member = member(dir.path(), "b", "quick b");
+        member.request.isolated = true;
+        member
+    };
+    let members = vec![
+        member(dir.path(), "a", "quick a"),
+        broken(),
+        member(dir.path(), "c", "quick c"),
+    ];
+    let limits = TeamLimits {
+        max_parallel: 1,
+        ..TeamLimits::default()
+    };
+    Team::create(Arc::clone(&manager), "crew", None, members, limits).expect("create");
+    await_notice(&signal, "settled notice", || {
+        lock(&inbox)
+            .iter()
+            .any(|t| t.contains("all 3 members finished (2 succeeded, 1 failed)"))
+    })
+    .await;
+    let told = lock(&inbox).join("\n");
+    assert!(
+        told.contains("[team crew] b could not be started: isolated tasks need"),
+        "{told}"
+    );
+    assert!(told.contains("c completed (task crew-c, run 1)"), "{told}");
+
+    let members = vec![member(dir.path(), "a", "block a"), broken()];
+    let error = Team::create(
+        Arc::clone(&manager),
+        "half",
+        None,
+        members,
+        TeamLimits::default(),
+    )
+    .unwrap_err();
+    assert!(error.contains("b could not be started"), "{error}");
+    cancelled.wait().await;
+    assert_eq!(
+        manager.get("half-a").expect("a").status,
+        TaskStatus::Cancelled
+    );
 }
 
 #[cfg(unix)]
@@ -512,7 +632,6 @@ async fn panes_with_fake_tmux() {
         None,
         vec![member(dir.path(), "a", "quick")],
         TeamLimits::default(),
-        None,
     )
     .expect("create");
     team.wait(None, Duration::from_secs(5), &CancelToken::default())
@@ -642,7 +761,6 @@ async fn panes_with_real_tmux() {
         None,
         members,
         TeamLimits::default(),
-        None,
     )
     .expect("create");
     await_tmux(&tmux, &["list-panes", "-a", "-F", "#{pane_id}"], |out| {

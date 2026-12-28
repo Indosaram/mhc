@@ -938,6 +938,76 @@ async fn aggregate_failure_waits_for_the_next_flush_point() {
     assert_eq!(fake.deliveries().len(), 2, "a repeated close retries");
 }
 
+#[tokio::test]
+async fn a_refused_aggregate_is_sent_again_at_the_next_idle_point_until_it_is_recorded() {
+    let (dir, fake) = (
+        tempfile::tempdir().unwrap(),
+        Fake::with(|s| s.hold_acks = true),
+    );
+    let e = engine(&dir, &fake);
+    let pool = e.create(S, &req("n", PoolMode::KeepAlive)).unwrap().pool_id;
+    e.close(S, &pool).unwrap();
+    e.idle(S);
+    assert_eq!(
+        fake.deliveries().len(),
+        1,
+        "an unanswered send is not repeated"
+    );
+
+    fake.settle_pending(Err("session busy".into()));
+    e.idle("another-session");
+    e.hold(S, 1);
+    e.idle(S);
+    assert_eq!(
+        fake.deliveries().len(),
+        1,
+        "neither another session's idle point nor a held one sends it"
+    );
+    e.release(S, 1);
+    e.idle(S);
+    e.idle(S);
+    assert_eq!(fake.deliveries().len(), 2, "it is sent again once");
+
+    fake.settle_pending(Err("session busy".into()));
+    let aggregate = e.inspect(S, &pool).unwrap().aggregate.unwrap();
+    assert!(
+        !aggregate.accepted && !aggregate.delivered,
+        "a second refusal keeps it pending"
+    );
+    e.idle(S);
+    assert_eq!(fake.deliveries().len(), 3);
+    fake.settle_pending(Ok(()));
+    assert!(e.inspect(S, &pool).unwrap().aggregate.unwrap().delivered);
+    e.idle(S);
+    assert_eq!(
+        fake.deliveries().len(),
+        3,
+        "a recorded aggregate is never sent again"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_aggregate_whose_record_could_not_be_written_is_sent_at_the_next_idle_point() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, fake) = (tempfile::tempdir().unwrap(), Fake::new());
+    let e = engine(&dir, &fake);
+    let pool = e.create(S, &req("n", PoolMode::KeepAlive)).unwrap().pool_id;
+    e.hold(S, 1);
+    e.close(S, &pool).unwrap();
+    let mode = |mode| {
+        let records = dir.path().join("workpools");
+        std::fs::set_permissions(records, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o555);
+    e.release(S, 1);
+    assert!(fake.deliveries().is_empty(), "nothing is sent unrecorded");
+    mode(0o755);
+    e.idle(S);
+    e.idle(S);
+    assert_eq!(fake.deliveries().len(), 1);
+}
+
 // ---- 21-25: cancel, restart, corruption, hold, tools ------------------------------------------
 
 #[tokio::test]
@@ -1201,13 +1271,22 @@ mod bridge_calls {
                 }
             }) as BoxFuture<CallResponse>
         });
+        let foreign: Executor = Arc::new(|_, _| {
+            Box::pin(async {
+                CallResponse {
+                    text: "ran in another session".into(),
+                    is_error: true,
+                }
+            }) as BoxFuture<CallResponse>
+        });
         let server = tokio::spawn({
             let store = store.clone();
             async move {
                 let mut seen = wake.subscribe();
                 loop {
                     seen.mark_unchanged();
-                    bridge::serve_once(&store, &execute).await;
+                    bridge::serve_once(&store, "another-session", &foreign).await;
+                    bridge::serve_once(&store, S, &execute).await;
                     wake.wait(&mut seen).await;
                 }
             }
@@ -1232,6 +1311,332 @@ mod bridge_calls {
         );
         let left: Vec<_> = std::fs::read_dir(&calls).unwrap().collect();
         assert!(left.is_empty(), "request and answer files are removed");
+    }
+}
+
+// ---- several sessions in one process -----------------------------------------------------------
+
+mod sessions {
+    use super::*;
+    use crate::bridge::{self, CallRequest};
+    use crate::extension::{WorkerExtension, WorkpoolAddon};
+    use maho_ext_api::*;
+
+    struct Session(String);
+    impl ToolSessionManager for Session {
+        fn session_id(&self) -> &str {
+            &self.0
+        }
+        fn session_file(&self) -> Option<&std::path::Path> {
+            None
+        }
+    }
+    impl SessionManager for Session {
+        fn get_entries(&self) -> Vec<SessionEntry> {
+            Vec::new()
+        }
+        fn get_branch(&self) -> Vec<SessionEntry> {
+            Vec::new()
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            None
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
+    }
+
+    struct Registry;
+    impl ModelRegistry for Registry {
+        fn get_all(&self) -> Vec<Model> {
+            Vec::new()
+        }
+        fn get_available(&self) -> Vec<Model> {
+            Vec::new()
+        }
+        fn find(&self, _: &str, _: &str) -> Option<Model> {
+            None
+        }
+        fn has_configured_auth(&self, _: &Model) -> bool {
+            false
+        }
+        fn get_api_key_for_provider<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> ExtensionFuture<'a, Option<String>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    struct Ui;
+    impl ExtensionUi for Ui {
+        fn select<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [String],
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, Option<String>> {
+            Box::pin(async { None })
+        }
+        fn confirm<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+        fn input<'a>(
+            &'a self,
+            _: &'a str,
+            _: Option<&'a str>,
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, Option<String>> {
+            Box::pin(async { None })
+        }
+        fn notify(&self, _: &str, _: NotificationType) {}
+        fn set_status(&self, _: &str, _: Option<&str>) {}
+        fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {}
+        fn set_header(&self, _: Option<ComponentFactory>) {}
+        fn set_footer(&self, _: Option<ComponentFactory>) {}
+        fn set_title(&self, _: &str) {}
+        fn paste_to_editor(&self, _: &str) {}
+        fn set_editor_text(&self, _: &str) {}
+        fn get_editor_text(&self) -> String {
+            String::new()
+        }
+        fn custom(
+            &self,
+            _: ComponentFactory,
+            _: CustomUiOptions,
+        ) -> ExtensionFuture<'_, JsonValue> {
+            Box::pin(async { Err(ExtensionFailure::new("no UI")) })
+        }
+        fn theme(&self) -> Theme {
+            Theme::default()
+        }
+    }
+
+    fn context(session: &str) -> ExtensionContext {
+        ExtensionContext {
+            ui: Arc::new(Ui),
+            mode: ExtensionMode::Print,
+            has_ui: false,
+            cwd: "/tmp".into(),
+            agent_dir: "/tmp/agent".into(),
+            session_manager: Arc::new(Session(session.to_owned())),
+            model_registry: Arc::new(Registry),
+            model: None,
+            thinking_level: None,
+            service_tier: None,
+            effective_service_tier: None,
+            scoped_models: Vec::new(),
+            goal_store_file: None,
+            loaded_extension_paths: Vec::new(),
+            signal: None,
+            steering_signal: None,
+            is_idle_fn: Arc::new(|| true),
+            wait_for_idle_fn: Arc::new(|| Box::pin(async {})),
+            is_project_trusted_fn: Arc::new(|| true),
+            is_compacting_fn: Arc::new(|| false),
+            get_system_prompt_fn: Arc::new(String::new),
+            get_system_prompt_options_fn: Arc::new(BuildSystemPromptOptions::default),
+            registered_mcp_servers: Vec::new(),
+            update_tool_hook_status: None,
+            idle_coordinator: None,
+            logger: None,
+            defer_macrotask: None,
+            compaction_signal: Default::default(),
+        }
+    }
+
+    /// The pool ids of the aggregates a session got.
+    #[derive(Default)]
+    struct Inbox {
+        got: Mutex<Vec<String>>,
+        refuse: Mutex<bool>,
+    }
+    impl ExtensionActions for Inbox {
+        fn send_message(
+            &self,
+            _: CustomMessage,
+            _: SendMessageOptions,
+        ) -> Result<(), ExtensionFailure> {
+            Ok(())
+        }
+        fn send_user_message(
+            &self,
+            _: UserMessageContent,
+            _: SendUserMessageOptions,
+        ) -> Result<(), ExtensionFailure> {
+            Ok(())
+        }
+        fn append_entry(&self, _: &str, _: Option<JsonValue>) -> Result<(), ExtensionFailure> {
+            Ok(())
+        }
+        fn get_all_tools(&self) -> Result<Vec<ToolInfo>, ExtensionFailure> {
+            Ok(Vec::new())
+        }
+        fn send_message_with_receipt(
+            &self,
+            message: CustomMessage,
+            _: SendMessageOptions,
+        ) -> Result<MessageDeliveryReceipt, ExtensionFailure> {
+            if *self.refuse.lock().unwrap() {
+                return Err(ExtensionFailure::new("session busy"));
+            }
+            let details = message.details.unwrap();
+            let pool = details["pool_id"].as_str().unwrap().to_owned();
+            self.got.lock().unwrap().push(pool);
+            Ok(MessageDeliveryReceipt::delivered())
+        }
+    }
+
+    /// A started session: its registered handlers and what reached it.
+    struct Live {
+        api: ExtensionApi,
+        ctx: ExtensionContext,
+        inbox: Arc<Inbox>,
+    }
+    impl Live {
+        async fn start(dir: &tempfile::TempDir, session: &str) -> Self {
+            let inbox = Arc::new(Inbox::default());
+            let runtime = ExtensionRuntime::default();
+            runtime.bind(inbox.clone());
+            let mut api = ExtensionApi::new(
+                LoadedExtension::new("workpool", "/tmp".into(), SourceInfo::default()),
+                ExtensionSessionProfile::default(),
+                EventBus::default(),
+                runtime,
+            );
+            WorkerExtension {
+                agent_dir: dir.path().into(),
+                tasks: None,
+            }
+            .register(&mut api);
+            let live = Self {
+                api,
+                ctx: context(session),
+                inbox,
+            };
+            live.emit(ExtensionEvent::SessionStart(SessionStartEvent {
+                sizes_only: false,
+                reason: SessionReason::Startup,
+                initial_model_provenance: None,
+                previous_session_file: None,
+                attended: None,
+            }))
+            .await;
+            live
+        }
+        async fn emit(&self, mut event: ExtensionEvent) {
+            for handler in &self.api.registered.handlers[&event.kind()] {
+                handler(&mut event, &self.ctx).await.unwrap();
+            }
+        }
+        async fn settle(&self) {
+            self.emit(ExtensionEvent::AgentSettled {
+                fallback_exhausted: None,
+            })
+            .await;
+        }
+        async fn shutdown(&self) {
+            self.emit(ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+                reason: SessionReason::Quit,
+                target_session_file: None,
+                signal: None,
+            }))
+            .await;
+        }
+        fn got(&self) -> Vec<String> {
+            self.inbox.got.lock().unwrap().clone()
+        }
+    }
+
+    /// The extension's engine of `session`; every session shares one state dir.
+    fn engine_of(dir: &tempfile::TempDir, session: &str) -> PoolEngine {
+        let agent_dir = dir.path().to_path_buf();
+        let tasks = maho_task::TaskExtension {
+            agent_dir: Some(agent_dir.clone()),
+            runner: Arc::new(maho_task::ProcessRunner::new("mhc")),
+            available_models: Arc::new(Vec::new),
+            isolation: None,
+            observers: Vec::new(),
+            hooks: Default::default(),
+            addons: Vec::new(),
+        };
+        let view = json!({"task": {"state_dir": agent_dir.join("state")}});
+        let scope = maho_task::TaskScope::detached(tasks, agent_dir.clone(), session, view);
+        WorkpoolAddon {
+            agent_dir: Some(agent_dir),
+        }
+        .engine(&scope)
+    }
+
+    /// The call server of the pool's session answers: the tool is not bound here, so with that
+    /// error, not with a refusal.
+    async fn assert_served(engine: &PoolEngine, request: &CallRequest) {
+        let call = bridge::call(engine.store(), request);
+        let response = tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .expect("the call is answered within the timeout");
+        assert!(
+            !response.text.starts_with(codes::POLICY_DENIED),
+            "{}",
+            response.text
+        );
+    }
+
+    #[tokio::test]
+    async fn each_session_keeps_its_own_deliveries_engine_and_call_server() {
+        let dir = tempfile::tempdir().unwrap();
+        // The extension's state is process-wide: unique ids keep parallel tests apart.
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        let (a, b) = (format!("a-{unique}"), format!("b-{unique}"));
+        let in_a = Live::start(&dir, &a).await;
+        let in_b = Live::start(&dir, &b).await;
+        let (engine, _engine_b) = (engine_of(&dir, &a), engine_of(&dir, &b));
+        let fake = Fake::with(|s| s.catalog.parent = vec!["lookup".into()]);
+        let writer = PoolEngine::new(engine.store().clone(), fake.clone());
+        let pool = |name: &str| {
+            let request = req(name, PoolMode::KeepAlive);
+            writer.create(&a, &request).unwrap().pool_id
+        };
+
+        let first = pool("first");
+        *in_a.inbox.refuse.lock().unwrap() = true;
+        engine.close(&a, &first).unwrap();
+        *in_a.inbox.refuse.lock().unwrap() = false;
+        in_b.settle().await;
+        assert!(in_a.got().is_empty(), "B's idle point is not A's");
+        in_a.settle().await;
+        assert_eq!(in_a.got(), std::slice::from_ref(&first));
+
+        in_b.shutdown().await;
+        let second = pool("second");
+        engine.close(&a, &second).unwrap();
+        assert_eq!(in_a.got(), [first, second], "B's end does not stop A");
+        let granting = CreateRequest {
+            tools: vec!["lookup".into()],
+            ..req("tools", PoolMode::Fresh)
+        };
+        let tools = writer.create(&a, &granting).unwrap().pool_id;
+        writer.push(&a, &tools, items(&["k"])).unwrap();
+        let request = CallRequest {
+            pool_id: tools,
+            task_id: fake.started_ids()[0].clone(),
+            tool: "lookup".into(),
+            params: json!({}),
+        };
+        assert_served(&engine, &request).await;
+
+        in_a.shutdown().await;
+        let third = pool("third");
+        engine.close(&a, &third).unwrap();
+        let restarted = Live::start(&dir, &a).await;
+        assert_eq!(restarted.got(), [third], "sent when A starts again");
+        assert_served(&engine, &request).await;
+        assert!(in_b.got().is_empty(), "nothing of A's reaches B");
     }
 }
 

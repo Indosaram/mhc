@@ -117,6 +117,31 @@ pub struct ManifestBackgroundSession {
     pub id: String,
     pub command: String,
     pub started_at_ms: f64,
+    /// The status it ended with (`notify::exit_status`); absent while it runs. An ended session stays
+    /// here until the model has its completion notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+}
+/// What restores found gone for good and the model has not been told yet. The watches and sessions
+/// themselves are off the manifest by then, so this is the only record of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnreportedRestore {
+    pub monitors: Vec<crate::restore_digest::MonitorRestoreResult>,
+    pub background_sessions: Vec<crate::restore_digest::BackgroundRestoreResult>,
+}
+impl UnreportedRestore {
+    pub fn is_empty(&self) -> bool {
+        self.monitors.is_empty() && self.background_sessions.is_empty()
+    }
+}
+/// A report the manifest owes the model, dropped once a delivery receipt says the model has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwedReport {
+    /// The end of the background session with this id.
+    BackgroundExit(String),
+    /// All of `TerminalManifest::unreported`: one restore digest names every entry.
+    Restore,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,6 +150,8 @@ pub struct TerminalManifest {
     pub session_id: String,
     pub monitors: Vec<ManifestMonitor>,
     pub background_sessions: Vec<ManifestBackgroundSession>,
+    #[serde(default, skip_serializing_if = "UnreportedRestore::is_empty")]
+    pub unreported: UnreportedRestore,
     pub updated_at: f64,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

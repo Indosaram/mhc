@@ -1,4 +1,4 @@
-//! F3-b/F3-b2 live QA: a monitor wake refused below the retry cap is delivered; one refused past the cap is dropped.
+//! F3-b/F3-b2 live QA: a refused monitor wake is retried until the host takes it, less often once it was refused past the cap.
 use maho_ext_api::MessageDeliveryReceipt;
 use maho_ext_terminal::monitor_notify::{
     MonitorAdmission, MonitorInjection, MonitorNotifier, MonitorSendResult,
@@ -72,30 +72,25 @@ async fn main() {
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
     println!("PASS F3-b: refusals below the cap still end in delivery");
 
-    let (send, attempts, accepted) = sender(usize::MAX);
+    let past_cap = MONITOR_DELIVERY_ATTEMPTS as usize + 1;
+    let (send, attempts, accepted) = sender(past_cap);
     let notifier = MonitorNotifier::with_pacing(settings, || true, None, None, send, None);
+    let started = tokio::time::Instant::now();
     notifier
-        .notify_event(line("qa-b2", "dropped after the cap"))
+        .notify_event(line("qa-b2", "survives the cap"))
         .expect("queue the wake");
-    wait_until(|| attempts.load(Ordering::SeqCst) >= MONITOR_DELIVERY_ATTEMPTS as usize).await;
-    // Advance several retry windows: a still-scheduled retry would fire here, so an unchanged
-    // attempt count proves the wake was dropped rather than merely paused.
-    tokio::time::advance(std::time::Duration::from_secs_f64(
-        retry_window_ms * 3.0 / 1000.0,
-    ))
-    .await;
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    wait_until(|| accepted.load(Ordering::SeqCst) > 0).await;
+    let waited_ms = started.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "F3-b2 attempts={} accepted={}",
+        "F3-b2 attempts={} accepted={} waited_ms={waited_ms}",
         attempts.load(Ordering::SeqCst),
         accepted.load(Ordering::SeqCst)
     );
-    assert_eq!(
-        attempts.load(Ordering::SeqCst),
-        MONITOR_DELIVERY_ATTEMPTS as usize
+    assert_eq!(attempts.load(Ordering::SeqCst), past_cap + 1);
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    assert!(
+        waited_ms > retry_window_ms * (past_cap + 1) as f64,
+        "the retries past the cap back off"
     );
-    assert_eq!(accepted.load(Ordering::SeqCst), 0);
-    println!("PASS F3-b2: retries stop at the cap and the wake is not delivered later");
+    println!("PASS F3-b2: refusals past the cap only slow the retries; the wake still lands");
 }

@@ -21669,11 +21669,8 @@ async fn busy_extension_compaction_waits_for_admission_and_applies() {
     );
 }
 
-/// Queues one task-result wake behind a running compaction, where it rides the native queue.
-fn queue_wake_behind_compaction(
-    session: &AgentSession,
-    text: &str,
-) -> maho_ext_api::MessageDeliveryReceipt {
+/// Sends one task-result wake; behind a running compaction it rides the native queue.
+fn send_task_wake(session: &AgentSession, text: &str) -> maho_ext_api::MessageDeliveryReceipt {
     maho_ext_api::ExtensionActions::send_message_with_receipt(
         &SessionExtensionActions(Arc::downgrade(&session.inner)),
         maho_ext_api::CustomMessage {
@@ -21700,8 +21697,8 @@ async fn a_cleared_wake_reaches_the_model_once_after_the_next_prompt() {
     let signal = actions.begin_compaction(maho_ext_api::BeginCompactionOptions {
         reason: maho_ext_api::CompactionReason::Extension,
     });
-    let receipts = ["job one finished", "job two finished"]
-        .map(|text| queue_wake_behind_compaction(&session, text));
+    let receipts =
+        ["job one finished", "job two finished"].map(|text| send_task_wake(&session, text));
 
     // When Esc clears the queue before the model read either wake
     session.clear_queue(true);
@@ -21751,6 +21748,39 @@ async fn a_cleared_wake_reaches_the_model_once_after_the_next_prompt() {
 }
 
 #[tokio::test]
+async fn a_wake_sent_while_the_session_shuts_down_is_kept_and_starts_no_turn() {
+    let session = retry_session(Vec::new(), 0);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:last-words>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    let sender = session.clone();
+    let receipts = Arc::new(Mutex::new(Vec::new()));
+    let sent = Arc::clone(&receipts);
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionShutdown,
+        vec![Arc::new(move |_, _| {
+            lock(&sent).push(send_task_wake(&sender, "last lines"));
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    session.emit_session_shutdown_for_quit(false).await;
+    assert_eq!(lock(&receipts)[0].outcome(), Some(Ok(())));
+    assert_eq!(session.engine_turn_hold.lock().notice_count(), 1);
+    assert!(!session.is_streaming() && session.messages().is_empty());
+    session.dispose().await;
+}
+
+#[tokio::test]
 async fn a_wake_queued_at_disposal_is_persisted_for_the_next_process() {
     use maho_ext_api::ExtensionContextActions;
     let session = retry_session(Vec::new(), 0);
@@ -21758,7 +21788,7 @@ async fn a_wake_queued_at_disposal_is_persisted_for_the_next_process() {
     let _signal = actions.begin_compaction(maho_ext_api::BeginCompactionOptions {
         reason: maho_ext_api::CompactionReason::Extension,
     });
-    let receipt = queue_wake_behind_compaction(&session, "job finished");
+    let receipt = send_task_wake(&session, "job finished");
     session.dispose().await;
     assert_eq!(receipt.outcome(), Some(Ok(())));
     let entries = session.with_session_manager(|manager| manager.entries());

@@ -140,7 +140,8 @@ get a yield-only view.
 - `aggregate` state is stored before delivery (`accepted: true`), set to `delivered: true` when the
   host confirms the message was written, and reset to `accepted: false` on a reported failure.
   A reported failure is surfaced as a pool event; the next delivery attempt happens only at the
-  next flush point (a repeated `close` or the next session start), with no timer-driven attempts.
+  next flush point (a repeated `close`, the next time the parent session's agent settles, or the next
+  session start), with no timer-driven attempts.
   On the next session start an accepted-but-unconfirmed aggregate is delivered again once. A
   confirmed aggregate is never sent twice.
 

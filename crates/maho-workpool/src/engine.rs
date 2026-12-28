@@ -68,8 +68,8 @@ pub struct CreateRequest {
 enum Flush {
     /// A state change (yield, run end, release): sends a first aggregate only.
     Auto,
-    /// A repeated `close`: also retries one whose delivery was reported failed.
-    Close,
+    /// A repeated `close` or an idle point: also retries one the host refused.
+    Retry,
     /// Session start: also redelivers an accepted, unconfirmed one (once).
     Start,
 }
@@ -83,6 +83,9 @@ struct Runtime {
     watching: HashSet<String>,
     /// Pools whose aggregate delivery is awaiting the host's answer in this process.
     in_flight: HashSet<String>,
+    /// Pool -> parent session of each aggregate the host refused or whose record could not be
+    /// written before the send; the next idle point of that session sends it again.
+    refused: HashMap<String, String>,
 }
 
 struct Inner {
@@ -529,7 +532,7 @@ impl PoolEngine {
             }
             record
         };
-        self.maybe_deliver(pool_id, Flush::Close);
+        self.maybe_deliver(pool_id, Flush::Retry);
         Ok(record)
     }
 
@@ -1079,18 +1082,28 @@ impl PoolEngine {
             let ready = record.status == PoolStatus::Closing
                 && record.all_terminal()
                 && !self.is_held(&record.parent_session);
-            let in_flight = lock(&self.inner.runtime).in_flight.contains(pool_id);
+            let (in_flight, refused) = {
+                let runtime = lock(&self.inner.runtime);
+                (
+                    runtime.in_flight.contains(pool_id),
+                    runtime.refused.contains_key(pool_id),
+                )
+            };
             let send = ready
                 && !in_flight
                 && match &record.aggregate {
                     Some(a) if a.generation == record.generation && a.delivered => false,
                     Some(a) if a.generation == record.generation && a.accepted => {
-                        flush == Flush::Start
+                        // `refused` knows better than a record whose reset could not be written.
+                        flush == Flush::Start || (refused && flush == Flush::Retry)
                     }
                     Some(a) if a.generation == record.generation => flush != Flush::Auto,
                     _ => true,
                 };
             if !send {
+                if record.status == PoolStatus::Cancelled {
+                    lock(&self.inner.runtime).refused.remove(pool_id);
+                }
                 if folded && let Err(error) = self.commit(&mut record) {
                     maho_ext_api::diagnostic(&format!("workpool: {error}"));
                 }
@@ -1101,12 +1114,18 @@ impl PoolEngine {
                 delivered: false,
                 accepted: true,
             });
-            if self.commit(&mut record).is_err() {
+            if let Err(error) = self.commit(&mut record) {
+                maho_ext_api::diagnostic(&format!("workpool: {error}"));
+                lock(&self.inner.runtime)
+                    .refused
+                    .insert(pool_id.to_owned(), record.parent_session);
                 return;
             }
-            lock(&self.inner.runtime)
-                .in_flight
-                .insert(pool_id.to_owned());
+            {
+                let mut runtime = lock(&self.inner.runtime);
+                runtime.refused.remove(pool_id);
+                runtime.in_flight.insert(pool_id.to_owned());
+            }
             (
                 record.parent_session.clone(),
                 record.generation,
@@ -1137,8 +1156,8 @@ impl PoolEngine {
         generation: u64,
         outcome: Result<(), String>,
     ) {
-        lock(&self.inner.runtime).in_flight.remove(pool_id);
         {
+            // Recorded and released under one lock: no flush point sees the pool in between.
             let _io = lock(&self.inner.io);
             if let Ok(Some(mut record)) = self.inner.store.load(pool_id)
                 && let Some(aggregate) = record.aggregate.as_mut()
@@ -1152,6 +1171,13 @@ impl PoolEngine {
                     maho_ext_api::diagnostic(&format!("workpool: {error}"));
                 }
             }
+            let mut runtime = lock(&self.inner.runtime);
+            runtime.in_flight.remove(pool_id);
+            if outcome.is_err() {
+                runtime
+                    .refused
+                    .insert(pool_id.to_owned(), session.to_owned());
+            }
         }
         let event = match outcome {
             Ok(()) => PoolEvent::AggregateDelivered {
@@ -1160,7 +1186,7 @@ impl PoolEngine {
             },
             Err(reason) => {
                 if let Some(host) = &self.inner.host {
-                    host.notice(session, &format!("workpool {pool_id}: the aggregate could not be delivered ({reason}); it is retried on the next close or session start"));
+                    host.notice(session, &format!("workpool {pool_id}: the aggregate could not be delivered ({reason}); it is retried when the session is next idle"));
                 }
                 PoolEvent::AggregateFailed {
                     pool_id: pool_id.to_owned(),
@@ -1170,6 +1196,19 @@ impl PoolEngine {
             }
         };
         self.emit(vec![event]);
+    }
+
+    /// An idle point of `session`: sends every aggregate the host refused again (spec §7).
+    pub fn idle(&self, session: &str) {
+        let refused: Vec<String> = lock(&self.inner.runtime)
+            .refused
+            .iter()
+            .filter(|(_, parent)| *parent == session)
+            .map(|(pool_id, _)| pool_id.clone())
+            .collect();
+        for pool_id in refused {
+            self.maybe_deliver(&pool_id, Flush::Retry);
+        }
     }
 
     // ---- restart, pause, shutdown -------------------------------------------------------------

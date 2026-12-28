@@ -6,8 +6,10 @@
 //! - [`WorkerExtension`] runs in every session: in a pool worker process (found through
 //!   [`WorkerIndex`] from `MHC_TASK_ROOT_SESSION` + `MHC_TASK_ID`) it registers the yield-only
 //!   `workpool` view and proxies for the pool's extra tools; in a parent session it reattaches
-//!   pools at session start, holds them on user stop, releases them on resume, stops dispatch at
-//!   shutdown, and serves extra-tool calls from workers.
+//!   pools at session start, holds them on user stop, releases them on resume, sends refused
+//!   aggregates again when the agent settles, stops dispatch at shutdown, and serves extra-tool
+//!   calls from workers. Several sessions can run in one process: each has its own runtime,
+//!   engines and call server.
 use crate::bridge::{self, CallRequest, CallResponse};
 use crate::engine::{AGGREGATE_MESSAGE_TYPE, PoolEngine};
 use crate::handles::PoolHandles;
@@ -38,26 +40,40 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The live parent runtime of this process: message sender, tool lister and executor.
+/// A live parent session of this process: message sender, tool lister and executor.
 #[derive(Clone)]
 struct ParentRuntime {
     api: Arc<ExtensionApi>,
 }
 
-static RUNTIME: Mutex<Option<ParentRuntime>> = Mutex::new(None);
-static ENGINES: Mutex<Option<HashMap<PathBuf, PoolEngine>>> = Mutex::new(None);
-/// One workpool eval handle host per engine, so snapshot revisions persist across calls.
-static HANDLES: Mutex<Option<HashMap<PathBuf, Arc<PoolHandles>>>> = Mutex::new(None);
+/// An engine's task state dir and the session whose pools it runs. Sessions can share a state dir
+/// (`task.state_dir`), never an engine.
+type EngineKey = (PathBuf, String);
 
-fn runtime() -> Option<ParentRuntime> {
-    lock(&RUNTIME).clone()
+/// By session id, from session start to shutdown.
+static RUNTIMES: Mutex<Option<HashMap<String, ParentRuntime>>> = Mutex::new(None);
+static ENGINES: Mutex<Option<HashMap<EngineKey, PoolEngine>>> = Mutex::new(None);
+/// One workpool eval handle host per engine, so snapshot revisions persist across calls.
+static HANDLES: Mutex<Option<HashMap<EngineKey, Arc<PoolHandles>>>> = Mutex::new(None);
+
+fn runtime(session: &str) -> Option<ParentRuntime> {
+    lock(&RUNTIMES).as_ref()?.get(session).cloned()
 }
 
-fn engines() -> Vec<PoolEngine> {
+fn engine_key(scope: &TaskScope) -> EngineKey {
+    (
+        scope.manager().state().root.clone(),
+        scope.session_id().to_owned(),
+    )
+}
+
+fn engines(session: &str) -> Vec<PoolEngine> {
     lock(&ENGINES)
-        .as_ref()
-        .map(|m| m.values().cloned().collect())
-        .unwrap_or_default()
+        .iter()
+        .flatten()
+        .filter(|((_, owner), _)| owner == session)
+        .map(|(_, engine)| engine.clone())
+        .collect()
 }
 
 fn to_tool_result(outcome: ToolOutcome) -> ToolResult {
@@ -127,8 +143,8 @@ impl TaskHost {
         self.scope.manager()
     }
 
-    fn tool_specs(names: &[String]) -> Vec<ToolSpec> {
-        let Some(runtime) = runtime() else {
+    fn tool_specs(&self, names: &[String]) -> Vec<ToolSpec> {
+        let Some(runtime) = runtime(self.scope.session_id()) else {
             return Vec::new();
         };
         let Ok(all) = runtime.api.get_all_tools() else {
@@ -168,7 +184,7 @@ impl WorkerHost for TaskHost {
     }
 
     fn tool_catalog(&self, agent: &AgentSpec) -> ToolCatalog {
-        let all = runtime()
+        let all = runtime(self.scope.session_id())
             .and_then(|r| r.api.get_all_tools().ok())
             .unwrap_or_default();
         let parent: Vec<String> = all.iter().map(|t| t.name.clone()).collect();
@@ -212,7 +228,7 @@ impl WorkerHost for TaskHost {
     }
 
     fn tools_available(&self, tools: &[String]) -> bool {
-        let Some(runtime) = runtime() else {
+        let Some(runtime) = runtime(self.scope.session_id()) else {
             return false;
         };
         let Ok(all) = runtime.api.get_all_tools() else {
@@ -275,7 +291,7 @@ impl WorkerHost for TaskHost {
             state_dir: self.manager().state().root.clone(),
             pool_id: request.pool_id.clone(),
             task_id: record.id.clone(),
-            tools: Self::tool_specs(&request.tools),
+            tools: self.tool_specs(&request.tools),
         };
         if let Err(error) = self.index.write(&self.root_session, &entry) {
             maho_ext_api::diagnostic(&format!(
@@ -329,8 +345,8 @@ impl WorkerHost for TaskHost {
         Ok(())
     }
 
-    fn deliver(&self, _session: &str, text: String, details: Value, done: DeliveryDone) {
-        let Some(runtime) = runtime() else {
+    fn deliver(&self, session: &str, text: String, details: Value, done: DeliveryDone) {
+        let Some(runtime) = runtime(session) else {
             done(Err("no live session to deliver to".to_owned()));
             return;
         };
@@ -379,22 +395,22 @@ impl WorkpoolAddon {
         }
     }
 
-    /// The engine of the calling session's task state dir; created (and reattached) on first use.
+    /// The calling session's engine on its task state dir; created (and reattached) on first use.
     pub fn engine(&self, scope: &TaskScope) -> PoolEngine {
-        let root = scope.manager().state().root.clone();
+        let key = engine_key(scope);
         let engine = {
             let mut guard = lock(&ENGINES);
             let map = guard.get_or_insert_with(HashMap::new);
-            if let Some(engine) = map.get(&root) {
+            if let Some(engine) = map.get(&key) {
                 return engine.clone();
             }
             let host = Arc::new(TaskHost::new(scope.clone(), self.index(scope)));
-            let engine = PoolEngine::new(PoolStore::in_state_dir(&root), host);
-            map.insert(root, engine.clone());
+            let engine = PoolEngine::new(PoolStore::in_state_dir(&key.0), host);
+            map.insert(key, engine.clone());
             engine
         };
         engine.reattach(scope.session_id());
-        start_call_server(&engine);
+        start_call_server(&engine, scope.session_id());
         engine
     }
 }
@@ -443,25 +459,30 @@ impl TaskAddon for WorkpoolAddon {
             return None;
         }
         let engine = self.engine(scope);
-        let root = scope.manager().state().root.clone();
+        let key = engine_key(scope);
         let mut guard = lock(&HANDLES);
         let handles = guard
             .get_or_insert_with(HashMap::new)
-            .entry(root)
+            .entry(key)
             .or_insert_with(|| Arc::new(PoolHandles::new(engine)));
         Some(Arc::clone(handles) as SharedEvalHandleHost)
     }
 }
 
-/// Serves extra-tool calls from workers while this process owns granting pools.
-fn start_call_server(engine: &PoolEngine) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+/// Serves extra-tool calls from the workers of `session`'s pools, in that session, until it shuts
+/// down. Its next start brings a new runtime and starts a new server.
+fn start_call_server(engine: &PoolEngine, session: &str) {
+    let (Ok(handle), Some(parent)) = (tokio::runtime::Handle::try_current(), runtime(session))
+    else {
         return;
     };
     let store = engine.store().clone();
-    let execute: bridge::Executor = Arc::new(|name: String, params: Value| {
+    let session = session.to_owned();
+    let owner = session.clone();
+    let execute: bridge::Executor = Arc::new(move |name: String, params: Value| {
+        let runtime = runtime(&owner);
         Box::pin(async move {
-            let Some(runtime) = runtime() else {
+            let Some(runtime) = runtime else {
                 return CallResponse {
                     text: format!("{}: the parent session is gone", codes::TOOLS_UNAVAILABLE),
                     is_error: true,
@@ -530,7 +551,7 @@ fn start_call_server(engine: &PoolEngine) {
         let mut records_changed = true;
         let mut scanned_at = std::time::Instant::now();
         loop {
-            if runtime().is_none() {
+            if runtime(&session).is_none_or(|live| !Arc::ptr_eq(&live.api, &parent.api)) {
                 return;
             }
             if records_changed || scanned_at.elapsed() >= bridge::GRANT_RECHECK {
@@ -550,7 +571,7 @@ fn start_call_server(engine: &PoolEngine) {
             }
             if granting {
                 calls_seen.mark_unchanged();
-                bridge::serve_once(&store, &execute).await;
+                bridge::serve_once(&store, &session, &execute).await;
             }
             records_changed =
                 bridge::wait_for_work(&calls, &mut calls_seen, &records, &mut records_seen).await;
@@ -601,14 +622,14 @@ impl Extension for WorkerExtension {
             register_worker_tools(api, entry);
             return;
         }
-        *lock(&RUNTIME) = Some(ParentRuntime {
+        let parent = ParentRuntime {
             api: Arc::new(ExtensionApi::new(
                 api.registered.clone(),
                 api.profile.clone(),
                 api.events.clone(),
                 api.runtime.clone(),
             )),
-        });
+        };
         let start = self.clone();
         api.on(
             EventKind::SessionStart,
@@ -617,8 +638,14 @@ impl Extension for WorkerExtension {
                 let cwd = ctx.cwd.clone();
                 let project_trusted = ctx.is_project_trusted();
                 let start = start.clone();
+                let parent = parent.clone();
                 Box::pin(async move {
-                    let mut started = false;
+                    lock(&RUNTIMES)
+                        .get_or_insert_with(HashMap::new)
+                        .insert(session.clone(), parent);
+                    // Left by an earlier start of this session in this process: its shutdown
+                    // stopped them and their call servers.
+                    let earlier = engines(&session);
                     if let Some(tasks) = start.tasks.clone() {
                         let view = maho_config::load_native(&cwd, &maho_config::process_env()).view;
                         let settings = maho_task::TaskSettings::from_view(Some(&view));
@@ -631,25 +658,14 @@ impl Extension for WorkerExtension {
                             scope.set_project_trusted(project_trusted);
                             let addon = start.addon();
                             // `engine` reattaches a newly created engine itself.
-                            let known = lock(&ENGINES)
-                                .as_ref()
-                                .is_some_and(|m| m.contains_key(&scope.manager().state().root));
-                            let engine = tokio::task::spawn_blocking(move || addon.engine(&scope))
-                                .await
-                                .ok();
-                            if let (true, Some(engine)) = (known, engine) {
-                                let session = session.clone();
-                                let _ =
-                                    tokio::task::spawn_blocking(move || engine.reattach(&session))
-                                        .await;
-                            }
-                            started = true;
+                            let _ = tokio::task::spawn_blocking(move || addon.engine(&scope)).await;
                         }
                     }
-                    if !started {
-                        for engine in engines() {
-                            engine.reattach(&session);
-                        }
+                    for engine in earlier {
+                        start_call_server(&engine, &session);
+                        let session = session.clone();
+                        let _ =
+                            tokio::task::spawn_blocking(move || engine.reattach(&session)).await;
                     }
                     Ok(EventResult::None)
                 })
@@ -667,7 +683,7 @@ impl Extension for WorkerExtension {
                 };
                 Box::pin(async move {
                     if let Some((change, seq)) = change {
-                        for engine in engines() {
+                        for engine in engines(&session) {
                             match change.as_str() {
                                 "paused" => engine.hold(&session, seq),
                                 "resumed" => {
@@ -682,12 +698,25 @@ impl Extension for WorkerExtension {
             }),
         );
         api.on(
+            EventKind::AgentSettled,
+            Arc::new(|_event, ctx| {
+                let session = ctx.session_manager.session_id();
+                for engine in engines(session) {
+                    engine.idle(session);
+                }
+                Box::pin(async { Ok(EventResult::None) })
+            }),
+        );
+        api.on(
             EventKind::SessionShutdown,
-            Arc::new(|_event, _ctx| {
-                for engine in engines() {
+            Arc::new(|_event, ctx| {
+                let session = ctx.session_manager.session_id();
+                for engine in engines(session) {
                     engine.shutdown();
                 }
-                lock(&RUNTIME).take();
+                if let Some(runtimes) = lock(&RUNTIMES).as_mut() {
+                    runtimes.remove(session);
+                }
                 Box::pin(async { Ok(EventResult::None) })
             }),
         );

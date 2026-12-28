@@ -56,18 +56,20 @@ impl Outlet {
         let ids: Vec<String> = tasks.iter().map(|task| task.id.clone()).collect();
         let manager = self.manager.clone();
         receipt.on_settled(move |outcome| {
-            // A refused or dropped wake leaves the marker absent: the next start of this session
-            // delivers the results again.
-            if outcome.is_ok()
-                && let Some(manager) = manager.upgrade()
-            {
-                manager.mark_delivered(&ids);
+            if let Some(manager) = manager.upgrade() {
+                match outcome {
+                    Ok(()) => manager.mark_delivered(&ids),
+                    Err(_) => manager.refused(ids),
+                }
             }
         });
         Ok(())
     }
 
     fn report(&self, tasks: &[ChildCompletion], error: &str) {
+        if let Some(manager) = self.manager.upgrade() {
+            manager.refused(tasks.iter().map(|task| task.id.clone()));
+        }
         let _ = self.sender.append_entry(
             "task_delivery_error",
             Some(serde_json::json!({

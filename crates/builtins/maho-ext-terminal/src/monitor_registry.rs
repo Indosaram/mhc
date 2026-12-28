@@ -174,7 +174,12 @@ type MonitorSink = std::sync::Arc<dyn Fn(MonitorEvent) + Send + Sync>;
 #[derive(Default)]
 struct MonitorRouting {
     sink: Option<MonitorSink>,
+    /// What the notifier of the generation before a reload had not sent; it goes ahead of `pending`.
+    backlog: Option<crate::monitor_notify::MonitorBacklog>,
     pending: std::collections::VecDeque<MonitorEvent>,
+    /// Watches of an ending session ([MonitorRegistry::suspend]), and whether their restore repeats
+    /// their lines as well as their end. What it repeats is dropped.
+    suspended: std::collections::HashMap<String, bool>,
 }
 type RpcSourceSlot =
     std::sync::Arc<std::sync::OnceLock<crate::rpc_monitor_source::RpcMonitorSource>>;
@@ -226,6 +231,13 @@ impl MonitorRegistry {
         let emit = std::sync::Arc::new(move |event: MonitorEvent| {
             let sink = {
                 let mut routing = routing.lock().expect("monitor routing");
+                let left_to_restore = match &event {
+                    MonitorEvent::Line { id, .. } => routing.suspended.get(id) == Some(&true),
+                    MonitorEvent::Summary { id, .. } => routing.suspended.contains_key(id),
+                };
+                if left_to_restore {
+                    return;
+                }
                 if let Some(sink) = &routing.sink {
                     Some(sink.clone())
                 } else {
@@ -291,6 +303,17 @@ impl MonitorRegistry {
     }
     pub fn detach_delivery(&self) {
         self.delivery.lock().expect("monitor routing").sink = None;
+    }
+    /// Keeps a retired notifier's lines across a reload, for [Self::take_backlog].
+    pub fn keep_backlog(&self, backlog: crate::monitor_notify::MonitorBacklog) {
+        self.delivery.lock().expect("monitor routing").backlog = Some(backlog);
+    }
+    pub fn take_backlog(&self) -> Option<crate::monitor_notify::MonitorBacklog> {
+        self.delivery
+            .lock()
+            .expect("monitor routing")
+            .backlog
+            .take()
     }
     pub fn bind_delivery(&self, emit: impl Fn(MonitorEvent) + Send + Sync + 'static) {
         let sink: MonitorSink = std::sync::Arc::new(emit);
@@ -681,25 +704,29 @@ impl MonitorRegistry {
                 else {
                     return;
                 };
+                // Out of the snapshot before its last lines go out, like every other watch:
+                // `suspend` tells by that which ends are still to be sent.
+                let ended_snapshot = if settled {
+                    snapshots
+                        .lock()
+                        .expect("file snapshots")
+                        .shift_remove(&runtime_id)
+                } else {
+                    None
+                };
                 // The firing lines reach listeners before the ended event: a settle that both
                 // reports output and ends must not announce completion first.
                 for event in events {
                     emit(event);
                 }
-                if settled {
-                    let snapshot = snapshots
-                        .lock()
-                        .expect("file snapshots")
-                        .shift_remove(&runtime_id);
-                    if let Some(snapshot) = snapshot {
-                        emit_ended(
-                            &ended,
-                            &snapshot,
-                            file_settle_reason(summary.as_deref().unwrap_or("")),
-                            None,
-                            now_ms(),
-                        );
-                    }
+                if let Some(snapshot) = ended_snapshot {
+                    emit_ended(
+                        &ended,
+                        &snapshot,
+                        file_settle_reason(summary.as_deref().unwrap_or("")),
+                        None,
+                        now_ms(),
+                    );
                 }
                 publish_snapshot(&records, &snapshots, &rpc_slot, &transitions);
                 if settled {
@@ -903,6 +930,28 @@ impl MonitorRegistry {
         snapshot.extend(self.rpc.snapshots());
         snapshot
     }
+    /// The last snapshot of a session that is ending. The next start restores the watches of the
+    /// manifest written from it, or reports them gone, so their end is left to that from here on and
+    /// does not reach the model twice. So is what a file or rpc watch still finds: its restore compares
+    /// with the checkpoint and finds it again. A command's lines are in no checkpoint and still go out,
+    /// like the end of a watch that is not in the snapshot any more.
+    pub fn suspend(&self) -> Vec<MonitorSnapshotEntry> {
+        // Held across the snapshot, so a watch that ends right now is on exactly one side.
+        let mut routing = self.delivery.lock().expect("monitor routing");
+        let commands = self
+            .records
+            .lock()
+            .expect("monitor records")
+            .keys()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>();
+        let snapshot = self.snapshot();
+        routing.suspended = snapshot
+            .iter()
+            .map(|entry| (entry.id.clone(), !commands.contains(&entry.id)))
+            .collect();
+        snapshot
+    }
     pub fn pause(&self, ids: &[String]) -> Vec<String> {
         let mut records = self.records.lock().expect("monitor records");
         let mut paused = ids
@@ -1024,17 +1073,13 @@ impl MonitorRegistry {
                     publish_snapshot(&records,&files,&rpc_slot,&transitions);
                     while let Ok(chunk)=output.try_recv() {let current=*guard.lock().expect("runaway guard");for event in record.consume(&chunk,now_ms(),&current) {emit(event);}}
                     let (reason,exit_code)=match &result {Ok(exit)=>(if exit.timed_out {MonitorEndedReason::Timeout} else if exit.cancelled {MonitorEndedReason::Killed} else {MonitorEndedReason::Exit},exit.exit_code),Err(_)=>(MonitorEndedReason::Exit,None)};
-                    // A stream watch (`tail -F | grep`) that already delivered matches never exits on its own, so
-                    // reaching its deadline is the expected end, not a failure: settle it without a wake-up summary.
-                    // The ended event below still reports the timeout. A watch that matched nothing keeps the summary.
-                    let quiet=matches!(&result,Ok(exit) if exit.timed_out) && record.snapshot.fire_count.unwrap_or(0)>0;
-                    if quiet {record.dispose();} else {
-                        // A timed-out watch was KILLED by its own timeout_ms deadline; say so instead of a
-                        // passive "timed_out". The exit code is deliberately omitted in this branch: a
-                        // killed child's code is noise, and "killed at deadline" names the cause instead.
-                        let summary=match result {Ok(result)=>{let status=crate::tools::spawn::describe_exit(Some(&result)).unwrap_or_else(||"exited".to_owned());if result.timed_out {format!("watcher killed at deadline ({status})")} else {format!("watcher {status}{}",result.exit_code.map_or(String::new(),|code|format!(" (exit code {code})")))}},Err(error)=>format!("watcher error: {error}")};
-                        if let Some(event)=record.settle(summary,now_ms()) {emit(event);}
-                    }
+                    // Every end wakes the model, also the deadline of a watch that already delivered matches:
+                    // without the summary the model keeps waiting on a watch that is gone.
+                    // A timed-out watch was KILLED by its own timeout_ms deadline; say so instead of a
+                    // passive "timed_out". The exit code is deliberately omitted in this branch: a
+                    // killed child's code is noise, and "killed at deadline" names the cause instead.
+                    let summary=match result {Ok(result)=>{let status=crate::tools::spawn::describe_exit(Some(&result)).unwrap_or_else(||"exited".to_owned());if result.timed_out {format!("watcher killed at deadline ({status})")} else {format!("watcher {status}{}",result.exit_code.map_or(String::new(),|code|format!(" (exit code {code})")))}},Err(error)=>format!("watcher error: {error}")};
+                    if let Some(event)=record.settle(summary,now_ms()) {emit(event);}
                     emit_ended(&ended,&record.snapshot,reason,exit_code,now_ms());
                     return;
                 }
@@ -1157,6 +1202,76 @@ mod registry_tests {
         assert_eq!(events.len(), 100);
         assert!(matches!(&events[0],MonitorEvent::Line {line,..} if line=="5"));
         assert!(matches!(&events[99],MonitorEvent::Line {line,..} if line=="104"));
+    }
+    /// DOUBLE REPORT regression: the manifest of an ending session brings back the watches of its last
+    /// snapshot, so one that ends after it leaves that to its restore. What the restore does not
+    /// repeat still goes out: a command's lines, and the end of a watch that ended before.
+    #[tokio::test]
+    async fn a_watch_that_ends_after_the_last_snapshot_is_left_to_its_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("created");
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (ended_sender, mut ended) = tokio::sync::mpsc::unbounded_channel();
+        let mut registry = MonitorRegistry::new_with_ended(
+            move |event| {
+                sender.send(event).unwrap();
+            },
+            move |event| {
+                ended_sender.send(event).unwrap();
+            },
+        );
+        let (id, _) = registry
+            .register_persistent_file(
+                "created",
+                &path,
+                crate::terminal_manifest_model::FileEvent::Create,
+            )
+            .unwrap();
+        registry.seed_command_for_test(
+            "bash_1",
+            CommandMonitor::new(
+                MonitorSnapshotEntry {
+                    id: "bash_1".to_owned(),
+                    ..Default::default()
+                },
+                None,
+            ),
+        );
+        let suspended = registry.suspend();
+        assert_eq!(
+            suspended
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["bash_1", id.as_str()]
+        );
+        std::fs::write(&path, b"ready").unwrap();
+        // The ended event comes after the watch's line and summary.
+        let end = tokio::time::timeout(std::time::Duration::from_secs(10), ended.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(end.id, id);
+        assert!(events.try_recv().is_err());
+        let line = |id: &str| MonitorEvent::Line {
+            id: id.to_owned(),
+            description: "watch".to_owned(),
+            line: "printed".to_owned(),
+            human_input: false,
+        };
+        let summary = |id: &str| MonitorEvent::Summary {
+            id: id.to_owned(),
+            description: "watch".to_owned(),
+            summary: "watcher completed".to_owned(),
+        };
+        // A watch leaves the snapshot before its summary goes out, so `bash_2` was not in it.
+        for event in [line("bash_1"), summary("bash_1"), summary("bash_2")] {
+            (registry.emit)(event);
+        }
+        assert_eq!(events.try_recv(), Ok(line("bash_1")));
+        assert_eq!(events.try_recv(), Ok(summary("bash_2")));
+        assert!(events.try_recv().is_err());
+        registry.dispose();
     }
     #[tokio::test]
     async fn snapshot_preserves_registration_order_beyond_nine_file_ids() {
@@ -1591,7 +1706,7 @@ mod registry_tests {
         runtime.dispose().unwrap();
     }
     #[tokio::test]
-    async fn deadline_after_delivered_lines_ends_without_a_wake_summary() {
+    async fn deadline_after_delivered_lines_still_wakes_with_a_summary() {
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let (ended_sender, mut ended) = tokio::sync::mpsc::unbounded_channel();
         let mut registry = MonitorRegistry::new_with_ended(
@@ -1628,6 +1743,14 @@ mod registry_tests {
             .unwrap()
             .unwrap();
         assert!(matches!(line,MonitorEvent::Line {line,..} if line=="ready"));
+        let end = tokio::time::timeout(std::time::Duration::from_secs(60), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&end,MonitorEvent::Summary {summary,..} if summary=="watcher killed at deadline (timed_out)"),
+            "{end:?}"
+        );
         let event = tokio::time::timeout(std::time::Duration::from_secs(60), ended.recv())
             .await
             .unwrap()

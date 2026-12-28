@@ -35,6 +35,26 @@ tokio::task_local! {
     static NESTED_TOOL_QUEUE_HELD: bool;
     static HELD_COMMAND_SESSION: String;
 }
+/// Counts one shutdown emission in `closing`. A reload keeps the session, so its wakes are sent as usual.
+struct ClosingGuard(Option<AgentSession>);
+
+impl ClosingGuard {
+    fn new(session: &AgentSession, reason: maho_ext_api::SessionReason) -> Self {
+        Self((reason != maho_ext_api::SessionReason::Reload).then(|| {
+            session.closing.fetch_add(1, Ordering::SeqCst);
+            session.clone()
+        }))
+    }
+}
+
+impl Drop for ClosingGuard {
+    fn drop(&mut self) {
+        if let Some(session) = &self.0 {
+            session.closing.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Settles a custom message as undelivered when the task carrying it is dropped or returns early.
 struct UndeliveredGuard {
     pending: Option<(
@@ -1659,6 +1679,8 @@ pub struct AgentSessionInner {
     custody_run_id: Mutex<String>,
     /// Receipts of queued messages that wake the model; see `track_queued_wake_receipt`.
     queued_wakes: Mutex<Vec<maho_ext_api::MessageDeliveryReceipt>>,
+    /// Shutdown emissions under way (not a reload): a wake sent then goes to custody and starts no turn.
+    closing: std::sync::atomic::AtomicUsize,
     queued_custom_receipts: Mutex<
         Vec<(
             maho_agent::harness::messages::CustomMessage,
@@ -5755,6 +5777,7 @@ impl AgentSession {
                 custody_run_id: Mutex::new(uuid::Uuid::new_v4().to_string()),
                 queued_custom_receipts: Mutex::new(Vec::new()),
                 queued_wakes: Mutex::new(Vec::new()),
+                closing: std::sync::atomic::AtomicUsize::new(0),
                 pending_session_recoveries: Mutex::new(Vec::new()),
                 p8: Default::default(),
             }),
@@ -13569,6 +13592,7 @@ impl AgentSession {
         reason: maho_ext_api::SessionReason,
         target_session_file: Option<String>,
     ) {
+        let _closing = ClosingGuard::new(self, reason);
         let mut guard = self.extension_runner.lock().await.clone();
         if let Some(runner) = guard.as_mut() {
             let event = maho_ext_api::SessionShutdownEvent {
@@ -21644,6 +21668,14 @@ impl AgentSession {
                 return Ok(());
             }
         }
+        if options.trigger_turn
+            && self.closing.load(Ordering::SeqCst) > 0
+            && let Some(receipt) = &receipt
+        {
+            self.register_wake(&message, receipt);
+            self.settle_undelivered_receipt(&message, receipt, "the session is closing".to_owned());
+            return Ok(());
+        }
         {
             let mut settled_delivery = lock(&self.settled_delivery);
             if settled_delivery.active() {
@@ -23864,6 +23896,7 @@ impl AgentSession {
 
     /// Emit a `session_shutdown` event through the bound extension runner.
     pub async fn emit_session_shutdown(&self, reason: maho_ext_api::SessionReason) {
+        let _closing = ClosingGuard::new(self, reason);
         let mut guard = self.extension_runner.lock().await.clone();
         if let Some(runner) = guard.as_mut() {
             let event = maho_ext_api::SessionShutdownEvent {
@@ -23909,6 +23942,7 @@ impl AgentSession {
     /// senpi `emitSessionShutdownEvent(runner, {reason: "quit"}, {processExit})`: with `process_exit` the
     /// handlers share the total quit budget counted from this request (senpi#3711).
     pub async fn emit_session_shutdown_for_quit(&self, process_exit: bool) {
+        let _closing = ClosingGuard::new(self, maho_ext_api::SessionReason::Quit);
         let mut guard = self.extension_runner.lock().await.clone();
         if let Some(runner) = guard.as_mut() {
             let event = maho_ext_api::SessionShutdownEvent {
