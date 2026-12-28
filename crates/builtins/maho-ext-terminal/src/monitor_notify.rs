@@ -1,3 +1,4 @@
+use crate::monitor_backlog_file::BacklogFile;
 use crate::monitor_notify_format::{
     WAKE_BUDGET_PAUSE_NOTICE, build_wake_message, event_body, rendered_length,
 };
@@ -51,10 +52,49 @@ pub struct MonitorNotifier {
     task: tokio::task::JoinHandle<()>,
 }
 /// What a retired notifier still had queued, for the next notifier of the same monitors.
-#[derive(Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct MonitorBacklog {
-    events: Vec<MonitorEvent>,
-    overflow: indexmap::IndexMap<String, crate::monitor_overflow::MonitorOverflow>,
+    pub(crate) events: Vec<MonitorEvent>,
+    #[serde(with = "overflow_entries")]
+    pub(crate) overflow: indexmap::IndexMap<String, crate::monitor_overflow::MonitorOverflow>,
+}
+impl MonitorBacklog {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.events.is_empty() && self.overflow.is_empty()
+    }
+    /// Adds the lines of `later` behind these.
+    pub(crate) fn append(&mut self, later: Self) {
+        self.events.extend(later.events);
+        for (id, entry) in later.overflow {
+            let entry = match self.overflow.shift_remove(&id) {
+                Some(earlier) => crate::monitor_wake_undo::merge_deleted(earlier, entry),
+                None => entry,
+            };
+            self.overflow.insert(id, entry);
+        }
+    }
+}
+/// The overflow book as the list of its entries: each one names its monitor.
+mod overflow_entries {
+    use crate::monitor_overflow::MonitorOverflow;
+    use indexmap::IndexMap;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        entries: &IndexMap<String, MonitorOverflow>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(entries.values())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<IndexMap<String, MonitorOverflow>, D::Error> {
+        let entries = Vec::<MonitorOverflow>::deserialize(deserializer)?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| (entry.id.clone(), entry))
+            .collect())
+    }
 }
 enum NotifierAction {
     Event(MonitorEvent),
@@ -105,9 +145,11 @@ impl MonitorNotifier {
             None,
             std::sync::Arc::new(send),
             None,
+            None,
         )
     }
     /// `wakes_per_hour` and `spill_overflow` are upstream `MonitorNotifierDeps.wakesPerHour` / `spillOverflow`.
+    /// `file` keeps the lines the model does not have yet for a later process.
     pub fn with_pacing(
         settings: crate::settings::MonitorDeliverySettings,
         available: impl Fn() -> bool + Send + 'static,
@@ -115,6 +157,7 @@ impl MonitorNotifier {
         spill_overflow: Option<MonitorSpill>,
         send: MonitorSend,
         commit: Option<MonitorCommit>,
+        file: Option<std::sync::Arc<BacklogFile>>,
     ) -> Self {
         let (sender, task) = spawn_notifier_loop(
             settings,
@@ -123,6 +166,7 @@ impl MonitorNotifier {
             spill_overflow,
             send,
             commit,
+            file,
         );
         Self { sender, task }
     }
@@ -148,14 +192,12 @@ impl MonitorNotifier {
             .map_err(|error| error.to_string())
     }
     /// Stops the notifier and returns the lines it had not sent yet. A wake whose receipt is still
-    /// outstanding is not among them: the session holds that message and delivers it.
-    pub async fn retire(self) -> MonitorBacklog {
+    /// outstanding is not among them: the session holds that message and delivers it. `None` when the
+    /// loop already ended, on a stale context.
+    pub async fn retire(self) -> Option<MonitorBacklog> {
         let (reply, backlog) = tokio::sync::oneshot::channel();
-        match self.sender.send(NotifierAction::Retire(reply)) {
-            Ok(()) => backlog.await.unwrap_or_default(),
-            // The loop already ended, on a stale context.
-            Err(_) => MonitorBacklog::default(),
-        }
+        self.sender.send(NotifierAction::Retire(reply)).ok()?;
+        backlog.await.ok()
     }
     /// Sends everything still queued, at once, and stops the notifier: for a session that is
     /// ending, where neither a later pass nor a next notifier would send it.
@@ -226,8 +268,18 @@ fn deliver_checked(
             receipt: Some(receipt),
             pause_ids,
         }) => {
+            let kept = queue.keep_sent(&undo);
+            if let Some((file, id)) = kept.clone() {
+                receipt.on_settled(move |outcome| {
+                    // A failed wake goes back into the queue ([settle]).
+                    if outcome.is_ok() {
+                        file.recorded(id);
+                    }
+                });
+            }
             queue.hold_commit(PendingCommit {
                 wake,
+                kept,
                 undo,
                 pause_ids,
                 monitor_ids,
@@ -358,6 +410,9 @@ fn settle(
         }
         crate::notify::DeliveryOutcome::Failed(reason) => {
             queue.undo_wake(pending.undo);
+            if let Some((file, id)) = pending.kept {
+                file.taken_back(id);
+            }
             if queue.attempt_failed() {
                 back_off(
                     queue,
@@ -397,21 +452,23 @@ fn flush_all(
     };
     queue.retry_not_before = None;
     queue.rate_of = None;
-    while let Some(injection) = queue.flush(now, &settings) {
+    while let Some((injection, _, undo)) = queue.flush_with_checkpoint(now, &settings) {
+        // Not delivered, it stays in the file for the next start of the session.
+        let kept = queue.keep_sent(&undo);
         let monitor_ids = wake_monitor_ids(&injection.details).join(", ");
-        let settled = move |outcome: Result<(), String>| {
-            if let Err(reason) = outcome {
-                maho_ext_api::diagnostic(&format!(
-                    "monitor wake for {monitor_ids} was not delivered before its session ended: {reason}"
-                ));
-            }
+        let settled = move |outcome: Result<(), String>| match (outcome, kept) {
+            (Ok(()), Some((file, id))) => file.recorded(id),
+            (Ok(()), None) => {}
+            (Err(reason), _) => maho_ext_api::diagnostic(&format!(
+                "monitor wake for {monitor_ids} was not delivered before its session ended: {reason}"
+            )),
         };
         match (**send)(injection) {
-            Ok(admission) => {
-                if let Some(receipt) = admission.receipt {
-                    receipt.on_settled(settled);
-                }
-            }
+            Ok(MonitorAdmission {
+                receipt: Some(receipt),
+                ..
+            }) => receipt.on_settled(settled),
+            Ok(_) => settled(Ok(())),
             Err(error) => settled(Err(error)),
         }
     }
@@ -437,6 +494,7 @@ fn spawn_notifier_loop(
     spill_overflow: Option<MonitorSpill>,
     send: MonitorSend,
     commit: Option<MonitorCommit>,
+    file: Option<std::sync::Arc<BacklogFile>>,
 ) -> (
     tokio::sync::mpsc::UnboundedSender<NotifierAction>,
     tokio::task::JoinHandle<()>,
@@ -448,12 +506,17 @@ fn spawn_notifier_loop(
     let settled = sender.downgrade();
     let task = tokio::spawn(async move {
         let mut queue = MonitorDeliveryQueue::with_pacing(wakes_per_hour, spill_overflow);
+        queue.file = file;
         let mut deadline = None;
         let epoch = tokio::time::Instant::now();
         let after = |delay: f64| {
             tokio::time::Instant::now() + std::time::Duration::from_secs_f64(delay / 1000.0)
         };
         loop {
+            // One write for a burst: only once every waiting line is queued.
+            if receiver.is_empty() {
+                queue.keep();
+            }
             let action = if let Some(due) = deadline {
                 tokio::select! {action=receiver.recv()=>action,_=tokio::time::sleep_until(due)=>{
                     if !available() {queue.dispose();deadline=None;continue;}
@@ -496,6 +559,7 @@ fn spawn_notifier_loop(
                     }
                 }
                 Some(NotifierAction::Retire(reply)) => {
+                    queue.keep();
                     // A caller that stopped waiting has nobody left to hand the lines to.
                     let _ = reply.send(MonitorBacklog {
                         overflow: queue.overflow.snapshot(),
@@ -553,6 +617,8 @@ pub struct MonitorDeliveryQueue {
     /// Bumped by every `note_activity` (and so every `resume`): a wake undo rewinds the wake
     /// streak only if no activity was noted since the wake was taken.
     activity: u64,
+    /// Where the lines the model does not have yet are kept for a later process.
+    file: Option<std::sync::Arc<BacklogFile>>,
 }
 /// A wake handed to the host whose delivery receipt has not settled yet.
 ///
@@ -567,6 +633,8 @@ pub struct MonitorDeliveryQueue {
 /// diagnostic, so it can never resurrect lines into a disposed queue.
 struct PendingCommit {
     wake: u64,
+    /// Its place in the queue's file ([BacklogFile::sent]).
+    kept: Option<(std::sync::Arc<BacklogFile>, u64)>,
     /// What the wake took, recorded at take time, so a `Failed` settle can put back exactly that.
     undo: WakeUndo,
     pause_ids: Vec<String>,
@@ -630,6 +698,7 @@ impl MonitorDeliveryQueue {
             pending_commit: None,
             retry_attempts: 0,
             activity: 0,
+            file: None,
         }
     }
     pub fn dispose(&mut self) {
@@ -659,6 +728,25 @@ impl MonitorDeliveryQueue {
             last_wake: &mut self.last_wake,
             activity: self.activity,
         });
+    }
+    /// Writes the queue to its file. The lines beyond a wake's cap go to their own file first, as they
+    /// would with the wake: a later process has no watch to write them for.
+    fn keep(&mut self) {
+        let Some(file) = &self.file else {
+            return;
+        };
+        for id in self.overflow.ids() {
+            self.overflow.flush(&id);
+        }
+        file.keep(MonitorBacklog {
+            events: self.events.clone(),
+            overflow: self.overflow.snapshot(),
+        });
+    }
+    /// Keeps a wake just taken in the file until the session has it on record.
+    fn keep_sent(&self, undo: &WakeUndo) -> Option<(std::sync::Arc<BacklogFile>, u64)> {
+        let file = self.file.as_ref()?;
+        Some((file.clone(), file.sent(undo.carried())))
     }
     fn allocate_wake(&mut self) -> u64 {
         let wake = self.next_wake_id;
@@ -1218,6 +1306,7 @@ mod tests {
             Some(std::sync::Arc::new(move |ids: &[String]| {
                 committed.send(ids.to_vec()).expect("commit receiver");
             })),
+            None,
         );
         notifier.notify_event(line("landed")).unwrap();
         let injection = next(&mut injections, "injection").await;
@@ -1236,6 +1325,7 @@ mod tests {
             None,
             send,
             Some(commit),
+            None,
         );
         notifier.notify_event(line_on("m0", "zero")).unwrap();
         assert!(
@@ -1308,6 +1398,7 @@ mod tests {
             None,
             send,
             Some(commit),
+            None,
         );
         sender
             .send(NotifierAction::Event(line("in flight")))
@@ -2109,6 +2200,83 @@ mod tests {
         assert!(injection.content.contains("stubborn"));
         assert!(injection.pause_ids.is_empty());
         assert!(attempts.try_recv().is_err(), "once");
+    }
+
+    /// LOSS regression: a process that dies leaves the lines it had queued and the wake the session
+    /// had not recorded in the file; the next one sends each once. A recorded wake leaves the file.
+    #[tokio::test(start_paused = true)]
+    async fn lines_a_dead_process_did_not_deliver_are_sent_by_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = crate::settings::TERMINAL_SETTINGS_DEFAULTS.monitor;
+        let open = || BacklogFile::open(dir.path(), "session").expect("nobody else has it");
+        let start = |receipt: maho_ext_api::MessageDeliveryReceipt| {
+            let (sender, wakes) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let send: MonitorSend = std::sync::Arc::new(move |injection| {
+                sender.send(injection.content).expect("wakes");
+                Ok(MonitorAdmission {
+                    receipt: Some(receipt.clone()),
+                    pause_ids: injection.pause_ids,
+                })
+            });
+            let file = open();
+            let queued = file.queued();
+            let notifier = MonitorNotifier::with_pacing(
+                settings.clone(),
+                || true,
+                None,
+                None,
+                send,
+                None,
+                Some(file),
+            );
+            notifier.adopt(queued).unwrap();
+            (notifier, wakes)
+        };
+        // Dropping the notifier is the death: nothing is flushed and no receipt settles.
+        let die = async |notifier: MonitorNotifier, unsettled| {
+            drop(notifier);
+            tokio::task::yield_now().await;
+            drop(unsettled);
+        };
+
+        let pending = maho_ext_api::MessageDeliveryReceipt::pending();
+        let (notifier, mut wakes) = start(pending.clone());
+        notifier.notify_event(line("sent-unrecorded")).unwrap();
+        assert!(next(&mut wakes, "wake").await.contains("sent-unrecorded"));
+        notifier.notify_event(line("still-queued")).unwrap();
+        tokio::task::yield_now().await;
+        die(notifier, pending).await;
+
+        let recorded = maho_ext_api::MessageDeliveryReceipt::pending();
+        let (notifier, mut wakes) = start(recorded.clone());
+        let wake = next(&mut wakes, "the kept lines").await;
+        for text in ["sent-unrecorded", "still-queued"] {
+            assert_eq!(wake.matches(text).count(), 1, "{wake}");
+        }
+        let kept = dir.path().join("session.lines");
+        assert!(kept.exists(), "the session has not recorded them yet");
+        recorded.resolve_delivered();
+        assert!(!kept.exists());
+        die(notifier, recorded).await;
+        assert!(open().queued().is_empty());
+    }
+
+    /// Another live process that has the session open keeps its lines to itself.
+    #[test]
+    fn the_lines_of_another_live_process_are_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("session.lines");
+        // The test runner that started this process is alive.
+        #[cfg(unix)]
+        let other = std::os::unix::process::parent_id();
+        #[cfg(windows)]
+        let other = 4;
+        let contents = serde_json::json!({"pid": other, "batches": [
+            {"events": [line("theirs")], "overflow": []}
+        ]});
+        std::fs::write(&kept, contents.to_string()).unwrap();
+        assert!(BacklogFile::open(dir.path(), "session").is_none());
+        assert!(kept.exists());
     }
 
     /// Settled failures count the same way: past the cap the retries back off, the lines stay

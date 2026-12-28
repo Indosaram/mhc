@@ -58,7 +58,8 @@ async fn main() {
     let retry_window_ms = settings.rate_limit_ms;
     let below_cap = (MONITOR_DELIVERY_ATTEMPTS - 1) as usize;
     let (send, attempts, accepted) = sender(below_cap);
-    let notifier = MonitorNotifier::with_pacing(settings.clone(), || true, None, None, send, None);
+    let notifier =
+        MonitorNotifier::with_pacing(settings.clone(), || true, None, None, send, None, None);
     notifier
         .notify_event(line("qa-b", "survives refusals"))
         .expect("queue the wake");
@@ -74,7 +75,7 @@ async fn main() {
 
     let past_cap = MONITOR_DELIVERY_ATTEMPTS as usize + 1;
     let (send, attempts, accepted) = sender(past_cap);
-    let notifier = MonitorNotifier::with_pacing(settings, || true, None, None, send, None);
+    let notifier = MonitorNotifier::with_pacing(settings, || true, None, None, send, None, None);
     let started = tokio::time::Instant::now();
     notifier
         .notify_event(line("qa-b2", "survives the cap"))

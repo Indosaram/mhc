@@ -230,6 +230,9 @@ pub struct TaskManager {
     single_run_agents: Mutex<Vec<String>>,
     /// Tool calls about to return a task's result themselves, by id.
     readers: Mutex<HashMap<String, Readers>>,
+    /// Results a tool call returned that the session has not recorded yet
+    /// ([`TaskManager::settle_returned`]).
+    returning: Mutex<Vec<Returned>>,
     /// Tasks whose result the host refused to take, by id ([`TaskManager::resend_refused`]).
     refused: Mutex<BTreeSet<String>>,
     /// The permission mode of each session that starts tasks here, by session id; a run takes
@@ -242,6 +245,20 @@ pub struct TaskManager {
     /// Where each session that starts tasks here reads its available models, by session id; a
     /// child under `task.allowedProviders` is scoped to the listed ones (omo #16712).
     available_models: Mutex<HashMap<String, AvailableModelsSource>>,
+}
+
+/// The result of one run, on its way to the parent as the result of tool call `call`.
+struct Returned {
+    id: String,
+    run: u32,
+    call: ResultCall,
+}
+
+/// A tool call whose result the session records.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResultCall {
+    pub session: String,
+    pub id: String,
 }
 
 /// The [`Reader`]s of one task's result.
@@ -267,17 +284,32 @@ impl Reader<'_> {
         &self.id
     }
 
-    /// The call returns the settled result now.
-    pub(crate) fn returned(self) {
-        self.manager.mark_delivered(std::slice::from_ref(&self.id));
+    /// The call returns the settled result now. It counts as delivered once the session recorded the
+    /// result of tool call `call` ([`TaskManager::settle_returned`]), because an abort can still
+    /// drop it; with no `call` the caller has it already.
+    pub(crate) fn returned(self, call: Option<&ResultCall>) {
+        let run = self.manager.options.state.load(&self.id);
+        match (call, run) {
+            (Some(call), Some(record)) => lock(&self.manager.returning).push(Returned {
+                id: self.id.clone(),
+                run: record.runs,
+                call: call.clone(),
+            }),
+            _ => self.manager.mark_delivered(std::slice::from_ref(&self.id)),
+        }
     }
 }
 
 impl Drop for Reader<'_> {
     fn drop(&mut self) {
+        let returning = lock(&self.manager.returning)
+            .iter()
+            .any(|returned| returned.id == self.id);
         // The record is written before the reader unregisters: a run that settles and finds no
         // reader goes by the record (`TaskManager::left_to_readers`).
-        self.manager.move_to_background(&self.id);
+        if !returning {
+            self.manager.move_to_background(&self.id);
+        }
         let left_to_them = {
             let mut readers = lock(&self.manager.readers);
             let Some(entry) = readers.get_mut(&self.id) else {
@@ -292,6 +324,7 @@ impl Drop for Reader<'_> {
             left_to_them
         };
         if left_to_them
+            && !returning
             && let Some(record) = self.manager.options.state.load(&self.id)
             && record.awaits_delivery()
         {
@@ -390,6 +423,7 @@ impl TaskManager {
             held_notices: Mutex::default(),
             single_run_agents: Mutex::default(),
             readers: Mutex::default(),
+            returning: Mutex::default(),
             refused: Mutex::default(),
             permissions: Mutex::default(),
             allowed_providers: Mutex::default(),
@@ -731,6 +765,47 @@ impl TaskManager {
         }
     }
 
+    /// Marks the results returned to `session` whose tool call `recorded` finds in it as delivered.
+    /// With `run_ended` no other call can still be recorded, so the parent gets the rest as a message.
+    pub(crate) fn settle_returned(
+        &self,
+        session: &str,
+        run_ended: bool,
+        recorded: impl FnOnce(&[&str]) -> BTreeSet<String>,
+    ) {
+        let returned: Vec<Returned> = lock(&self.returning)
+            .extract_if(.., |one| one.call.session == session)
+            .collect();
+        if returned.is_empty() {
+            return;
+        }
+        let calls: Vec<&str> = returned.iter().map(|one| one.call.id.as_str()).collect();
+        let recorded = recorded(&calls);
+        for one in returned {
+            // A later run reports its own result.
+            let current = self
+                .options
+                .state
+                .load(&one.id)
+                .is_some_and(|record| record.runs == one.run && !record.status.is_active());
+            if !current {
+                continue;
+            }
+            if recorded.contains(&one.call.id) {
+                self.mark_delivered(std::slice::from_ref(&one.id));
+            } else if run_ended {
+                self.move_to_background(&one.id);
+                if let Some(record) = self.options.state.load(&one.id)
+                    && record.awaits_delivery()
+                {
+                    self.deliver_found(std::slice::from_ref(&record));
+                }
+            } else {
+                lock(&self.returning).push(one);
+            }
+        }
+    }
+
     /// Records that the host refused the message with the results of `ids`.
     pub(crate) fn refused(&self, ids: impl IntoIterator<Item = String>) {
         lock(&self.refused).extend(ids);
@@ -796,6 +871,8 @@ impl TaskManager {
         let resume_children = self.options.settings.resume_children;
         let sessions = self.options.state.sessions_dir();
         let mut found = Vec::new();
+        // The calls of an earlier start are over; their results go by the records.
+        lock(&self.returning).retain(|one| one.call.session != session);
         for record in self.options.state.load_all() {
             // A result a tool call is about to return is not left behind.
             let read = lock(&self.readers)
@@ -1854,11 +1931,17 @@ impl TaskManager {
     /// [`TaskManager::wait`] for a caller that returns the settled result itself (`task_output`
     /// with `wait`): a settled result it gets counts as delivered and is not also sent to the
     /// parent as a message. Dropped while it waits, it leaves the result to the background delivery.
-    pub async fn wait_for_reader(&self, id: &str, timeout: Option<Duration>) -> Option<TaskRecord> {
+    /// `call` is the tool call that returns it ([`Reader::returned`]).
+    pub async fn wait_for_reader(
+        &self,
+        id: &str,
+        timeout: Option<Duration>,
+        call: Option<&ResultCall>,
+    ) -> Option<TaskRecord> {
         let reader = self.reader(id);
         let record = self.wait(id, timeout).await?;
         if !record.status.is_active() {
-            reader.returned();
+            reader.returned(call);
         }
         Some(record)
     }
@@ -1884,7 +1967,7 @@ impl TaskManager {
         let text = self
             .result_text(&record.id)
             .ok_or_else(|| format!("task {} disappeared", record.id))?;
-        reader.returned();
+        reader.returned(None);
         Ok(text)
     }
 
@@ -2303,7 +2386,7 @@ mod tests {
             .id;
         // `join!` polls the reader first, so it is registered before the run may settle.
         let (record, ()) = tokio::join!(
-            manager.wait_for_reader(&read, Some(Duration::from_secs(5))),
+            manager.wait_for_reader(&read, Some(Duration::from_secs(5)), None),
             async { gate.add_permits(1) }
         );
         let record = record.expect("record");
@@ -2346,7 +2429,7 @@ mod tests {
             .start(request(dir.path(), "read by task_output", true))
             .expect("start")
             .id;
-        let mut wait = Box::pin(manager.wait_for_reader(&id, None));
+        let mut wait = Box::pin(manager.wait_for_reader(&id, None, None));
         tokio::select! {
             biased;
             _ = &mut wait => panic!("the run is held by the gate"),
@@ -2360,6 +2443,47 @@ mod tests {
         assert!(lock(&delivered).is_empty(), "the wait may still return it");
         drop(wait);
         assert_eq!(*lock(&delivered), [id]);
+    }
+
+    /// A result its tool call returned is delivered as a message when the parent's run ends without
+    /// having recorded that call, and not when it recorded it. Until then it is not marked, so a crash
+    /// leaves it to the next start.
+    #[tokio::test]
+    async fn a_returned_result_the_session_did_not_record_is_delivered() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (manager, _runner) = manager(dir.path(), 2);
+        let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&sent);
+        manager.set_on_settled(Some(Arc::new(move |record, _| {
+            lock(&sink).push(record.id.clone());
+        })));
+        let mut ids = Vec::new();
+        for call in ["recorded", "dropped"] {
+            let id = manager
+                .start(request(dir.path(), call, false))
+                .expect("start")
+                .id;
+            let call = ResultCall {
+                session: "parent".into(),
+                id: call.into(),
+            };
+            manager
+                .wait_for_reader(&id, Some(Duration::from_secs(5)), Some(&call))
+                .await
+                .expect("record");
+            ids.push(id);
+        }
+        let marked = |id: &str| delivered(&manager.get(id).expect("record"));
+        assert!(!marked(&ids[0]) && !marked(&ids[1]));
+
+        let found = |_: &[&str]| BTreeSet::from(["recorded".to_owned()]);
+        manager.settle_returned("other", true, |_| panic!("not its calls"));
+        manager.settle_returned("parent", false, found);
+        assert!(marked(&ids[0]) && !marked(&ids[1]));
+        assert!(lock(&sent).is_empty(), "the call may still be recorded");
+        manager.settle_returned("parent", true, |_| BTreeSet::new());
+        manager.settle_returned("parent", true, |_| panic!("nothing is left"));
+        assert_eq!(*lock(&sent), [ids[1].clone()]);
     }
 
     /// A foreground result whose tool call ended with its process before returning it is delivered

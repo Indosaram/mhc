@@ -377,6 +377,8 @@ exits. Today their records stay `running` until a lazy reconcile marks them `int
 3. Re-attached tasks count in §1 and §3 like live ones.
 4. Delivery uses the normal batch path (§4), one batch for everything found at start, with
    `trigger_turn: true`, so the resumed session processes the results.
+   A result that a tool call returned is marked once the session has recorded that call's result
+   (checked at each turn end); if the parent's run ends without it, the result is sent as a message.
 5. Never deliver a record twice: set `delivered_at_ms`; a record with the field set is skipped.
    A background run that settles while a `task_output` call with `wait` is waiting on it is marked
    delivered instead of sent: that call returns the result as its tool result, so a message would

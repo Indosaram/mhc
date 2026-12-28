@@ -16,7 +16,7 @@ pub struct MonitorSpillResult {
 
 pub type MonitorSpill = Box<dyn Fn(&str, &[String]) -> Option<MonitorSpillResult> + Send>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EventKind {
     Line,
     Summary,
@@ -36,7 +36,7 @@ impl EventKind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MonitorOverflow {
     pub id: String,
     pub description: String,

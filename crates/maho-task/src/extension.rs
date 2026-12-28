@@ -8,7 +8,7 @@ use crate::control::{self, Caller, ContextUi, GatewaySteer, SteerChannel};
 use crate::ids::unknown_task;
 use crate::isolation::{IsolationOverrides, TaskObserver, WorkspaceIsolation};
 use crate::manager::{
-    AllowedProvidersSource, SpawnRequest, TaskManager, TaskManagerOptions, TaskOptions,
+    AllowedProvidersSource, ResultCall, SpawnRequest, TaskManager, TaskManagerOptions, TaskOptions,
 };
 use crate::models::{
     CatalogModel, CategoryUnavailable, ModelContext, ModelRequest, category_description,
@@ -33,7 +33,7 @@ use maho_ext_api::{
 };
 use maho_lsp::hooks::HookChain;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -793,6 +793,9 @@ fn batch_item(item: &Value, top: &Value) -> Result<Value, String> {
 
 #[derive(Clone)]
 struct CallInfo {
+    /// The tool call, when the session records its result: `None` for a call made from an eval cell,
+    /// whose code has the result once it returns.
+    call: Option<ResultCall>,
     cwd: PathBuf,
     session_id: String,
     parent_model: Option<String>,
@@ -811,6 +814,7 @@ struct CallInfo {
 impl CallInfo {
     fn plain(cwd: PathBuf, session_id: &str) -> Self {
         Self {
+            call: None,
             cwd,
             session_id: session_id.to_owned(),
             parent_model: None,
@@ -847,6 +851,35 @@ fn fast_catalog(ctx: &ExtensionContext) -> Option<Arc<Vec<CatalogModel>>> {
     })
 }
 
+/// Which of the tool calls `calls` have a successful result in `session`.
+fn recorded_calls(session: &dyn maho_ext_api::SessionManager, calls: &[&str]) -> BTreeSet<String> {
+    let mut recorded = BTreeSet::new();
+    session.for_each_entry_rev_where(
+        &|entry| {
+            let message = &entry["message"];
+            message["role"] == "toolResult"
+                && message["toolCallId"].as_str().is_some_and(|call| {
+                    calls.contains(&call) || call.starts_with(maho_ext_api::RESIDENT_STRING_PREFIX)
+                })
+        },
+        &mut |entry| {
+            let message = &entry.data["message"];
+            if message["isError"] != true
+                && let Some(call) = message["toolCallId"].as_str()
+                && calls.contains(&call)
+            {
+                recorded.insert(call.to_owned());
+            }
+            if calls.iter().all(|call| recorded.contains(*call)) {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        },
+    );
+    recorded
+}
+
 fn call_info(call: &ToolCall<'_>, shared: &Shared) -> CallInfo {
     match call.context {
         Some(context) => {
@@ -857,6 +890,11 @@ fn call_info(call: &ToolCall<'_>, shared: &Shared) -> CallInfo {
                 shared.observe_trust(host);
             }
             CallInfo {
+                // The host names nested calls `<outer call>/<number>`.
+                call: (!call.id.contains('/')).then(|| ResultCall {
+                    session: context.session_manager().session_id().to_owned(),
+                    id: call.id.to_owned(),
+                }),
                 cwd: context.cwd().to_path_buf(),
                 session_id: context.session_manager().session_id().to_owned(),
                 parent_model: context
@@ -1259,7 +1297,7 @@ async fn run_task_tool(
             sections.push(promotion_notice(id, wait_budget));
         } else if let Some(text) = manager.result_text(id) {
             sections.push(text);
-            reader.returned();
+            reader.returned(info.call.as_ref());
         }
     }
     let ids: Vec<&str> = started.iter().map(|record| record.id.as_str()).collect();
@@ -1454,7 +1492,7 @@ async fn run_output_tool(
             // The host drops what a cancelled call returns: a result that arrives now is delivered
             // as a message instead.
             () = cancel.cancelled() => return Err(ToolError::Aborted),
-            record = manager.wait_for_reader(id, Some(limit)) => record,
+            record = manager.wait_for_reader(id, Some(limit), info.call.as_ref()) => record,
         }
     } else {
         manager.get(id)
@@ -1836,7 +1874,7 @@ fn definitions(shared: &Arc<Shared>) -> Vec<ToolDefinition> {
                 let promoted = wait_foreground(&manager, &ids, info.wait_budget, info.on_update.as_ref(), &cancel).await?;
                 let text = if promoted.is_empty() {
                     let text = manager.result_text(&record.id).unwrap_or_default();
-                    reader.returned();
+                    reader.returned(info.call.as_ref());
                     text
                 } else {
                     promotion_notice(&record.id, info.wait_budget)
@@ -2058,12 +2096,31 @@ fn register_lifecycle(api: &mut ExtensionApi, shared: &Arc<Shared>) {
             })
         }),
     );
+    let turn_shared = Arc::clone(shared);
+    api.on(
+        maho_ext_api::EventKind::TurnEnd,
+        Arc::new(move |_event, ctx| {
+            if !turn_shared.switched_off() {
+                let session = ctx.session_manager.session_id();
+                turn_shared
+                    .manager(session)
+                    .settle_returned(session, false, |calls| {
+                        recorded_calls(ctx.session_manager.as_ref(), calls)
+                    });
+            }
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        }),
+    );
     let idle_shared = Arc::clone(shared);
     api.on(
         maho_ext_api::EventKind::AgentSettled,
         Arc::new(move |_event, ctx| {
             if !idle_shared.switched_off() {
-                let manager = idle_shared.manager(ctx.session_manager.session_id());
+                let session = ctx.session_manager.session_id();
+                let manager = idle_shared.manager(session);
+                manager.settle_returned(session, true, |calls| {
+                    recorded_calls(ctx.session_manager.as_ref(), calls)
+                });
                 manager.resend_refused();
             }
             Box::pin(async { Ok(maho_ext_api::EventResult::None) })
@@ -3559,6 +3616,51 @@ mod tests {
         assert_eq!(results, 2, "the refused message and one more: {sent}");
         let record = manager.get("Refused").expect("record");
         assert!(record.delivered_at_ms.is_some());
+    }
+
+    /// Only a successful result of the call itself counts as recorded, not the text an abort left.
+    #[test]
+    fn recorded_calls_are_the_successful_results_in_the_session() {
+        struct Entries(Vec<Value>);
+        impl maho_ext_api::ToolSessionManager for Entries {
+            fn session_id(&self) -> &str {
+                SESSION
+            }
+            fn session_file(&self) -> Option<&Path> {
+                None
+            }
+        }
+        impl maho_ext_api::SessionManager for Entries {
+            fn get_entries(&self) -> Vec<maho_ext_api::SessionEntry> {
+                let entry = |data: &Value| maho_ext_api::SessionEntry {
+                    id: String::new(),
+                    parent_id: None,
+                    timestamp: String::new(),
+                    kind: "message".into(),
+                    data: data.clone(),
+                };
+                self.0.iter().map(entry).collect()
+            }
+            fn get_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
+                self.get_entries()
+            }
+            fn get_leaf_id(&self) -> Option<String> {
+                None
+            }
+            fn get_session_name(&self) -> Option<String> {
+                None
+            }
+        }
+        let result = |call: &str, error: bool| json!({"type": "message", "message": {"role": "toolResult", "toolCallId": call, "isError": error}});
+        let session = Entries(vec![
+            result("done", false),
+            result("aborted", true),
+            result("unrelated", false),
+        ]);
+        assert_eq!(
+            recorded_calls(&session, &["done", "aborted", "missing"]),
+            BTreeSet::from(["done".to_owned()])
+        );
     }
 
     /// task-integration.md §6: a pause holds the session's manager and reaches the addons; a

@@ -21,7 +21,7 @@ pub struct MonitorFireWindow {
     pub count: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MonitorEvent {
     Line {
         id: String,

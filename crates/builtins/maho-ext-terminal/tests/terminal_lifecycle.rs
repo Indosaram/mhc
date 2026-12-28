@@ -902,6 +902,77 @@ async fn monitor_lines_queued_at_a_reload_are_sent_by_the_next_generation() {
     assert!(wakes.try_recv().is_err(), "the lines are sent once");
 }
 
+/// LOSS regression: a process that dies runs no shutdown handler. The lines its notifier had queued are
+/// sent by the next start of the session, once.
+#[tokio::test]
+async fn monitor_lines_queued_at_a_crash_are_sent_by_the_next_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context_with_model(dir.path(), "terminal-crash-queued-lines");
+    let set_coalesce_window = |ms: u32| {
+        std::fs::write(
+            dir.path().join("settings.json"),
+            serde_json::json!({"terminal":{"monitorCoalesceWindowMs":ms}}).to_string(),
+        )
+        .expect("write settings");
+    };
+    set_coalesce_window(60_000);
+    let crashed = api(dir.path());
+    let (sender, mut crashed_wakes) = tokio::sync::mpsc::unbounded_channel();
+    crashed
+        .runtime
+        .bind(Arc::new(Wakes(sender, MessageDeliveryReceipt::delivered())));
+    let (ended_sender, mut ended) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = crashed.events.on(
+        maho_ext_terminal::shared::TERMINAL_MONITOR_ENDED_EVENT,
+        Arc::new(move |_| ended_sender.send(()).expect("ended listener")),
+    );
+    start(&crashed, &ctx, SessionReason::Startup).await;
+    (monitor_tool(&crashed).execute)(maho_tools::definition::ToolCall {
+        id: "queued",
+        params: serde_json::json!({"description":"one line","command":"echo before-the-crash"}),
+        signal: Default::default(),
+        on_update: None,
+        context: None,
+    })
+    .await
+    .expect("monitor starts");
+    let limit = std::time::Duration::from_secs(10);
+    tokio::time::timeout(limit, ended.recv())
+        .await
+        .expect("the watch ends in time")
+        .expect("ended event");
+    // The notifier's task writes the file before it waits again; this runtime has one thread.
+    tokio::task::yield_now().await;
+    assert!(crashed_wakes.try_recv().is_err(), "nothing was sent yet");
+
+    set_coalesce_window(1);
+    let restarted = api(dir.path());
+    let (sender, mut wakes) = tokio::sync::mpsc::unbounded_channel();
+    restarted
+        .runtime
+        .bind(Arc::new(Wakes(sender, MessageDeliveryReceipt::delivered())));
+    start(&restarted, &ctx, SessionReason::Startup).await;
+    // The dead process's lease is this process's own here, so a notice about it comes as well.
+    let wake = tokio::time::timeout(limit, async {
+        loop {
+            let wake = wakes.recv().await.expect("wake");
+            if wake.custom_type
+                == maho_ext_terminal::monitor_notify::MONITOR_NOTIFICATION_CUSTOM_TYPE
+            {
+                break wake;
+            }
+        }
+    })
+    .await
+    .expect("the kept lines are sent");
+    let text = wake_text(&wake);
+    assert_eq!(text.matches("before-the-crash").count(), 1, "{text}");
+    assert!(text.contains("watcher completed"), "{text}");
+    shutdown(&restarted, &ctx, SessionReason::Quit).await;
+    assert!(wakes.try_recv().is_err(), "the lines are sent once");
+    drop(crashed);
+}
+
 /// Runs the registered tool `name` of `api` and returns the details of its result.
 #[cfg(unix)]
 async fn call_tool(api: &ExtensionApi, name: &str, params: serde_json::Value) -> serde_json::Value {

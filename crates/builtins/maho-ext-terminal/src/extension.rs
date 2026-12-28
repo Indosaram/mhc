@@ -1438,6 +1438,17 @@ impl TerminalExtension {
                         Box::new(move |id, lines| {
                             spill_monitor_overflow(&spill_ctx, &spill_monitors, &warned, id, lines)
                         });
+                    // With nobody to notify the queue is discarded, so an earlier process's lines stay
+                    // in their file for a start that can send them.
+                    let file = delivery_mode.and_then(|_| {
+                        let (_, terminal_dir) = terminal_state_dir(ctx)?;
+                        crate::monitor_backlog_file::BacklogFile::open(
+                            &terminal_dir,
+                            &maho_core::session_sidecar_store::encoded_session_id(
+                                ctx.session_manager.session_id(),
+                            ),
+                        )
+                    });
                     let delivery = crate::monitor_notify::MonitorNotifier::with_pacing(
                         settings.monitor,
                         move || available.lock().expect("terminal delivery").is_some(),
@@ -1494,12 +1505,14 @@ impl TerminalExtension {
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .pause(pause_ids);
                         })),
+                        file.clone(),
                     );
-                    // Lines the generation before a reload had not sent yet.
+                    // Lines the generation before a reload had not sent yet, or a process that died.
                     let backlog = monitors
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take_backlog();
+                        .take_backlog()
+                        .or_else(|| file.map(|file| file.queued()));
                     if let Some(backlog) = backlog {
                         delivery.adopt(backlog).map_err(ExtensionFailure::new)?;
                     }
@@ -2166,8 +2179,7 @@ impl TerminalExtension {
                 let monitors=bundle.lock().map_err(|_|ExtensionFailure::new("terminal bundle state poisoned"))?.monitors.clone();
                 monitors.lock().unwrap_or_else(std::sync::PoisonError::into_inner).detach_delivery();
                 let retired=notifier.lock().map_err(|_|ExtensionFailure::new("monitor notifier state poisoned"))?.take();
-                if let Some(retired)=retired {
-                    let backlog=retired.retire().await;
+                if let Some(retired)=retired&&let Some(backlog)=retired.retire().await {
                     monitors.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keep_backlog(backlog);
                 }
                 crate::session_bundle::park_bundle(&session_id,bundle.lock().map_err(|_|ExtensionFailure::new("terminal bundle state poisoned"))?.clone()).map_err(|error|ExtensionFailure::new(error.to_string()))?;
