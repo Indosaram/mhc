@@ -128,6 +128,10 @@ pub struct TaskOptions {
     pub skill_prefix: String,
     /// Per-task isolation overrides.
     pub isolation: IsolationOverrides,
+    /// Variables added to the child's environment, on every run of the task.
+    pub env: std::collections::BTreeMap<String, String>,
+    /// The child's session id, for a session file the caller already wrote (`None` = a new one).
+    pub session_id: Option<String>,
 }
 
 /// Longest kept `description`, in characters.
@@ -940,7 +944,11 @@ impl TaskManager {
             model: request.choice.model.clone(),
             thinking: request.choice.thinking.clone(),
             model_source: request.choice.source.clone(),
-            session_id: uuid::Uuid::new_v4().to_string(),
+            session_id: request
+                .options
+                .session_id
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             cwd: request.cwd.clone(),
             background: request.background,
             pid: None,
@@ -957,6 +965,7 @@ impl TaskManager {
                 .clone()
                 .or_else(|| request.agent.tools.clone()),
             exclude_tools: exclude,
+            env: request.options.env.clone(),
             isolated: request.isolated,
             group: request.group.clone(),
             pane: request.pane,
@@ -977,6 +986,7 @@ impl TaskManager {
             tool_calls: None,
             input_tokens: None,
             output_tokens: None,
+            cache_read_tokens: None,
             activity: None,
             delivered_at_ms: None,
             task_summary: clipped(request.options.task_summary.as_deref(), SUMMARY_CHARS),
@@ -994,6 +1004,31 @@ impl TaskManager {
         self.launch(record.clone(), prompt, request.choice.fallback.clone());
         self.changed(&record);
         Ok(record)
+    }
+
+    /// Sets the model a settled task's next run uses.
+    ///
+    /// # Errors
+    /// Unknown id, the task is still active, or the model is not allowed.
+    pub fn set_model(&self, id: &str, model: &str) -> Result<(), String> {
+        let _io = lock(&self.io);
+        let Some(mut record) = self.options.state.load(id) else {
+            return Err(unknown_task(id));
+        };
+        reconcile(&mut record, self.is_live(id));
+        if record.status.is_active() {
+            return Err(format!(
+                "Task \"{id}\" is still {}; wait for it or cancel it first",
+                record.status.as_str()
+            ));
+        }
+        self.refuse_unlisted_model(record.owner_session.as_deref(), Some(model))?;
+        record.model = Some(model.to_owned());
+        record.model_source = "explicit".to_owned();
+        self.options
+            .state
+            .save(&record)
+            .map_err(|error| format!("cannot save the task record: {error}"))
     }
 
     /// Runs a finished task again in its own session with a follow-up `prompt`.
@@ -1445,6 +1480,7 @@ impl TaskManager {
             scoped_models,
             tools: record.tools.clone(),
             exclude_tools: record.exclude_tools.clone(),
+            env: record.env.clone(),
             depth: self.options.depth + 1,
             input_path: state.input_path(&record.id),
             output_path: state.output_path(&record.id),
@@ -2292,6 +2328,8 @@ mod tests {
             tools: Some(vec!["read".into(), "grep".into()]),
             skill_prefix: "# Skill: s\n\nBody\n\n# Task\n\n".into(),
             isolation: IsolationOverrides::default(),
+            env: std::collections::BTreeMap::from([("SOME_SETTING".into(), "on".into())]),
+            session_id: Some("chosen-session".into()),
         };
         manager
             .run(req, &CancelToken::default())
@@ -2308,6 +2346,8 @@ mod tests {
             Some(&["read".to_owned(), "grep".to_owned()][..])
         );
         let spec = lock(&runner.specs)[0].clone();
+        assert_eq!(spec.env.get("SOME_SETTING").map(String::as_str), Some("on"));
+        assert_eq!(spec.session_id, "chosen-session");
         assert!(
             spec.prompt
                 .starts_with("# Skill: s\n\nBody\n\n# Task\n\nthe task text"),

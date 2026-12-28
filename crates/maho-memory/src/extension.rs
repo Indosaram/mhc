@@ -829,7 +829,11 @@ impl MemoryExtension {
                     let base = engine_turn
                         .system_prompt
                         .unwrap_or_else(|| event.system_prompt.clone());
-                    let system_prompt = Some(format!("{base}{INSTRUCTIONS}"));
+                    let system_prompt = Some(if event.offers_agy_tools() {
+                        base.replacen(crate::engine_prompt::CHANGE_NOTE, "", 1)
+                    } else {
+                        format!("{base}{INSTRUCTIONS}")
+                    });
                     let query = clip_query(&event.prompt);
                     let session = ctx.session_manager.session_id().to_owned();
                     let first = !event.preview

@@ -1170,6 +1170,9 @@ impl TerminalExtension {
                     let maho_ext_api::types::ExtensionEvent::BeforeAgentStart(event) = event else {
                         return Ok(EventResult::None);
                     };
+                    if event.offers_agy_tools() {
+                        return Ok(EventResult::None);
+                    }
                     let eval_only = sender.has_tool("eval")?;
                     let pty_bash = !stepped_aside.load(std::sync::atomic::Ordering::SeqCst);
                     let window = crate::tools::foreground_window::resolve_foreground_window_seconds(

@@ -666,6 +666,9 @@ pub fn register_mcp_lifecycle_with_tool_search(
                                 publish_skill_warnings(&events, &warnings);
                             }
                         }
+                        if event.offers_agy_tools() {
+                            return Ok(EventResult::None);
+                        }
                         // Upstream composes the known instructions: a registration or tools-changed refresh
                         // holding the service lock updates the block for the next turn instead of gating
                         // this request.

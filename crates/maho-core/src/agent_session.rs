@@ -756,6 +756,8 @@ struct AgentSessionState {
     withheld_eval_only_tool_names: BTreeSet<String>,
     published_eval_only_hint_names: BTreeSet<String>,
     requested_active_tool_names: Option<Vec<String>>,
+    /// The tools a Gemini model displaced for the agy set; `Some` while that set is in force.
+    displaced_by_agy_tool_names: Option<Vec<String>>,
     session_start_event: SessionStartEvent,
     auto_title_sessions: bool,
     uses_default_stream_function: bool,
@@ -5441,6 +5443,7 @@ impl AgentSession {
             withheld_eval_only_tool_names: BTreeSet::new(),
             published_eval_only_hint_names: BTreeSet::new(),
             requested_active_tool_names: None,
+            displaced_by_agy_tool_names: None,
             session_start_event: config.session_start_event.unwrap_or(SessionStartEvent {
                 sizes_only: false,
                 reason: SessionReason::Startup,
@@ -13166,6 +13169,7 @@ impl AgentSession {
             self.get_thinking_for_model_switch(&model, explicit_level, explicit_selection);
         let previous_abort_server_side_fallback = self.agent.abort_server_side_fallback();
         self.agent.set_model(model.clone());
+        self.sync_agy_tools_with_model();
         self.agent
             .set_abort_server_side_fallback(Some(self.abort_server_side_fallback_enabled()));
         if !(model.id == "gpt-6-astra"
@@ -13190,6 +13194,7 @@ impl AgentSession {
         }
         let restore = |session: &Self, previous: Model, old_prompt: String| {
             session.agent.set_model(previous);
+            session.sync_agy_tools_with_model();
             session.agent.set_system_prompt(old_prompt);
             session.agent.set_thinking_level(old_thinking);
             session.agent.set_thinking_selection(old_selection.clone());
@@ -13616,6 +13621,7 @@ impl AgentSession {
             && let Some(model) = self.model_registry.find(&provider, &id)
         {
             self.agent.set_model(model);
+            self.sync_agy_tools_with_model();
         }
         if let Some(level) = ModelThinkingLevel::ALL
             .into_iter()
@@ -17778,7 +17784,52 @@ impl AgentSession {
 
     fn is_eval_only_policy_armed(&self) -> bool {
         let state = self.state();
-        state.eval_only_tool_names.is_some() && state.tool_registry.contains_key("eval")
+        state.eval_only_tool_names.is_some()
+            && state.tool_registry.contains_key("eval")
+            && state.displaced_by_agy_tool_names.is_none()
+    }
+
+    /// Swaps between the agy tool set and the session's own tools to match the current model.
+    /// Every active-set change passes here, so no extension can add a tool to the agy set.
+    fn apply_agy_tool_policy(&self, tool_names: Vec<String>) -> Vec<String> {
+        use maho_ai::agy_tool_wire::{AGY_TOOL_NAMES, offered_tool_names, uses_agy_tools};
+        let gemini = uses_agy_tools(&self.agent.model().id);
+        let mut state = self.state();
+        let own = tool_names
+            .into_iter()
+            .filter(|name| !AGY_TOOL_NAMES.contains(&name.as_str()));
+        let previous = state.displaced_by_agy_tool_names.take();
+        let entering = previous.is_none();
+        let mut displaced = previous.unwrap_or_default();
+        for name in own {
+            if !displaced.contains(&name) {
+                displaced.push(name);
+            }
+        }
+        if !gemini {
+            return displaced;
+        }
+        if entering {
+            for name in &state.withheld_eval_only_tool_names {
+                if !displaced.contains(name) {
+                    displaced.push(name.clone());
+                }
+            }
+        }
+        state.displaced_by_agy_tool_names = Some(displaced);
+        offered_tool_names()
+            .into_iter()
+            .filter(|name| state.tool_registry.contains_key(*name))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Re-applies the active set after a model change that crosses the agy boundary.
+    fn sync_agy_tools_with_model(&self) {
+        let gemini = maho_ai::agy_tool_wire::uses_agy_tools(&self.agent.model().id);
+        if gemini != self.state().displaced_by_agy_tool_names.is_some() {
+            self.set_active_tools_by_name(self.get_active_tool_names());
+        }
     }
 
     /// Resolve fixed and declared eval-only tools, unless an SDK embedder supplied an override.
@@ -17890,6 +17941,7 @@ impl AgentSession {
 
     /// Set active tools by name; only tools in the registry can be enabled.
     pub fn set_active_tools_by_name(&self, tool_names: Vec<String>) {
+        let tool_names = self.apply_agy_tool_policy(tool_names);
         self.refresh_eval_only_tool_names();
         let policy_armed = self.is_eval_only_policy_armed();
         self.publish_eval_only_tool_hints();
@@ -18415,6 +18467,13 @@ impl AgentSession {
             if armed.contains(tool_name) {
                 tool = self.state().tool_registry.get(tool_name).cloned();
             }
+        }
+        // An agy tool runs mhc's own implementation, which that set keeps off the model's list.
+        if tool.is_none()
+            && self.state().displaced_by_agy_tool_names.is_some()
+            && NESTED_TOOL_SCOPE.try_with(|_| ()).is_ok()
+        {
+            tool = self.state().tool_registry.get(tool_name).cloned();
         }
         let registered = self.state().tool_definitions.contains_key(tool_name);
         if tool.is_none()

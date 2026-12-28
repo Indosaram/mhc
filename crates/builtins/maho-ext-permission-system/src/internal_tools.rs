@@ -17,8 +17,27 @@ pub const INTERNAL_PERMISSION_TOOLS: &[&str] = &[
     "kill_bash",
 ];
 
+/// Tools of the agy set (`maho-ext-agy-tools`) that keep session state, or that reach files and the
+/// web only through mhc's own tools, whose nested calls are authorized themselves.
+const AGY_INTERNAL_TOOLS: &[&str] = &[
+    "read_file",
+    "write_file",
+    "edit_file",
+    "search_web",
+    "update_steps",
+    "ask_question",
+    "schedule",
+    "send_message",
+    "define_subagent",
+    "manage_subagents",
+    "post_message",
+    "read_board",
+    "swarm_wait",
+    "finish",
+];
+
 pub fn is_internal_permission_tool(tool_name: &str) -> bool {
-    INTERNAL_PERMISSION_TOOLS.contains(&tool_name)
+    INTERNAL_PERMISSION_TOOLS.contains(&tool_name) || AGY_INTERNAL_TOOLS.contains(&tool_name)
 }
 
 #[cfg(test)]

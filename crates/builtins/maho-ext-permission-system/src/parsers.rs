@@ -441,11 +441,20 @@ pub fn create_builtin_parser_registry_in(agent_dir: &Path, shell: ShellKind) -> 
         ShellKind::Bash | ShellKind::Sh => TargetResolver::Shell,
         ShellKind::Cmd | ShellKind::Powershell => TargetResolver::Raw,
     };
-    for (name, key) in [("bash", "command"), ("bash_input", "input")] {
+    for (name, key) in [
+        ("bash", "command"),
+        ("bash_input", "input"),
+        ("run_command", "CommandLine"),
+        ("manage_task", "Input"),
+    ] {
         let agent = agent_dir.to_path_buf();
         registry.register(
             name,
             Arc::new(move |input, cwd, home| {
+                // Only what is typed into a task runs anything.
+                if name == "manage_task" && string(input, &["Action"]) != Some("send_input") {
+                    return Vec::new();
+                }
                 let Some(command) = string(input, &[key]).filter(|command| !command.is_empty())
                 else {
                     return fallback("bash");

@@ -22,6 +22,7 @@ pub struct RunUsage {
     pub tool_calls: u32,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub cache_read_tokens: u64,
 }
 
 /// Reads one run of a child session: only entries appended after the tracker was created count
@@ -114,6 +115,7 @@ impl UsageTracker {
                     let number = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
                     self.run.input_tokens += number("input");
                     self.run.output_tokens += number("output");
+                    self.run.cache_read_tokens += number("cacheRead");
                     self.run.cost_usd += usage
                         .get("cost")
                         .and_then(|cost| cost.get("total"))
@@ -186,6 +188,8 @@ impl UsageTracker {
         record.tool_calls = Some(self.run.tool_calls);
         record.input_tokens = (self.run.input_tokens > 0).then_some(self.run.input_tokens);
         record.output_tokens = (self.run.output_tokens > 0).then_some(self.run.output_tokens);
+        record.cache_read_tokens =
+            (self.run.cache_read_tokens > 0).then_some(self.run.cache_read_tokens);
         record.activity = self.activity();
     }
 }

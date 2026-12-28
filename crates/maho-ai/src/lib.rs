@@ -1,5 +1,6 @@
 //! Port of senpi packages/ai/src (index.ts): the maho-ai unified LLM API.
 
+pub mod agy_tool_wire;
 pub mod api;
 pub mod api_registry;
 pub mod apply_patch_wire;

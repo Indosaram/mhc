@@ -3123,6 +3123,7 @@ dependencies = [
  "maho-core",
  "maho-doctor",
  "maho-ext-account",
+ "maho-ext-agy-tools",
  "maho-ext-anthropic-bash",
  "maho-ext-anthropic-subscription",
  "maho-ext-anthropic-web-search",
@@ -3404,6 +3405,28 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "maho-ext-agy-tools"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "indexmap",
+ "jiff",
+ "maho-ai",
+ "maho-ext-api",
+ "maho-ext-imagegen",
+ "maho-ext-terminal",
+ "maho-gateway",
+ "maho-task",
+ "maho-tools",
+ "quick-xml 0.42.0",
+ "serde",
+ "serde_json",
+ "similar",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

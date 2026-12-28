@@ -318,6 +318,9 @@ fn render_skills(visible: &[&Skill], options: RenderOptions) -> String {
         FileReadTool::Read => {
             "Use the read tool to load a skill's file when its description matches the task and its instructions would change the work; keyword overlap or mere availability is not a reason."
         }
+        FileReadTool::ReadFile => {
+            "Use the read_file tool to load a skill's file when its description matches the task and its instructions would change the work; keyword overlap or mere availability is not a reason."
+        }
         FileReadTool::Bash => {
             "Use bash to load a skill's file when its description matches the task and its instructions would change the work; keyword overlap or mere availability is not a reason."
         }

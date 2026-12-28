@@ -125,6 +125,9 @@ pub struct TaskRecord {
     /// Tools removed from the child (kept for resumes).
     #[serde(default)]
     pub exclude_tools: Vec<String>,
+    /// Variables added to the child's environment (kept for resumes).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub isolated: bool,
     /// Team (or other grouping) the task belongs to.
@@ -188,6 +191,8 @@ pub struct TaskRecord {
     pub input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
     /// What the running child does now (one line); cleared when the run settles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<String>,
@@ -245,6 +250,7 @@ impl TaskRecord {
         self.tool_calls = None;
         self.input_tokens = None;
         self.output_tokens = None;
+        self.cache_read_tokens = None;
         self.activity = None;
     }
 
@@ -706,6 +712,7 @@ pub(crate) fn sample(id: &str) -> TaskRecord {
         hook_notes: Vec::new(),
         tools: None,
         exclude_tools: Vec::new(),
+        env: std::collections::BTreeMap::new(),
         isolated: false,
         group: None,
         pane: None,
@@ -726,6 +733,7 @@ pub(crate) fn sample(id: &str) -> TaskRecord {
         tool_calls: None,
         input_tokens: None,
         output_tokens: None,
+        cache_read_tokens: None,
         activity: None,
         delivered_at_ms: None,
         task_summary: None,

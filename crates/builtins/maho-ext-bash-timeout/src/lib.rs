@@ -35,6 +35,9 @@ impl Extension for BashTimeout {
                     let ExtensionEvent::BeforeAgentStart(event) = event else {
                         return Ok(EventResult::None);
                     };
+                    if event.offers_agy_tools() {
+                        return Ok(EventResult::None);
+                    }
                     // The terminal extension flips its own section to `tool.bash` when eval is
                     // registered; this policy must use the same callable form, or it advertises a
                     // top-level tool the session withholds.

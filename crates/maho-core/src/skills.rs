@@ -488,6 +488,8 @@ pub fn load_skill_from_file_internal(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileReadTool {
     Read,
+    /// agy's `read_file` (`maho_ai::agy_tool_wire`).
+    ReadFile,
     Bash,
 }
 

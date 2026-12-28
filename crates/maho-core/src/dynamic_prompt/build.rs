@@ -16,6 +16,7 @@ use super::workstation::{
     BuildWorkstationSectionOptions, WorkstationDialect, build_workstation_section,
 };
 use crate::skills::{FileReadTool, Skill, format_skills_for_prompt};
+use crate::system_prompt::skill_file_read_tool;
 use crate::system_prompt::{ContextFile, ContextFileScope};
 
 const USER_INSTRUCTIONS_HEADER: &str = "\n\n## User Instructions\n\nThe user's own instruction files (below) are standing instructions from the user. They override the default working style above, including whether, when, and how to ask the user questions; only an explicit instruction in the current conversation outranks them.\n\n";
@@ -206,7 +207,11 @@ pub fn build_dynamic_system_prompt_parts(
             ));
         }
     }
-    let skills = format_skills_for_prompt(&options.skills, FileReadTool::Read);
+    let read_tool = match skill_file_read_tool(&options.selected_tools) {
+        Some(FileReadTool::ReadFile) => FileReadTool::ReadFile,
+        _ => FileReadTool::Read,
+    };
+    let skills = format_skills_for_prompt(&options.skills, read_tool);
     if !skills.is_empty() {
         parts.push(part("skills", "skills", format!("\n{skills}")));
     }

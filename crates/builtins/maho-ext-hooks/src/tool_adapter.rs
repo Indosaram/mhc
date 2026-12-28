@@ -5,8 +5,31 @@ use maho_ext_api::types::{
 use serde_json::{Value, json};
 pub const PRE_TOOL_BLOCK_REASON: &str = "PreToolUse hook blocked the tool call.";
 pub const POST_TOOL_BLOCK_REASON: &str = "PostToolUse hook flagged the tool result.";
+/// A hook written for a shell tool reads `command`, so agy's `run_command` carries that key too.
+fn hook_tool_input(tool_name: &str, input: &Value) -> Value {
+    let mut input = input.clone();
+    if tool_name == "run_command"
+        && let Some(command) = input.get("CommandLine").cloned()
+        && let Some(fields) = input.as_object_mut()
+    {
+        fields.insert("command".into(), command);
+    }
+    input
+}
+/// A hook's rewritten input as the tool takes it: a changed `command` is the new command line.
+fn tool_input_from_hook(tool_name: &str, input: &Value) -> Value {
+    let mut input = input.clone();
+    if tool_name == "run_command"
+        && let Some(fields) = input.as_object_mut()
+        && let Some(command) = fields.remove("command")
+    {
+        fields.insert("CommandLine".into(), command);
+    }
+    input
+}
 pub fn build_pre_tool_use_hook_input(event: &ToolCallEvent, cwd: &str, session_id: &str) -> Value {
-    json!({"event":"PreToolUse","toolName":event.tool_name,"toolInput":event.input,"cwd":cwd,"session_id":session_id,"hook_event_name":"PreToolUse","tool_name":event.tool_name,"tool_input":event.input,"tool_use_id":event.tool_call_id})
+    let input = hook_tool_input(&event.tool_name, &event.input);
+    json!({"event":"PreToolUse","toolName":event.tool_name,"toolInput":input,"cwd":cwd,"session_id":session_id,"hook_event_name":"PreToolUse","tool_name":event.tool_name,"tool_input":input,"tool_use_id":event.tool_call_id})
 }
 pub fn build_post_tool_use_hook_input(
     event: &ToolResultEvent,
@@ -14,7 +37,8 @@ pub fn build_post_tool_use_hook_input(
     session_id: &str,
 ) -> Value {
     let output = json!({"content":event.content,"details":event.details,"is_error":event.is_error});
-    json!({"event":"PostToolUse","toolName":event.tool_name,"toolInput":event.input,"toolOutput":output,"cwd":cwd,"session_id":session_id,"hook_event_name":"PostToolUse","tool_name":event.tool_name,"tool_input":event.input,"tool_response":output,"tool_use_id":event.tool_call_id})
+    let input = hook_tool_input(&event.tool_name, &event.input);
+    json!({"event":"PostToolUse","toolName":event.tool_name,"toolInput":input,"toolOutput":output,"cwd":cwd,"session_id":session_id,"hook_event_name":"PostToolUse","tool_name":event.tool_name,"tool_input":input,"tool_response":output,"tool_use_id":event.tool_call_id})
 }
 pub fn tool_contexts_from_result(result: &HookDispatchResult) -> Vec<String> {
     result
@@ -67,7 +91,7 @@ pub fn apply_pre_tool_use_result(
             updated_input: Some(input),
             ..
         } if input.is_object() => {
-            event.input = input.clone();
+            event.input = tool_input_from_hook(&event.tool_name, input);
             None
         }
         _ => None,

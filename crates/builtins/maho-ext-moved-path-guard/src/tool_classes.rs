@@ -18,6 +18,10 @@ pub fn moved_path_tool_class(name: &str) -> Option<MovedPathToolClass> {
         "read" | "write" | "edit" | "find" | "glob" | "ls" | "grep" => FilesystemPolicy,
         "apply_patch" => Patch,
         "bash" | "monitor" | "powershell" => Command { field: "command" },
+        "run_command" => Command {
+            field: "CommandLine",
+        },
+        "run_workflow" => Command { field: "Script" },
         "eval" => Command { field: "code" },
         "bash_input" => Command { field: "input" },
         "generate_image" => Paths {

@@ -3133,6 +3133,18 @@ pub struct BeforeAgentStartEvent {
     pub system_prompt: String,
     pub system_prompt_options: BuildSystemPromptOptions,
 }
+impl BeforeAgentStartEvent {
+    /// Whether this turn offers agy's tools (`maho_ai::agy_tool_wire`) and none of mhc's own, so
+    /// sections that explain mhc's tools have nothing to explain.
+    pub fn offers_agy_tools(&self) -> bool {
+        ["read_file", "run_command"].iter().all(|name| {
+            self.system_prompt_options
+                .tools
+                .iter()
+                .any(|tool| tool == name)
+        })
+    }
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DynamicSystemPromptPart {
     pub name: String,

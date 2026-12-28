@@ -71,6 +71,7 @@ members = [
     "crates/builtins/maho-ext-herdr",
     "crates/builtins/maho-ext-history-search",
     "crates/builtins/maho-ext-hooks",
+    "crates/builtins/maho-ext-agy-tools",
     "crates/builtins/maho-ext-imagegen",
     "crates/builtins/maho-ext-kill-guard",
     "crates/builtins/maho-ext-look-at",

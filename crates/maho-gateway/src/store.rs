@@ -129,6 +129,10 @@ pub struct Delivery {
     /// An undelivered earlier delivery from the same sender with the same key is replaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collapse_key: Option<String>,
+    /// The text for the model when the sender's tool set has its own message format (it names the
+    /// sender itself); `None` = the gateway's header and `text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_text: Option<String>,
 }
 
 impl Delivery {
@@ -144,6 +148,7 @@ impl Delivery {
             created_at: now(),
             summary: None,
             collapse_key: None,
+            model_text: None,
         }
     }
 }

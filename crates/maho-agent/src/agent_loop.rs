@@ -2327,6 +2327,10 @@ async fn prepare_tool_call(
             .as_ref()
             .and_then(|hints| hints.get(&tool_call.name).cloned());
         let message = match hint {
+            _ if maho_ai::agy_tool_wire::uses_agy_tools(&config.model.id) => format!(
+                "Error invalid tool call: unknown tool: {:?} — check spelling",
+                tool_call.name
+            ),
             None => format!("Tool {} not found", tool_call.name),
             Some(hint) => format!("Tool {} not found. {}", tool_call.name, hint),
         };

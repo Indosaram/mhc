@@ -1090,6 +1090,8 @@ fn spawn_request(
             tools,
             skill_prefix,
             isolation,
+            env: std::collections::BTreeMap::new(),
+            session_id: None,
         },
     };
     Ok((request, notes))
@@ -1725,6 +1727,16 @@ impl TaskExtension {
         }))
     }
 
+    /// The scope another extension of `api`'s session starts tasks from; `None` when this session
+    /// is too deep to spawn.
+    pub fn scope(&self, api: &ExtensionApi) -> Option<TaskScope> {
+        let shared = self.shared(api)?;
+        Some(TaskScope {
+            info: Arc::new(CallInfo::plain(shared.cwd.clone(), "")),
+            shared,
+        })
+    }
+
     /// The tool definitions for `api`'s session; empty when this session is too deep to spawn.
     pub fn tool_definitions(&self, api: &ExtensionApi) -> Vec<ToolDefinition> {
         self.shared(api)
@@ -2241,8 +2253,14 @@ fn register_session_hooks(api: &mut ExtensionApi, shared: &Arc<Shared>, slot: &A
         Arc::new(move |event, ctx| {
             attach(&turn_slot, ctx);
             turn_shared.observe_trust(ctx);
-            let preview = matches!(event, ExtensionEvent::BeforeAgentStart(start) if start.preview);
-            let enabled = !turn_shared.switched_off()
+            let (preview, foreign) = match event {
+                ExtensionEvent::BeforeAgentStart(start) => {
+                    (start.preview, start.offers_agy_tools())
+                }
+                _ => (false, false),
+            };
+            let enabled = !foreign
+                && !turn_shared.switched_off()
                 && turn_shared.runtime.as_ref().is_none_or(|runtime| {
                     runtime.get_flag(USAGE_HINT_FLAG) != Some(FlagValue::Boolean(false))
                 });

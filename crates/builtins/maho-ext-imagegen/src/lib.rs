@@ -138,6 +138,7 @@ impl Extension for ImageGen {
             Arc::new(|event, ctx| {
                 Box::pin(async move {
                     if let ExtensionEvent::BeforeAgentStart(event) = event
+                        && !event.offers_agy_tools()
                         && matches!(
                             auth::resolve_context_image_gen_auth(ctx).await?,
                             auth::ImageGenAuthResolution::Configured { .. }

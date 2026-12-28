@@ -181,8 +181,9 @@ pub async fn decide_auto(
     if !is_project_session(cwd) {
         return NO;
     }
-    let command = input.get("command").and_then(Value::as_str);
-    if tool_name == "bash" || (tool_name == "monitor" && command.is_some()) {
+    let command = coalesce(input, &["command", "CommandLine"]).and_then(Value::as_str);
+    if matches!(tool_name, "bash" | "run_command") || (tool_name == "monitor" && command.is_some())
+    {
         let Some(command) = command.filter(|_| request.permission == "bash") else {
             return NO;
         };

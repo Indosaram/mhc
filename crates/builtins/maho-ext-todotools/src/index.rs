@@ -306,7 +306,7 @@ pub fn register_first_turn_hooks(api: &mut maho_ext_api::ExtensionApi) {
                     let maho_ext_api::ExtensionEvent::BeforeAgentStart(event) = event else {
                         return Ok(maho_ext_api::EventResult::None);
                     };
-                    if event.preview {
+                    if event.preview || event.offers_agy_tools() {
                         return Ok(maho_ext_api::EventResult::None);
                     }
                     // PERF-DIVERGENCE(senpi todotools first-turn): upstream builds the full branch and reads settings before checking the cheap arming gates; we return early on the trigger, mode and role gates that `should_arm_first_turn` would reject anyway, skipping the O(history) copy and settings read. The result is identical.
@@ -472,7 +472,7 @@ pub fn register_first_turn_hooks(api: &mut maho_ext_api::ExtensionApi) {
 }
 fn prompt_hook_result(event: &maho_ext_api::ExtensionEvent) -> maho_ext_api::EventResult {
     match event {
-        maho_ext_api::ExtensionEvent::BeforeAgentStart(event) => {
+        maho_ext_api::ExtensionEvent::BeforeAgentStart(event) if !event.offers_agy_tools() => {
             maho_ext_api::EventResult::BeforeAgentStart(maho_ext_api::BeforeAgentStartEventResult {
                 system_prompt_parts: None,
                 system_prompt: Some(format!(

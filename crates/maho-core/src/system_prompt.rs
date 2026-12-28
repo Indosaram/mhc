@@ -77,17 +77,15 @@ fn append_context_files(prompt: &mut String, context_files: &[ContextFile]) {
     prompt.push_str("</project_context>\n");
 }
 
-fn skill_file_read_tool(tools: &[String]) -> Option<FileReadTool> {
-    ["read", "bash"]
-        .iter()
-        .find(|tool| tools.iter().any(|selected| selected == *tool))
-        .map(|tool| {
-            if *tool == "read" {
-                FileReadTool::Read
-            } else {
-                FileReadTool::Bash
-            }
-        })
+pub(crate) fn skill_file_read_tool(tools: &[String]) -> Option<FileReadTool> {
+    [
+        ("read", FileReadTool::Read),
+        ("read_file", FileReadTool::ReadFile),
+        ("bash", FileReadTool::Bash),
+    ]
+    .into_iter()
+    .find(|(tool, _)| tools.iter().any(|selected| selected == tool))
+    .map(|(_, read_tool)| read_tool)
 }
 
 /// `buildSystemPrompt`.

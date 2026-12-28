@@ -72,6 +72,8 @@ pub struct RunSpec {
     /// Tool allowlist (`None` = the child's defaults).
     pub tools: Option<Vec<String>>,
     pub exclude_tools: Vec<String>,
+    /// Variables the starting feature adds to the child's environment.
+    pub env: std::collections::BTreeMap<String, String>,
     /// Depth of the child (parent depth + 1).
     pub depth: u32,
     /// Where `prompt` is written for the child to read as its stdin.
@@ -340,6 +342,7 @@ impl TaskRunner for ProcessRunner {
                 .args(&self.leading_args)
                 .args(&args)
                 .current_dir(&spec.cwd)
+                .envs(&spec.env)
                 .envs(spec.child_env())
                 .stdin(Stdio::from(stdin))
                 .stdout(Stdio::from(stdout))
@@ -384,6 +387,7 @@ mod tests {
             scoped_models: None,
             tools: Some(vec!["read".into(), "grep".into()]),
             exclude_tools: vec!["bash".into()],
+            env: std::collections::BTreeMap::new(),
             depth: 1,
             input_path: dir.join("T.input.md"),
             output_path: dir.join("T.md"),

@@ -77,6 +77,17 @@ pub fn isolation(agent_dir: &std::path::Path) -> maho_isolation::TaskIsolation {
     isolation
 }
 
+/// The agy tool set, whose subagents are tasks of this same runner.
+pub fn agy_tools() -> maho_ext_agy_tools::AgyTools {
+    let agent_dir = PathBuf::from(maho_core::config::get_agent_dir());
+    maho_ext_agy_tools::AgyTools {
+        tasks: extension(),
+        inboxes: maho_gateway::Store::new(maho_gateway::default_root(&agent_dir, &|key| {
+            std::env::var(key).ok()
+        })),
+    }
+}
+
 /// The delegation extension for this process.
 pub fn extension() -> maho_task::TaskExtension {
     let agent_dir = PathBuf::from(maho_core::config::get_agent_dir());

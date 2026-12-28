@@ -38,6 +38,7 @@ maho-ext-ask-user = { path = "../builtins/maho-ext-ask-user" }
 maho-ext-video-in = { path = "../builtins/maho-ext-video-in" }
 maho-ext-anthropic-web-search = { path = "../builtins/maho-ext-anthropic-web-search" }
 maho-ext-openai-web-search = { path = "../builtins/maho-ext-openai-web-search" }
+maho-ext-agy-tools = { path = "../builtins/maho-ext-agy-tools" }
 maho-ext-imagegen = { path = "../builtins/maho-ext-imagegen" }
 maho-ext-openai-image-gen = { path = "../builtins/maho-ext-openai-image-gen" }
 maho-ext-herdr = { path = "../builtins/maho-ext-herdr" }
