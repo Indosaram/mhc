@@ -3,14 +3,18 @@
 //! of the same task resumes it), the prompt on stdin, its final answer on stdout redirected to the
 //! task's output file and stderr to its log. Behavior spec: `docs/cleanroom/specs/task.md` §3.
 use crate::manager::terminate;
+use crate::record::TaskRecord;
 use crate::settings::{DEPTH_ENV, PARENT_SESSION_ENV, ROOT_SESSION_ENV, TASK_ID_ENV};
+use crate::summary::format_elapsed;
 use maho_config::allowed_providers::ALLOWED_PROVIDERS_SETTING;
-use maho_ext_api::ChildPermissions;
+use maho_ext_api::{ChildPermissions, MessageDeliveryReceipt};
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -50,6 +54,67 @@ impl CancelToken {
     pub async fn cancelled(&self) {
         let mut receiver = self.0.subscribe();
         let _ = receiver.wait_for(|cancelled| *cancelled).await;
+    }
+}
+
+/// Watches a running child for silence (`task.stall_notice_ms`): the parent is told once per
+/// silence and new activity arms the next notice. The child itself is left alone.
+pub(crate) struct StallWatch {
+    /// How long the child may be silent (zero = forever).
+    limit: Duration,
+    active_at: tokio::time::Instant,
+    /// Whether the parent was told about the silence since `active_at`.
+    told: Arc<AtomicBool>,
+}
+
+impl StallWatch {
+    /// Watches a child from now on.
+    pub fn new(limit: Duration) -> Self {
+        Self {
+            limit,
+            active_at: tokio::time::Instant::now(),
+            told: Arc::default(),
+        }
+    }
+
+    /// The child did something. The next silence gets its own mark, which a late answer to an
+    /// earlier notice cannot change.
+    pub fn active(&mut self) {
+        *self = Self::new(self.limit);
+    }
+
+    /// Whether the parent still has to hear about the current silence.
+    pub fn due(&self) -> bool {
+        !self.limit.is_zero()
+            && self.active_at.elapsed() >= self.limit
+            && !self.told.load(Ordering::Relaxed)
+    }
+
+    /// What the parent is told about the silent run of `record`.
+    pub fn notice(&self, record: &TaskRecord) -> String {
+        let silent = u64::try_from(self.active_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let last = record
+            .activity
+            .as_deref()
+            .map(|activity| format!(" (last seen: {activity})"))
+            .unwrap_or_default();
+        format!(
+            "Task {} is still running but has shown no activity for {}{last}. It may be stuck, or waiting for something that takes long. It was not stopped: look at it with task_output (mode `tail`), message it with task_send, or stop it with task_cancel. If it finishes, its result still reaches you.",
+            record.id,
+            format_elapsed(silent)
+        )
+    }
+
+    /// Takes the `receipt` of the notice: the parent counts as told unless the send is refused,
+    /// which leaves the notice due.
+    pub fn sent(&self, receipt: &MessageDeliveryReceipt) {
+        self.told.store(true, Ordering::Relaxed);
+        let told = Arc::clone(&self.told);
+        receipt.on_settled(move |outcome| {
+            if outcome.is_err() {
+                told.store(false, Ordering::Relaxed);
+            }
+        });
     }
 }
 

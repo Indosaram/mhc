@@ -227,19 +227,31 @@ fn pending_calls(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
         .collect())
 }
 
-/// Reads and removes the request at `path`: the granted request, or the answer refusing it.
-fn take_call(store: &PoolStore, path: &Path) -> Result<CallRequest, CallResponse> {
+/// Takes the request at `path`: the granted request, or the answer refusing it. `None` leaves it to
+/// the session that owns its pool, or to the server that took it first.
+fn take_call(
+    store: &PoolStore,
+    session: &str,
+    path: &Path,
+) -> Option<Result<CallRequest, CallResponse>> {
     let request: Option<CallRequest> = std::fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok());
-    let _ = std::fs::remove_file(path);
-    let Some(request) = request else {
-        return Err(CallResponse {
+    let loaded = request.as_ref().map(|r| store.load(&r.pool_id));
+    if let Some(Ok(Some(record))) = &loaded
+        && record.parent_session != session
+    {
+        return None;
+    }
+    // Removing the request claims it, so two servers on one store never run a call twice.
+    std::fs::remove_file(path).ok()?;
+    let (Some(request), Some(loaded)) = (request, loaded) else {
+        return Some(Err(CallResponse {
             text: format!("{}: malformed tool call", codes::INVALID_INPUT),
             is_error: true,
-        });
+        }));
     };
-    match store.load(&request.pool_id) {
+    Some(match loaded {
         Ok(Some(record))
             if record.status != PoolStatus::Cancelled
                 && record.tools.contains(&request.tool)
@@ -258,7 +270,7 @@ fn take_call(store: &PoolStore, path: &Path) -> Result<CallRequest, CallResponse
             text: error.to_string(),
             is_error: true,
         }),
-    }
+    })
 }
 
 /// Parent side: waits for a call or a pool record change, at most the fallback interval; returns
@@ -282,8 +294,8 @@ pub(crate) async fn wait_for_work(
     }
 }
 
-/// Parent side: answers the pending calls once.
-pub async fn serve_once(store: &PoolStore, execute: &Executor) {
+/// Parent side: answers the pending calls of `session`'s pools once.
+pub async fn serve_once(store: &PoolStore, session: &str, execute: &Executor) {
     let dir = calls_dir(store);
     let listed = {
         let dir = dir.clone();
@@ -302,12 +314,13 @@ pub async fn serve_once(store: &PoolStore, execute: &Executor) {
             continue;
         };
         let taken = {
-            let store = store.clone();
-            blocking(move || Ok(take_call(&store, &path))).await
+            let (store, session) = (store.clone(), session.to_owned());
+            blocking(move || Ok(take_call(&store, &session, &path))).await
         };
         let response = match taken {
-            Ok(Ok(request)) => execute(request.tool, request.params).await,
-            Ok(Err(refusal)) => refusal,
+            Ok(None) => continue,
+            Ok(Some(Ok(request))) => execute(request.tool, request.params).await,
+            Ok(Some(Err(refusal))) => refusal,
             Err(error) => CallResponse {
                 text: error.to_string(),
                 is_error: true,

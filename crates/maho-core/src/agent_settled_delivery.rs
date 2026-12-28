@@ -61,6 +61,9 @@ pub type DeferredAgentSettledAction = Box<dyn FnOnce() + Send>;
 pub struct DeferredAgentSettledBatch {
     pub actions: Vec<DeferredAgentSettledAction>,
     pub turn_claims: Vec<Arc<DeferredTurnClaim>>,
+    /// Actions of another generation that never run. Dropping one settles its message, which takes other session
+    /// locks: drop them only after releasing the delivery's own lock.
+    pub cancelled: Vec<DeferredAgentSettledAction>,
 }
 
 /// Collects actions deferred until the agent settles for one abort generation; a generation
@@ -82,11 +85,12 @@ impl AgentSettledDelivery {
         self.generation.is_some()
     }
 
-    pub fn begin(&mut self, user_abort_generation: u64) {
-        self.cancel();
+    /// Opens a window; returns the actions of a window still open, see `cancel`.
+    #[must_use]
+    pub fn begin(&mut self, user_abort_generation: u64) -> Vec<DeferredAgentSettledAction> {
+        let cancelled = self.cancel();
         self.generation = Some(user_abort_generation);
-        self.actions.clear();
-        self.turn_claims.clear();
+        cancelled
     }
 
     pub fn defer(&mut self, action: DeferredAgentSettledAction) -> bool {
@@ -111,30 +115,28 @@ impl AgentSettledDelivery {
     }
 
     pub fn finish(&mut self, user_abort_generation: u64) -> DeferredAgentSettledBatch {
-        let batch = if self.generation == Some(user_abort_generation) {
-            DeferredAgentSettledBatch {
-                actions: std::mem::take(&mut self.actions),
-                turn_claims: std::mem::take(&mut self.turn_claims),
-            }
-        } else {
-            for claim in &self.turn_claims {
-                claim.resolve(DeferredTurnDisposition::FinishedWithoutStart);
-            }
-            DeferredAgentSettledBatch::default()
-        };
+        if self.generation != Some(user_abort_generation) {
+            return DeferredAgentSettledBatch {
+                cancelled: self.cancel(),
+                ..Default::default()
+            };
+        }
         self.generation = None;
-        self.actions.clear();
-        self.turn_claims.clear();
-        batch
+        DeferredAgentSettledBatch {
+            actions: std::mem::take(&mut self.actions),
+            turn_claims: std::mem::take(&mut self.turn_claims),
+            cancelled: Vec::new(),
+        }
     }
 
-    pub fn cancel(&mut self) {
-        for claim in &self.turn_claims {
+    /// Closes the window and returns its unrun actions, to be dropped after this delivery's lock is released.
+    #[must_use]
+    pub fn cancel(&mut self) -> Vec<DeferredAgentSettledAction> {
+        for claim in std::mem::take(&mut self.turn_claims) {
             claim.resolve(DeferredTurnDisposition::FinishedWithoutStart);
         }
         self.generation = None;
-        self.actions.clear();
-        self.turn_claims.clear();
+        std::mem::take(&mut self.actions)
     }
 }
 
@@ -147,7 +149,7 @@ mod tests {
     fn active_is_true_only_while_a_generation_is_open() {
         let mut delivery = AgentSettledDelivery::new();
         assert!(!delivery.active());
-        delivery.begin(1);
+        drop(delivery.begin(1));
         assert!(delivery.active());
         delivery.finish(1);
         assert!(!delivery.active());
@@ -164,7 +166,7 @@ mod tests {
         let mut delivery = AgentSettledDelivery::new();
         let ran = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&ran);
-        delivery.begin(1);
+        drop(delivery.begin(1));
         assert!(delivery.defer(Box::new(move || {
             counter.fetch_add(1, Ordering::SeqCst);
         })));
@@ -179,7 +181,7 @@ mod tests {
     #[test]
     fn a_generation_mismatch_drops_the_batch() {
         let mut delivery = AgentSettledDelivery::new();
-        delivery.begin(1);
+        drop(delivery.begin(1));
         delivery.defer(Box::new(|| {}));
         let batch = delivery.finish(2);
         assert!(batch.actions.is_empty());
@@ -189,14 +191,14 @@ mod tests {
     #[tokio::test]
     async fn cancelling_resolves_pending_turn_claims() {
         let mut delivery = AgentSettledDelivery::new();
-        delivery.begin(1);
+        drop(delivery.begin(1));
         let ran = Arc::new(AtomicUsize::new(0));
         let counter = ran.clone();
         assert!(delivery.defer_trigger_turn(move |_| {
             counter.fetch_add(1, Ordering::SeqCst);
         }));
         let claim = delivery.turn_claims[0].clone();
-        delivery.cancel();
+        drop(delivery.cancel());
         claim.resolve(DeferredTurnDisposition::Started);
         assert_eq!(
             tokio::time::timeout(std::time::Duration::from_secs(1), claim.disposition())
@@ -215,7 +217,7 @@ mod tests {
     async fn replacement_and_mismatched_finish_settle_claims_without_late_start() {
         for replacement in [false, true] {
             let mut delivery = AgentSettledDelivery::new();
-            delivery.begin(1);
+            drop(delivery.begin(1));
             let ran = Arc::new(AtomicUsize::new(0));
             let counter = ran.clone();
             assert!(delivery.defer_trigger_turn(move |_| {
@@ -223,12 +225,12 @@ mod tests {
             }));
             let claim = delivery.turn_claims[0].clone();
             if replacement {
-                delivery.begin(2);
+                drop(delivery.begin(2));
             }
             let batch = delivery.finish(2);
             assert!(batch.actions.is_empty());
-            delivery.cancel();
-            delivery.cancel();
+            drop(delivery.cancel());
+            drop(delivery.cancel());
             claim.resolve(DeferredTurnDisposition::Started);
             assert_eq!(
                 tokio::time::timeout(std::time::Duration::from_secs(1), claim.disposition())

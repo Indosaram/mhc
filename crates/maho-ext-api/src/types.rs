@@ -4441,7 +4441,8 @@ struct MessageDeliveryState {
     callback: Option<MessageDeliveryCallback>,
 }
 
-/// Settles once when a `send_message` call is durably recorded in the session transcript or fails
+/// Settles once when a `send_message` call is durably recorded in the session (its transcript, or its notice
+/// custody when a wake could not be written yet and is delivered later) or fails
 /// (admission rejection, abort, queue clear, reload, or disposal). A dropped receipt resolves as
 /// failed so a lost task or runtime can never leave a producer waiting forever.
 #[derive(Clone, Default)]
@@ -4486,6 +4487,11 @@ impl MessageDeliveryReceipt {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .outcome
             .clone()
+    }
+
+    /// Whether both handles settle the same send.
+    pub fn same_delivery(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     pub fn on_settled(&self, callback: impl FnOnce(Result<(), String>) + Send + 'static) {
@@ -4537,32 +4543,6 @@ impl MessageDeliveryReceipt {
     }
 }
 
-/// Drops with `"custom message delivery dropped before settlement"` unless `disarm` was called.
-pub struct MessageDeliveryGuard {
-    receipt: Option<MessageDeliveryReceipt>,
-    reason: &'static str,
-}
-
-impl MessageDeliveryGuard {
-    pub fn new(receipt: MessageDeliveryReceipt, reason: &'static str) -> Self {
-        Self {
-            receipt: Some(receipt),
-            reason,
-        }
-    }
-
-    pub fn disarm(&mut self) {
-        self.receipt = None;
-    }
-}
-
-impl Drop for MessageDeliveryGuard {
-    fn drop(&mut self) {
-        if let Some(receipt) = self.receipt.take() {
-            receipt.resolve_failed(self.reason);
-        }
-    }
-}
 #[derive(Clone, Debug, Default)]
 pub struct SendUserMessageOptions {
     pub deliver_as: Option<StreamingBehavior>,

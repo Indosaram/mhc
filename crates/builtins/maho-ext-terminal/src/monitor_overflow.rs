@@ -16,7 +16,7 @@ pub struct MonitorSpillResult {
 
 pub type MonitorSpill = Box<dyn Fn(&str, &[String]) -> Option<MonitorSpillResult> + Send>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EventKind {
     Line,
     Summary,
@@ -36,7 +36,7 @@ impl EventKind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MonitorOverflow {
     pub id: String,
     pub description: String,
@@ -174,9 +174,6 @@ impl OverflowBook {
         self.entries.shift_insert(index, entry.id.clone(), entry);
     }
 
-    pub fn delete(&mut self, id: &str) {
-        self.entries.shift_remove(id);
-    }
     pub fn clear(&mut self) {
         self.entries.clear();
     }
@@ -207,7 +204,7 @@ mod tests {
             "[2 additional event lines omitted; peek bash_output for full history.]"
         );
         assert!(book.get("b1").unwrap().human_input);
-        book.delete("b1");
+        assert!(book.remove_full("b1").is_some());
         assert_eq!(book.count("b1"), 0);
     }
 

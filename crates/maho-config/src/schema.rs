@@ -349,6 +349,7 @@ fn task() -> Rule {
             json!("unlimited"),
         ),
         d("ttl_ms", pos_int(), json!(86_400_000)),
+        d("stall_notice_ms", int_min(0.0), json!(1_800_000)),
         f("completion_transport_limit", int_min(1000.0)),
         f("completion_batch_limit", int_min(2000.0)),
         d(

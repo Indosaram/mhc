@@ -607,6 +607,19 @@ impl EngineTurnHold {
         }
     }
 
+    /// Takes an undelivered wake into custody outside a pause: nobody is told the session paused.
+    pub fn keep_undelivered(&mut self, source: &str, message: Value) {
+        let stopped = self.stopped();
+        let id = self
+            .notices
+            .note_with_stop(source, self.pause_seq, Some(message), stopped);
+        (self.emit)(SessionHoldEvent::SessionNotice {
+            notice_ids: vec![id],
+            notice_count: self.notice_count(),
+            disposition: "notice_persisted",
+        });
+    }
+
     pub fn note_items(
         &mut self,
         items: &[HeldItem],

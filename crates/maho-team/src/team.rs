@@ -5,7 +5,7 @@
 //! the mapping onto non-interactive task children is mhc's own (spec §1).
 use crate::panes::PaneObserver;
 use crate::settings::TeamLimits;
-use maho_task::{CancelToken, Notifier, SpawnRequest, TaskManager, TaskRecord, TaskStatus};
+use maho_task::{CancelToken, ChangeListener, SpawnRequest, TaskManager, TaskRecord, TaskStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -18,11 +18,16 @@ pub const UPDATE_MESSAGE_TYPE: &str = "team-update";
 /// Longest team or member name.
 pub const MAX_NAME_LEN: usize = 32;
 const POLL: Duration = Duration::from_millis(250);
-/// Times a refused team update is handed to the notifier again before it is reported as lost.
-const NOTICE_RETRIES: u32 = 3;
 const RESULT_PREVIEW_CHARS: usize = 500;
+/// Version of the files written now. Version 1 does not say what the lead was told.
+const FILE_VERSION: u32 = 2;
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+/// Called once with how a handed-over update ended: `Ok` when the lead session durably recorded it.
+pub type UpdateDone = Box<dyn FnOnce(Result<(), String>) + Send>;
+/// Hands one team update (text, message details) to the lead session.
+pub type UpdateSender = Arc<dyn Fn(String, Value, UpdateDone) + Send + Sync>;
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -83,6 +88,13 @@ pub struct MemberEntry {
     pub queue: Vec<String>,
     #[serde(default)]
     pub stopped: bool,
+    /// Highest run whose result the lead has: its update was recorded, or `team_wait` returned it.
+    #[serde(default)]
+    pub seen_run: u32,
+    /// What went wrong outside the member's task (it never started, its messages were lost), until
+    /// the lead was told.
+    #[serde(default)]
+    pub failure: Option<String>,
 }
 
 /// `teams/<name>.json` in the task state directory.
@@ -92,8 +104,15 @@ pub struct TeamFile {
     pub name: String,
     #[serde(default)]
     pub context: Option<String>,
+    /// The session that leads the team.
+    #[serde(default)]
+    pub owner_session: Option<String>,
     pub created_at_ms: u64,
     pub status: TeamStatus,
+    /// How the team ended (every member finished, or the time limit), until the lead was told or
+    /// collected the results.
+    #[serde(default)]
+    pub ended: Option<String>,
     pub members: Vec<MemberEntry>,
 }
 
@@ -124,87 +143,81 @@ impl MemberState {
     }
 }
 
-/// A member's identity and current run, for comparing a held notice with live state.
-#[derive(Clone, Debug)]
-struct MemberRun {
-    name: String,
-    runs: u32,
+/// What one update tells the lead. Once the update is recorded, exactly this is no longer news.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum News {
+    /// `member` settled its run `run`.
+    Run { member: String, run: u32 },
+    /// The [`MemberEntry::failure`] of `member`.
+    Failure { member: String, text: String },
+    /// The [`TeamFile::ended`] of the work given up to `change` ([`Inner::changes`]).
+    Ended { change: u64 },
 }
 
-/// The run state a team update describes, captured by the driver pass that produced it.
-///
-/// A refused update is handed to the notifier again on a later pass; by then the run it
-/// announced can already have been collected by `team_wait` or superseded by a newer run of a
-/// member. Re-sending it then would tell the lead to collect results it already has, so the
-/// retry is dropped against this snapshot instead.
-///
-/// `runs` is empty for an update that claims no run (a delivery or start failure); see
-/// `TeamNoticeGeneration::stale_reason` for why such an update is never dropped.
-#[derive(Clone, Debug)]
-struct TeamNoticeGeneration {
-    /// `task id -> member run` as observed when the update was produced.
-    runs: HashMap<String, MemberRun>,
-    /// Whether the team's results were already collected when the update was produced.
-    collected: bool,
-}
+/// News with the text and details of its message.
+type TeamUpdate = (News, String, Value);
 
-impl TeamNoticeGeneration {
-    /// Why a retried update must not be sent again, or `None` to send it.
-    ///
-    /// `collected` is the team's current flag and `current` the current run of every started member
-    /// by task id, so the comparison is against live state rather than the snapshot.
-    ///
-    /// Only a notice that describes a run can go stale, so an update with no run in it (a delivery
-    /// or start failure, the wall-clock stop) is never dropped: those report a loss or a stop, and
-    /// suppressing one because results were collected would hide it.
-    ///
-    /// `collected` coming true is the transition that matters: a collection that happened AFTER
-    /// this update was produced makes it a report of work the lead already holds. A notice produced
-    /// after a collection is not stale, because `team_wait` records the runs it returned before it
-    /// sets the flag, so such a notice describes a run the lead has not seen (a follow-up run, or a
-    /// member outside the wait).
-    fn stale_reason(
-        &self,
-        collected: bool,
-        current: &HashMap<String, MemberRun>,
-    ) -> Option<String> {
-        if self.runs.is_empty() {
-            return None;
-        }
-        if collected && !self.collected {
-            return Some("its run was collected by team_wait".to_owned());
-        }
-        for (id, snapshotted) in &self.runs {
-            let Some(member) = current.get(id) else {
-                continue;
-            };
-            if member.runs > snapshotted.runs {
-                return Some(format!(
-                    "member {} moved on from run {} to run {}",
-                    member.name, snapshotted.runs, member.runs
-                ));
-            }
-        }
-        None
-    }
+/// News that is with the lead session but not recorded there yet.
+struct Handed {
+    news: News,
+    /// The session refused it: the next [`retry_updates`] has it handed over again.
+    refused: bool,
 }
-
-/// One update the driver hands to the notifier: the text, its message details, and the run state
-/// it describes (which decides whether a retry of it is still news).
-type TeamUpdate = (String, Value, TeamNoticeGeneration);
-/// An update held for another delivery attempt: the update plus the attempts made so far.
-type HeldUpdate = (String, Value, u32, TeamNoticeGeneration);
 
 struct Inner {
     file: TeamFile,
     pending: VecDeque<(String, SpawnRequest)>,
-    /// Highest run of each task whose settlement was handled.
-    seen_runs: HashMap<String, u32>,
-    settled_notified: bool,
-    collected: bool,
+    handed: Vec<Handed>,
+    /// Times the lead gave the team more work, so that a late receipt for an earlier end does not
+    /// count for the next one.
+    changes: u64,
     /// Members covered by an in-progress `team_wait`.
     waiting: HashMap<String, usize>,
     created: Instant,
+    /// A later team took this one's name, and with it the file.
+    replaced: bool,
+}
+
+impl Inner {
+    fn member(&self, name: &str) -> Option<&MemberEntry> {
+        self.file.members.iter().find(|m| m.name == name)
+    }
+
+    fn member_mut(&mut self, name: &str) -> Option<&mut MemberEntry> {
+        self.file.members.iter_mut().find(|m| m.name == name)
+    }
+
+    /// Whether a `team_wait` in progress returns `news` to the lead itself.
+    fn covered(&self, news: &News) -> bool {
+        let waited = |name: &str| self.waiting.get(name).is_some_and(|count| *count > 0);
+        match news {
+            News::Run { member, .. } | News::Failure { member, .. } => waited(member),
+            News::Ended { .. } => self.file.members.iter().all(|m| waited(&m.name)),
+        }
+    }
+
+    /// Records that the lead has `news`.
+    fn told(&mut self, news: &News) {
+        match news {
+            News::Run { member, run } => {
+                if let Some(entry) = self.member_mut(member) {
+                    entry.seen_run = entry.seen_run.max(*run);
+                }
+            }
+            News::Failure { member, text } => {
+                if let Some(entry) = self.member_mut(member)
+                    && entry.failure.as_ref() == Some(text)
+                {
+                    entry.failure = None;
+                }
+            }
+            News::Ended { change } => {
+                if *change == self.changes {
+                    self.file.ended = None;
+                }
+            }
+        }
+    }
 }
 
 /// A live team (driven in this process).
@@ -212,7 +225,6 @@ pub struct Team {
     root: PathBuf,
     manager: Arc<TaskManager>,
     limits: TeamLimits,
-    notifier: Option<Notifier>,
     inner: Mutex<Inner>,
     wake: tokio::sync::Notify,
 }
@@ -229,21 +241,85 @@ impl std::fmt::Debug for Team {
 
 type Key = (PathBuf, String);
 static TEAMS: Mutex<Option<HashMap<Key, Arc<Team>>>> = Mutex::new(None);
+/// The lead sessions attached to this process, by session id.
+static LEADS: Mutex<Option<HashMap<String, Lead>>> = Mutex::new(None);
 
-/// Releases the members a `wait` covers when it returns or its future is dropped mid-wait.
+#[derive(Clone)]
+struct Lead {
+    sender: UpdateSender,
+    /// Called when [`awaited`] may have changed.
+    changed: ChangeListener,
+}
+
+/// The live teams that `session` leads.
+fn led_by(session: &str) -> Vec<Arc<Team>> {
+    lock(&TEAMS)
+        .iter()
+        .flat_map(|teams| teams.values())
+        .filter(|team| lock(&team.inner).file.owner_session.as_deref() == Some(session))
+        .cloned()
+        .collect()
+}
+
+/// Sends the updates of every team `session` leads through `sender` from now on, starting with what
+/// the session was not told while it had no sender or a refusing one. `changed` is called when
+/// [`awaited`] may have changed.
+pub fn attach_lead(session: &str, sender: UpdateSender, changed: ChangeListener) {
+    lock(&LEADS)
+        .get_or_insert_with(HashMap::new)
+        .insert(session.to_owned(), Lead { sender, changed });
+    retry_updates(session);
+}
+
+/// `session` left this process: its teams keep their news until it is attached again.
+pub fn detach_lead(session: &str) {
+    if let Some(leads) = lock(&LEADS).as_mut() {
+        leads.remove(session);
+    }
+}
+
+/// Has the teams of `session` hand over what is due now, with the updates it refused, except what it
+/// collected with `team_wait` since.
+pub fn retry_updates(session: &str) {
+    for team in led_by(session) {
+        lock(&team.inner).handed.retain(|handed| !handed.refused);
+        team.wake.notify_one();
+    }
+}
+
+/// One mark per team that `session` hears from again, with how far the team is: members are at work
+/// or wait for a slot, or the session does not have all updates yet. None while the session is held:
+/// nothing is sent then.
+pub fn awaited(session: &str) -> Vec<String> {
+    led_by(session)
+        .iter()
+        .filter(|team| !team.manager.is_held())
+        .filter_map(|team| {
+            let inner = lock(&team.inner);
+            let (done, total, ..) = team.progress(&inner);
+            let untold = team.untold(&inner).len();
+            (done < total || untold > 0).then(|| format!("{}:{done}:{untold}", inner.file.name))
+        })
+        .collect()
+}
+
+/// Releases the members a `wait` covers when it returns or its future is dropped mid-wait, and wakes
+/// the driver: what the wait did not return is news again.
 struct WaitingGuard<'a> {
-    inner: &'a Mutex<Inner>,
+    team: &'a Team,
     members: Vec<String>,
 }
 
 impl Drop for WaitingGuard<'_> {
     fn drop(&mut self) {
-        let mut inner = lock(self.inner);
+        let mut inner = lock(&self.team.inner);
         for name in &self.members {
             if let Some(count) = inner.waiting.get_mut(name) {
                 *count = count.saturating_sub(1);
             }
         }
+        drop(inner);
+        self.team.wake.notify_one();
     }
 }
 
@@ -302,10 +378,11 @@ fn preview(text: &str, max: usize) -> String {
 }
 
 impl Team {
-    /// Creates and starts a team (spec §2.1).
+    /// Creates and starts a team (spec §2.1). Its updates go to the session that owns the members
+    /// ([`attach_lead`]).
     ///
     /// # Errors
-    /// Invalid names, too many or no members, a live team of the same name, or a member that
+    /// Invalid names, too many or no members, an unfinished team of the same name, or a member that
     /// cannot be started.
     pub fn create(
         manager: Arc<TaskManager>,
@@ -313,7 +390,6 @@ impl Team {
         context: Option<String>,
         members: Vec<MemberSpec>,
         limits: TeamLimits,
-        notifier: Option<Notifier>,
     ) -> Result<Arc<Self>, String> {
         validate_name("team", name)?;
         if members.is_empty() {
@@ -333,22 +409,29 @@ impl Team {
                 return Err(format!("Duplicate member name \"{}\"", member.name));
             }
         }
-        let root = manager.state().root.clone();
-        let key = (root.clone(), name.to_owned());
-        if let Some(existing) = lock(&TEAMS).as_ref().and_then(|map| map.get(&key)).cloned() {
-            let status = lock(&existing.inner).file.status;
-            if status == TeamStatus::Running {
+        if let Some(existing) = Self::find(&manager, name, &limits) {
+            let inner = lock(&existing.inner);
+            if inner.file.status == TeamStatus::Running {
                 return Err(format!(
                     "Team \"{name}\" is still running; stop it or pick another name"
                 ));
             }
+            if !existing.untold(&inner).is_empty() {
+                return Err(format!(
+                    "Team \"{name}\" has results you did not get yet; collect them with team_wait or pick another name"
+                ));
+            }
         }
         let file = TeamFile {
-            version: 1,
+            version: FILE_VERSION,
             name: name.to_owned(),
             context: context.clone(),
+            owner_session: members
+                .first()
+                .and_then(|member| member.request.owner_session.clone()),
             created_at_ms: maho_task::record::now_ms(),
             status: TeamStatus::Running,
+            ended: None,
             members: members
                 .iter()
                 .map(|member| MemberEntry {
@@ -365,6 +448,8 @@ impl Team {
                     task_id: None,
                     queue: Vec::new(),
                     stopped: false,
+                    seen_run: 0,
+                    failure: None,
                 })
                 .collect(),
         };
@@ -383,83 +468,148 @@ impl Team {
                 (member.name, request)
             })
             .collect();
-        let team = Arc::new(Self {
-            root,
-            manager,
-            limits,
-            notifier,
-            inner: Mutex::new(Inner {
-                file,
-                pending,
-                seen_runs: HashMap::new(),
-                settled_notified: false,
-                collected: false,
-                waiting: HashMap::new(),
-                created: Instant::now(),
-            }),
-            wake: tokio::sync::Notify::new(),
-        });
+        let team = Self::new(&manager, &limits, file, pending);
         {
             let mut inner = lock(&team.inner);
-            team.start_pending(&mut inner)?;
-            team.persist(&inner);
+            team.start_pending(&mut inner);
+            let members = &inner.file.members;
+            if let Some(error) = members.iter().find_map(|m| m.failure.clone()) {
+                // There will be no team to report the members that did start.
+                for id in members.iter().filter_map(|m| m.task_id.as_deref()) {
+                    manager.cancel(id);
+                }
+                return Err(error);
+            }
         }
-        lock(&TEAMS)
+        let key = (team.root.clone(), name.to_owned());
+        if let Some(earlier) = lock(&TEAMS)
             .get_or_insert_with(HashMap::new)
-            .insert(key, Arc::clone(&team));
-        team.spawn_driver();
+            .insert(key, Arc::clone(&team))
+        {
+            lock(&earlier.inner).replaced = true;
+        }
+        team.persist(&lock(&team.inner));
+        team.drive();
         Ok(team)
     }
 
-    /// The live team `name` of `manager`'s state directory, reviving a persisted one (its pending
-    /// members, if any, are dropped: they belonged to a lead process that ended).
-    pub fn find(
+    fn new(
+        manager: &Arc<TaskManager>,
+        limits: &TeamLimits,
+        file: TeamFile,
+        pending: VecDeque<(String, SpawnRequest)>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            root: manager.state().root.clone(),
+            manager: Arc::clone(manager),
+            limits: limits.clone(),
+            inner: Mutex::new(Inner {
+                file,
+                pending,
+                handed: Vec::new(),
+                changes: 0,
+                waiting: HashMap::new(),
+                created: Instant::now(),
+                replaced: false,
+            }),
+            wake: tokio::sync::Notify::new(),
+        })
+    }
+
+    /// The persisted team `name` as an ended lead process left it. Members nobody can report on any
+    /// more are failures: those that process never started, and those whose task record is gone.
+    fn load(manager: &TaskManager, name: &str) -> Option<TeamFile> {
+        let mut file = load_file(&manager.state().root, name)?;
+        let running = file.status == TeamStatus::Running;
+        let untracked = file.version < FILE_VERSION;
+        file.version = FILE_VERSION;
+        for member in &mut file.members {
+            let record = member.task_id.as_ref().and_then(|id| manager.get(id));
+            if untracked {
+                if file.owner_session.is_none() {
+                    file.owner_session = record.as_ref().and_then(|r| r.owner_session.clone());
+                }
+                // A team that had ended had sent its updates. What a running one had sent is
+                // unknown, so all of it is told.
+                if !running {
+                    member.seen_run = record.as_ref().map_or(1, |r| r.runs);
+                }
+            }
+            let unreported = running || member.seen_run == 0;
+            if member.stopped || record.is_some() || !unreported {
+                continue;
+            }
+            member.failure = Some(match &member.task_id {
+                None => format!(
+                    "{} was never started: the session ended before a slot was free",
+                    member.name
+                ),
+                Some(id) => format!(
+                    "{} is gone: the record of task {id} was removed (task.ttl_ms), and with it any result you did not get",
+                    member.name
+                ),
+            });
+            member.queue.clear();
+            member.stopped = true;
+        }
+        Some(file)
+    }
+
+    /// The live team `name` of `manager`'s state directory, else the persisted one when `wanted`
+    /// accepts it, driven from now on.
+    fn open(
         manager: &Arc<TaskManager>,
         name: &str,
         limits: &TeamLimits,
-        notifier: Option<Notifier>,
+        wanted: impl FnOnce(&mut TeamFile) -> bool,
     ) -> Option<Arc<Self>> {
-        let root = manager.state().root.clone();
-        let key = (root.clone(), name.to_owned());
-        if let Some(team) = lock(&TEAMS).as_ref().and_then(|map| map.get(&key)).cloned() {
-            return Some(team);
+        let key = (manager.state().root.clone(), name.to_owned());
+        // Held until the team is in the map: a second one would tell the lead everything twice.
+        let mut teams = lock(&TEAMS);
+        let teams = teams.get_or_insert_with(HashMap::new);
+        if let Some(team) = teams.get(&key) {
+            return Some(Arc::clone(team));
         }
-        let mut file = load_file(&root, name)?;
-        for member in &mut file.members {
-            if member.task_id.is_none() {
-                member.stopped = true;
-            }
+        let mut file = Self::load(manager, name)?;
+        if !wanted(&mut file) {
+            return None;
         }
-        let team = Arc::new(Self {
-            root,
-            manager: Arc::clone(manager),
-            limits: limits.clone(),
-            notifier,
-            inner: Mutex::new(Inner {
-                // Settlements up to now were handled by the earlier lead.
-                seen_runs: file
-                    .members
-                    .iter()
-                    .filter_map(|m| m.task_id.as_ref())
-                    .filter_map(|id| manager.get(id).map(|r| (id.clone(), r.runs)))
-                    .collect(),
-                file,
-                pending: VecDeque::new(),
-                settled_notified: true,
-                collected: true,
-                waiting: HashMap::new(),
-                created: Instant::now(),
-            }),
-            wake: tokio::sync::Notify::new(),
-        });
-        let final_status = lock(&team.inner).file.status.is_final();
-        lock(&TEAMS)
-            .get_or_insert_with(HashMap::new)
-            .insert(key, Arc::clone(&team));
-        if !final_status {
-            team.spawn_driver();
-        }
+        let team = Self::new(manager, limits, file, VecDeque::new());
+        teams.insert(key, Arc::clone(&team));
+        team.drive();
         Some(team)
+    }
+
+    /// The live team `name` of `manager`'s state directory, else the persisted one.
+    pub fn find(manager: &Arc<TaskManager>, name: &str, limits: &TeamLimits) -> Option<Arc<Self>> {
+        Self::open(manager, name, limits, |_| true)
+    }
+
+    /// Drives the teams that `session` led in an ended process again, after
+    /// `TaskManager::recover` settled or re-attached their members: the session hears what it was
+    /// not told, and of runs that `task_send` starts on a member later.
+    pub fn revive(manager: &Arc<TaskManager>, session: &str, limits: &TeamLimits) {
+        for name in team_names(&manager.state().root) {
+            Self::open(manager, &name, limits, |file| {
+                // Version 1 files name their lead only through the task records, which may be gone.
+                let lead = file.owner_session.get_or_insert_with(|| session.to_owned());
+                lead.as_str() == session
+            });
+        }
+    }
+
+    /// Makes `session`, which gives the team work, its lead when the lead it had is not attached to
+    /// this process.
+    pub fn adopt(&self, session: &str) {
+        let mut inner = lock(&self.inner);
+        let attached = inner.file.owner_session.as_ref().is_some_and(|owner| {
+            lock(&LEADS)
+                .as_ref()
+                .is_some_and(|leads| leads.contains_key(owner))
+        });
+        if !attached {
+            inner.file.owner_session = Some(session.to_owned());
+        }
     }
 
     pub fn name(&self) -> String {
@@ -471,55 +621,24 @@ impl Team {
     }
 
     fn persist(&self, inner: &Inner) {
-        let path = file_path(&self.root, &inner.file.name);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if inner.replaced {
+            return;
         }
-        if let Ok(bytes) = serde_json::to_vec_pretty(&inner.file) {
-            let temp = path.with_extension("json.tmp");
-            if std::fs::write(&temp, bytes).is_ok() {
-                let _ = std::fs::rename(temp, path);
-            }
+        let path = file_path(&self.root, &inner.file.name);
+        let temp = path.with_extension("json.tmp");
+        let saved = std::fs::create_dir_all(teams_dir(&self.root))
+            .and_then(|()| std::fs::write(&temp, serde_json::to_vec_pretty(&inner.file)?))
+            .and_then(|()| std::fs::rename(&temp, path));
+        if let Err(error) = saved {
+            maho_ext_api::diagnostic(&format!(
+                "team {}: its state was not saved: {error}",
+                inner.file.name
+            ));
         }
     }
 
     fn record(&self, member: &MemberEntry) -> Option<TaskRecord> {
         member.task_id.as_ref().and_then(|id| self.manager.get(id))
-    }
-
-    /// The current run of every started member, by task id.
-    fn current_runs(&self, inner: &Inner) -> HashMap<String, MemberRun> {
-        inner
-            .file
-            .members
-            .iter()
-            .filter_map(|member| {
-                let id = member.task_id.clone()?;
-                let record = self.record(member)?;
-                Some((
-                    id,
-                    MemberRun {
-                        name: member.name.clone(),
-                        runs: record.runs,
-                    },
-                ))
-            })
-            .collect()
-    }
-
-    /// Why a held update no longer describes this team, or `None` when it is still current.
-    fn staleness(&self, generation: &TeamNoticeGeneration) -> Option<String> {
-        let (name, collected, current) = {
-            let inner = lock(&self.inner);
-            (
-                inner.file.name.clone(),
-                inner.collected,
-                self.current_runs(&inner),
-            )
-        };
-        generation
-            .stale_reason(collected, &current)
-            .map(|reason| format!("team {name}: {reason}"))
     }
 
     fn state_of(&self, inner: &Inner, member: &MemberEntry) -> MemberState {
@@ -536,32 +655,46 @@ impl Team {
         }
     }
 
-    fn start_pending(&self, inner: &mut Inner) -> Result<(), String> {
+    /// Starts pending members while the parallel limit allows; one that cannot be started is a
+    /// failure to tell. Returns whether a member changed.
+    fn start_pending(&self, inner: &mut Inner) -> bool {
         let mut active = inner
             .file
             .members
             .iter()
             .filter(|m| matches!(self.state_of(inner, m), MemberState::Active(_)))
             .count();
+        let mut changed = false;
         while active < self.limits.max_parallel {
             let Some((name, request)) = inner.pending.pop_front() else {
                 break;
             };
-            let record = self.manager.start(request)?;
-            if let Some(member) = inner.file.members.iter_mut().find(|m| m.name == name) {
-                member.task_id = Some(record.id.clone());
+            let started = self.manager.start(request);
+            let Some(member) = inner.member_mut(&name) else {
+                continue;
+            };
+            match started {
+                Ok(record) => {
+                    member.task_id = Some(record.id);
+                    active += 1;
+                }
+                Err(error) => {
+                    member.failure = Some(format!("{name} could not be started: {error}"));
+                    member.queue.clear();
+                    member.stopped = true;
+                }
             }
-            inner.seen_runs.insert(record.id, 0);
-            active += 1;
+            changed = true;
         }
-        Ok(())
+        changed
     }
 
+    /// The lead gave the team more work: how it ended before is no longer news.
     fn mark_changed(inner: &mut Inner) {
-        inner.settled_notified = false;
-        inner.collected = false;
         if !inner.file.status.is_final() {
             inner.file.status = TeamStatus::Running;
+            inner.file.ended = None;
+            inner.changes += 1;
         }
     }
 
@@ -577,225 +710,233 @@ impl Team {
         (done, inner.file.members.len(), running, pending)
     }
 
-    /// One driver pass (spec §3); returns the updates to send (each with the run state it
-    /// describes) and whether the team is final.
-    fn step(&self) -> (Vec<TeamUpdate>, bool, bool) {
-        let mut updates = Vec::new();
+    /// One driver pass (spec §3): ends a team that ran too long, continues members with queued
+    /// messages, starts pending members and notices when everyone is done. Returns whether everyone
+    /// is.
+    fn step(&self) -> bool {
+        let late = {
+            let inner = lock(&self.inner);
+            inner.file.status == TeamStatus::Running
+                && inner.created.elapsed() >= self.limits.max_wall_clock
+        };
+        if late {
+            self.stop_members(None, TeamStatus::TimedOut);
+        }
         let mut inner = lock(&self.inner);
-        if inner.file.status.is_final() {
-            return (updates, true, true);
-        }
-        if inner.created.elapsed() >= self.limits.max_wall_clock {
-            let collected = inner.collected;
-            drop(inner);
-            let lines = self.stop_members(None, TeamStatus::TimedOut);
-            let name = self.name();
-            updates.push((
-                format!(
-                    "[team {name}] stopped after the wall-clock limit (task.team.max_wall_clock_minutes).\n{}",
-                    lines.join("\n")
-                ),
-                json!({"team": name, "event": "timed_out"}),
-                TeamNoticeGeneration {
-                    runs: HashMap::new(),
-                    collected,
-                },
-            ));
-            return (updates, true, true);
-        }
-        let team = inner.file.name.clone();
         let mut changed = false;
-        let mut settled_now = Vec::new();
         for index in 0..inner.file.members.len() {
             let member = inner.file.members[index].clone();
-            if member.stopped {
-                continue;
-            }
-            let Some(id) = member.task_id.clone() else {
+            let Some(id) = &member.task_id else {
                 continue;
             };
-            let Some(record) = self.manager.get(&id) else {
-                continue;
+            let active = || {
+                self.manager
+                    .get(id)
+                    .is_some_and(|record| record.status.is_active())
             };
-            if record.status.is_active() {
+            if member.queue.is_empty() || active() {
                 continue;
             }
-            let fresh = inner.seen_runs.get(&id).copied().unwrap_or(0) < record.runs;
-            if fresh {
-                inner.seen_runs.insert(id.clone(), record.runs);
-                changed = true;
-            }
-            if member.queue.is_empty() {
-                if fresh {
-                    settled_now.push((member.name.clone(), record));
-                }
-                continue;
-            }
-            changed = true;
-            let joined = member.queue.join("\n\n");
-            inner.file.members[index].queue.clear();
-            if let Err(error) = self.manager.resume(&id, Some(&joined), true) {
-                updates.push((
-                    format!(
-                        "[team {team}] could not deliver queued messages to {}: {error}",
-                        member.name
-                    ),
-                    json!({"team": team, "member": member.name, "event": "delivery_failed"}),
-                    TeamNoticeGeneration {
-                        runs: HashMap::new(),
-                        collected: inner.collected,
-                    },
+            let resumed = self
+                .manager
+                .resume(id, Some(&member.queue.join("\n\n")), true);
+            let entry = &mut inner.file.members[index];
+            entry.queue.clear();
+            if let Err(error) = resumed {
+                entry.failure = Some(format!(
+                    "could not deliver queued messages to {}: {error}",
+                    member.name
                 ));
             }
+            changed = true;
         }
-        if let Err(error) = self.start_pending(&mut inner) {
-            updates.push((
-                format!("[team {team}] could not start a pending member: {error}"),
-                json!({"team": team, "event": "start_failed"}),
-                TeamNoticeGeneration {
-                    runs: HashMap::new(),
-                    collected: inner.collected,
-                },
-            ));
-            inner.pending.clear();
-        }
-        let (done, total, running, pending) = self.progress(&inner);
-        for (member, record) in settled_now {
-            if inner.waiting.get(&member).copied().unwrap_or(0) > 0 {
-                continue;
-            }
-            let output = self.manager.state().read_output(&record.id);
-            let mut text = format!(
-                "[team {team}] {member} {} (task {}, run {})",
-                record.status.as_str(),
-                record.id,
-                record.runs
-            );
-            let shown = if output.trim().is_empty() {
-                record.error.clone().unwrap_or_default()
-            } else {
-                output
-            };
-            if !shown.trim().is_empty() {
-                text.push('\n');
-                text.push_str(&preview(&shown, RESULT_PREVIEW_CHARS));
-            }
-            text.push_str(&format!(
-                "\nProgress: {done}/{total} done ({running} running, {pending} pending)"
-            ));
-            let runs = HashMap::from([(
-                record.id.clone(),
-                MemberRun {
-                    name: member.clone(),
-                    runs: record.runs,
-                },
-            )]);
-            updates.push((
-                text,
-                json!({"team": team, "member": member, "id": record.id, "status": record.status.as_str()}),
-                TeamNoticeGeneration {
-                    runs,
-                    collected: inner.collected,
-                },
-            ));
-        }
+        changed |= self.start_pending(&mut inner);
+        let (done, total, ..) = self.progress(&inner);
         let settled = done == total;
-        if settled {
-            if inner.file.status != TeamStatus::Settled {
-                inner.file.status = TeamStatus::Settled;
-                changed = true;
-            }
-            let covered = inner
+        if settled && inner.file.status == TeamStatus::Running {
+            let succeeded = inner
                 .file
                 .members
                 .iter()
-                .all(|m| inner.waiting.get(&m.name).copied().unwrap_or(0) > 0);
-            if !inner.settled_notified && !inner.collected && !covered {
-                let failed = inner
-                    .file
-                    .members
-                    .iter()
-                    .filter(|m| match self.state_of(&inner, m) {
-                        MemberState::Idle(status) => status != TaskStatus::Completed,
-                        MemberState::Stopped => true,
-                        _ => false,
-                    })
-                    .count();
-                updates.push((
-                    format!(
-                        "[team {team}] all {total} members finished ({} succeeded, {failed} failed). Use team_wait to collect the results.",
-                        total - failed
-                    ),
-                    json!({"team": team, "event": "settled"}),
-                    TeamNoticeGeneration {
-                        runs: self.current_runs(&inner),
-                        collected: inner.collected,
-                    },
-                ));
-            }
-            inner.settled_notified = true;
+                .filter(|m| self.state_of(&inner, m) == MemberState::Idle(TaskStatus::Completed))
+                .count();
+            inner.file.status = TeamStatus::Settled;
+            inner.file.ended = Some(format!(
+                "all {total} members finished ({succeeded} succeeded, {} failed). Use team_wait to collect the results.",
+                total - succeeded
+            ));
+            changed = true;
+        } else if !settled && inner.file.status == TeamStatus::Settled {
+            // A member runs again without `message`: `task_send` went to its task.
+            Self::mark_changed(&mut inner);
+            changed = true;
         }
         if changed {
             self.persist(&inner);
         }
-        (updates, settled, false)
+        settled
     }
 
-    /// Hands one held update to `notifier`, or drops it.
-    ///
-    /// `Some` means the update was refused and must be held for another attempt; `None` means it
-    /// is settled one way or another: delivered, out of retries, or dropped because the run it
-    /// describes is no longer current.
-    fn attempt_delivery(&self, held: HeldUpdate, notifier: &Notifier) -> Option<HeldUpdate> {
-        let (text, details, tries, generation) = held;
-        // A settlement the lead has already collected, or one a newer run has replaced, is not
-        // news: drop it rather than tell the lead to look again.
-        if let Some(reason) = self.staleness(&generation) {
-            maho_ext_api::diagnostic(&format!("team update dropped instead of re-sent: {reason}"));
-            return None;
-        }
-        if let Err(error) = notifier(UPDATE_MESSAGE_TYPE, &text, details.clone()) {
-            if tries < NOTICE_RETRIES {
-                return Some((text, details, tries + 1, generation));
+    /// What the lead has not been told yet.
+    fn untold(&self, inner: &Inner) -> Vec<News> {
+        let mut news = Vec::new();
+        for member in &inner.file.members {
+            if let Some(text) = &member.failure {
+                news.push(News::Failure {
+                    member: member.name.clone(),
+                    text: text.clone(),
+                });
             }
-            maho_ext_api::diagnostic(&format!(
-                "team update not delivered after {tries} retries: {error}"
-            ));
+            // With messages queued the member goes on at once: only its last run is news. That a
+            // stopped member's run was cancelled, stopping it said.
+            if member.queue.is_empty()
+                && let Some(record) = self.record(member)
+                && !record.status.is_active()
+                && record.runs > member.seen_run
+                && !(member.stopped && record.status == TaskStatus::Cancelled)
+            {
+                news.push(News::Run {
+                    member: member.name.clone(),
+                    run: record.runs,
+                });
+            }
         }
-        None
+        if inner.file.ended.is_some() {
+            news.push(News::Ended {
+                change: inner.changes,
+            });
+        }
+        news
     }
 
-    fn spawn_driver(self: &Arc<Self>) {
+    /// The text and message details that tell `news` (spec §3.5).
+    fn describe_news(&self, inner: &Inner, news: &News) -> Option<(String, Value)> {
+        let team = &inner.file.name;
+        match news {
+            News::Run { member, run } => {
+                let record = self.record(inner.member(member)?)?;
+                let mut text = format!(
+                    "[team {team}] {member} {} (task {}, run {run})",
+                    record.status.as_str(),
+                    record.id
+                );
+                let output = self.manager.state().read_output(&record.id);
+                let shown = if output.trim().is_empty() {
+                    record.error.unwrap_or_default()
+                } else {
+                    output
+                };
+                if !shown.trim().is_empty() {
+                    text.push('\n');
+                    text.push_str(&preview(&shown, RESULT_PREVIEW_CHARS));
+                }
+                let (done, total, running, pending) = self.progress(inner);
+                text.push_str(&format!(
+                    "\nProgress: {done}/{total} done ({running} running, {pending} pending)"
+                ));
+                let details = json!({"team": team, "member": member, "id": record.id, "status": record.status.as_str()});
+                Some((text, details))
+            }
+            News::Failure { member, text } => {
+                let event = match inner.member(member)?.task_id {
+                    Some(_) => "delivery_failed",
+                    None => "start_failed",
+                };
+                let details = json!({"team": team, "member": member, "event": event});
+                Some((format!("[team {team}] {text}"), details))
+            }
+            News::Ended { .. } => {
+                let event = match inner.file.status {
+                    TeamStatus::TimedOut => "timed_out",
+                    _ => "settled",
+                };
+                let details = json!({"team": team, "event": event});
+                Some((
+                    format!("[team {team}] {}", inner.file.ended.as_deref()?),
+                    details,
+                ))
+            }
+        }
+    }
+
+    /// The next update to hand over, noted as handed over.
+    fn next_update(&self) -> Option<TeamUpdate> {
+        let mut inner = lock(&self.inner);
+        let news = self.untold(&inner).into_iter().find(|news| {
+            !inner.covered(news) && !inner.handed.iter().any(|handed| handed.news == *news)
+        })?;
+        let (text, details) = self.describe_news(&inner, &news)?;
+        inner.handed.push(Handed {
+            news: news.clone(),
+            refused: false,
+        });
+        Some((news, text, details))
+    }
+
+    /// Hands the lead session what is due, when that session is attached to this process and not
+    /// held (task-integration.md §6): what it collects until then needs no update.
+    fn hand_over(self: &Arc<Self>) {
+        let owner = lock(&self.inner).file.owner_session.clone();
+        let Some(lead) = owner.and_then(|owner| lock(&LEADS).as_ref()?.get(&owner).cloned()) else {
+            return;
+        };
+        while !self.manager.is_held()
+            && let Some((news, text, details)) = self.next_update()
+        {
+            let team = Arc::clone(self);
+            (lead.sender)(
+                text,
+                details,
+                Box::new(move |outcome| team.update_done(&news, outcome)),
+            );
+        }
+        (lead.changed)();
+    }
+
+    /// The update about `news` was recorded in the lead session, or refused: then it stays news
+    /// and waits for [`retry_updates`].
+    fn update_done(&self, news: &News, outcome: Result<(), String>) {
+        let mut inner = lock(&self.inner);
+        match outcome {
+            Ok(()) => {
+                inner.handed.retain(|handed| handed.news != *news);
+                inner.told(news);
+                self.persist(&inner);
+                self.wake.notify_one();
+            }
+            Err(error) => {
+                maho_ext_api::diagnostic(&format!(
+                    "team {}: the lead session refused an update, it is sent again later: {error}",
+                    inner.file.name
+                ));
+                for handed in &mut inner.handed {
+                    handed.refused |= handed.news == *news;
+                }
+            }
+        }
+    }
+
+    /// Starts the driver. It polls while a member has something to do and otherwise sleeps until it
+    /// is woken, also by a run that starts or settles on a member's task without the team.
+    fn drive(self: &Arc<Self>) {
+        let (name, woken) = (self.name(), Arc::downgrade(self));
+        self.manager.set_change_listener(
+            &maho_task::unique_listener_key("team"),
+            Some(Arc::new(move |record: &TaskRecord| {
+                if record.status != TaskStatus::Running
+                    && record.group.as_deref() == Some(name.as_str())
+                    && let Some(team) = woken.upgrade()
+                {
+                    team.wake.notify_one();
+                }
+            })),
+        );
         let team = Arc::clone(self);
         tokio::spawn(async move {
-            // A refused update is not delivered: hold it and hand it over on the next pass. This is
-            // the only copy the lead would ever see, so dropping it silently loses the notice.
-            // Each entry carries the run state of the pass that produced it, so a retry that has
-            // since been collected or superseded is dropped instead of re-announced.
-            let mut retry: VecDeque<HeldUpdate> = VecDeque::new();
             loop {
-                let (updates, settled, finished) = team.step();
-                if let Some(notifier) = &team.notifier {
-                    for (text, details, generation) in updates {
-                        retry.push_back((text, details, 0, generation));
-                    }
-                    let attempts = retry.len();
-                    for _ in 0..attempts {
-                        let Some(held) = retry.pop_front() else {
-                            break;
-                        };
-                        if let Some(again) = team.attempt_delivery(held, notifier) {
-                            retry.push_back(again);
-                        }
-                    }
-                }
-                // A finished team still owes its last notice: the settle and wall-clock notices are
-                // produced by the very pass that returns `finished`, so breaking here would drop a
-                // refused one. Each retry is bounded, so draining it terminates.
-                if finished && retry.is_empty() {
-                    break;
-                }
-                if settled && retry.is_empty() {
+                let settled = team.step();
+                team.hand_over();
+                if settled {
                     team.wake.notified().await;
                 } else {
                     tokio::select! {
@@ -864,7 +1005,6 @@ impl Team {
                 MemberState::Idle(_) if entry.queue.is_empty() => {
                     let id = entry.task_id.clone().unwrap_or_default();
                     let record = self.manager.resume(&id, Some(message), true)?;
-                    inner.seen_runs.insert(id.clone(), record.runs - 1);
                     lines.push(format!(
                         "{name}: delivered (task {id}, run {} started)",
                         record.runs
@@ -922,7 +1062,7 @@ impl Team {
             let stopped = if was_pending {
                 Ok("not started".to_owned())
             } else {
-                match entry.task_id.as_deref().and_then(|id| self.manager.get(id)) {
+                match self.record(&entry) {
                     Some(record) if record.status.is_active() => cancel(&record.id),
                     Some(record) => Ok(format!("idle ({})", record.status.as_str())),
                     None => Ok("no task".to_owned()),
@@ -935,6 +1075,12 @@ impl Team {
         // The time limit ends the team also when a member could not be stopped.
         if final_status == TeamStatus::TimedOut || inner.file.members.iter().all(|m| m.stopped) {
             inner.file.status = final_status;
+        }
+        if final_status == TeamStatus::TimedOut {
+            inner.file.ended = Some(format!(
+                "stopped after the wall-clock limit (task.team.max_wall_clock_minutes).\n{}",
+                lines.join("\n")
+            ));
         }
         self.persist(&inner);
         drop(inner);
@@ -964,10 +1110,11 @@ impl Team {
     }
 
     /// Waits for the selected members (all when `None`) and returns the summary line and their
-    /// result envelopes (spec §2.4).
+    /// result envelopes (spec §2.4). The driver announces nothing this returned, and everything a
+    /// cancelled wait did not return.
     ///
     /// # Errors
-    /// Unknown member names.
+    /// Unknown member names, or `cancel`.
     pub async fn wait(
         &self,
         members: Option<Vec<String>>,
@@ -992,13 +1139,17 @@ impl Team {
                 *inner.waiting.entry(name.clone()).or_default() += 1;
             }
         }
-        let waiting = WaitingGuard {
-            inner: &self.inner,
+        // Held until what this wait returns is marked as told below.
+        let _waiting = WaitingGuard {
+            team: self,
             members: selected.clone(),
         };
         let deadline = Instant::now() + timeout;
         let mut timed_out = false;
         loop {
+            if cancel.is_cancelled() {
+                return Err("aborted".into());
+            }
             if self.all_done(&selected) {
                 break;
             }
@@ -1008,41 +1159,23 @@ impl Team {
             }
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_millis(100)) => {}
-                () = cancel.cancelled() => break,
+                () = cancel.cancelled() => {}
             }
         }
-        drop(waiting);
         let mut inner = lock(&self.inner);
-        // Settlements this wait returned are not announced again.
-        for member in inner
-            .file
-            .members
-            .clone()
-            .iter()
-            .filter(|m| selected.contains(&m.name))
-        {
-            if let Some(record) = self.record(member).filter(|r| !r.status.is_active()) {
-                inner.seen_runs.insert(record.id.clone(), record.runs);
-            }
-        }
-        let everyone = inner
-            .file
-            .members
-            .iter()
-            .all(|m| selected.contains(&m.name));
-        if everyone && !timed_out && !cancel.is_cancelled() {
-            inner.collected = true;
-        }
         let mut done = 0;
         let mut failed = 0;
         let mut sections = Vec::new();
-        for member in inner
-            .file
-            .members
-            .iter()
-            .filter(|m| selected.contains(&m.name))
-        {
-            let state = self.state_of(&inner, member);
+        for index in 0..inner.file.members.len() {
+            let member = inner.file.members[index].clone();
+            if !selected.contains(&member.name) {
+                continue;
+            }
+            let state = self.state_of(&inner, &member);
+            // Read after the state and before the text: a run that settles in between stays news.
+            let settled = self
+                .record(&member)
+                .filter(|record| !record.status.is_active());
             match state {
                 MemberState::Idle(TaskStatus::Completed) => done += 1,
                 MemberState::Idle(_) => {
@@ -1052,14 +1185,23 @@ impl Team {
                 MemberState::Stopped => done += 1,
                 _ => {}
             }
-            let body = match member
+            let entry = &mut inner.file.members[index];
+            let mut body = match member
                 .task_id
                 .as_deref()
                 .and_then(|id| self.manager.result_text(id))
             {
-                Some(text) if !matches!(state, MemberState::Active(_)) => text,
+                Some(text) if !matches!(state, MemberState::Active(_)) => {
+                    if let Some(record) = settled {
+                        entry.seen_run = record.runs;
+                    }
+                    text
+                }
                 _ => format!("({} is {})", member.name, state.label()),
             };
+            if let Some(failure) = entry.failure.take() {
+                body = format!("{failure}\n{body}");
+            }
             sections.push(format!("## {}\n{body}", member.name));
         }
         let mut summary = format!("team {}: {done}/{} done", inner.file.name, selected.len());
@@ -1074,6 +1216,23 @@ impl Team {
                 )
             ));
         }
+        let everyone = inner
+            .file
+            .members
+            .iter()
+            .all(|m| selected.contains(&m.name));
+        if everyone && !timed_out {
+            if inner.file.status == TeamStatus::Running {
+                inner.file.status = TeamStatus::Settled;
+            }
+            let ended = inner.file.ended.take();
+            if inner.file.status == TeamStatus::TimedOut
+                && let Some(ended) = ended
+            {
+                summary.push_str(&format!("\nThe team {ended}"));
+            }
+        }
+        self.persist(&inner);
         drop(inner);
         Ok(format!("{summary}\n\n{}", sections.join("\n\n")))
     }
@@ -1156,86 +1315,7 @@ mod tests {
         assert_eq!(preview("abcdef", 3), "abc…");
     }
 
-    fn current(entries: &[(&str, &str, u32)]) -> HashMap<String, MemberRun> {
-        entries
-            .iter()
-            .map(|(id, name, runs)| {
-                (
-                    (*id).to_owned(),
-                    MemberRun {
-                        name: (*name).to_owned(),
-                        runs: *runs,
-                    },
-                )
-            })
-            .collect()
-    }
-
-    /// The drop decision: a notice whose run was collected, or one a member has moved past, is
-    /// not news - while the current settlement of an uncollected run still is.
-    #[test]
-    fn a_notice_is_stale_once_its_run_was_collected_or_superseded() {
-        let generation = TeamNoticeGeneration {
-            runs: current(&[("crew-a", "a", 1)]),
-            collected: false,
-        };
-        let reason = generation
-            .stale_reason(true, &current(&[("crew-a", "a", 1)]))
-            .expect("a settlement collected after it was produced is stale");
-        assert!(reason.contains("collected"), "{reason}");
-        let reason = generation
-            .stale_reason(false, &current(&[("crew-a", "a", 2)]))
-            .expect("a superseded settlement is stale");
-        assert!(reason.contains("run 1 to run 2"), "{reason}");
-        assert!(
-            generation
-                .stale_reason(false, &current(&[("crew-a", "a", 1)]))
-                .is_none(),
-            "the current, uncollected settlement is still news"
-        );
-        assert!(
-            generation.stale_reason(false, &HashMap::new()).is_none(),
-            "a member that is gone cannot supersede its notice"
-        );
-        // Collected before the notice was produced: it describes a run the lead has not seen, so
-        // it is not the notice the wait returned.
-        let after_collection = TeamNoticeGeneration {
-            runs: current(&[("crew-a", "a", 2)]),
-            collected: true,
-        };
-        assert!(
-            after_collection
-                .stale_reason(true, &current(&[("crew-a", "a", 2)]))
-                .is_none(),
-            "a settlement produced after the collection still reports a new run"
-        );
-        // Revived work clears the flag and the notice describes a new run: still sendable.
-        let revived = TeamNoticeGeneration {
-            runs: current(&[("crew-a", "a", 2)]),
-            collected: false,
-        };
-        assert!(
-            revived
-                .stale_reason(false, &current(&[("crew-a", "a", 2)]))
-                .is_none()
-        );
-    }
-
-    /// A notice that names no run reports a loss or a stop; collecting results must not hide it.
-    #[test]
-    fn a_notice_without_a_run_is_never_stale() {
-        let failure = TeamNoticeGeneration {
-            runs: HashMap::new(),
-            collected: false,
-        };
-        assert!(
-            failure
-                .stale_reason(true, &current(&[("crew-a", "a", 3)]))
-                .is_none()
-        );
-    }
-
-    /// A child that finishes at once, so a team settles within a driver pass of its start.
+    /// A child that finishes at once.
     struct InstantRunner;
 
     impl TaskRunner for InstantRunner {
@@ -1301,7 +1381,6 @@ mod tests {
             None,
             vec![member(dir.path(), "a", "work")],
             TeamLimits::default(),
-            None,
         )
         .expect("create");
         let refuse = |_: &str| Err("refused".to_owned());
@@ -1327,149 +1406,10 @@ mod tests {
             None,
             vec![member(dir.path(), "a", "work")],
             TeamLimits::default(),
-            None,
         )
         .expect("create");
         team.stop_members_with(None, TeamStatus::TimedOut, |_| Err("refused".to_owned()));
         assert_eq!(team.file().status, TeamStatus::TimedOut);
         assert!(!team.file().members[0].stopped);
-    }
-
-    /// A notifier that always refuses, recording each update it was handed and signalling the call,
-    /// so a test awaits the exact refusal instead of polling.
-    #[derive(Default)]
-    struct Refusing {
-        refused: Mutex<Vec<String>>,
-        refused_one: tokio::sync::Notify,
-    }
-
-    impl Refusing {
-        fn notifier(self: &Arc<Self>) -> Notifier {
-            let gate = Arc::clone(self);
-            Arc::new(move |kind: &str, text: &str, _details: Value| {
-                assert_eq!(kind, UPDATE_MESSAGE_TYPE);
-                lock(&gate.refused).push(text.to_owned());
-                gate.refused_one.notify_one();
-                Err("session is switching".to_owned())
-            })
-        }
-
-        /// Awaits a refused update whose text satisfies `wanted`, re-checking after every wake.
-        async fn refused_until(&self, wanted: impl Fn(&str) -> bool) {
-            loop {
-                if lock(&self.refused).iter().any(|text| wanted(text)) {
-                    return;
-                }
-                tokio::time::timeout(Duration::from_secs(5), self.refused_one.notified())
-                    .await
-                    .expect("a refusal within the timeout");
-            }
-        }
-    }
-
-    /// A team that settled with its settlement notice refused: the only state in which a held
-    /// settlement is still worth sending, so the pair `drop` and `still send` can be compared.
-    async fn refused_settlement(dir: &Path) -> (Arc<Team>, Arc<Refusing>) {
-        let manager = manager(dir);
-        let gate = Arc::new(Refusing::default());
-        let team = Team::create(
-            Arc::clone(&manager),
-            "crew",
-            None,
-            vec![member(dir, "a", "quick a")],
-            TeamLimits::default(),
-            Some(gate.notifier()),
-        )
-        .expect("create");
-        gate.refused_until(|text| text.contains("a completed (task crew-a, run 1)"))
-            .await;
-        (team, gate)
-    }
-
-    /// The held settlement notice of run 1, snapshotted the way `step` snapshots it.
-    fn settled_notice() -> HeldUpdate {
-        (
-            "[team crew] a completed (task crew-a, run 1)".to_owned(),
-            json!({"team": "crew", "member": "a", "id": "crew-a", "status": "completed"}),
-            0,
-            TeamNoticeGeneration {
-                runs: current(&[("crew-a", "a", 1)]),
-                collected: false,
-            },
-        )
-    }
-
-    fn recorder(sent: &Arc<Mutex<Vec<String>>>) -> Notifier {
-        let sink = Arc::clone(sent);
-        Arc::new(move |_kind: &str, text: &str, _details| {
-            lock(&sink).push(text.to_owned());
-            Ok(())
-        })
-    }
-
-    /// The acceptance criterion, through the exact function the driver retries with: once
-    /// `team_wait` returned the settlement, handing that notice over again is a drop, not a
-    /// second delivery.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_collected_settlement_is_dropped_instead_of_re_sent() {
-        let dir = tempfile::tempdir().expect("tmp");
-        let (team, _gate) = refused_settlement(dir.path()).await;
-        let collected = team
-            .wait(None, Duration::from_secs(10), &CancelToken::default())
-            .await
-            .expect("wait");
-        assert!(collected.starts_with("team crew: 1/1 done"), "{collected}");
-
-        let sent: Arc<Mutex<Vec<String>>> = Arc::default();
-        assert!(
-            team.attempt_delivery(settled_notice(), &recorder(&sent))
-                .is_none(),
-            "a collected settlement must not be held for another attempt"
-        );
-        assert!(
-            lock(&sent).is_empty(),
-            "a collected settlement was re-sent: {:?}",
-            lock(&sent)
-        );
-    }
-
-    /// The guard the drop must not break: an uncollected settlement is delivered unchanged.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_uncollected_settlement_is_still_re_sent() {
-        let dir = tempfile::tempdir().expect("tmp");
-        let (team, _gate) = refused_settlement(dir.path()).await;
-
-        let sent: Arc<Mutex<Vec<String>>> = Arc::default();
-        assert!(
-            team.attempt_delivery(settled_notice(), &recorder(&sent))
-                .is_none(),
-            "a delivered update is settled, not held"
-        );
-        assert_eq!(lock(&sent).len(), 1, "{:?}", lock(&sent));
-    }
-
-    /// A member that has moved on to a later run makes its earlier settlement stale, even when the
-    /// team was never collected.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_settlement_of_a_superseded_run_is_dropped() {
-        let dir = tempfile::tempdir().expect("tmp");
-        let (team, _gate) = refused_settlement(dir.path()).await;
-        let lines = team.message("a", "again").expect("message");
-        assert!(
-            lines[0].contains("delivered (task crew-a, run 2 started)"),
-            "{lines:?}"
-        );
-        // The held notice still names run 1, which this member has left behind.
-        let sent: Arc<Mutex<Vec<String>>> = Arc::default();
-        assert!(
-            team.attempt_delivery(settled_notice(), &recorder(&sent))
-                .is_none(),
-            "a superseded settlement must not be held for another attempt"
-        );
-        assert!(
-            lock(&sent).is_empty(),
-            "a superseded settlement was re-sent: {:?}",
-            lock(&sent)
-        );
     }
 }

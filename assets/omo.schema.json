@@ -1082,6 +1082,11 @@
           "exclusiveMinimum": 0,
           "default": 86400000
         },
+        "stall_notice_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 1800000
+        },
         "resident_idle_timeout_ms": {
           "type": "integer",
           "minimum": 1,
@@ -3473,6 +3478,10 @@
               "type": "integer",
               "exclusiveMinimum": 0
             },
+            "stall_notice_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
             "resident_idle_timeout_ms": {
               "type": "integer",
               "minimum": 1,
@@ -5670,6 +5679,10 @@
               "type": "integer",
               "exclusiveMinimum": 0
             },
+            "stall_notice_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
             "resident_idle_timeout_ms": {
               "type": "integer",
               "minimum": 1,
@@ -7866,6 +7879,10 @@
             "ttl_ms": {
               "type": "integer",
               "exclusiveMinimum": 0
+            },
+            "stall_notice_ms": {
+              "type": "integer",
+              "minimum": 0
             },
             "resident_idle_timeout_ms": {
               "type": "integer",
@@ -10066,6 +10083,10 @@
                 "type": "integer",
                 "exclusiveMinimum": 0
               },
+              "stall_notice_ms": {
+                "type": "integer",
+                "minimum": 0
+              },
               "resident_idle_timeout_ms": {
                 "type": "integer",
                 "minimum": 1,
@@ -12264,6 +12285,10 @@
                     "type": "integer",
                     "exclusiveMinimum": 0
                   },
+                  "stall_notice_ms": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
                   "resident_idle_timeout_ms": {
                     "type": "integer",
                     "minimum": 1,
@@ -14461,6 +14486,10 @@
                     "type": "integer",
                     "exclusiveMinimum": 0
                   },
+                  "stall_notice_ms": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
                   "resident_idle_timeout_ms": {
                     "type": "integer",
                     "minimum": 1,
@@ -16657,6 +16686,10 @@
                   "ttl_ms": {
                     "type": "integer",
                     "exclusiveMinimum": 0
+                  },
+                  "stall_notice_ms": {
+                    "type": "integer",
+                    "minimum": 0
                   },
                   "resident_idle_timeout_ms": {
                     "type": "integer",

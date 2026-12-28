@@ -17,7 +17,8 @@ use std::time::Duration;
 /// What a delivery receipt says became of a message handed to the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeliveryOutcome {
-    /// The receipt settled Ok: the message reached the session transcript.
+    /// The receipt settled Ok: the message reached the session transcript, or the durable notice custody
+    /// the session delivers it from at its next prompt or idle point, also after a restart.
     Delivered,
     /// The receipt settled Err: by contract the message will not be delivered, so a retry is safe.
     Failed(String),
@@ -228,6 +229,11 @@ pub fn describe_background_age(event: &TerminalBackgroundAgeEvent) -> String {
     }
 }
 
+/// How a session ended, in one word: the status its notice names and the manifest records.
+pub fn exit_status(view: &TerminalExitView) -> String {
+    describe_exit(view.exit_result.as_ref()).unwrap_or_else(|| "exited".to_owned())
+}
+
 pub fn build_notice(id: &str, view: &TerminalExitView) -> String {
     build_notice_with_trust(id, view, None)
 }
@@ -246,7 +252,7 @@ pub fn build_notice_with_trust(
     };
     let exit = view.exit_result.as_ref();
     let output = view.full_output();
-    let status = describe_exit(exit).unwrap_or_else(|| "exited".to_owned());
+    let status = exit_status(view);
     let code_text = exit
         .and_then(|exit| exit.exit_code)
         .map(|code| format!(" (exit code {code})"))
@@ -287,8 +293,9 @@ pub fn build_notice_with_trust(
     )
 }
 /// Once-only completion notices. An id is `pending` from the send until its receipt settles, then
-/// moves to `notified` (delivered or unconfirmed) or is released (failed, so the next report of the
-/// same exit offers it again). Lock order is always `pending` then `notified`.
+/// moves to `notified` (delivered or unconfirmed) or is released (refused, so another report of the
+/// same exit offers it again). Neither decides what the manifest keeps: that follows the receipt itself
+/// (`extension_state::send_completion_notice`). Lock order is always `pending` then `notified`.
 pub struct TerminalNotifier {
     notified: Arc<Mutex<HashSet<String>>>,
     pending: Arc<Mutex<HashSet<String>>>,
@@ -327,12 +334,12 @@ fn settle_notice(
             DeliveryOutcome::Indeterminate => {
                 lock(notified).insert(id.to_owned());
                 Some(format!(
-                    "terminal notification for {id} not yet read by the model after {}s: the session still holds it for the running turn's next request; no turn waits on it and it is not resent",
+                    "terminal notification for {id} not yet read by the model after {}s: the session still holds it and delivers it with its next request or prompt, also after a restart",
                     RECEIPT_ABANDON_AFTER.as_secs()
                 ))
             }
             DeliveryOutcome::Failed(reason) => Some(format!(
-                "terminal notification for {id} failed after admission: {reason}; the exit stays eligible for its next report"
+                "terminal notification for {id} was refused: {reason}; the exit stays in the terminal manifest, if the session has one, and its next start reports it"
             )),
         };
         pending.remove(id);
@@ -416,8 +423,8 @@ impl TerminalNotifier {
             Some((text, trust)) => (text, Some(json!({ "trust": trust }))),
             None => (None, None),
         };
-        // Once-only means once delivered: a refused notice stays eligible, or the exit is announced
-        // nowhere and nothing replays it.
+        // Once-only means once delivered: a refused notice is not burned, so another report of the same
+        // exit sends it. Without one the manifest still holds the exit and the next start reports it.
         let receipt = match send(
             build_notice_with_trust(id, view, trust_text.as_deref()),
             delivery,
@@ -556,8 +563,8 @@ mod tests {
         assert_eq!(sent.len(), 1);
     }
 
-    /// The notice is burned by a *delivered* message only: a host that refuses it must leave the
-    /// exit announced nowhere (no replay path exists) unless the id stays eligible.
+    /// The notice is burned by a *delivered* message only: after a refusal the id stays eligible, so
+    /// another report of the same exit is sent.
     #[test]
     fn a_refused_notice_stays_undelivered() {
         let mut notifier = TerminalNotifier::default();

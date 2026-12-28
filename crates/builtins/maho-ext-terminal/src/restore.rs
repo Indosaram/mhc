@@ -1,4 +1,5 @@
 use crate::terminal_manifest_model::*;
+use serde::Deserialize as _;
 use serde_json::{Map, Value};
 
 #[derive(Debug, thiserror::Error)]
@@ -301,14 +302,24 @@ pub fn parse_terminal_manifest(value: &Value, session_id: &str) -> Result<Termin
                 id: str_field(raw, "id")?,
                 command: str_field(raw, "command")?,
                 started_at_ms: num(raw, "startedAtMs")?,
+                outcome: optional(raw, "outcome")?,
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    let unreported = raw
+        .get("unreported")
+        .map(|report| {
+            UnreportedRestore::deserialize(report)
+                .map_err(|error| invalid(format!("field unreported is not a report: {error}")))
+        })
+        .transpose()?
+        .unwrap_or_default();
     Ok(TerminalManifest {
         version: TERMINAL_MANIFEST_VERSION,
         session_id: session_id.to_owned(),
         monitors,
         background_sessions,
+        unreported,
         updated_at: num(raw, "updatedAt")?,
     })
 }
@@ -335,6 +346,8 @@ pub struct RestoreDigest {
     pub results: Vec<RestoredMonitor>,
     /// Background sessions the previous generation left: never respawned (`exited` here).
     pub background_sessions: Vec<RestoredBackground>,
+    /// What the restores before this one found gone and could not tell the model.
+    pub unreported: UnreportedRestore,
 }
 /// One manifest monitor and how its restore ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -355,6 +368,8 @@ pub struct RestoredMonitor {
 pub struct RestoredBackground {
     pub id: String,
     pub command: String,
+    /// The recorded status of a session that ended before the restart; `None` for one the restart cut short.
+    pub outcome: Option<String>,
 }
 impl RestoreOutcome {
     pub fn bucket(self) -> &'static str {

@@ -229,7 +229,8 @@ const WAKE_WAIT_EXPIRED: &str = "Stopped waiting for background work: no progres
 /// What the session's wake sources say a print run must wait for: each source's `awaitedCount`
 /// from its `wake_source_state`. The terminal counts live monitors and auto-detached commands while
 /// their notices wake the session (not an explicit `run_in_background` session or one with notify
-/// off); `omo-dag` counts workflow runs whose settle notice will. Every other source counts zero.
+/// off); `omo-dag` counts workflow runs whose settle notice will, `senpi-task` background tasks
+/// whose result will, and `mhc-team` teams with updates to come. Every other source counts zero.
 #[derive(Default)]
 struct AwaitedWakes {
     counts: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
@@ -827,8 +828,8 @@ mod tests {
     async fn an_explicit_background_server_does_not_hold_the_print_run() {
         let awaited = AwaitedWakes::default();
         awaited.observe(&terminal_state("terminal-background-sessions", 1, 0));
-        // Another source without an `awaitedCount` (here a child task) does not hold it either.
-        awaited.observe(&json!({"source":"senpi-task","activeCount":2}));
+        // Another source without an `awaitedCount` does not hold it either.
+        awaited.observe(&json!({"source":"other-source","activeCount":2}));
         let settled = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             wait_while_woken(

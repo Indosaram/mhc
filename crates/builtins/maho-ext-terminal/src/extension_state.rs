@@ -8,7 +8,9 @@ use crate::notify::describe_background_age;
 use crate::session_bundle::{
     BackgroundSession, BackgroundStartDetails, TerminalEventSinks, TerminalSessionBundle,
 };
+use crate::terminal_manifest_model::OwedReport;
 use crate::tools::context::{TerminalConfiguration, TerminalExitView, TerminalToolContext};
+use crate::tools::monitor_manifest_binding::settle_report;
 use maho_ext_api::types::{ExtensionApi, ExtensionContext};
 use maho_ext_builtin_loose::monitor_state_event::{
     TerminalBackgroundAgeEvent, TerminalBackgroundAgeKind,
@@ -192,17 +194,49 @@ fn emit_background_state(
     );
 }
 
+/// Upstream `onBackgroundExit`, the manifest half: records how the session ended. The manifest keeps it
+/// until [`send_completion_notice`] is delivered.
+pub async fn record_background_exit(lifecycle: Lifecycle, id: String, outcome: String) {
+    if let Some(lifecycle) = lifecycle.lock().await.as_mut() {
+        lifecycle
+            .writer
+            .record_background_exit(&id, outcome, manifest_now_ms())
+            .await;
+    }
+}
+
 /// `state.notifier?.notifyCompletion(id, runtime)`: the once-only completion notice of a background session, read
-/// through `TerminalExitView` (a live session's, or the summary a tool child sent).
-pub fn send_completion_notice(
-    id: &str,
-    view: &TerminalExitView,
-    sender: &Arc<ExtensionApi>,
-    delivery: &Arc<Mutex<Option<crate::notify::NotificationDelivery>>>,
-    notifier: &Arc<Mutex<crate::notify::TerminalNotifier>>,
-) {
-    let delivery_mode = *delivery.lock().expect("terminal delivery");
-    notifier
+/// through `TerminalExitView` (a live session's, or the summary a tool child sent). The manifest forgets the
+/// session when the receipt settles Ok, however late; until then a restart reports it. With `terminal.notify` off
+/// there is nobody to tell, so it is forgotten at once.
+pub fn send_completion_notice(id: &str, view: &TerminalExitView, state: &TerminalExtensionState) {
+    let session_key = session_key_of(
+        state
+            .ctx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref(),
+    );
+    let report = OwedReport::BackgroundExit(id.to_owned());
+    let told = move || {
+        if let Some(session_key) = &session_key {
+            settle_report(session_key, report.clone());
+        }
+    };
+    let notify_off = state
+        .configuration
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .0
+        .notify
+        == crate::settings::NotifyMode::Off;
+    if notify_off {
+        told();
+        return;
+    }
+    let delivery_mode = *state.delivery.lock().expect("terminal delivery");
+    state
+        .notifier
         .lock()
         .expect("terminal notifier")
         .notify_completion_with_details(id, delivery_mode, view, |content, mode, details| {
@@ -212,7 +246,8 @@ pub fn send_completion_notice(
                 crate::notify::NotificationDelivery::Steer => (true, DeliverAs::Steer),
                 crate::notify::NotificationDelivery::FollowUp => (true, DeliverAs::FollowUp),
             };
-            sender
+            let receipt = state
+                .sender
                 .send_message_with_receipt(
                     CustomMessage {
                         custom_type: crate::notify::TERMINAL_NOTIFICATION_CUSTOM_TYPE.to_owned(),
@@ -228,7 +263,14 @@ pub fn send_completion_notice(
                 .map_err(|error| {
                     maho_ext_api::diagnostic(&format!("terminal notification failed: {error}"));
                     error.to_string()
-                })
+                })?;
+            let told = told.clone();
+            receipt.on_settled(move |outcome| {
+                if outcome.is_ok() {
+                    told();
+                }
+            });
+            Ok(receipt)
         });
 }
 
@@ -590,17 +632,13 @@ pub fn bundle_sinks(state: &TerminalExtensionState) -> TerminalEventSinks {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(id);
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let (lifecycle, id) = (state.lifecycle.clone(), id.to_owned());
-                handle.spawn(async move {
-                    if let Some(lifecycle) = lifecycle.lock().await.as_mut() {
-                        lifecycle
-                            .writer
-                            .record_background_exit(&id, manifest_now_ms())
-                            .await;
-                    }
-                });
+                handle.spawn(record_background_exit(
+                    state.lifecycle.clone(),
+                    id.to_owned(),
+                    crate::notify::exit_status(view),
+                ));
             }
-            send_completion_notice(id, view, &state.sender, &state.delivery, &state.notifier);
+            send_completion_notice(id, view, state);
         }),
     }
 }
@@ -797,20 +835,11 @@ pub fn build_tool_context(state: &TerminalExtensionState) -> TerminalToolContext
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use maho_ext_api::types::{
-        EventBus, ExtensionRuntime, ExtensionSessionProfile, LoadedExtension, SourceInfo,
-    };
-
-    fn state(dir: &std::path::Path) -> TerminalExtensionState {
-        TerminalExtensionState {
-            sender: Arc::new(ExtensionApi::new(
-                LoadedExtension::new("terminal", dir.to_owned(), SourceInfo::default()),
-                ExtensionSessionProfile::default(),
-                EventBus::default(),
-                ExtensionRuntime::default(),
-            )),
+impl TerminalExtensionState {
+    /// The default settings over `sender`, with nothing bound yet.
+    pub(crate) fn over(sender: Arc<ExtensionApi>) -> Self {
+        Self {
+            sender,
             ctx: Arc::default(),
             configuration: Arc::new(Mutex::new((
                 crate::settings::TERMINAL_SETTINGS_DEFAULTS,
@@ -827,6 +856,23 @@ mod tests {
             bundle: Arc::default(),
             register_run_job: Arc::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maho_ext_api::types::{
+        EventBus, ExtensionRuntime, ExtensionSessionProfile, LoadedExtension, SourceInfo,
+    };
+
+    fn state(dir: &std::path::Path) -> TerminalExtensionState {
+        TerminalExtensionState::over(Arc::new(ExtensionApi::new(
+            LoadedExtension::new("terminal", dir.to_owned(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            ExtensionRuntime::default(),
+        )))
     }
 
     /// `ensurePersistence`: concurrent callers share one binding, a later call does not re-run it,

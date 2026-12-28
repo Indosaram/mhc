@@ -2,15 +2,17 @@ pub use crate::extension_state::monitor_state_payload;
 #[cfg(test)]
 use crate::extension_state::remove_ended_monitor_state_dir;
 use crate::extension_state::{
-    Backgrounds, FirstMonitorSync, Lifecycle, bind_monitor_events, manifest_now_ms,
-    publish_backgrounds, send_completion_notice,
+    Backgrounds, FirstMonitorSync, Lifecycle, TerminalExtensionState, bind_monitor_events,
+    manifest_now_ms, publish_backgrounds, record_background_exit, send_completion_notice,
 };
 use crate::manager::TerminalManager;
+use crate::terminal_manifest_model::OwedReport;
 use crate::tools::{
     bash_input::{BashInputInput, execute_bash_input},
     bash_output::execute_bash_output_view,
     bash_resize::execute_bash_resize,
     context::{TerminalToolResult, error_result},
+    monitor_manifest_binding::settle_report,
 };
 use maho_ext_api::types::{EventKind, EventResult, Extension, ExtensionApi, ExtensionFailure};
 use maho_tools::definition::{ToolContent, ToolDefinition, ToolError, ToolResult};
@@ -21,12 +23,8 @@ use std::sync::{Arc, Mutex};
 pub struct TerminalExtension;
 fn bind_completion(
     id: String,
-    manager: Arc<Mutex<TerminalManager>>,
-    backgrounds: Backgrounds,
-    sender: Arc<ExtensionApi>,
-    delivery: Arc<Mutex<Option<crate::notify::NotificationDelivery>>>,
-    notifier: Arc<Mutex<crate::notify::TerminalNotifier>>,
-    lifecycle: Lifecycle,
+    manager: &Mutex<TerminalManager>,
+    state: TerminalExtensionState,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let handle = {
         let mut manager = manager
@@ -44,21 +42,23 @@ fn bind_completion(
                 return;
             }
         }
-        backgrounds
+        let view = handle.exit_view();
+        record_background_exit(
+            state.lifecycle.clone(),
+            id.clone(),
+            crate::notify::exit_status(&view),
+        )
+        .await;
+        // Off the list only now, with no await left before the send: a reload that aborts this task
+        // while it records the exit leaves the session to the next generation's watcher.
+        state
+            .backgrounds
             .lock()
             .expect("terminal backgrounds")
             .shift_remove(&id);
-        // Upstream `onBackgroundExit`: the manifest forgets the exited background session.
-        if let Some(lifecycle) = lifecycle.lock().await.as_mut() {
-            lifecycle
-                .writer
-                .record_background_exit(&id, manifest_now_ms())
-                .await;
-        }
-        let view = handle.exit_view();
-        send_completion_notice(&id, &view, &sender, &delivery, &notifier);
+        send_completion_notice(&id, &view, &state);
         // After the notice: a print run ends once nothing is awaited and the session is idle.
-        publish_backgrounds(&backgrounds, &sender, &delivery);
+        publish_backgrounds(&state.backgrounds, &state.sender, &state.delivery);
     }))
 }
 fn tool_result(result: TerminalToolResult) -> Result<ToolResult, ToolError> {
@@ -154,44 +154,49 @@ type Digests = Arc<Mutex<DigestState>>;
 /// Upstream `RESTORE_STATUS_KEY`.
 const RESTORE_STATUS_KEY: &str = "terminal-restore";
 
-/// Native restore results as the upstream digest shape `restore_digest` reads.
+/// Native restore results as the upstream digest shape `restore_digest` reads, after what earlier
+/// restores could not report.
 fn restore_digest_input(
     digest: &crate::restore::RestoreDigest,
     downtime_ms: f64,
 ) -> crate::restore_digest::RestoreDigestInput {
+    let mut results = digest.unreported.monitors.clone();
+    results.extend(digest.results.iter().map(|result| {
+        crate::restore_digest::MonitorRestoreResult {
+            monitor_id: result.monitor_id.clone(),
+            description: result.description.clone(),
+            kind: if result.file { "file" } else { "command" }.to_owned(),
+            outcome: result.outcome.to_owned(),
+            command: result.command.clone(),
+            path: result.path.clone(),
+            reason: result.reason.clone(),
+            orphan: result.orphan.clone(),
+        }
+    }));
+    // A background session never survives its generation: it is reported, never respawned.
+    let mut background_sessions = digest.unreported.background_sessions.clone();
+    background_sessions.extend(digest.background_sessions.iter().map(|session| {
+        crate::restore_digest::BackgroundRestoreResult {
+            id: session.id.clone(),
+            command: session.command.clone(),
+            outcome: session
+                .outcome
+                .clone()
+                .unwrap_or_else(|| "exited".to_owned()),
+            pid: None,
+        }
+    }));
     crate::restore_digest::RestoreDigestInput {
         store_error: digest.store_error,
-        results: digest
-            .results
-            .iter()
-            .map(|result| crate::restore_digest::MonitorRestoreResult {
-                monitor_id: result.monitor_id.clone(),
-                description: result.description.clone(),
-                kind: if result.file { "file" } else { "command" }.to_owned(),
-                outcome: result.outcome.to_owned(),
-                command: result.command.clone(),
-                path: result.path.clone(),
-                reason: result.reason.clone(),
-                orphan: result.orphan.clone(),
-            })
-            .collect(),
-        // A background session never survives its generation: it is reported, never respawned.
-        background_sessions: digest
-            .background_sessions
-            .iter()
-            .map(|session| crate::restore_digest::BackgroundRestoreResult {
-                id: session.id.clone(),
-                command: session.command.clone(),
-                outcome: "exited".to_owned(),
-                pid: None,
-            })
-            .collect(),
+        results,
+        background_sessions,
         downtime_ms,
     }
 }
 
 /// Upstream `flushRestoreDigest`: deliver the pending digest once a model is bound; with
-/// `terminal.notify` off only the user is told.
+/// `terminal.notify` off only the user is told. A refused digest stays pending. The manifest owes the
+/// model what a decided digest reports until its receipt settles Ok.
 fn flush_restore_digest(
     digests: &Digests,
     sender: &ExtensionApi,
@@ -210,12 +215,21 @@ fn flush_restore_digest(
         return;
     }
     let notify_off = state.notify_off;
+    let session_id = ctx.session_manager.session_id().to_owned();
     state.slot.flush(|message| {
+        let decided =
+            message.details.outcome == crate::restore_digest::RestoreDigestOutcome::Decided;
+        let told = move || {
+            if decided {
+                settle_report(&session_id, OwedReport::Restore);
+            }
+        };
         if notify_off {
             ctx.ui.notify(
                 &message.content,
                 maho_ext_api::types::NotificationType::Info,
             );
+            told();
             return true;
         }
         let notify = |content: &str| {
@@ -226,9 +240,19 @@ fn flush_restore_digest(
             has_model,
             ctx.has_ui.then_some(&notify as &dyn Fn(&str)),
             message,
-            |custom, options| {
-                if let Err(error) = sender.send_message(custom, options) {
+            |custom, options| match sender.send_message_with_receipt(custom, options) {
+                Ok(receipt) => {
+                    let told = told.clone();
+                    receipt.on_settled(move |outcome| {
+                        if outcome.is_ok() {
+                            told();
+                        }
+                    });
+                    true
+                }
+                Err(error) => {
                     maho_ext_api::diagnostic(&format!("terminal restore digest failed: {error}"));
+                    false
                 }
             },
         )
@@ -463,6 +487,11 @@ impl TakeoverContext {
                 }
             }
         };
+        // Owed from here on: any manifest write drops what did not come back, and the process can end
+        // before the grace window does.
+        lifecycle
+            .writer
+            .owe_restore(&restore_digest_input(&digest, downtime));
         // Bound before the grace window: monitors created meanwhile reach this recorder. Upstream
         // `bindTerminalManifestWriter` drains the specs queued while unbound; the state lock is
         // held across bind and install, so no monitor call sees the session bound with no
@@ -471,6 +500,7 @@ impl TakeoverContext {
         let session_id = lifecycle.writer.session_id().to_owned();
         crate::tools::monitor_manifest_binding::bind_and_drain(
             &session_id,
+            &self.state,
             &mut lifecycle.writer,
             terminal_now_ms(),
         )
@@ -522,17 +552,19 @@ impl TakeoverContext {
         {
             return;
         }
+        let report = restore_digest_input(&digest, downtime);
         if let Some(lifecycle) = self.state.lock().await.as_mut() {
             for monitor_id in &settled {
                 lifecycle.writer.forget_restored(monitor_id);
             }
+            lifecycle.writer.owe_restore(&report);
             // The restore never releases a record: the registry's own exit watcher is the one and
             // only settle owner (upstream `#settle` is reached from `onExit` alone, so its summary
             // always describes a real exit). A watch that exited inside the grace window was
             // already shifted out there and reported with its real status; releasing it here again
             // would also overwrite that outcome with a fabricated `watcher killed`.
             // Upstream `persistRestored`: a readable manifest is rewritten to the restore's truth,
-            // so a watch that did not come back is gone from disk and never re-run.
+            // so a watch that did not come back is never re-run; only the report owed on it stays.
             if readable_manifest {
                 lifecycle.writer.persist_restored(terminal_now_ms()).await;
             }
@@ -542,14 +574,14 @@ impl TakeoverContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if digests.generation == self.generation
-            && (digest.store_error
-                || !digest.results.is_empty()
-                || !digest.background_sessions.is_empty())
+            && (report.store_error
+                || !report.results.is_empty()
+                || !report.background_sessions.is_empty())
         {
             digests
                 .slot
                 .set(crate::restore_digest::build_restore_digest(
-                    &restore_digest_input(&digest, downtime),
+                    &report,
                     self.generation,
                     crate::restore_digest::RestoreDigestOutcome::Decided,
                     None,
@@ -1249,7 +1281,7 @@ impl TerminalExtension {
                 // entries instead of rewriting the manifest from an empty writer.
                 lifecycle.writer.seed_from_disk().await;
                 let mut slot=state.lock().await;
-                crate::tools::monitor_manifest_binding::bind_and_drain(&session_id,&mut lifecycle.writer,now).await;
+                crate::tools::monitor_manifest_binding::bind_and_drain(&session_id,&state,&mut lifecycle.writer,now).await;
                 crate::extension_state::replace_lifecycle(&mut slot,&recorded,Some(lifecycle));
                 return Ok(EventResult::None);
             }
@@ -1303,19 +1335,22 @@ impl TerminalExtension {
             // Upstream `await state.restoreInFlight`: the restore (a takeover's `own` and its grace
             // window) finishes before the final sync, the shutdown record and the release.
             stop_restores(&digests,&grace_stop,&restore_tasks).await;
-            // Unbound under the state lock, like the bind: a monitor call never sees the session
-            // bound with no lifecycle installed.
             let mut slot=state.lock().await;
             let Some(mut lifecycle)=crate::extension_state::replace_lifecycle(&mut slot,&recorded,None) else {return Ok(EventResult::None);};
-            crate::tools::monitor_manifest_binding::unbind_terminal_manifest_writer(lifecycle.writer.session_id());
-            drop(slot);
             // Idempotent: the lease this lifecycle holds is the token retired above.
             lifecycle.retire_token();
             // Upstream `suspendAndFlushManifest`: a final live-state sync so the shutdown write
-            // carries each watch's burned fire window and mute state.
-            let snapshot=monitors.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
-            if let Err(error)=lifecycle.writer.observe_monitor_state(&snapshot,terminal_now_ms()).await {maho_ext_api::diagnostic(&format!("terminal manifest monitor sync failed: {error}"));}
+            // carries each watch's burned fire window and mute state. Nothing is awaited before that
+            // write takes the rpc checkpoints: a later one could hold a status its suspended watch
+            // never reported.
+            let snapshot=monitors.lock().unwrap_or_else(std::sync::PoisonError::into_inner).suspend();
+            if let Err(error)=lifecycle.writer.sync_monitor_state(&snapshot) {maho_ext_api::diagnostic(&format!("terminal manifest monitor sync failed: {error}"));}
             lifecycle.record_shutdown(terminal_now_ms()).await;
+            // Unbound under the state lock, like the bind: a monitor call never sees the session
+            // bound with no lifecycle installed. Only after the last write: a report that settles
+            // while unbound edits the file itself, and must not do so underneath that write.
+            crate::tools::monitor_manifest_binding::unbind_terminal_manifest_writer(lifecycle.writer.session_id());
+            drop(slot);
             if lifecycle.is_owner() {
                 if let Err(error)=lifecycle.release() {maho_ext_api::diagnostic(&format!("terminal lease release failed: {error}"));}
             } else if let Some((_session_dir,terminal_dir))=terminal_state_dir(ctx) {
@@ -1340,7 +1375,6 @@ impl TerminalExtension {
                 })
             }),
         );
-        let bash_sender = sender.clone();
         let shutdown_sender = sender.clone();
         let lifecycle_delivery = completion_delivery.clone();
         let lifecycle_notifier = notifier.clone();
@@ -1383,10 +1417,6 @@ impl TerminalExtension {
                         .lock()
                         .map_err(|_| ExtensionFailure::new("terminal delivery state poisoned"))? =
                         delivery_mode;
-                    notifier
-                        .lock()
-                        .map_err(|_| ExtensionFailure::new("monitor notifier state poisoned"))?
-                        .take();
                     // DIVERGENCE(terminal/extension.ts): upstream binds no monitor notifier for a
                     // `print`/`json` run; mhc's print runner waits for its monitors, so they wake it.
                     let available = lifecycle_delivery.clone();
@@ -1411,6 +1441,17 @@ impl TerminalExtension {
                         Box::new(move |id, lines| {
                             spill_monitor_overflow(&spill_ctx, &spill_monitors, &warned, id, lines)
                         });
+                    // With nobody to notify the queue is discarded, so an earlier process's lines stay
+                    // in their file for a start that can send them.
+                    let file = delivery_mode.and_then(|_| {
+                        let (_, terminal_dir) = terminal_state_dir(ctx)?;
+                        crate::monitor_backlog_file::BacklogFile::open(
+                            &terminal_dir,
+                            &maho_core::session_sidecar_store::encoded_session_id(
+                                ctx.session_manager.session_id(),
+                            ),
+                        )
+                    });
                     let delivery = crate::monitor_notify::MonitorNotifier::with_pacing(
                         settings.monitor,
                         move || available.lock().expect("terminal delivery").is_some(),
@@ -1467,7 +1508,17 @@ impl TerminalExtension {
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .pause(pause_ids);
                         })),
+                        file.clone(),
                     );
+                    // Lines the generation before a reload had not sent yet, or a process that died.
+                    let backlog = monitors
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take_backlog()
+                        .or_else(|| file.map(|file| file.queued()));
+                    if let Some(backlog) = backlog {
+                        delivery.adopt(backlog).map_err(ExtensionFailure::new)?;
+                    }
                     *notifier
                         .lock()
                         .map_err(|_| ExtensionFailure::new("monitor notifier state poisoned"))? =
@@ -1507,27 +1558,18 @@ impl TerminalExtension {
             Arc::new(Mutex::new(vec![]));
         let cleanup_terminal_notifier = terminal_notifier.clone();
         let restored_manager = manager.clone();
-        let restored_backgrounds = backgrounds.clone();
-        let restored_sender = bash_sender.clone();
-        let restored_delivery = completion_delivery.clone();
-        let restored_notifier = terminal_notifier.clone();
+        let restored_state = terminal_state.clone();
         let restored_tasks = completion_tasks.clone();
-        let restored_lifecycle = state_lifecycle.clone();
-        let restored_recorded = recorded_background_ids.clone();
         api.on(
             EventKind::SessionStart,
             Arc::new(move |_, _| {
                 let manager = restored_manager.clone();
-                let backgrounds = restored_backgrounds.clone();
-                let sender = restored_sender.clone();
-                let delivery = restored_delivery.clone();
-                let notifier = restored_notifier.clone();
+                let state = restored_state.clone();
                 let tasks = restored_tasks.clone();
-                let lifecycle = restored_lifecycle.clone();
-                let recorded = restored_recorded.clone();
                 Box::pin(async move {
-                    publish_backgrounds(&backgrounds, &sender, &delivery);
-                    let entries = backgrounds
+                    publish_backgrounds(&state.backgrounds, &state.sender, &state.delivery);
+                    let entries = state
+                        .backgrounds
                         .lock()
                         .map_err(|_| ExtensionFailure::new("terminal backgrounds poisoned"))?
                         .values()
@@ -1535,8 +1577,8 @@ impl TerminalExtension {
                         .collect::<Vec<_>>();
                     // Upstream `onBackgroundState`: each live background session is recorded once per writer.
                     crate::extension_state::record_background_starts(
-                        &lifecycle,
-                        &recorded,
+                        &state.lifecycle,
+                        &state.recorded_background_ids,
                         entries.clone(),
                     )
                     .await;
@@ -1545,15 +1587,7 @@ impl TerminalExtension {
                         .map(|entry| entry.id)
                         .collect::<Vec<_>>();
                     for id in ids {
-                        if let Some(task) = bind_completion(
-                            id,
-                            manager.clone(),
-                            backgrounds.clone(),
-                            sender.clone(),
-                            delivery.clone(),
-                            notifier.clone(),
-                            lifecycle.clone(),
-                        ) {
+                        if let Some(task) = bind_completion(id, &manager, state.clone()) {
                             tasks
                                 .lock()
                                 .map_err(|_| {
@@ -2141,12 +2175,23 @@ impl TerminalExtension {
             }),
         );
         api.on(EventKind::SessionShutdown,Arc::new(move |event,ctx| {let bundle=shutdown_bundle.clone();let notifier=notifier.clone();let sender=shutdown_sender.clone();Box::pin(async move {
-            if matches!(event,maho_ext_api::types::ExtensionEvent::SessionShutdown(event) if event.reason!=maho_ext_api::types::SessionReason::Reload) {notifier.lock().map_err(|_|ExtensionFailure::new("monitor notifier state poisoned"))?.take();}
             let session_id=ctx.session_manager.session_id().to_owned();
             if matches!(event,maho_ext_api::types::ExtensionEvent::SessionShutdown(event) if event.reason==maho_ext_api::types::SessionReason::Reload) {
-                bundle.lock().map_err(|_|ExtensionFailure::new("terminal bundle state poisoned"))?.monitors.lock().unwrap_or_else(std::sync::PoisonError::into_inner).detach_delivery();
+                // Detached first: events from here on wait in the registry, and what the notifier had
+                // not sent yet joins them there for the next generation's notifier.
+                let monitors=bundle.lock().map_err(|_|ExtensionFailure::new("terminal bundle state poisoned"))?.monitors.clone();
+                monitors.lock().unwrap_or_else(std::sync::PoisonError::into_inner).detach_delivery();
+                let retired=notifier.lock().map_err(|_|ExtensionFailure::new("monitor notifier state poisoned"))?.take();
+                if let Some(retired)=retired&&let Some(backlog)=retired.retire().await {
+                    monitors.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keep_backlog(backlog);
+                }
                 crate::session_bundle::park_bundle(&session_id,bundle.lock().map_err(|_|ExtensionFailure::new("terminal bundle state poisoned"))?.clone()).map_err(|error|ExtensionFailure::new(error.to_string()))?;
             }else {
+                // The lines still queued are sent before the teardown: the ones beyond a wake's cap go to
+                // a file only while their watch is registered. The notifier leaves its slot first, so the
+                // watches the teardown kills add nothing here; the next start's restore digest names them.
+                let retired=notifier.lock().map_err(|_|ExtensionFailure::new("monitor notifier state poisoned"))?.take();
+                if let Some(retired)=retired {retired.finish().await;}
                 // registry.ts teardown is awaited: release the bundle lock so none is held
                 // across the exit-grace awaits and the runtime thread is not blocked.
                 let manager={let mut live=bundle.lock().map_err(|_|ExtensionFailure::new("terminal bundle state poisoned"))?;live.begin_teardown().map_err(|error|ExtensionFailure::new(error.to_string()))?.then(||live.manager.clone())};
@@ -2597,8 +2642,11 @@ mod tests {
                 ),
             )
             .unwrap();
-        let backgrounds: Backgrounds = Arc::new(Mutex::new(indexmap::IndexMap::new()));
-        backgrounds.lock().unwrap().insert(
+        let state = TerminalExtensionState {
+            delivery: Arc::new(Mutex::new(Some(crate::notify::NotificationDelivery::Steer))),
+            ..TerminalExtensionState::over(api)
+        };
+        state.backgrounds.lock().unwrap().insert(
             id1.clone(),
             crate::session_bundle::BackgroundSession {
                 id: id1.clone(),
@@ -2607,28 +2655,16 @@ mod tests {
                 auto_detached: false,
             },
         );
-        let delivery = Arc::new(Mutex::new(Some(crate::notify::NotificationDelivery::Steer)));
-        let notifier = Arc::new(Mutex::new(crate::notify::TerminalNotifier::default()));
 
         // Hold the lifecycle lock BEFORE bind_completion to gate the completion task at the lifecycle await.
-        let lifecycle = Arc::new(tokio::sync::Mutex::new(None));
-        let gate = lifecycle.lock().await;
+        let gate = state.lifecycle.lock().await;
 
         let mut exit_watch = {
             let mut mgr = manager.lock().unwrap();
             mgr.get(&id1).unwrap().subscribe_exit()
         };
 
-        let task = bind_completion(
-            id1.clone(),
-            manager.clone(),
-            backgrounds.clone(),
-            api.clone(),
-            delivery.clone(),
-            notifier.clone(),
-            lifecycle.clone(),
-        )
-        .expect("task handle");
+        let task = bind_completion(id1.clone(), &manager, state.clone()).expect("task handle");
 
         // Await session 1 exit before triggering eviction.
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -2653,7 +2689,7 @@ mod tests {
             "id1 is evicted from manager"
         );
 
-        // Release the lifecycle gate so completion callback can proceed to view reading and notice sending.
+        // Release the lifecycle gate so completion callback can proceed to notice sending.
         drop(gate);
 
         // Await completion task to finish.
@@ -2757,11 +2793,12 @@ mod persistence_tests {
     }
 
     struct Session {
+        id: &'static str,
         dir: PathBuf,
     }
     impl maho_tools::definition::ToolSessionManager for Session {
         fn session_id(&self) -> &str {
-            "terminal-persistence"
+            self.id
         }
         fn session_file(&self) -> Option<&Path> {
             None
@@ -2807,8 +2844,12 @@ mod persistence_tests {
     }
 
     type Sent = Arc<Mutex<Vec<(CustomMessage, SendMessageOptions)>>>;
+    /// The receipts of a session that accepts messages and has written none yet, in send order.
+    type Queued = Arc<Mutex<Vec<MessageDeliveryReceipt>>>;
     struct Actions {
         sent: Sent,
+        /// `None` writes every message at once.
+        queued: Option<Queued>,
     }
     impl ExtensionActions for Actions {
         fn send_message(
@@ -2818,6 +2859,19 @@ mod persistence_tests {
         ) -> Result<(), ExtensionFailure> {
             self.sent.lock().unwrap().push((message, options));
             Ok(())
+        }
+        fn send_message_with_receipt(
+            &self,
+            message: CustomMessage,
+            options: SendMessageOptions,
+        ) -> Result<MessageDeliveryReceipt, ExtensionFailure> {
+            self.send_message(message, options)?;
+            let Some(queued) = &self.queued else {
+                return Ok(MessageDeliveryReceipt::delivered());
+            };
+            let receipt = MessageDeliveryReceipt::pending();
+            queued.lock().unwrap().push(receipt.clone());
+            Ok(receipt)
         }
         fn send_user_message(
             &self,
@@ -2847,7 +2901,10 @@ mod persistence_tests {
             has_ui: true,
             cwd: dir.into(),
             agent_dir: dir.into(),
-            session_manager: Arc::new(Session { dir: dir.into() }),
+            session_manager: Arc::new(Session {
+                id: "terminal-persistence",
+                dir: dir.into(),
+            }),
             model_registry: Arc::new(Registry),
             model,
             thinking_level: None,
@@ -2875,15 +2932,25 @@ mod persistence_tests {
 
     fn sender(dir: &Path) -> (Arc<ExtensionApi>, Sent) {
         let sent: Sent = Arc::default();
+        (sender_with(dir, sent.clone(), None), sent)
+    }
+    /// A sender whose session queues what it is sent; the test settles the receipts.
+    fn queueing_sender(dir: &Path) -> (Arc<ExtensionApi>, Queued) {
+        let queued: Queued = Arc::default();
+        (
+            sender_with(dir, Arc::default(), Some(queued.clone())),
+            queued,
+        )
+    }
+    fn sender_with(dir: &Path, sent: Sent, queued: Option<Queued>) -> Arc<ExtensionApi> {
         let runtime = ExtensionRuntime::default();
-        runtime.bind(Arc::new(Actions { sent: sent.clone() }));
-        let api = ExtensionApi::new(
+        runtime.bind(Arc::new(Actions { sent, queued }));
+        Arc::new(ExtensionApi::new(
             LoadedExtension::new("terminal", dir.to_owned(), SourceInfo::default()),
             ExtensionSessionProfile::default(),
             EventBus::default(),
             runtime,
-        );
-        (Arc::new(api), sent)
+        ))
     }
 
     fn digest(
@@ -3050,6 +3117,102 @@ mod persistence_tests {
             context,
             decided: receiver,
         }
+    }
+    /// A fixture for a session id of its own: the binding map is process-wide.
+    fn fixture_of(session: &str) -> Fixture {
+        let mut fixture = fixture(1, None);
+        fixture.encoded = maho_core::session_sidecar_store::encoded_session_id(session);
+        fixture.context.encoded = fixture.encoded.clone();
+        fixture
+    }
+    fn context_of(fixture: &Fixture, session: &'static str) -> ExtensionContext {
+        ExtensionContext {
+            session_manager: Arc::new(Session {
+                id: session,
+                dir: fixture.session_dir.clone(),
+            }),
+            ..context(
+                &fixture.session_dir,
+                Arc::new(RecordingUi::default()),
+                Some(model()),
+            )
+        }
+    }
+    /// The extension state of `session` over the fixture's writer, with notices on.
+    fn notifying_state(
+        fixture: &Fixture,
+        session: &'static str,
+        sender: Arc<ExtensionApi>,
+    ) -> TerminalExtensionState {
+        TerminalExtensionState {
+            ctx: Arc::new(Mutex::new(Some(context_of(fixture, session)))),
+            lifecycle: fixture.context.state.clone(),
+            delivery: Arc::new(Mutex::new(Some(crate::notify::NotificationDelivery::Steer))),
+            ..TerminalExtensionState::over(sender)
+        }
+    }
+    /// The persistence half of a quit: the manifest is recorded, and the writer is gone.
+    async fn quit(fixture: &Fixture, session: &str) {
+        let mut slot = fixture.context.state.lock().await;
+        let mut lifecycle = slot.take().unwrap();
+        lifecycle.record_shutdown(terminal_now_ms()).await;
+        crate::tools::monitor_manifest_binding::unbind_terminal_manifest_writer(session);
+        drop(slot);
+        lifecycle.release().unwrap();
+        teardown(fixture);
+    }
+    /// The next process over the same session dir.
+    fn restarted(mut fixture: Fixture) -> Fixture {
+        fixture.context.generation += 1;
+        *fixture.context.digests.lock().unwrap() = DigestState {
+            generation: fixture.context.generation,
+            ..Default::default()
+        };
+        fixture.context.manager = Arc::new(Mutex::new(TerminalManager::default()));
+        fixture.context.monitors = Arc::new(Mutex::new(
+            crate::monitor_registry::MonitorRegistry::new(|_| {}),
+        ));
+        fixture
+    }
+    /// What the pending digest names: the watches, then the background sessions, each with its outcome.
+    fn reported(fixture: &Fixture) -> Vec<String> {
+        let digests = fixture.context.digests.lock().unwrap();
+        let Some(message) = digests.slot.pending() else {
+            return vec![];
+        };
+        let watches = message
+            .details
+            .monitors
+            .iter()
+            .map(|entry| format!("{} {}", entry.monitor_id, entry.outcome));
+        let sessions = message
+            .details
+            .background_sessions
+            .iter()
+            .map(|entry| format!("{} {}", entry.id, entry.outcome));
+        watches.chain(sessions).collect()
+    }
+    fn manifest_path(fixture: &Fixture) -> PathBuf {
+        fixture
+            .terminal_dir
+            .join(format!("{}.json", fixture.encoded))
+    }
+    /// The background sessions on disk, each with its recorded outcome.
+    fn recorded_jobs(fixture: &Fixture) -> Vec<String> {
+        let saved: JsonValue =
+            serde_json::from_slice(&std::fs::read(manifest_path(fixture)).unwrap()).unwrap();
+        saved["backgroundSessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{} {}",
+                    entry["id"].as_str().unwrap(),
+                    entry["outcome"].as_str().unwrap_or("unfinished")
+                )
+            })
+            .collect()
     }
     /// A manifest the previous generation left: one persistent command watch.
     async fn persisted_watch(fixture: &Fixture, monitor_id: &str) {
@@ -3759,10 +3922,12 @@ mod persistence_tests {
             .collect()
     }
     async fn own_once(fixture: &mut Fixture) {
-        let mut lifecycle = crate::terminal_state::TerminalStateLifecycle::new(
-            &fixture.session_dir,
-            "terminal-persistence",
-        );
+        own_session(fixture, "terminal-persistence").await;
+    }
+    /// A start of `session`: the lease, the restore and its decision.
+    async fn own_session(fixture: &mut Fixture, session: &str) {
+        let mut lifecycle =
+            crate::terminal_state::TerminalStateLifecycle::new(&fixture.session_dir, session);
         assert_eq!(
             lifecycle
                 .acquire(
@@ -3898,20 +4063,227 @@ mod persistence_tests {
         teardown(&fixture);
     }
 
+    /// A finished job leaves the manifest when its notice is delivered, not when it is sent: a crash
+    /// with the notice still queued leaves the job, and how it ended, to the next start. At quit the
+    /// queued notice settles after the writer is gone, and the job is not reported a second time.
+    #[tokio::test]
+    async fn a_finished_job_stays_in_the_manifest_until_its_notice_is_delivered() {
+        let session = "terminal-owed-exit";
+        let mut fixture = fixture_of(session);
+        own_session(&mut fixture, session).await;
+        let id = fixture
+            .context
+            .manager
+            .lock()
+            .unwrap()
+            .create("build", crate::shared::test_sh_options("exit 3"))
+            .unwrap();
+        fixture
+            .context
+            .state
+            .lock()
+            .await
+            .as_mut()
+            .unwrap()
+            .writer
+            .record_background_start(&id, "cargo build", 1.0, terminal_now_ms())
+            .await;
+        let (api, queued) = queueing_sender(&fixture.session_dir);
+        let state = notifying_state(&fixture, session, api);
+        let watcher = bind_completion(id.clone(), &fixture.context.manager, state).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), watcher)
+            .await
+            .expect("the job ends in time")
+            .unwrap();
+        assert_eq!(recorded_jobs(&fixture), [format!("{id} exited_3")]);
+        let crashed = std::fs::read(manifest_path(&fixture)).unwrap();
+
+        quit(&fixture, session).await;
+        queued.lock().unwrap().remove(0).resolve_delivered();
+        assert!(
+            recorded_jobs(&fixture).is_empty(),
+            "the session keeps the notice from here on"
+        );
+
+        // The same job, had the process died before the session took the notice.
+        std::fs::write(manifest_path(&fixture), crashed).unwrap();
+        let mut next = restarted(fixture);
+        own_session(&mut next, session).await;
+        assert_eq!(reported(&next), [format!("{id} exited_3")]);
+        teardown(&next);
+    }
+
+    /// A reload aborts the exit watcher. One caught while it records the exit has not sent the notice
+    /// yet, so the session is still listed and the next generation's watcher sends it.
+    #[tokio::test]
+    async fn a_watcher_aborted_while_it_records_the_exit_leaves_the_notice_to_the_next_one() {
+        let session = "terminal-aborted-watcher";
+        let fixture = fixture_of(session);
+        let manager = &fixture.context.manager;
+        let id = manager
+            .lock()
+            .unwrap()
+            .create("build", crate::shared::test_sh_options("exit 0"))
+            .unwrap();
+        let mut exit = manager.lock().unwrap().get(&id).unwrap().subscribe_exit();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            exit.wait_for(|exit| exit.is_some()),
+        )
+        .await
+        .expect("the job ends in time")
+        .expect("exit sender");
+        let (api, queued) = queueing_sender(&fixture.session_dir);
+        let state = notifying_state(&fixture, session, api);
+        state.backgrounds.lock().unwrap().insert(
+            id.clone(),
+            crate::session_bundle::BackgroundSession {
+                id: id.clone(),
+                description: "build".to_owned(),
+                started_at_ms: 0.0,
+                auto_detached: false,
+            },
+        );
+
+        let recording = state.lifecycle.lock().await;
+        let aborted = bind_completion(id.clone(), manager, state.clone()).unwrap();
+        // The job has already ended, so its first poll takes the watcher to the lifecycle lock.
+        tokio::task::yield_now().await;
+        aborted.abort();
+        assert!(aborted.await.unwrap_err().is_cancelled());
+        drop(recording);
+        assert!(queued.lock().unwrap().is_empty());
+        assert!(state.backgrounds.lock().unwrap().contains_key(&id));
+
+        let next = bind_completion(id.clone(), manager, state.clone()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), next)
+            .await
+            .expect("the next watcher reports in time")
+            .unwrap();
+        assert_eq!(queued.lock().unwrap().len(), 1);
+        teardown(&fixture);
+    }
+
+    /// The 30s give-up ends the notifier's wait, not the delivery: the job stays in the manifest past
+    /// it, and a receipt that settles Ok later still takes the job out.
+    #[tokio::test]
+    async fn a_notice_delivered_after_the_give_up_still_takes_its_job_out_of_the_manifest() {
+        let session = "terminal-late-notice";
+        let mut fixture = fixture_of(session);
+        own_session(&mut fixture, session).await;
+        fixture
+            .context
+            .state
+            .lock()
+            .await
+            .as_mut()
+            .unwrap()
+            .writer
+            .record_background_start("bash_1", "cargo build", 1.0, terminal_now_ms())
+            .await;
+        let (api, queued) = queueing_sender(&fixture.session_dir);
+        let sinks = crate::extension_state::bundle_sinks(&notifying_state(&fixture, session, api));
+        // The give-up is what this test is about: it passes on the paused clock.
+        tokio::time::pause();
+        let exit = maho_pty::PtyExit {
+            exit_code: Some(0),
+            cancelled: false,
+            timed_out: false,
+        };
+        (sinks.on_background_exit)(
+            "bash_1",
+            &crate::tools::context::TerminalExitView::new(Some(exit), String::new()),
+        );
+        tokio::time::sleep(crate::notify::RECEIPT_ABANDON_AFTER * 2).await;
+        assert_eq!(recorded_jobs(&fixture), ["bash_1 completed"]);
+
+        queued.lock().unwrap().remove(0).resolve_delivered();
+        quit(&fixture, session).await;
+        assert!(recorded_jobs(&fixture).is_empty());
+    }
+
+    /// What a restore found gone is owed until the model has the digest: a quit before it is sent, or
+    /// with it queued unread, hands it to the next start. Once delivered, no start repeats it.
+    #[tokio::test]
+    async fn an_undelivered_restore_report_is_repeated_until_the_model_has_it() {
+        let session = "terminal-owed-report";
+        let mut fixture = fixture_of(session);
+        let mut writer =
+            crate::terminal_manifest::TerminalManifestWriter::new(&fixture.session_dir, session);
+        // Registered at the epoch, so it expired long ago.
+        writer
+            .record_register(
+                crate::terminal_manifest_model::MonitorRegistration {
+                    monitor_id: "mon_EXPIREDOWED0001".into(),
+                    spec: crate::terminal_manifest_model::MonitorSpec::Command {
+                        description: "watch".into(),
+                        command: "cat".into(),
+                        filter: None,
+                        human_input: None,
+                        wakes_per_hour: None,
+                        cwd: None,
+                        persistent: true,
+                    },
+                },
+                1.0,
+            )
+            .await;
+        writer
+            .record_background_start("bash_1", "cargo build", 1.0, 2.0)
+            .await;
+        writer.record_shutdown(terminal_now_ms()).await;
+        let owed = ["mon_EXPIREDOWED0001 expired", "bash_1 exited"];
+        let (api, queued) = queueing_sender(&fixture.session_dir);
+        let ctx = context_of(&fixture, session);
+
+        // Quit before a model was bound to hear it.
+        own_session(&mut fixture, session).await;
+        assert_eq!(reported(&fixture), owed);
+        quit(&fixture, session).await;
+
+        // Sent, but the session is disposed before its next prompt.
+        let mut fixture = restarted(fixture);
+        own_session(&mut fixture, session).await;
+        assert_eq!(reported(&fixture), owed);
+        flush_restore_digest(&fixture.context.digests, &api, &ctx, true);
+        quit(&fixture, session).await;
+        queued
+            .lock()
+            .unwrap()
+            .remove(0)
+            .resolve_failed("session disposed");
+
+        // Read this time.
+        let mut fixture = restarted(fixture);
+        own_session(&mut fixture, session).await;
+        assert_eq!(reported(&fixture), owed);
+        flush_restore_digest(&fixture.context.digests, &api, &ctx, true);
+        queued.lock().unwrap().remove(0).resolve_delivered();
+        quit(&fixture, session).await;
+
+        let mut fixture = restarted(fixture);
+        own_session(&mut fixture, session).await;
+        assert!(reported(&fixture).is_empty());
+        teardown(&fixture);
+    }
+
     /// terminal-restore-session.test.ts (a3): a watch that exits 0 inside the grace window is
-    /// `completed`, is dropped from the manifest at once, and a second start never re-runs it.
+    /// `completed`, is dropped from the manifest at once, and a second start never re-runs it. No
+    /// session heard of it before the quit, so the second start reports it again.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_completed_watch_is_gone_from_the_manifest_and_never_rerun() {
-        let mut fixture = fixture(1, None);
+        let session = "terminal-completed-once";
+        let mut fixture = fixture_of(session);
         let runs = fixture.dir.path().join("runs.log");
-        persisted_command(
+        persisted_command_for(
             &fixture,
+            session,
             "mon_COMPLETEDONCE01",
             &format!("echo run >> '{}'", runs.display()),
         )
         .await;
-        own_once(&mut fixture).await;
+        own_session(&mut fixture, session).await;
         let monitors = pending_monitors(&fixture);
         assert_eq!(
             monitors
@@ -3924,22 +4296,12 @@ mod persistence_tests {
             manifest_ids(&fixture).is_empty(),
             "the completed watch is gone from disk before shutdown"
         );
-        let mut lifecycle = fixture.context.state.lock().await.take().unwrap();
-        lifecycle.record_shutdown(terminal_now_ms()).await;
-        lifecycle.release().unwrap();
-        teardown(&fixture);
+        quit(&fixture, session).await;
 
         // The next process: nothing to restore, and the command never ran again.
-        let mut second = fixture;
-        second.context.generation = 2;
-        second.context.digests.lock().unwrap().generation = 2;
-        second.context.digests.lock().unwrap().slot = crate::restore_digest::create_digest_slot();
-        second.context.manager = Arc::new(Mutex::new(TerminalManager::default()));
-        second.context.monitors = Arc::new(Mutex::new(
-            crate::monitor_registry::MonitorRegistry::new(|_| {}),
-        ));
-        own_once(&mut second).await;
-        assert!(pending_monitors(&second).is_empty());
+        let mut second = restarted(fixture);
+        own_session(&mut second, session).await;
+        assert_eq!(reported(&second), ["mon_COMPLETEDONCE01 completed"]);
         assert_eq!(
             std::fs::read_to_string(&runs)
                 .unwrap()

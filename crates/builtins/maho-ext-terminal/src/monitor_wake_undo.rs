@@ -93,7 +93,10 @@ fn assert_spill_tally(entry: &MonitorOverflow) {
 
 /// WHOLE-share restore: everything in `current` arrived after the snapshot was deleted, so the
 /// two tallies add up (a `record` on the new entry may itself have flushed, so its spills count).
-fn merge_deleted(snapshot: MonitorOverflow, current: MonitorOverflow) -> MonitorOverflow {
+pub(crate) fn merge_deleted(
+    snapshot: MonitorOverflow,
+    current: MonitorOverflow,
+) -> MonitorOverflow {
     let mut kinds = snapshot.kinds;
     for kind in current.kinds {
         if !kinds.contains(&kind) {
@@ -121,6 +124,21 @@ fn merge_deleted(snapshot: MonitorOverflow, current: MonitorOverflow) -> Monitor
 }
 
 impl WakeUndo {
+    /// What the wake carried to the model.
+    pub(crate) fn carried(&self) -> crate::monitor_notify::MonitorBacklog {
+        crate::monitor_notify::MonitorBacklog {
+            events: self
+                .taken
+                .iter()
+                .flat_map(|slice| slice.events.iter().cloned())
+                .collect(),
+            overflow: self
+                .deleted_overflow
+                .iter()
+                .map(|(_, entry)| (entry.id.clone(), entry.clone()))
+                .collect(),
+        }
+    }
     pub(crate) fn apply(self, target: WakeUndoTarget<'_>) {
         // (a) Ascending original ordinal, so monitors land back in their queue order.
         let mut slices = self.taken;

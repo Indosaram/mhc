@@ -99,15 +99,8 @@ async fn team_targets_match_team_message() {
     for name in ["via-tool", "via-send"] {
         let members = vec![member(dir.path(), "a"), member(dir.path(), "b")];
         teams.push(
-            Team::create(
-                scope.manager(),
-                name,
-                None,
-                members,
-                TeamLimits::default(),
-                None,
-            )
-            .expect("team"),
+            Team::create(scope.manager(), name, None, members, TeamLimits::default())
+                .expect("team"),
         );
     }
 
@@ -183,7 +176,6 @@ async fn tasklist_tools() {
         None,
         vec![member(dir.path(), "dev")],
         TeamLimits::default(),
-        None,
     )
     .expect("team");
 

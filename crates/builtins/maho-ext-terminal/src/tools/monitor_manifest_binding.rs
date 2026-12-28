@@ -8,9 +8,11 @@
 //! `unbindTerminalManifestWriter`) plus the pending specs; draining hands the queued specs back to
 //! the caller that holds the writer, which records them in order.
 use super::context::{TerminalToolResult, error_result};
-use crate::terminal_manifest::TerminalManifestWriter;
-use crate::terminal_manifest_model::MonitorRegistration;
+use crate::extension_state::{Lifecycle, manifest_now_ms};
+use crate::terminal_manifest::{SettledReports, TerminalManifestWriter, forget_report};
+use crate::terminal_manifest_model::{MonitorRegistration, OwedReport};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 /// Specs captured before a writer is bound are queued per session; past the cap the oldest is dropped.
@@ -22,6 +24,28 @@ struct Bindings {
     pending: BTreeMap<String, VecDeque<MonitorRegistration>>,
     /// The bound writer's `scheduleRpcCheckpoint`, looked up at call time like upstream's map.
     rpc_sinks: BTreeMap<String, crate::rpc_monitor_source::RpcCheckpointSink>,
+    /// Where each session's delivered reports are settled. Kept after the unbind: `dispose` at quit
+    /// settles the queued notices once this extension's shutdown is over.
+    ledgers: BTreeMap<String, ReportLedger>,
+}
+
+/// The newest writer bound for a session, as a delivery receipt reaches it.
+#[derive(Clone)]
+struct ReportLedger {
+    settled: SettledReports,
+    lifecycle: Lifecycle,
+    file: PathBuf,
+}
+
+impl ReportLedger {
+    /// Forgets `report` in the file itself, for a session no writer is bound to.
+    fn forget(&self, report: &OwedReport) {
+        if let Err(error) = forget_report(&self.file, report) {
+            maho_ext_api::diagnostic(&format!(
+                "terminal manifest: a delivered report could not be removed, so the next start repeats it: {error}"
+            ));
+        }
+    }
 }
 
 fn bindings() -> std::sync::MutexGuard<'static, Bindings> {
@@ -44,12 +68,29 @@ pub fn bind_terminal_manifest_writer(session_id: &str) -> Vec<MonitorRegistratio
         .unwrap_or_default()
 }
 
-/// `bindTerminalManifestWriter` followed by the drain: every queued spec is recorded in order.
-pub async fn bind_and_drain(session_id: &str, writer: &mut TerminalManifestWriter, now: f64) {
+/// `bindTerminalManifestWriter` followed by the drain: every queued spec is recorded in order. The
+/// caller installs `writer` in `lifecycle`.
+pub async fn bind_and_drain(
+    session_id: &str,
+    lifecycle: &Lifecycle,
+    writer: &mut TerminalManifestWriter,
+    now: f64,
+) {
     let drained = bind_terminal_manifest_writer(session_id);
-    bindings()
-        .rpc_sinks
-        .insert(session_id.to_owned(), writer.rpc_checkpoint_sink());
+    {
+        let mut bindings = bindings();
+        bindings
+            .rpc_sinks
+            .insert(session_id.to_owned(), writer.rpc_checkpoint_sink());
+        bindings.ledgers.insert(
+            session_id.to_owned(),
+            ReportLedger {
+                settled: writer.settled_reports(),
+                lifecycle: lifecycle.clone(),
+                file: writer.store.file_path().into(),
+            },
+        );
+    }
     #[cfg(test)]
     {
         let hook = after_bind_hooks().remove(session_id);
@@ -158,6 +199,38 @@ pub fn hand_rpc_checkpoint(
     }
 }
 
+/// The model has `report`: the session's manifest forgets it. A session without a manifest owes nothing.
+///
+/// The writer is looked up now, not when the message was sent, because the receipt can settle after a
+/// reload bound another one. A bound writer rewrites the file itself, on the returned task. With none
+/// bound the file is edited before this returns: nothing async outlives the `dispose` of a quit.
+pub fn settle_report(session_id: &str, report: OwedReport) -> Option<tokio::task::JoinHandle<()>> {
+    let (bound, ledger) = {
+        let bindings = bindings();
+        (
+            bindings.bound.contains(session_id),
+            bindings.ledgers.get(session_id).cloned()?,
+        )
+    };
+    ledger
+        .settled
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(report.clone());
+    if bound && let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        return Some(runtime.spawn(async move {
+            match ledger.lifecycle.lock().await.as_mut() {
+                Some(lifecycle) => lifecycle.writer.flush(manifest_now_ms()).await,
+                // Detached while this task waited: a reload does not write on its way out, and a quit
+                // has finished its last write.
+                None => ledger.forget(&report),
+            }
+        }));
+    }
+    ledger.forget(&report);
+    None
+}
+
 /// `durableAdmissionError`: no cap unless `terminal.maxDurableMonitors` sets one; then refuse once
 /// the session already holds that many restart-surviving monitors, counting the bound writer's
 /// entries and the specs still queued for a writer. Checked before any spawn or registration. A
@@ -251,7 +324,7 @@ mod tests {
             .unwrap()
         };
         hand_rpc_checkpoint(Some(key), "mon_RPC", checkpoint("unbound"));
-        bind_and_drain(key, &mut writer, 2.0).await;
+        bind_and_drain(key, &Lifecycle::default(), &mut writer, 2.0).await;
         hand_rpc_checkpoint(Some(key), "mon_RPC", checkpoint("busy"));
         hand_rpc_checkpoint(None, "mon_RPC", checkpoint("nokey"));
         writer.flush(3.0).await;
@@ -263,6 +336,39 @@ mod tests {
             saved["monitors"][0]["rpcCheckpoint"]["statuses"]["/h#s1"],
             "busy"
         );
+    }
+
+    /// A receipt can settle after a reload bound another writer: the report leaves the manifest through
+    /// the writer bound by then, not the one its notice was recorded in.
+    #[tokio::test]
+    async fn a_delivered_report_leaves_through_the_writer_bound_when_it_settles() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "binding-delivered-report";
+        let mut before = TerminalManifestWriter::new(dir.path(), key);
+        bind_and_drain(key, &Lifecycle::default(), &mut before, 1.0).await;
+        for id in ["bash_1", "bash_2"] {
+            before.record_background_start(id, "make", 1.0, 1.0).await;
+        }
+        unbind_terminal_manifest_writer(key);
+
+        let lifecycle = Lifecycle::default();
+        let mut after = crate::terminal_state::TerminalStateLifecycle::new(dir.path(), key);
+        after.writer.seed_from_disk().await;
+        bind_and_drain(key, &lifecycle, &mut after.writer, 2.0).await;
+        *lifecycle.lock().await = Some(after);
+        settle_report(key, OwedReport::BackgroundExit("bash_1".to_owned()))
+            .expect("a bound writer rewrites the file itself")
+            .await
+            .unwrap();
+        unbind_terminal_manifest_writer(key);
+        let saved = before.store.read().await.unwrap().unwrap();
+        let ids: Vec<_> = saved["backgroundSessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|session| session["id"].clone())
+            .collect();
+        assert_eq!(ids, ["bash_2"]);
     }
 
     #[test]

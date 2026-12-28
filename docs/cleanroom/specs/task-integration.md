@@ -275,8 +275,9 @@ stays in the `omo-dag` footer value as `paused` but is not counted here: only th
 restarts it, so it must not keep the parent busy (Stop hook held, ferryx "working") until then.
 Runs held by §6 stay counted, like held tasks.
 `omo-dag` also publishes `awaitedCount`, the runs a print run (`mhc -p`) stays up for
-(`workflow-dag.md` D5), and emits when one of them settles a node. `senpi-task` publishes none: a
-background task does not hold a print run.
+(`workflow-dag.md` D5), and emits when one of them settles a node. `senpi-task` publishes it too: the
+background tasks whose result will wake the parent (none while the session is held), and it emits when
+one of them takes a turn.
 
 A drain (`activeCount` becoming 0) must be emitted **after** the completion message that wakes
 the parent has been handed to `send_message` (§4), so consumers that wait for a drain never see an
@@ -376,6 +377,8 @@ exits. Today their records stay `running` until a lazy reconcile marks them `int
 3. Re-attached tasks count in §1 and §3 like live ones.
 4. Delivery uses the normal batch path (§4), one batch for everything found at start, with
    `trigger_turn: true`, so the resumed session processes the results.
+   A result that a tool call returned is marked once the session has recorded that call's result
+   (checked at each turn end); if the parent's run ends without it, the result is sent as a message.
 5. Never deliver a record twice: set `delivered_at_ms`; a record with the field set is skipped.
    A background run that settles while a `task_output` call with `wait` is waiting on it is marked
    delivered instead of sent: that call returns the result as its tool result, so a message would
@@ -841,6 +844,7 @@ lines 234-250) but nothing reads them. Decision per key:
 | `task.reattach_on_reconcile` | fold into `resume_children` | When set, it is read as an alias of `resume_children` (explicit `resume_children` wins). |
 | `task.warnings.unavailable_categories` | implement | §13. |
 | `task.ttl_ms` (default 86400000) | implement | Settled, delivered task records (and their `.md`, `.log`, `.prompt.md`, session files) older than `ttl_ms` since `finished_at_ms` are removed at session start for this session's state dir. Active or undelivered records are never removed. |
+| `task.stall_notice_ms` (default 1800000, 0 = never) | implement | A running background child whose transcript recorded nothing new for this long is reported to the parent once per silence; new activity arms the next notice. The child is not stopped. |
 | `task.default_execution_mode`, `task.process_runner`, `task.host_engine_policy`, `task.host_idle_exit_ms`, `task.host_shard_prewarm`, `task.residency_max_children`, `task.resident_idle_timeout_ms` | do not implement | They configure an in-process/host-daemon child runner and resident children, which the MIT design deliberately replaced by one child process per run (`task.md` §1). Keep them accepted (users' files must still load) but make the config loader emit one startup notice per key present, saying the key has no effect in this build and can be removed. Mark them deprecated in `config-keys.md` and the generated schema. |
 | `exclude_models` (array of strings; top level, harness blocks and profiles) | implement | See below. |
 

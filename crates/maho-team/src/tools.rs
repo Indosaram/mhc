@@ -3,11 +3,22 @@
 use crate::panes::PaneObserver;
 use crate::settings::TeamLimits;
 use crate::tasklist::{self, Filter, ItemStatus, LEAD, Tasklist};
-use crate::team::{MemberSpec, Team, team_names};
-use maho_ext_api::{ToolContent, ToolError, ToolResult};
-use maho_task::{AddonCommand, AddonTool, CancelToken, TaskAddon, TaskScope};
+use crate::team::{
+    MemberSpec, Team, UPDATE_MESSAGE_TYPE, UpdateSender, attach_lead, awaited, detach_lead, lock,
+    retry_updates, team_names,
+};
+use maho_ext_api::{
+    CustomMessage, DeliverAs, EventKind, EventResult, ExtensionApi, ExtensionEvent,
+    ExtensionRuntime, FlagValue, SendMessageOptions, SessionReason, ToolContent, ToolError,
+    ToolResult,
+};
+use maho_task::activity::{ActivitySnapshot, ActivitySource, register_activity};
+use maho_task::{
+    AddonCommand, AddonTool, CancelToken, ChangeListener, HoldChange, TASK_FLAG, TaskAddon,
+    TaskScope,
+};
 use serde_json::{Map, Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Tools this addon registers.
@@ -22,6 +33,9 @@ pub const TOOL_NAMES: &[&str] = &[
     "team_task_get",
     "team_task_update",
 ];
+
+/// Wake source (and unused footer key) of the teams a session leads.
+pub const TEAM_WAKE_SOURCE: &str = "mhc-team";
 
 /// The team addon; `panes` (when given) lets `team_members` report pane ids and open errors.
 #[derive(Clone, Default)]
@@ -69,8 +83,59 @@ fn resolve(scope: &TaskScope, team: Option<&str>) -> Result<Arc<Team>, String> {
             }
         }
     };
-    Team::find(&manager, &name, &limits(scope), scope.notifier())
-        .ok_or_else(|| format!("Unknown team \"{name}\""))
+    Team::find(&manager, &name, &limits(scope)).ok_or_else(|| format!("Unknown team \"{name}\""))
+}
+
+/// Sends team updates to the session of `runtime` as steers that trigger a turn (spec §3.5).
+fn update_sender(runtime: ExtensionRuntime) -> UpdateSender {
+    Arc::new(move |text, details, done| {
+        let sent = runtime.message_actions().and_then(|actions| {
+            actions.send_message_with_receipt(
+                CustomMessage {
+                    custom_type: UPDATE_MESSAGE_TYPE.to_owned(),
+                    content: vec![ToolContent::text(text)],
+                    display: true,
+                    details: Some(details),
+                },
+                SendMessageOptions {
+                    trigger_turn: true,
+                    deliver_as: Some(DeliverAs::Steer),
+                },
+            )
+        });
+        match sent {
+            Ok(receipt) => receipt.on_settled(done),
+            Err(error) => done(Err(error.message)),
+        }
+    })
+}
+
+/// Attaches the bound session as the lead of its teams, and keeps a print run (`mhc -p`) up until it
+/// has their last update. The footer and the children a session waits for show members at work as
+/// background tasks already.
+struct LeadActivity {
+    runtime: ExtensionRuntime,
+    session: Mutex<Option<String>>,
+}
+
+impl ActivitySource for LeadActivity {
+    fn bind(&self, session_id: &str, changed: ChangeListener) {
+        *lock(&self.session) = Some(session_id.to_owned());
+        attach_lead(session_id, update_sender(self.runtime.clone()), changed);
+    }
+
+    fn unbind(&self) {
+        if let Some(session) = lock(&self.session).take() {
+            detach_lead(&session);
+        }
+    }
+
+    fn snapshot(&self) -> ActivitySnapshot {
+        ActivitySnapshot {
+            awaited: lock(&self.session).as_deref().map(awaited),
+            ..ActivitySnapshot::default()
+        }
+    }
 }
 
 /// `team_message`: the result `task_send` returns unchanged for `<team>/<member>` targets.
@@ -84,6 +149,7 @@ pub fn message_team(
     message: &str,
 ) -> Result<ToolResult, String> {
     let team = resolve(scope, team)?;
+    team.adopt(scope.session_id());
     let lines = team.message(member, message)?;
     Ok(text_result(lines.join("\n"), json!({"team": team.name()})))
 }
@@ -365,14 +431,7 @@ async fn create(scope: TaskScope, params: Value) -> Result<ToolResult, String> {
     }
     let name = name.ok_or("Missing required parameter: name")?;
     let specs = member_specs(&scope, &items, params.get("panes").and_then(Value::as_bool))?;
-    let team = Team::create(
-        scope.manager(),
-        &name,
-        context,
-        specs,
-        limits(&scope),
-        scope.notifier(),
-    )?;
+    let team = Team::create(scope.manager(), &name, context, specs, limits(&scope))?;
     let file = team.file();
     let mut lines: Vec<String> = file
         .members
@@ -446,7 +505,7 @@ fn listing(
     let manager = scope.manager();
     names
         .iter()
-        .filter_map(|name| Team::find(&manager, name, &limits(scope), scope.notifier()))
+        .filter_map(|name| Team::find(&manager, name, &limits(scope)))
         .map(|team| team.describe(tail, panes))
         .collect::<Vec<_>>()
         .join("\n\n")
@@ -598,9 +657,6 @@ You receive a team update when each member finishes; use team_wait to collect re
                         .map(Duration::from_millis);
                     let timeout = scope.settings().wait_for(requested);
                     let text = team.wait(members, timeout, &cancel).await?;
-                    if cancel.is_cancelled() {
-                        return Err("aborted".into());
-                    }
                     Ok(text_result(text, json!({"team": team.name()})))
                 }),
             ),
@@ -673,6 +729,55 @@ You receive a team update when each member finishes; use team_wait to collect re
                 wrap(|scope, params, _| async move { task_update(&scope, &params) }),
             ),
         ]
+    }
+
+    /// Connects a session with the teams it leads: their updates go out from its start on, refused
+    /// ones again when a run of it ends, and a session that is picked up again gets back the teams
+    /// it had.
+    fn register(&self, api: &mut ExtensionApi, scope: &TaskScope) {
+        let (runtime, scope) = (api.runtime.clone(), scope.clone());
+        register_activity(
+            api,
+            TEAM_WAKE_SOURCE,
+            TEAM_WAKE_SOURCE,
+            Arc::new(LeadActivity {
+                runtime: runtime.clone(),
+                session: Mutex::default(),
+            }),
+        );
+        api.on(
+            EventKind::SessionStart,
+            Arc::new(move |event, ctx| {
+                // Like the tasks (task-integration.md §5): a new or forked session has nothing to
+                // pick up, a diagnostic start runs no turn, and without the delegation tools (§15)
+                // nothing is picked up either.
+                if let ExtensionEvent::SessionStart(start) = event
+                    && !start.sizes_only
+                    && !matches!(start.reason, SessionReason::New | SessionReason::Fork)
+                    && runtime.get_flag(TASK_FLAG) != Some(FlagValue::Boolean(false))
+                {
+                    let session = ctx.session_manager.session_id();
+                    let manager = scope.for_session(session).manager();
+                    Team::revive(&manager, session, &limits(&scope));
+                }
+                Box::pin(async { Ok(EventResult::None) })
+            }),
+        );
+        for kind in [EventKind::AgentEnd, EventKind::AgentSettled] {
+            api.on(
+                kind,
+                Arc::new(|_event, ctx| {
+                    retry_updates(ctx.session_manager.session_id());
+                    Box::pin(async { Ok(EventResult::None) })
+                }),
+            );
+        }
+    }
+
+    /// A held session is sent nothing, so a print run does not stay up for its teams either; a
+    /// released one gets what is due by then.
+    fn session_hold(&self, scope: &TaskScope, _change: HoldChange) {
+        retry_updates(scope.session_id());
     }
 
     fn route_message(

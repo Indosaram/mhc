@@ -124,7 +124,8 @@ fn sweep_entry(
         ) else {
             return Ok(());
         };
-        if monitors.is_empty() && background.is_empty() {
+        // An undelivered restore report is all that is left of its watches and jobs.
+        if monitors.is_empty() && background.is_empty() && parsed.get("unreported").is_none() {
             unlink_if_present(path)?;
             result.removed_manifests += 1;
         }
@@ -192,6 +193,11 @@ mod tests {
             r#"{"monitors":[{}],"backgroundSessions":[]}"#,
         )
         .unwrap();
+        std::fs::write(
+            dir.path().join("owed.json"),
+            r#"{"monitors":[],"backgroundSessions":[],"unreported":{}}"#,
+        )
+        .unwrap();
         std::fs::write(dir.path().join("bad.json"), "nope").unwrap();
         let keep = HashSet::from(["kept.lease".to_owned()]);
         let alive = |pid: f64| pid != 11.0;
@@ -210,7 +216,7 @@ mod tests {
         assert_eq!(
             result,
             SweepResult {
-                examined: 8,
+                examined: 9,
                 removed_leases: 2,
                 removed_manifests: 1
             }
@@ -220,6 +226,7 @@ mod tests {
             "self.lease",
             "kept.lease",
             "full.json",
+            "owed.json",
             "bad.json",
         ] {
             assert!(dir.path().join(kept).exists(), "{kept}");

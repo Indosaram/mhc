@@ -110,6 +110,9 @@ pub struct TaskSettings {
     pub resume_children: bool,
     /// Settled, delivered records older than this are removed at session start (`task.ttl_ms`).
     pub ttl: Duration,
+    /// How long a running background child may show no activity before the parent is told
+    /// (`task.stall_notice_ms`, 0 = never).
+    pub stall_notice: Duration,
     /// Warn once per session when a category falls back because none of its models is usable
     /// (`task.warnings.unavailable_categories`).
     pub warn_unavailable_categories: bool,
@@ -135,6 +138,7 @@ impl Default for TaskSettings {
             model_concurrency: BTreeMap::new(),
             resume_children: true,
             ttl: Duration::from_millis(86_400_000),
+            stall_notice: Duration::from_millis(1_800_000),
             warn_unavailable_categories: true,
             allowed_providers: None,
         }
@@ -226,6 +230,9 @@ impl TaskSettings {
         if let Some(ms) = u64_at(task, &["ttl_ms"]).filter(|ms| *ms > 0) {
             settings.ttl = Duration::from_millis(ms);
         }
+        if let Some(ms) = u64_at(task, &["stall_notice_ms"]) {
+            settings.stall_notice = Duration::from_millis(ms);
+        }
         if let Some(warn) = task
             .get("warnings")
             .and_then(|warnings| warnings.get("unavailable_categories"))
@@ -303,21 +310,23 @@ mod tests {
         assert_eq!(TaskSettings::from_view(None), TaskSettings::default());
     }
 
-    /// task-integration.md §16: the concurrency, ttl and warning keys.
+    /// task-integration.md §16: the concurrency, ttl, stall and warning keys.
     #[test]
     fn reads_task_integration_keys() {
         let defaults = TaskSettings::default();
         assert_eq!(defaults.global_concurrency, 8);
         assert_eq!(defaults.ttl, Duration::from_millis(86_400_000));
+        assert_eq!(defaults.stall_notice, Duration::from_secs(30 * 60));
         assert!(defaults.warn_unavailable_categories);
         let view = json!({"task": {"global_concurrency": 1, "provider_concurrency": {"x": 1},
-            "model_concurrency": {"x/a": 2}, "ttl_ms": 1000,
+            "model_concurrency": {"x/a": 2}, "ttl_ms": 1000, "stall_notice_ms": 0,
             "warnings": {"unavailable_categories": false}}});
         let settings = TaskSettings::from_view(Some(&view));
         assert_eq!(settings.global_concurrency, 1);
         assert_eq!(settings.provider_concurrency.get("x"), Some(&1));
         assert_eq!(settings.model_concurrency.get("x/a"), Some(&2));
         assert_eq!(settings.ttl, Duration::from_millis(1000));
+        assert_eq!(settings.stall_notice, Duration::ZERO);
         assert!(!settings.warn_unavailable_categories);
     }
 

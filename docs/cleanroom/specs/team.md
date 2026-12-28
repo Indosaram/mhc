@@ -144,6 +144,13 @@ a turn; see task-integration.md §4), only when the session has a message sender
   with `team_wait`: `[team <name>] all T members finished (S succeeded, F failed). Use team_wait to
   collect the results.`
 
+An update counts as told only once the lead session recorded it. A refused one is sent again when the
+lead's agent ends or settles or its hold is released, unless `team_wait` returned the result by then.
+What was told is stored in the team file. When the lead session starts again (not a new or forked
+one), its teams are revived: live members are watched on, and members that finished, died or never
+started while no lead was there are reported once. A print run (`mhc -p`) stays up until the last
+update went out. `team_create` refuses the name of a team that still has untold results.
+
 ## 4. Panes
 
 A `TaskObserver` shows delegated tasks in terminal multiplexer panes.

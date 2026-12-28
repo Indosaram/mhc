@@ -397,10 +397,9 @@ mod tests {
             answered.iter().all(|payload| payload["activeCount"] == 0),
             "{answered:?}"
         );
-        // Only runs can hold a print run; a background task publishes no count.
-        for payload in &answered {
-            let expected = (payload["source"] == DAG_WAKE_SOURCE).then(|| json!(0));
-            assert_eq!(payload.get("awaitedCount"), expected.as_ref());
-        }
+        assert!(
+            answered.iter().all(|payload| payload["awaitedCount"] == 0),
+            "{answered:?}"
+        );
     }
 }

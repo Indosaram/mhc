@@ -5097,7 +5097,10 @@ async fn returned_deferred_batch_cannot_start_after_runtime_replacement() {
     use maho_ext_api::ExtensionActions as _;
     for cancelled in [false, true] {
         let session = test_session();
-        lock(&session.settled_delivery).begin(session.user_abort_generation.load(Ordering::SeqCst));
+        drop(
+            lock(&session.settled_delivery)
+                .begin(session.user_abort_generation.load(Ordering::SeqCst)),
+        );
         SessionExtensionActions(Arc::downgrade(&session.inner))
             .send_user_message(
                 maho_ext_api::UserMessageContent::Text("retired deferred fixture".into()),
@@ -5142,7 +5145,7 @@ async fn runtime_retirement_discards_pending_settled_delivery_before_execution()
         let counter = ran.clone();
         {
             let mut delivery = lock(&session.settled_delivery);
-            delivery.begin(session.user_abort_generation.load(Ordering::SeqCst));
+            drop(delivery.begin(session.user_abort_generation.load(Ordering::SeqCst)));
             assert!(delivery.defer_trigger_turn(move |_| {
                 counter.fetch_add(1, Ordering::SeqCst);
             }));
@@ -12901,11 +12904,11 @@ async fn idle_custom_trigger_respects_abort_before_scheduled_admission() {
         .await
         .expect("settled scheduled work");
     assert!(session.state().user_aborted);
-    assert!(session.messages().is_empty());
-    assert!(
-        session
-            .with_session_manager(|manager| manager.entries())
-            .is_empty()
+    assert!(session.messages().is_empty(), "the abort started no turn");
+    assert_eq!(
+        session.engine_turn_hold.lock().notice_count(),
+        1,
+        "the aborted wake stays in custody for the next prompt"
     );
     assert!(!session.agent.has_queued_messages());
 }
@@ -12986,7 +12989,7 @@ async fn custom_trigger_delivery_receipt_settles_only_after_transcript_append_or
     );
     let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
 
-    // 1. An idle wake canceled before admission must resolve its receipt as Failed (never Delivered).
+    // 1. An idle wake canceled before admission settles once custody has it durably.
     let admission = session.prompt_admission.lock().await;
     let aborted_receipt = maho_ext_api::ExtensionActions::send_message_with_receipt(
         &actions,
@@ -13016,10 +13019,13 @@ async fn custom_trigger_delivery_receipt_settles_only_after_transcript_append_or
         .await
         .expect("aborted wake receipt must settle")
         .expect("abort outcome");
-    assert!(abort_outcome.is_err());
+    assert_eq!(abort_outcome, Ok(()));
+    assert_eq!(session.engine_turn_hold.lock().notice_count(), 1);
 
-    // 2. A wake deferred into an open settled window that is then canceled must resolve Failed.
-    lock(&session.settled_delivery).begin(session.user_abort_generation.load(Ordering::SeqCst));
+    // 2. A wake deferred into an open settled window that is then canceled goes into custody too.
+    drop(
+        lock(&session.settled_delivery).begin(session.user_abort_generation.load(Ordering::SeqCst)),
+    );
     let deferred_receipt = maho_ext_api::ExtensionActions::send_message_with_receipt(
         &actions,
         maho_ext_api::CustomMessage {
@@ -13037,10 +13043,12 @@ async fn custom_trigger_delivery_receipt_settles_only_after_transcript_append_or
     )
     .expect("deferred wake accepted");
     assert!(deferred_receipt.outcome().is_none());
-    lock(&session.settled_delivery).cancel();
-    assert!(matches!(deferred_receipt.outcome(), Some(Err(_))));
+    let cancelled = lock(&session.settled_delivery).cancel();
+    drop(cancelled);
+    assert_eq!(deferred_receipt.outcome(), Some(Ok(())));
+    assert_eq!(session.engine_turn_hold.lock().notice_count(), 2);
 
-    // 3. A wake steered into a queue that is cleared before a run consumes it must resolve Failed.
+    // 3. So does a wake steered into a queue that is cleared before a run consumes it.
     let mut extension = maho_ext_api::LoadedExtension::new(
         "<inline:abort-during-admission>",
         session.cwd().into(),
@@ -13093,7 +13101,8 @@ async fn custom_trigger_delivery_receipt_settles_only_after_transcript_append_or
         "wake sitting in steering queue is not yet in transcript"
     );
     session.clear_queue(false);
-    assert!(matches!(queued_receipt.outcome(), Some(Err(_))));
+    assert_eq!(queued_receipt.outcome(), Some(Ok(())));
+    assert_eq!(session.engine_turn_hold.lock().notice_count(), 3);
 
     // 4. A normal idle wake resolves Delivered only once the entry is in the session transcript.
     let (delivered_tx, delivered_rx) = tokio::sync::oneshot::channel();
@@ -21657,6 +21666,143 @@ async fn busy_extension_compaction_waits_for_admission_and_applies() {
             manager.entries().last().expect("compaction")["type"].clone()
         }),
         "compaction"
+    );
+}
+
+/// Sends one task-result wake; behind a running compaction it rides the native queue.
+fn send_task_wake(session: &AgentSession, text: &str) -> maho_ext_api::MessageDeliveryReceipt {
+    maho_ext_api::ExtensionActions::send_message_with_receipt(
+        &SessionExtensionActions(Arc::downgrade(&session.inner)),
+        maho_ext_api::CustomMessage {
+            custom_type: "task-result".into(),
+            content: vec![maho_ext_api::ToolContent::text(text)],
+            display: true,
+            details: None,
+        },
+        maho_ext_api::SendMessageOptions {
+            trigger_turn: true,
+            deliver_as: None,
+        },
+    )
+    .expect("queued wake")
+}
+
+#[tokio::test]
+async fn a_cleared_wake_reaches_the_model_once_after_the_next_prompt() {
+    use maho_ext_api::ExtensionContextActions;
+    let reply =
+        |text: &str| maho_ai::providers::faux::faux_assistant_message(text, Default::default());
+    let session = retry_session(vec![reply("answer"), reply("saw both")], 0);
+    let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
+    let signal = actions.begin_compaction(maho_ext_api::BeginCompactionOptions {
+        reason: maho_ext_api::CompactionReason::Extension,
+    });
+    let receipts =
+        ["job one finished", "job two finished"].map(|text| send_task_wake(&session, text));
+
+    // When Esc clears the queue before the model read either wake
+    session.clear_queue(true);
+    actions.end_compaction(maho_ext_api::EndCompactionOptions {
+        reason: maho_ext_api::CompactionReason::Extension,
+        signal,
+        aborted: Some(true),
+        error_message: None,
+    });
+    session.abort().await;
+    for receipt in receipts {
+        assert_eq!(receipt.outcome(), Some(Ok(())), "custody accepted the wake");
+    }
+    assert_eq!(session.engine_turn_hold.lock().notice_count(), 2);
+
+    // Then the person's next prompt runs, and both wakes follow it without another input
+    let (delivered_tx, mut delivered) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::Agent(maho_agent::types::AgentEvent::MessageEnd { message }) =
+            event
+            && message.role() == "assistant"
+        {
+            let _receiver_dropped = delivered_tx.send(());
+        }
+    }));
+    session
+        .prompt("go on", PromptOptions::default())
+        .await
+        .expect("prompt");
+    for _ in 0..2 {
+        tokio::time::timeout(std::time::Duration::from_secs(10), delivered.recv())
+            .await
+            .expect("the held wakes start their own turn")
+            .expect("channel open");
+    }
+    session.wait_for_idle().await;
+    let results: Vec<_> = session
+        .with_session_manager(|manager| manager.entries())
+        .into_iter()
+        .filter(|entry| entry["type"] == "custom_message" && entry["customType"] == "task-result")
+        .collect();
+    assert_eq!(results.len(), 1, "one release carries both");
+    let content = results[0]["content"].to_string();
+    assert!(content.contains("job one finished") && content.contains("job two finished"));
+    assert_eq!(session.engine_turn_hold.lock().notice_count(), 0);
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn a_wake_sent_while_the_session_shuts_down_is_kept_and_starts_no_turn() {
+    let session = retry_session(Vec::new(), 0);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:last-words>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    let sender = session.clone();
+    let receipts = Arc::new(Mutex::new(Vec::new()));
+    let sent = Arc::clone(&receipts);
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionShutdown,
+        vec![Arc::new(move |_, _| {
+            lock(&sent).push(send_task_wake(&sender, "last lines"));
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    session.emit_session_shutdown_for_quit(false).await;
+    assert_eq!(lock(&receipts)[0].outcome(), Some(Ok(())));
+    assert_eq!(session.engine_turn_hold.lock().notice_count(), 1);
+    assert!(!session.is_streaming() && session.messages().is_empty());
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn a_wake_queued_at_disposal_is_persisted_for_the_next_process() {
+    use maho_ext_api::ExtensionContextActions;
+    let session = retry_session(Vec::new(), 0);
+    let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
+    let _signal = actions.begin_compaction(maho_ext_api::BeginCompactionOptions {
+        reason: maho_ext_api::CompactionReason::Extension,
+    });
+    let receipt = send_task_wake(&session, "job finished");
+    session.dispose().await;
+    assert_eq!(receipt.outcome(), Some(Ok(())));
+    let entries = session.with_session_manager(|manager| manager.entries());
+    let restored = crate::engine_turn_hold_notices::EngineTurnHoldNotices::new(
+        &entries,
+        Box::new(|_, _| Ok(())),
+        Box::new(|_| {}),
+    );
+    assert_eq!(restored.messages().len(), 1);
+    assert!(
+        restored.messages()[0]
+            .message
+            .to_string()
+            .contains("job finished")
     );
 }
 

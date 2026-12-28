@@ -92,6 +92,10 @@ pub struct PendingMessage {
     pub created_at: u64,
 }
 
+/// `delivered_at_ms` of a settled foreground run until its tool call returns the result. Records
+/// written before this value existed have none there, although their call did return the result.
+pub(crate) const OWED_BY_CALL: u64 = 0;
+
 /// One delegated task.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TaskRecord {
@@ -639,7 +643,7 @@ pub fn default_state_root(agent_dir: &Path, session_id: &str) -> PathBuf {
 }
 
 /// `task.ttl_ms` (task-integration.md §16): removes the records of `state` that settled more than
-/// `ttl_ms` before `now_ms` and have nothing left to deliver ([`TaskRecord::awaits_delivery`]),
+/// `ttl_ms` before `now_ms` and have nothing left to deliver, by message or by their tool call,
 /// with their output, log, prompt, input and session files. Active and undelivered records stay. Returns
 /// the removed ids.
 pub fn sweep_expired(state: &StateDir, ttl_ms: u64, now_ms: u64) -> Vec<String> {
@@ -661,7 +665,8 @@ pub fn sweep_expired(state: &StateDir, ttl_ms: u64, now_ms: u64) -> Vec<String> 
         let expired = record
             .finished_at_ms
             .is_some_and(|finished| now_ms.saturating_sub(finished) > ttl_ms);
-        if record.status.is_active() || !expired || record.awaits_delivery() {
+        let undelivered = record.awaits_delivery() || record.delivered_at_ms == Some(OWED_BY_CALL);
+        if record.status.is_active() || !expired || undelivered {
             continue;
         }
         for path in [
@@ -918,6 +923,12 @@ mod tests {
         waiting.session_id = "waiting-session".into();
         waiting.delivered_at_ms = None;
         state.save(&waiting).expect("save");
+        let mut owed = done.clone();
+        owed.id = "Owed".into();
+        owed.session_id = "owed-session".into();
+        owed.background = false;
+        owed.delivered_at_ms = Some(OWED_BY_CALL);
+        state.save(&owed).expect("save");
         let mut recent = done.clone();
         recent.id = "Recent".into();
         recent.background = false;
@@ -931,7 +942,7 @@ mod tests {
         assert!(!state.output_path("Done").exists());
         assert!(!state.input_path("Done").exists());
         assert!(!session_file.exists());
-        for kept in ["Waiting", "Recent", "Running"] {
+        for kept in ["Waiting", "Owed", "Recent", "Running"] {
             assert!(state.record_path(kept).exists(), "{kept}");
         }
     }

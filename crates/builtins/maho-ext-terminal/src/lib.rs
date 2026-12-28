@@ -17,6 +17,7 @@ pub mod job_widget_tap;
 pub mod lease_keeper;
 pub mod manager;
 pub mod manifest_lease;
+pub mod monitor_backlog_file;
 pub mod monitor_file_digest;
 pub mod monitor_file_watch;
 pub mod monitor_line_buffer;
