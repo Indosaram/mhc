@@ -58,7 +58,7 @@ pub struct Fixture {
     pub agent: PathBuf,
 }
 
-/// A scratch directory under cargo's per-target temp dir. Every fixture copies the ~600 MB debug `mhc`
+/// A scratch directory under cargo's per-target temp dir. Every fixture copies the ~290 MB stripped `mhc`
 /// (and installs it again), which overflows a tmpfs `/tmp` once tests run in parallel.
 pub fn scratch_dir() -> tempfile::TempDir {
     tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("scratch directory")
@@ -531,7 +531,7 @@ fn package_join(package: &Path, rel: &str) -> PathBuf {
 fn copy_executable(package: &Path, name: &str, source: &str) -> Value {
     let rel = exe_name(name);
     let destination = package_join(package, &rel);
-    copy_file_cheap(Path::new(source), &destination)
+    stage_executable(Path::new(source), &destination)
         .unwrap_or_else(|error| panic!("copy {source} to {rel}: {error}"));
     set_mode(&destination, 0o755);
     file_record(&rel, &destination, "755")
@@ -552,18 +552,87 @@ fn write_data(package: &Path, rel: &str, bytes: &[u8]) -> Value {
 
 /// Stages a package file at a second path without duplicating its bytes.
 ///
-/// A package holds the ~650 MB debug binary, and a single test stages it several times: once to
+/// A package holds the ~290 MB stripped binary, and a single test stages it several times: once to
 /// build the package, again to publish a version directory, and (in the installer tests) again as a
-/// flat layout. Copying those bytes saturated writeback under a parallel run: one copy_tree spent
-/// 29.8 s of a 35 s test, and fifteen tests together ran past nextest's 300 s kill. A hard link costs
-/// microseconds and gives the staged path its own directory entry: it can be unlinked, renamed and
-/// executed independently, and every fixture only reads it, so sharing the inode is invisible to them.
-/// Filesystems without hard links fall back to a real copy.
+/// flat layout. Copying it at its built size of ~650 MB saturated writeback under a parallel run: one
+/// copy_tree spent 29.8 s of a 35 s test, and fifteen tests together ran past nextest's 300 s kill.
+/// A hard link costs microseconds and gives the staged path its own directory entry: it can be
+/// unlinked, renamed and executed independently, and every fixture only reads it, so sharing the
+/// inode is invisible to them. Filesystems without hard links fall back to a real copy.
 pub fn copy_file_cheap(source: &Path, destination: &Path) -> std::io::Result<()> {
     match std::fs::hard_link(source, destination) {
         Ok(()) => Ok(()),
         Err(_) => std::fs::copy(source, destination).map(|_| ()),
     }
+}
+
+/// Stages the executable `built` at `destination`. On Linux that is a copy without symbols and debug info, so
+/// the tests do not hash and compress bytes that prove nothing. Elsewhere, and without `strip` on PATH, the
+/// executable is staged as it is.
+///
+/// All tests of a build link the same copy. It is named after the size and the modification time of `built`
+/// and the option given to `strip`, so neither the copy of another build, older or newer, nor one stripped in
+/// another way is taken for it. A rename publishes it, so its name never stands for an unfinished file. Tests
+/// that find none each make one: they started together, or the tests of another build have just removed it.
+pub fn stage_executable(built: &Path, destination: &Path) -> std::io::Result<()> {
+    let strip = maho_support::which_safe("strip").filter(|_| cfg!(target_os = "linux"));
+    let Some(strip) = strip else {
+        return copy_file_cheap(built, destination);
+    };
+    // A build may replace the path at any time. The open file stays the one the copy is named after.
+    let source = std::fs::File::open(built)?;
+    let metadata = source.metadata()?;
+    let modified = metadata
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("modification time after 1970");
+    let name = built
+        .file_name()
+        .expect("executable name")
+        .to_string_lossy();
+    let option = "--strip-all";
+    let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join("native-update-stripped");
+    let shared = directory.join(format!(
+        "{name}.{}.{}{option}",
+        metadata.len(),
+        modified.as_nanos()
+    ));
+    match copy_file_cheap(&shared, destination) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        staged => return staged,
+    }
+    std::fs::create_dir_all(&directory)?;
+    let stripped = tempfile::NamedTempFile::new_in(&directory)?.into_temp_path();
+    let output = std::process::Command::new(strip)
+        .args([option, "-o"])
+        .arg(&stripped)
+        .arg("/dev/stdin")
+        .stdin(source)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "strip {}: {}\n{}",
+        built.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    set_mode(&stripped, 0o755);
+    // Linked before it is shared: from then on the tests of another build may remove it.
+    copy_file_cheap(&stripped, destination)?;
+    stripped.persist(&shared)?;
+    for entry in std::fs::read_dir(&directory)? {
+        let other = entry?.path();
+        if other.file_prefix() != built.file_name() || other == shared {
+            continue;
+        }
+        // Another process may have removed it first.
+        if let Err(error) = std::fs::remove_file(&other)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 fn file_record(rel: &str, path: &Path, mode: &str) -> Value {
