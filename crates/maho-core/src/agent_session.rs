@@ -1613,6 +1613,8 @@ pub struct AgentSessionInner {
     next_before_session_replace: AtomicU64,
     settled_delivery: Mutex<crate::agent_settled_delivery::AgentSettledDelivery>,
     user_abort_generation: AtomicU64,
+    /// How often the user cancelled compaction ([`AgentSession::abort_compaction`]).
+    compaction_user_aborts: AtomicU64,
     monitor_generation: AtomicU64,
     settlement_epoch: AtomicU64,
     probe_scheduler: Mutex<crate::retry_fallback::probe_scheduler::ProbeBackScheduler>,
@@ -3110,6 +3112,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                 // included: the extension's resume send belongs to the callback below, and a
                 // runtime swapped in before it lands leaves that send with a stale ctx.
                 let _handoff = CompactionHandoffWindow::open(session.clone());
+                let user_aborts = session.compaction_user_aborts.load(Ordering::SeqCst);
                 match session
                     .compact_from_extension(options.custom_instructions.as_deref())
                     .await
@@ -3126,7 +3129,13 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                     }
                     Err(error) => {
                         if let Some(callback) = options.on_error {
-                            callback(maho_ext_api::ExtensionFailure::new(error));
+                            let mut failure = maho_ext_api::ExtensionFailure::new(error);
+                            if session.compaction_user_aborts.load(Ordering::SeqCst) != user_aborts
+                            {
+                                failure.code =
+                                    Some(maho_ext_api::COMPACTION_USER_ABORT_CODE.to_owned());
+                            }
+                            callback(failure);
                         }
                     }
                 }
@@ -5741,6 +5750,7 @@ impl AgentSession {
                     crate::agent_settled_delivery::AgentSettledDelivery::new(),
                 ),
                 user_abort_generation: AtomicU64::new(0),
+                compaction_user_aborts: AtomicU64::new(0),
                 monitor_generation: AtomicU64::new(0),
                 settlement_epoch: AtomicU64::new(0),
                 probe_scheduler: Mutex::new(
@@ -9711,7 +9721,8 @@ impl AgentSession {
             self.agent.abort(reason);
         }
         self.abort_retry();
-        self.abort_compaction();
+        // The abort stops the turn, not a compaction that already takes its place: an extension whose
+        // compaction is under way aborts a turn that started meanwhile this way.
         joined.abort_current_agent
     }
 
@@ -9984,7 +9995,13 @@ impl AgentSession {
         self.state().compaction_lifecycle.state().clone()
     }
 
+    /// The user cancels compaction (Esc, RPC): the work it paused stays stopped.
     pub fn abort_compaction(&self) {
+        self.compaction_user_aborts.fetch_add(1, Ordering::SeqCst);
+        self.cancel_compaction();
+    }
+
+    fn cancel_compaction(&self) {
         if let Some(pending) = self.state().pending_compaction_admission.as_ref() {
             pending.controller.abort();
         }
@@ -13205,7 +13222,7 @@ impl AgentSession {
             return Ok(None);
         }
         if context_changed {
-            self.abort_compaction();
+            self.cancel_compaction();
             self.abort_branch_summary();
             self.state().delegated_compaction_key = None;
             self.state().message_revision += 1;
@@ -18068,7 +18085,7 @@ impl AgentSession {
         drop(state);
         self.rebuild_system_prompt();
         if changed && lock(&self.binding_readiness).is_none() {
-            self.abort_compaction();
+            self.cancel_compaction();
             self.state().message_revision += 1;
         }
     }
@@ -22861,7 +22878,7 @@ impl AgentSession {
         }
         self.cancel_probe_back();
         self.abort_retry();
-        self.abort_compaction();
+        self.cancel_compaction();
         self.abort_branch_summary();
         self.abort_bash();
         self.agent.abort(None);

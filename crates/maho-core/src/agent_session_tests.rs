@@ -11678,6 +11678,70 @@ async fn extension_compaction_is_labeled_extension() {
     );
 }
 
+/// Starts an extension's compaction, which waits for `_admission`, and returns its outcome channel.
+async fn waiting_extension_compaction(
+    session: &AgentSession,
+) -> tokio::sync::mpsc::UnboundedReceiver<Result<(), maho_ext_api::ExtensionFailure>> {
+    let (sender, outcome) = tokio::sync::mpsc::unbounded_channel();
+    let failed = sender.clone();
+    session
+        .extension_context_actions()
+        .compact(maho_ext_api::CompactOptions {
+            custom_instructions: None,
+            on_complete: Some(Arc::new(move |_| {
+                let _ = sender.send(Ok(()));
+            })),
+            on_error: Some(Arc::new(move |failure| {
+                let _ = failed.send(Err(failure));
+            })),
+        });
+    // This runtime has one thread: the spawned compaction runs up to the admission it waits for.
+    tokio::task::yield_now().await;
+    assert!(session.state().pending_compaction_admission.is_some());
+    outcome
+}
+
+/// STALL regression: the compaction extension aborts a turn that starts while its compaction is
+/// pending. That abort cancelled the compaction itself, and nothing resumed the paused task.
+#[tokio::test]
+async fn a_system_abort_does_not_cancel_the_compaction_that_paused_the_turn() {
+    let (session, _provider) = faux_compaction_session().await;
+    let admission = session.prompt_admission.lock().await;
+    let mut outcome = waiting_extension_compaction(&session).await;
+    session
+        .extension_context_actions()
+        .abort(Some(maho_ext_api::AbortSource::System));
+    drop(admission);
+    tokio::time::timeout(std::time::Duration::from_secs(10), outcome.recv())
+        .await
+        .expect("the compaction ends in time")
+        .expect("outcome")
+        .expect("the compaction is applied");
+}
+
+/// An extension resumes the task after a failed compaction, but not after one the user cancelled.
+#[tokio::test]
+async fn a_compaction_the_user_cancelled_says_so() {
+    let (session, _provider) = faux_compaction_session().await;
+    for by_user in [true, false] {
+        let admission = session.prompt_admission.lock().await;
+        let mut outcome = waiting_extension_compaction(&session).await;
+        if by_user {
+            session.abort_compaction();
+        } else {
+            session.cancel_compaction();
+        }
+        let failure = tokio::time::timeout(std::time::Duration::from_secs(10), outcome.recv())
+            .await
+            .expect("the compaction ends in time")
+            .expect("outcome")
+            .expect_err("cancelled");
+        drop(admission);
+        let code = by_user.then_some(maho_ext_api::COMPACTION_USER_ABORT_CODE);
+        assert_eq!(failure.code.as_deref(), code);
+    }
+}
+
 // A relative reset keeps the account cooldown off the wall clock the test session runs on.
 const SPENT_ACCOUNT_LIMIT: &str = r#"429 {"error":{"type":"rate_limit_error","message":"You have hit your session limit; resets in 5 hours"}}"#;
 

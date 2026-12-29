@@ -184,7 +184,13 @@ impl ModelRegistry for Registry {
     }
 }
 
+thread_local! {
+    /// The messages and UI notices the extension sent; every test has its own thread.
+    static SENT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 struct Actions {
+    requested: Mutex<Vec<CompactOptions>>,
     settings: ResolvedCompactionSettings,
     usage: Mutex<(u64, u64)>,
     begin_signal: bool,
@@ -207,6 +213,7 @@ impl Actions {
             order,
             applied: Mutex::new(Vec::new()),
             compacts: AtomicUsize::new(0),
+            requested: Mutex::default(),
         }
     }
 }
@@ -333,7 +340,8 @@ impl ExtensionContextActions for Actions {
     fn session_settings(&self) -> &dyn ExtensionSessionSettings {
         self
     }
-    fn compact(&self, _: CompactOptions) {
+    fn compact(&self, options: CompactOptions) {
+        lock(&self.requested).push(options);
         self.compacts.fetch_add(1, Ordering::SeqCst);
     }
     fn prepare_provider_request(
@@ -440,9 +448,10 @@ struct Tools {
 impl ExtensionActions for Tools {
     fn send_message(
         &self,
-        _: CustomMessage,
+        message: CustomMessage,
         _: SendMessageOptions,
     ) -> Result<(), ExtensionFailure> {
+        SENT.with_borrow_mut(|sent| sent.push(message.custom_type));
         Ok(())
     }
     fn send_user_message(
@@ -567,7 +576,9 @@ impl ExtensionUi for TestUi {
     ) -> UiFuture<'a, Option<String>> {
         Box::pin(async { None })
     }
-    fn notify(&self, _: &str, _: NotificationType) {}
+    fn notify(&self, message: &str, _: NotificationType) {
+        SENT.with_borrow_mut(|sent| sent.push(message.to_owned()));
+    }
     fn set_status(&self, _: &str, _: Option<&str>) {}
     fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {}
     fn set_header(&self, _: Option<ComponentFactory>) {}
@@ -938,4 +949,56 @@ async fn drops_speculative_compaction_when_a_model_switch_happens_before_a_block
 async fn drops_speculative_compaction_when_an_assistant_message_is_aborted_before_a_blocking_compaction_route()
  {
     expect_speculative_compaction_invalidated_by(Invalidation::AbortedAssistantMessage).await;
+}
+
+/// STALL regression: a compaction that fails leaves the turn it paused aborted, and nothing went on
+/// with the task. It is resumed after 2, 10 and 30 seconds; then the user is told that it stopped. A
+/// compaction the user cancelled resumes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_failed_handoff_resumes_the_task_and_finally_says_it_stopped() {
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let actions = Arc::new(Actions::new(default_settings(), 1, 2, Arc::clone(&order)));
+    let session = Arc::new(Session {
+        actions: Arc::clone(&actions),
+        branch: Vec::new(),
+    });
+    let ctx = context(session, Arc::new(Registry::new(order, Vec::new())), None);
+    let handoff = maho_ext_compaction::context_reduction_handoff::create_reduction_handoff(
+        Arc::new(register(no_tools())),
+        "",
+    );
+    let fail = |code: Option<&str>| {
+        handoff.request(&ctx).expect("request");
+        let options = lock(&actions.requested).pop().expect("compaction");
+        let mut failure = ExtensionFailure::new("503");
+        failure.code = code.map(str::to_owned);
+        options.on_error.expect("error callback")(failure);
+        assert!(!handoff.is_pending());
+    };
+    let sent = || SENT.with_borrow_mut(std::mem::take);
+    // Time is paused: it moves only while every task waits.
+    let wait =
+        |seconds: u64| tokio::time::sleep(std::time::Duration::from_millis(seconds * 1000 + 1));
+
+    fail(Some(COMPACTION_USER_ABORT_CODE));
+    wait(60).await;
+    assert!(sent().is_empty(), "the user stopped the task");
+
+    for delay in [2, 10, 30] {
+        fail(None);
+        wait(delay - 1).await;
+        assert!(sent().is_empty());
+        wait(1).await;
+        assert_eq!(sent(), ["senpi.context-reduction.resume"]);
+    }
+    fail(None);
+    let told = sent();
+    assert!(told.len() == 1 && told[0].contains("503"), "{told:?}");
+    wait(60).await;
+    assert!(sent().is_empty());
+
+    fail(None);
+    handoff.reset();
+    wait(60).await;
+    assert!(sent().is_empty(), "the session moved on");
 }
