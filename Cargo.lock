@@ -3421,10 +3421,13 @@ dependencies = [
  "maho-gateway",
  "maho-task",
  "maho-tools",
+ "maho-tui",
  "quick-xml 0.42.0",
+ "regex",
  "serde",
  "serde_json",
  "similar",
+ "tempfile",
  "tokio",
  "uuid",
 ]

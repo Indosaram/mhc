@@ -7,7 +7,7 @@ use maho_ai::{
 };
 use maho_ext_api::{ContentBlock, ExtensionContext};
 
-const REQUEST: &str = "Transcribe the speech in this audio verbatim, in its own language. Write one line per utterance as MM:SS, a space, then the words, where MM:SS is when the utterance starts. Output only those lines, and nothing at all when there is no speech.";
+const REQUEST: &str = "Transcribe the speech in this audio verbatim, in its own language. Write one line per continuous stretch of speech as MM:SS, a space, then the words, where MM:SS is when the stretch starts. Keep a stretch on one line even when the speaker changes; begin a new line only after a clear pause. Output only those lines, and nothing at all when there is no speech.";
 
 /// The speech in `track`, which starts `from` milliseconds into the file, as `MM:SS words` lines.
 pub async fn transcribe(

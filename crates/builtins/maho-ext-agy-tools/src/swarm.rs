@@ -10,7 +10,7 @@ use std::{
 };
 
 use maho_ai::utils::abort::AbortSignal;
-use maho_ext_api::ExtensionContext;
+use maho_ext_api::{ExtensionContext, ExtensionRuntime};
 use maho_gateway::message::InboxWake;
 use maho_task::{TaskManager, TaskScope, TaskStatus, control};
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::{
     child::{Assignment, Seat},
-    models::Models,
+    models::{Models, full_name},
     output::{Priority, system_message},
     subagents::{Launch, Subagents, ended},
     tasks::{Tasks, go_json},
@@ -65,7 +65,7 @@ struct Member {
     /// `provider/id`, and the name shown for it.
     model: String,
     display: String,
-    /// A model to take over once the member's turn is over.
+    /// The model its background task runs on from its next wake on, when that changed.
     next_model: Option<String>,
     /// The background task that runs it.
     task: Option<String>,
@@ -182,19 +182,31 @@ fn is_name_char(c: char) -> bool {
 }
 
 /// Whether `text` calls on `name`: by its name, by its group's (`parser` for `parser-2`), or @all.
-fn mentions(text: &str, name: &str) -> bool {
-    let group = name
-        .rsplit_once('-')
-        .filter(|(_, copy)| !copy.is_empty() && copy.bytes().all(|b| b.is_ascii_digit()))
-        .map(|(group, _)| group);
-    text.split('@').skip(1).any(|rest| {
+/// The names a post calls on.
+fn called(text: &str) -> impl Iterator<Item = &str> {
+    text.split('@').skip(1).filter_map(|rest| {
         let end = rest.find(|c| !is_name_char(c)).unwrap_or(rest.len());
-        let called = &rest[..end];
-        called == "all" || called == name || Some(called) == group
+        Some(&rest[..end]).filter(|name| !name.is_empty())
     })
 }
 
+/// Whether a member hears a name: its own, its group's, or everyone's.
+fn answers_to(member: &str, name: &str) -> bool {
+    let group = member
+        .rsplit_once('-')
+        .filter(|(_, copy)| !copy.is_empty() && copy.bytes().all(|b| b.is_ascii_digit()))
+        .map(|(group, _)| group);
+    name == "all" || name == member || Some(name) == group
+}
+
+fn mentions(text: &str, member: &str) -> bool {
+    called(text).any(|name| answers_to(member, name))
+}
+
 fn check_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("name is required".into());
+    }
     if name == "all" {
         return Err(format!(
             "{name:?} is the broadcast token: a worker named it would be woken by every post and could never be addressed alone"
@@ -207,10 +219,16 @@ fn check_name(name: &str) -> Result<(), String> {
     }
     if name.len() > NAME_LIMIT {
         return Err(format!(
-            "name {name:?} must be at most {NAME_LIMIT} characters"
+            "name {name:?} is longer than {NAME_LIMIT} characters; name a worker after its job"
         ));
     }
-    if name == COORDINATOR || name.starts_with("coordinator-") {
+    if name.starts_with("coordinator-") {
+        return Err(
+            "names starting with \"coordinator-\" are reserved for coordinators; name a worker after its job"
+                .into(),
+        );
+    }
+    if name == COORDINATOR {
         return Err(format!(
             "{name:?} is the root conversation's roster name and cannot be given to a worker"
         ));
@@ -229,6 +247,30 @@ impl Board {
 
     fn member_mut(&mut self, name: &str) -> Option<&mut Member> {
         self.members.iter_mut().find(|member| member.name == name)
+    }
+
+    /// A warning for each name in a post that reaches no one.
+    fn unheard(&self, text: &str) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for name in called(text) {
+            let mut addressed = self
+                .members
+                .iter()
+                .filter(|member| answers_to(&member.name, name))
+                .peekable();
+            let reason = if addressed.peek().is_none() {
+                "unknown"
+            } else if addressed.all(|member| member.killed) {
+                "killed"
+            } else {
+                continue;
+            };
+            let warning = format!("`@{name}` addressed nobody ({reason} member)");
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
+        warnings
     }
 
     fn known(&self, name: &str) -> Result<&Member, String> {
@@ -485,13 +527,15 @@ impl Swarm {
 
     pub fn post_message(&self, args: Value) -> Result<String, String> {
         let args: PostArgs = parse(args)?;
-        if args.text.trim().is_empty() {
-            return Err("text is required".into());
-        }
-        let seq = with_board(&self.dir(), |board| {
-            Ok(board.post(&self.me, args.text, None))
+        let (seq, warnings) = with_board(&self.dir(), |board| {
+            let warnings = board.unheard(&args.text);
+            Ok((board.post(&self.me, args.text, None), warnings))
         })?;
-        Ok(go_json(&json!({"status": "posted", "seq": seq})))
+        let mut posted = json!({"status": "posted", "seq": seq});
+        if !warnings.is_empty() {
+            posted["warnings"] = json!(warnings);
+        }
+        Ok(go_json(&posted))
     }
 
     pub fn read_board(&self, args: Value) -> Result<String, String> {
@@ -534,8 +578,9 @@ impl Swarm {
     /// Parks this member. `true` with the text when the turn ends here.
     pub fn wait(&self, args: Value) -> Result<(String, bool), String> {
         let args: WaitArgs = parse(args)?;
-        if self.coordinates() && *lock(&self.answering) {
-            return Ok(("[swarm] swarm_wait ends the turn without sending a visible reply to the user. Answer the user directly and end your turn without calling swarm_wait — ending your turn already parks you on the board.".into(), false));
+        let answers = self.coordinates() && *lock(&self.answering);
+        if answers {
+            self.tasks.tell("[swarm] swarm_wait ends the turn without sending a visible reply to the user. Answer the user directly and end your turn without calling swarm_wait — ending your turn already parks you on the board.");
         }
         let all = args.mentions_only == Some(false);
         let since = with_board(&self.dir(), |board| {
@@ -552,11 +597,15 @@ impl Swarm {
         } else {
             "a message that calls on you by name, or on @all"
         };
-        Ok((format!("Waiting for {what} posted after #{since}."), true))
+        Ok((
+            format!("Waiting for {what} posted after #{since}."),
+            !answers,
+        ))
     }
 
     pub async fn run(
         self: &Arc<Self>,
+        runtime: &ExtensionRuntime,
         ctx: &ExtensionContext,
         signal: Option<AbortSignal>,
         args: Value,
@@ -581,16 +630,61 @@ impl Swarm {
                 ))
             };
         }
-        if self.coordinates() {
-            let swarm = Arc::clone(self);
-            return tokio::task::spawn_blocking(move || swarm.carry_out(COORDINATOR, args))
-                .await
-                .map_err(|error| error.to_string())?;
-        }
+        let own_model = args.model.clone().filter(|_| {
+            args.action == "model"
+                && args
+                    .name
+                    .as_deref()
+                    .is_none_or(|name| name.is_empty() || name == self.me)
+        });
         let swarm = Arc::clone(self);
-        tokio::task::spawn_blocking(move || swarm.ask_coordinator(args, signal.as_ref()))
+        let reply = tokio::task::spawn_blocking(move || {
+            if swarm.coordinates() {
+                swarm.carry_out(COORDINATOR, args)
+            } else {
+                swarm.ask_coordinator(args, signal.as_ref())
+            }
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        if let Some(wanted) = own_model {
+            self.switch_session(runtime, &Models::of(ctx), &wanted)
+                .await?;
+        }
+        Ok(reply)
+    }
+
+    /// Runs this session on the model the board now has it on, from the next step on.
+    async fn switch_session(
+        &self,
+        runtime: &ExtensionRuntime,
+        models: &Models,
+        wanted: &str,
+    ) -> Result<(), String> {
+        let name = resolve(models, wanted)?;
+        let model = models
+            .all()
+            .iter()
+            .find(|model| full_name(model) == name)
+            .cloned()
+            .ok_or_else(|| format!("unknown model {wanted:?}"))?;
+        let id = model.id.clone();
+        let actions = runtime.session_actions().map_err(|error| error.message)?;
+        if !actions
+            .set_session_model(model)
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|error| error.message)?
+        {
+            return Err(format!("no credentials for model {id:?}"));
+        }
+        let then = if self.coordinates() {
+            "Continue coordinating the swarm from where you left off."
+        } else {
+            "If your assignment is unfinished, carry on with it where you left off; otherwise call swarm_wait."
+        };
+        self.tasks
+            .tell(&format!("You switched to the model {id}. {then}"));
+        Ok(())
     }
 
     fn ask_coordinator(
@@ -742,7 +836,7 @@ impl Swarm {
                 })
                 .transpose()?;
             let model = match &wanted {
-                Some(model) => resolve(&host, model)?,
+                Some(model) => resolve(&host.models, model)?,
                 None => board.known(by)?.model.clone(),
             };
             let mut text = format!("@{base} {brief}");
@@ -890,7 +984,7 @@ impl Swarm {
             let member = board.known(name)?;
             managed(member, by, "kill")?;
             if name == COORDINATOR {
-                return Err("the coordinator cannot be killed".into());
+                return Err("the coordinator is this conversation and cannot be killed".into());
             }
             Ok(member.task.clone())
         })?;
@@ -914,8 +1008,10 @@ impl Swarm {
             .unwrap_or_else(|| by.to_owned());
         let wanted = args.model.filter(|model| !model.is_empty());
         // An unknown model is reported before an unknown member.
-        let wanted = wanted.map(|model| resolve(&host, &model)).transpose()?;
-        let (model, later) = with_board(&self.dir(), |board| {
+        let wanted = wanted
+            .map(|model| resolve(&host.models, &model))
+            .transpose()?;
+        let model = with_board(&self.dir(), |board| {
             let member = board.known(&name)?;
             if name != by {
                 managed(member, by, "model")?;
@@ -927,34 +1023,29 @@ impl Swarm {
             }
             let model = match &wanted {
                 Some(model) => model.clone(),
-                None if name == by => return Err("model is required".into()),
+                None if name == by => {
+                    return Err("model is required when switching your own model".into());
+                }
                 None => board.known(by)?.model.clone(),
             };
-            if name == COORDINATOR {
-                return Err("the coordinator runs on the session's own model; ask the user to switch it with /model".into());
-            }
-            let later = name == by;
-            if member.working && !later {
+            if member.working && name != by {
                 return Err(format!(
                     "worker {name:?} is mid-turn; switch its model once status shows it waiting"
                 ));
             }
             let display = host.models.display(&model);
             if let Some(member) = board.member_mut(&name) {
-                member.next_model = Some(model.clone());
-                if !later {
-                    (member.model, member.display) = (model.clone(), display);
-                }
+                // A member that switches itself does so at once in `run`; its task still has to be
+                // told what to run on when it is next woken.
+                member.next_model = (name != COORDINATOR).then(|| model.clone());
+                (member.model, member.display) = (model.clone(), display);
             }
-            Ok((model, later))
+            Ok(model)
         })?;
         let mut result = json!({"status": "switched", "name": name, "model": short_name(&model)});
         let display = host.models.display(&model);
         if !display.is_empty() {
             result["model_display_name"] = json!(display);
-        }
-        if later {
-            result["note"] = json!("on your next turn");
         }
         Ok(go_json(&result))
     }
@@ -1030,10 +1121,6 @@ impl Swarm {
             for (name, _) in &over {
                 if let Some(member) = board.member_mut(name) {
                     member.working = false;
-                    if let Some(model) = &member.next_model {
-                        member.display = host.models.display(model);
-                        member.model.clone_from(model);
-                    }
                 }
             }
             let mut requests = Vec::new();
@@ -1132,14 +1219,9 @@ fn managed(member: &Member, by: &str, action: &str) -> Result<(), String> {
 }
 
 /// The `provider/id` of a model the user or the model named.
-fn resolve(host: &Host, wanted: &str) -> Result<String, String> {
-    host.models.find(wanted).ok_or_else(|| {
-        let mut ids: Vec<&str> = host
-            .models
-            .all()
-            .iter()
-            .map(|model| model.id.as_str())
-            .collect();
+fn resolve(models: &Models, wanted: &str) -> Result<String, String> {
+    models.find(wanted).ok_or_else(|| {
+        let mut ids: Vec<&str> = models.all().iter().map(|model| model.id.as_str()).collect();
         ids.sort_unstable();
         ids.dedup();
         format!("unknown model {wanted:?}: name one of {}", ids.join(", "))
@@ -1246,6 +1328,39 @@ mod tests {
         assert_eq!(woken(&board), ["parser-1"]);
         board.members[2].woken = 1;
         assert!(woken(&board).is_empty());
+    }
+
+    #[test]
+    fn a_post_that_names_no_living_member_says_so() {
+        let mut board = board();
+        board.members[1].killed = true;
+        assert_eq!(
+            board.unheard("@echo and @nobody, @parser and @all"),
+            [
+                "`@echo` addressed nobody (killed member)",
+                "`@nobody` addressed nobody (unknown member)"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_is_refused_in_agys_words() {
+        for (name, error) in [
+            ("", "name is required"),
+            (
+                "coordinator-x",
+                "names starting with \"coordinator-\" are reserved for coordinators; name a worker after its job",
+            ),
+            (
+                "abcdefghijklmnopqrstuvwxyz",
+                "name \"abcdefghijklmnopqrstuvwxyz\" is longer than 24 characters; name a worker after its job",
+            ),
+        ] {
+            assert_eq!(
+                check_name(name).as_ref().err().map(String::as_str),
+                Some(error)
+            );
+        }
     }
 
     #[test]

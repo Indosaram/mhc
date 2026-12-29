@@ -1,12 +1,21 @@
 //! agy's MCP tools over the MCP tools mhc registers, and the prompt section that lists them.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use maho_ext_api::ToolInfo;
+use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::host::{Host, Reply};
+use crate::{
+    host::{Host, Reply},
+    tasks::Tasks,
+};
 
 pub const MCP_TOOLS: [&str; 3] = ["call_mcp_tool", "list_resources", "read_resource"];
 
@@ -61,35 +70,124 @@ pub async fn call_mcp_tool(host: &Host, servers: &Servers, args: Value) -> Resul
     host.call(&tool.1.name, call.arguments).await
 }
 
-pub async fn list_resources(host: &Host, servers: &Servers, args: Value) -> Result<Reply, String> {
+pub async fn list_resources(
+    host: &Host,
+    tasks: &Tasks,
+    servers: &Servers,
+    args: Value,
+) -> Result<Reply, String> {
     let server = parse::<Resource>(args)?.server_name;
-    if !servers.contains_key(&server) {
-        return Err(format!("server {server} is not allowed in this context"));
-    }
-    let reply = host
-        .call("mcp_list_resources", json!({"server": server}))
+    check_server(servers, &server)?;
+    let listed = host
+        .data(
+            "mcp_list_resources",
+            json!({"server": server, "structured": true}),
+        )
         .await?;
-    let empty = matches!(reply.content.first(), Some(maho_ext_api::ContentBlock::Text(text))
-        if text.text == "No MCP resources available.");
-    Ok(if empty {
-        Reply::text(format!("MCP server {server} does not have any resources"))
+    let rows: Vec<String> = records(&listed["resources"])
+        .iter()
+        .map(|resource| {
+            object(["uri", "name", "description", "mimeType"].map(|key| {
+                let value = &resource[key];
+                (key, value.is_string().then(|| value.to_string()))
+            }))
+        })
+        .collect();
+    Ok(Reply::text(if rows.is_empty() {
+        format!("MCP server {server} does not have any resources")
     } else {
-        reply
-    })
+        tasks.bounded(&format!("[{}]", rows.join(",\n")))
+    }))
 }
 
-pub async fn read_resource(host: &Host, servers: &Servers, args: Value) -> Result<Reply, String> {
+pub async fn read_resource(
+    host: &Host,
+    tasks: &Tasks,
+    servers: &Servers,
+    args: Value,
+) -> Result<Reply, String> {
     let Resource { server_name, uri } = parse(args)?;
-    if !servers.contains_key(&server_name) {
-        return Err(format!(
-            "server {server_name} is not allowed in this context"
-        ));
+    check_server(servers, &server_name)?;
+    let read = host
+        .data(
+            "mcp_read_resource",
+            json!({"server": server_name, "uri": uri, "structured": true}),
+        )
+        .await
+        .map_err(|error| {
+            let cause = SERVER_ERROR.replace(&error, "");
+            format!("failed to read resource {uri}: calling \"resources/read\": {cause}")
+        })?;
+    let mut rows = Vec::new();
+    for (index, content) in records(&read["contents"]).iter().enumerate() {
+        let (text, mime) = match content["blob"].as_str() {
+            Some(blob) => {
+                let path = offload(&tasks.dir(), index, blob)?;
+                let note = format!("[Resource offloaded to file://{}]", path.display());
+                (json!(note), json!("text/plain"))
+            }
+            None => (content["text"].clone(), content["mimeType"].clone()),
+        };
+        let body = object([
+            ("text", Some(text.to_string())),
+            ("mimeType", mime.is_string().then(|| mime.to_string())),
+        ]);
+        rows.push(object([
+            ("uri", Some(content["uri"].to_string())),
+            ("text", Some(body)),
+        ]));
     }
-    host.call(
-        "mcp_read_resource",
-        json!({"server": server_name, "uri": uri}),
-    )
-    .await
+    Ok(Reply::text(
+        tasks.bounded(&format!("[{}]", rows.join(",\n"))),
+    ))
+}
+
+/// What mhc puts before the server's own words.
+static SERVER_ERROR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Failed to read MCP resource .*?: (?:MCP error -?\d+: )?")
+        .expect("literal pattern")
+});
+
+fn check_server(servers: &Servers, server: &str) -> Result<(), String> {
+    if servers.contains_key(server) {
+        return Ok(());
+    }
+    Err(format!("server {server} is not allowed in this context"))
+}
+
+fn records(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[], Vec::as_slice)
+}
+
+/// A JSON object spaced as agy prints it, of the fields that have a value.
+fn object<const N: usize>(fields: [(&str, Option<String>); N]) -> String {
+    let fields: Vec<String> = fields
+        .into_iter()
+        .filter_map(|(key, value)| Some(format!("\"{key}\":{}", value?)))
+        .collect();
+    format!("{{{}}}", fields.join(", "))
+}
+
+/// Saves a binary resource in a step directory of its own.
+fn offload(artifacts: &Path, index: usize, blob: &str) -> Result<PathBuf, String> {
+    let failed = |error: std::io::Error| format!("failed to save the resource: {error}");
+    let bytes = STANDARD
+        .decode(blob)
+        .map_err(|error| format!("failed to decode the resource: {error}"))?;
+    let steps = artifacts.join(".system_generated").join("steps");
+    std::fs::create_dir_all(&steps).map_err(failed)?;
+    let mut step = 1;
+    let directory = loop {
+        let directory = steps.join(step.to_string());
+        match std::fs::create_dir(&directory) {
+            Ok(()) => break directory,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => step += 1,
+            Err(error) => return Err(failed(error)),
+        }
+    };
+    let path = directory.join(format!("resource_{index}"));
+    std::fs::write(&path, bytes).map_err(failed)?;
+    Ok(path)
 }
 
 /// Writes each tool's schema where the section says it is, and returns the section.
@@ -121,4 +219,31 @@ pub fn section(root: &Path, servers: &Servers) -> Option<String> {
     }
     text.push_str("\n</mcp_servers>");
     Some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_are_spaced_as_agy_prints_them_without_missing_fields() {
+        assert_eq!(
+            object([
+                ("uri", Some("\"a://b\"".into())),
+                ("name", None),
+                ("text", Some(object([("text", Some("\"x\"".into()))]))),
+            ]),
+            r#"{"uri":"a://b", "text":{"text":"x"}}"#
+        );
+    }
+
+    #[test]
+    fn a_server_error_keeps_only_the_servers_words() {
+        for error in [
+            "Failed to read MCP resource a://b: MCP error -32002: Resource not found",
+            "Failed to read MCP resource a://b: Resource not found",
+        ] {
+            assert_eq!(SERVER_ERROR.replace(error, ""), "Resource not found");
+        }
+    }
 }

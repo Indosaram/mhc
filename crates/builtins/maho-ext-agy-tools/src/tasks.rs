@@ -19,7 +19,7 @@ use maho_task::TaskRecord;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::output::{Priority, bound_result, duration, log_tail, system_message};
+use crate::output::{Priority, bound_result, duration, log_tail, system_message, system_notice};
 
 /// Opens the result of a call whose work goes on in the background.
 pub const STARTED: &str = "Tool is running as a background task with task id: ";
@@ -318,6 +318,25 @@ impl Tasks {
             maho_ext_api::diagnostic(&format!("agy tool output was not saved: {error}"));
         }
         shown
+    }
+
+    /// Tells the model something in the turn that runs.
+    pub fn tell(&self, text: &str) {
+        let sent = self.sender.send_message(
+            CustomMessage {
+                custom_type: NOTICE_TYPE.into(),
+                content: vec![ToolContent::text(system_notice(text))],
+                display: false,
+                details: None,
+            },
+            SendMessageOptions {
+                trigger_turn: true,
+                deliver_as: Some(DeliverAs::Steer),
+            },
+        );
+        if let Err(error) = sent {
+            maho_ext_api::diagnostic(&format!("agy notification failed: {error}"));
+        }
     }
 
     /// Hands the model a message on `sender`'s behalf and wakes it.

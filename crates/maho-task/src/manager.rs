@@ -1126,6 +1126,10 @@ impl TaskManager {
             system.push_str("\n\n");
             system.push_str(append);
         }
+        if request.options.tools.is_none() && request.agent.researches_as_agy(&request.choice) {
+            system.push_str("\n\n");
+            system.push_str(maho_ai::agy_tool_wire::READ_ONLY_SHELL_RULE);
+        }
         if !system.trim().is_empty() {
             std::fs::write(state.prompt_path(&id), system.trim())
                 .map_err(|error| format!("cannot write the task prompt: {error}"))?;
@@ -1163,7 +1167,7 @@ impl TaskManager {
                 .options
                 .tools
                 .clone()
-                .or_else(|| request.agent.tools.clone()),
+                .or_else(|| request.agent.tools_for(&request.choice)),
             exclude_tools: exclude,
             env: request.options.env.clone(),
             isolated: request.isolated,
@@ -1702,7 +1706,7 @@ impl TaskManager {
             model: record.model.clone(),
             thinking: record.thinking.clone(),
             scoped_models,
-            tools: record.tools.clone(),
+            tools: crate::agents::run_tools(record.tools.clone(), record.model.as_deref()),
             exclude_tools: record.exclude_tools.clone(),
             env: record.env.clone(),
             depth: self.options.depth + 1,

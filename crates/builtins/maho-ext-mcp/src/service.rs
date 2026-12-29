@@ -1887,6 +1887,23 @@ impl McpService {
         }
         Ok(())
     }
+    /// Connects every server that so far only stands on its cached catalog, and registers its tools
+    /// and resources anew. A server that failed is left to its own reconnect.
+    pub async fn connect_cached_servers(&mut self) -> Result<(), McpServiceError> {
+        let mut idle = Vec::new();
+        for (name, connection) in &self.connections {
+            let entry = connection.entry.lock().await;
+            if entry.connection.state() == crate::connection_types::ServerConnectionState::Idle {
+                idle.push(name.clone());
+            }
+        }
+        if idle.is_empty() {
+            return Ok(());
+        }
+        // Each failure is in that server's own log and status.
+        futures::future::join_all(idle.iter().map(|name| self.connect_server(name))).await;
+        self.register_bound_session_tools().await
+    }
     pub async fn reconnect_server(&self, name: &str) -> Result<(), McpServiceError> {
         let connection = self.connections.get(name).ok_or_else(|| {
             crate::errors::McpError::new(

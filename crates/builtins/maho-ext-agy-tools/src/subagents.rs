@@ -8,7 +8,7 @@ use std::{
 };
 
 use indexmap::IndexMap;
-use maho_ai::agy_tool_wire::AGY_TOOL_NAMES;
+use maho_ai::agy_tool_wire::{AGY_TOOL_NAMES, RESEARCH_TOOL_NAMES};
 use maho_ext_api::{ExtensionContext, ExtensionMode};
 use maho_gateway::{Delivery, Mode, Sender, Store, receives_in};
 use maho_task::{
@@ -40,17 +40,6 @@ const BACKING: [&str; 6] = [
     "mcp_read_resource",
 ];
 
-const RESEARCH_TOOLS: &[&str] = &[
-    "read_file",
-    "search_web",
-    "run_command",
-    "send_message",
-    "schedule",
-    "call_mcp_tool",
-    "list_resources",
-    "read_resource",
-    "manage_task",
-];
 /// Tools of every type defined with `define_subagent`, before those its switches add.
 const DEFINED_TOOLS: &[&str] = &[
     "send_message",
@@ -161,7 +150,7 @@ fn built_in(name: &str) -> Option<Kind> {
     };
     match name {
         "self" => Some(kind("", None)),
-        "research" => Some(kind(RESEARCH_PROMPT, Some(RESEARCH_TOOLS))),
+        "research" => Some(kind(RESEARCH_PROMPT, Some(&RESEARCH_TOOL_NAMES))),
         "image-generator" => Some(kind(IMAGE_PROMPT, Some(IMAGE_TOOLS))),
         _ => None,
     }

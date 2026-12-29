@@ -15,6 +15,8 @@ mod media;
 mod models;
 mod output;
 mod read;
+mod review;
+mod review_view;
 mod schedule;
 mod search;
 mod spreadsheet;
@@ -38,7 +40,7 @@ use maho_ai::utils::abort::AbortSignal;
 use maho_ext_api::{
     AgentToolResult, BeforeAgentStartEventResult, ContentBlock, CustomMessage, EventKind,
     EventResult, Extension, ExtensionApi, ExtensionContext, ExtensionEvent, ExtensionFailure,
-    ExtensionRuntime, FlagValue, ToolContent, ToolDefinition, ToolError,
+    ExtensionHandlerOptions, ExtensionRuntime, FlagValue, ToolContent, ToolDefinition, ToolError,
 };
 use maho_gateway::Store;
 use maho_task::TaskExtension;
@@ -134,13 +136,13 @@ impl Session {
             "read_file" => return Ok((files::read_file(&host, ctx, args).await?, false)),
             "write_file" => {
                 return Ok((
-                    files::change(&host, &self.tasks.dir(), args, true).await?,
+                    files::change(&host, ctx, &self.tasks.dir(), args, true).await?,
                     false,
                 ));
             }
             "edit_file" => {
                 return Ok((
-                    files::change(&host, &self.tasks.dir(), args, false).await?,
+                    files::change(&host, ctx, &self.tasks.dir(), args, false).await?,
                     false,
                 ));
             }
@@ -159,6 +161,7 @@ impl Session {
                 return Ok((
                     mcp::list_resources(
                         &host,
+                        &self.tasks,
                         &self.servers().map_err(|error| error.message)?,
                         args,
                     )
@@ -170,6 +173,7 @@ impl Session {
                 return Ok((
                     mcp::read_resource(
                         &host,
+                        &self.tasks,
                         &self.servers().map_err(|error| error.message)?,
                         args,
                     )
@@ -195,7 +199,7 @@ impl Session {
             "run_workflow" => {
                 workflow::run_workflow(&self.subagents, &self.tasks, ctx, signal, args).await
             }
-            "swarm" => self.swarm.run(ctx, signal, args).await,
+            "swarm" => self.swarm.run(&self.runtime, ctx, signal, args).await,
             "post_message" => self.swarm.post_message(args),
             "read_board" => self.swarm.read_board(args),
             "ask_question" => {
@@ -239,6 +243,7 @@ impl Session {
         }
         drop(late);
         self.tasks.tell_of_restart();
+        review_view::show_waiting(ctx, &self.tasks.dir());
         if self.swarm.active_for(ctx) {
             self.swarm.attach(ctx).map_err(ExtensionFailure::new)?;
         }
@@ -403,7 +408,13 @@ fn turn_start(
     if !event.offers_agy_tools() {
         return Ok(EventResult::None);
     }
+    session.tasks.bind(ctx);
+    let artifacts = include_str!("artifacts.md").replace(
+        "<appDataDir>/brain/<conversation-id>",
+        &session.tasks.dir().to_string_lossy(),
+    );
     let notes = [
+        Some(format!("\n\n{}", artifacts.trim_end())),
         session.offer_mcp(&ctx.agent_dir)?,
         skills_note(&ctx.agent_dir),
     ];
@@ -448,6 +459,7 @@ impl Extension for AgyTools {
         schedules.listen(&tasks);
         let subagents = Arc::new(Subagents::new(self.tasks.scope(api), self.inboxes.clone()));
         let paints = paints();
+        let sender = Arc::new(own_api());
         let session = Arc::new(Session {
             runtime: api.runtime.clone(),
             swarm: Arc::new(Swarm::new(
@@ -485,6 +497,18 @@ impl Extension for AgyTools {
             register(api, &session, declaration)
                 .unwrap_or_else(|error| std::panic::panic_any(error));
         }
+        let reviewed = Arc::clone(&session);
+        api.register_command(
+            "artifact",
+            Some("View and review artifacts".into()),
+            None,
+            Arc::new(move |_, ctx| {
+                let sender = Arc::clone(&sender);
+                reviewed.tasks.bind(ctx);
+                let artifacts = reviewed.tasks.dir();
+                Box::pin(async move { review_view::open(ctx, sender, artifacts).await })
+            }),
+        );
         let at_start = Arc::clone(&session);
         api.on(
             EventKind::SessionStart,
@@ -494,7 +518,8 @@ impl Extension for AgyTools {
             }),
         );
         let at_turn = Arc::clone(&session);
-        api.on(
+        // After the MCP extension, whose servers have connected by then.
+        api.on_with_options(
             EventKind::BeforeAgentStart,
             Arc::new(move |event, ctx| {
                 let result = match event {
@@ -503,6 +528,10 @@ impl Extension for AgyTools {
                 };
                 Box::pin(async move { result })
             }),
+            ExtensionHandlerOptions {
+                run_last: true,
+                ..Default::default()
+            },
         );
         let at_rest = Arc::clone(&session);
         api.on(

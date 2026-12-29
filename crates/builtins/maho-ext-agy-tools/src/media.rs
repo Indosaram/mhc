@@ -495,13 +495,18 @@ async fn document(
     } else {
         format!("pages {from}–{to}")
     };
-    let hint = if default {
-        " (default window). Set StartPage/EndPage to view other pages."
-    } else {
-        "."
+    let header = match options.end_page {
+        Some(end) if end > to => format!(
+            "Requested pages {from}–{end}; showing {from}–{to} (max per view). Continue from page {}.",
+            to + 1
+        ),
+        _ if default => {
+            format!("Showing {range} (default window). Set StartPage/EndPage to view other pages.")
+        }
+        _ => format!("Showing {range}."),
     };
     let mut content = vec![ContentBlock::text(format!(
-        "Showing {range}{hint}\n{}",
+        "{header}\n{}",
         shown(
             mime,
             &[
@@ -608,7 +613,13 @@ fn time_window(
     Ok((from, to.min(total), default))
 }
 
-fn time_header(from: u64, to: u64, total: u64, default: bool) -> String {
+/// `asked` is the end the call named.
+fn time_header(from: u64, to: u64, asked: Option<u64>, total: u64, default: bool) -> String {
+    if let Some(end) = asked.map(|end| end.min(total)).filter(|end| *end > to) {
+        return format!(
+            "Requested {from}–{end} ms; showing {from}–{to} ms of {total} ms (max per view). Continue from {to} ms."
+        );
+    }
     let hint = if default {
         " (default window). Set StartTime/EndTime to view other ranges."
     } else {
@@ -671,7 +682,7 @@ async fn audio(
     Ok(vec![
         ContentBlock::text(format!(
             "{}\n{}",
-            time_header(from, to, total, default),
+            time_header(from, to, range.1, total, default),
             shown(mime, &details)
         )),
         clip_audio(path, (from, to), &scratch, signal).await?,
@@ -697,7 +708,11 @@ async fn video(
     let has = |name: &str| layers.iter().any(|layer| layer == name);
     let lasting = |frames: f64| (frames / fps * 1000.0).round() as u64;
     let range = (options.start_time, options.end_time);
-    let window = (lasting(FRAME_WINDOW), lasting(MAX_FRAMES));
+    let window = if has("frames") {
+        (lasting(FRAME_WINDOW), lasting(MAX_FRAMES))
+    } else {
+        (AUDIO_WINDOW, MAX_AUDIO)
+    };
     time_window("VideoOptions", range, window, u64::MAX)?;
     let total = duration(path, signal).await?;
     let (from, to, default) = time_window("VideoOptions", range, window, total)?;
@@ -706,7 +721,7 @@ async fn video(
         details.push(format!("StartTime={from}"));
     }
     details.push(format!("EndTime={to}"));
-    if has("frames") {
+    if let Some(fps) = options.fps {
         details.push(format!("FPS={fps}"));
     }
     details.extend([
@@ -715,7 +730,7 @@ async fn video(
     ]);
     let mut content = vec![ContentBlock::text(format!(
         "{}\n{}",
-        time_header(from, to, total, default),
+        time_header(from, to, range.1, total, default),
         shown(mime, &details)
     ))];
     let scratch = Scratch::new()?;
@@ -804,7 +819,7 @@ mod tests {
                 (AUDIO_WINDOW, MAX_AUDIO),
                 3000,
             )
-            .map(|(from, to, default)| time_header(from, to, 3000, default))
+            .map(|(from, to, default)| time_header(from, to, end, 3000, default))
         };
         assert_eq!(
             of(None, None).as_deref(),
@@ -823,6 +838,18 @@ mod tests {
         assert_eq!(
             of(Some(2000), Some(1000)),
             Err("AudioOptions.StartTime (2000 ms) must be strictly less than AudioOptions.EndTime (1000 ms)".into())
+        );
+    }
+
+    #[test]
+    fn a_range_past_the_limit_says_where_to_go_on() {
+        assert_eq!(
+            time_header(0, 1_800_000, Some(5_000_000), 4_000_000, false),
+            "Requested 0–4000000 ms; showing 0–1800000 ms of 4000000 ms (max per view). Continue from 1800000 ms."
+        );
+        assert_eq!(
+            time_header(3_900_000, 4_000_000, Some(5_000_000), 4_000_000, false),
+            "Showing 3900000–4000000 ms of 4000000 ms."
         );
     }
 

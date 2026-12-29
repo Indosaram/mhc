@@ -39,6 +39,22 @@ pub const AGY_TOOL_NAMES: [&str; 22] = [
     "finish",
 ];
 
+/// The tools of agy's read-only research agent, in its order.
+pub const RESEARCH_TOOL_NAMES: [&str; 9] = [
+    "read_file",
+    "search_web",
+    "run_command",
+    "send_message",
+    "schedule",
+    "call_mcp_tool",
+    "list_resources",
+    "read_resource",
+    "manage_task",
+];
+
+/// What agy tells an agent that has a shell but may only read.
+pub const READ_ONLY_SHELL_RULE: &str = "Only use the run_command tool for read-only exploration (e.g. listing directories, reading files, inspecting VCS history); NEVER run commands that write, modify, delete, install, or otherwise change any file or state.";
+
 /// The mhc tool an agy tool does the work of: a session's tool lists name mhc's tools, and what they
 /// allow or withhold holds for a Gemini model as well.
 pub fn mhc_counterpart(agy_tool: &str) -> Option<&'static str> {

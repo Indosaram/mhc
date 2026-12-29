@@ -42,6 +42,11 @@ pub fn subscribe_mcp_resource_updated(
         }
     })
 }
+/// Whether another extension asks for the server's own records beside the text. The declarations
+/// leave the switch out: a model reads the text, and the records would only grow its session.
+fn wants_structured(params: &Value) -> bool {
+    params.get("structured") == Some(&Value::Bool(true))
+}
 pub fn create_mcp_resource_tools(
     servers: Arc<dyn Fn() -> Vec<McpResourceServer> + Send + Sync>,
 ) -> Vec<maho_ext_api::ToolDefinition> {
@@ -71,6 +76,16 @@ pub fn create_mcp_resource_tools(
                         })
                     })
                     .collect::<Vec<_>>();
+                let listed = wants_structured(&call.params).then(|| {
+                    let resources: Vec<&Value> = servers
+                        .iter()
+                        .filter(|entry| scope.is_none_or(|name| entry.server == name))
+                        .flat_map(|entry| &entry.resources)
+                        .collect();
+                    maho_core::config_reference_redaction::redact_resolved_reference_data(
+                        &json!({"resources": resources}),
+                    )
+                });
                 Ok(ToolResult {
                     content: vec![ToolContent::text(
                         maho_core::config_reference_redaction::redact_resolved_reference_values(
@@ -85,7 +100,7 @@ pub fn create_mcp_resource_tools(
                     details: Some(
                         json!({"preview":format!("{} resource(s)",lines.len()),"server":scope.unwrap_or("*"),"tool":"mcp_list_resources"}),
                     ),
-                    structured_content: None,
+                    structured_content: listed,
                     is_error: None,
                 })
             })
@@ -121,9 +136,15 @@ pub fn create_mcp_resource_tools(
                             ),
                         )
                     })?;
-                let text = read_mcp_resource_as_text_with_signal(entry, uri, Some(&call.signal))
+                let contents = read_mcp_resource(entry, uri, Some(&call.signal))
                     .await
                     .map_err(|error| ToolError::Message(error.to_string()))?;
+                let structured = wants_structured(&call.params).then(|| {
+                    maho_core::config_reference_redaction::redact_resolved_reference_data(
+                        &json!({"contents": contents}),
+                    )
+                });
+                let text = guarded_text(entry, &contents);
                 Ok(ToolResult {
                     content: vec![ToolContent::text(text)],
                     details: Some(
@@ -131,7 +152,7 @@ pub fn create_mcp_resource_tools(
                             &json!({"preview":uri,"server":name,"tool":"mcp_read_resource"}),
                         ),
                     ),
-                    structured_content: None,
+                    structured_content: structured,
                     is_error: None,
                 })
             })
@@ -196,6 +217,14 @@ pub async fn read_mcp_resource_as_text_with_signal(
     uri: &str,
     signal: Option<&maho_ext_api::AbortSignal>,
 ) -> Result<String, McpError> {
+    let contents = read_mcp_resource(server, uri, signal).await?;
+    Ok(guarded_text(server, &contents))
+}
+async fn read_mcp_resource(
+    server: &McpResourceServer,
+    uri: &str,
+    signal: Option<&maho_ext_api::AbortSignal>,
+) -> Result<Vec<Value>, McpError> {
     let read = async {
         let client = match (&server.request_origin, &server.connection) {
             (Some(_), Some(connection)) => {
@@ -242,12 +271,14 @@ pub async fn read_mcp_resource_as_text_with_signal(
         failure.server_name = Some(server.server.clone());
         failure
     })?;
-    let text = flatten_resource_contents(
-        result
-            .get("contents")
-            .and_then(Value::as_array)
-            .map_or(&[], Vec::as_slice),
-    );
+    Ok(result
+        .get("contents")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default())
+}
+fn guarded_text(server: &McpResourceServer, contents: &[Value]) -> String {
+    let text = flatten_resource_contents(contents);
     let guarded = apply_mcp_output_guard(
         &[json!({"type":"text","text":text})],
         McpOutputGuardOptions {
@@ -257,11 +288,11 @@ pub async fn read_mcp_resource_as_text_with_signal(
             output_guard: server.output_guard.as_ref(),
         },
     );
-    Ok(guarded
+    guarded
         .iter()
         .map(|block| block.get("text").and_then(Value::as_str).unwrap_or(""))
         .collect::<Vec<_>>()
-        .join("\n"))
+        .join("\n")
 }
 pub fn flatten_resource_contents(contents: &[Value]) -> String {
     contents

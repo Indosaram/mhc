@@ -13,6 +13,8 @@ use crate::{
     host::{Host, Reply},
     media::{self, Kind, Options},
     read,
+    review::Review,
+    review_view,
 };
 
 const MAX_READ_BYTES: u64 = 100 * 1024 * 1024;
@@ -168,6 +170,7 @@ impl<'a> Artifact<'a> {
 /// `write_file` and `edit_file`, with what they say about an artifact.
 pub async fn change(
     host: &Host,
+    ctx: &ExtensionContext,
     artifacts: &Path,
     args: Value,
     creates: bool,
@@ -180,6 +183,10 @@ pub async fn change(
     };
     if let Some(artifact) = artifact {
         artifact.save().await?;
+        Review::of(artifacts)
+            .and_then(|mut review| review.written(Path::new(artifact.path)))
+            .map_err(|error| format!("failed to record the artifact: {error}"))?;
+        review_view::show_waiting(ctx, artifacts);
     }
     Ok(reply)
 }

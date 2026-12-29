@@ -17854,19 +17854,26 @@ impl AgentSession {
     }
 
     /// Whether the current model is served agy's tools. A session limited to tools without a shell
-    /// (a read-only role) keeps its own: agy searches files only through its shell.
+    /// (a read-only role) keeps its own: agy searches files only through its shell. So does one that
+    /// has mhc's search beside agy's tools and is denied the shell.
     fn serves_agy_tools(&self) -> bool {
         use maho_ai::agy_tool_wire::{AGY_TOOL_NAMES, uses_agy_tools};
-        uses_agy_tools(&self.agent.model().id)
-            && self
-                .state()
-                .allowed_tool_names
-                .as_ref()
-                .is_none_or(|names| {
-                    names
-                        .iter()
-                        .any(|name| name == "bash" || AGY_TOOL_NAMES.contains(&name.as_str()))
-                })
+        if !uses_agy_tools(&self.agent.model().id) {
+            return false;
+        }
+        let state = self.state();
+        let Some(names) = &state.allowed_tool_names else {
+            return true;
+        };
+        let lists = |wanted: &str| names.iter().any(|name| name == wanted);
+        let denied = state
+            .excluded_tool_names
+            .as_ref()
+            .is_some_and(|names| names.iter().any(|name| name == "bash"));
+        names
+            .iter()
+            .any(|name| name == "bash" || AGY_TOOL_NAMES.contains(&name.as_str()))
+            && !(denied && lists("grep"))
     }
 
     /// Swaps between the agy tool set and the session's own tools to match the current model.
@@ -18119,7 +18126,7 @@ impl AgentSession {
             })
         });
         let mut state = self.state();
-        // An exclusion entry ending in `*` withholds every tool name with that prefix.
+        // An entry of either list ending in `*` stands for every tool name with that prefix.
         // The lists name mhc's tools, so an agy tool also answers to the one it stands in for.
         let counterpart = maho_ai::agy_tool_wire::mhc_counterpart(&definition.name);
         let answers_to =
@@ -18136,11 +18143,14 @@ impl AgentSession {
             state.withheld_excluded_tool_names.insert(definition.name);
             return;
         }
-        if state
-            .allowed_tool_names
-            .as_ref()
-            .is_some_and(|names| !names.iter().any(|name| answers_to(name)))
-        {
+        if state.allowed_tool_names.as_ref().is_some_and(|names| {
+            !names.iter().any(|name| {
+                answers_to(name)
+                    || name
+                        .strip_suffix('*')
+                        .is_some_and(|prefix| definition.name.starts_with(prefix))
+            })
+        }) {
             return;
         }
         if let Some(snippet) = definition

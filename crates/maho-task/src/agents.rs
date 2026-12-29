@@ -2,6 +2,9 @@
 //! `agents` section of the harness configuration (ported from the oh-my-pi task model,
 //! `packages/coding-agent/src/task/{agents,discovery}.ts` and `discovery/helpers.ts`
 //! `parseAgentFields`).
+use maho_ai::agy_tool_wire::{RESEARCH_TOOL_NAMES, uses_agy_tools};
+
+use crate::models::ModelChoice;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -50,6 +53,46 @@ pub struct AgentDefinition {
     pub resumable: bool,
     pub source: AgentSource,
     pub file_path: Option<PathBuf>,
+}
+
+impl AgentDefinition {
+    /// Whether the agent runs with agy's read-only tools: a bundled read-only agent without a shell,
+    /// on a Gemini model. agy has no search tools, so its research agent searches with the shell and
+    /// is only told not to write. A shell the user withheld stays withheld.
+    pub fn researches_as_agy(&self, choice: &ModelChoice) -> bool {
+        let withheld = |tools: &[String]| tools.iter().any(|tool| tool == "bash");
+        self.source == AgentSource::Bundled
+            && self.read_only
+            && self.tools.as_ref().is_some_and(|tools| !withheld(tools))
+            && !withheld(&self.disallowed_tools)
+            && !withheld(&choice.disabled_tools)
+            && choice.model.as_deref().is_some_and(uses_agy_tools)
+    }
+
+    /// The child's tool allowlist on the chosen model.
+    pub fn tools_for(&self, choice: &ModelChoice) -> Option<Vec<String>> {
+        let mut tools = self.tools.clone()?;
+        if self.researches_as_agy(choice) {
+            tools.extend(RESEARCH_TOOL_NAMES.map(str::to_owned));
+            // What `search_web` searches with, and the tools `call_mcp_tool` reaches.
+            tools.push("web_search".into());
+            tools.push(EVERY_MCP_TOOL.into());
+        }
+        Some(tools)
+    }
+}
+
+/// Allows a child the tools of all connected MCP servers.
+const EVERY_MCP_TOOL: &str = "mcp_*";
+
+/// The allowlist a run on `model` starts with: one drawn up for a Gemini model loses the MCP tools
+/// when the task falls back to a model that would be offered them directly.
+pub fn run_tools(tools: Option<Vec<String>>, model: Option<&str>) -> Option<Vec<String>> {
+    let mut tools = tools?;
+    if tools.iter().any(|tool| tool == "call_mcp_tool") && !model.is_some_and(uses_agy_tools) {
+        tools.retain(|tool| tool != EVERY_MCP_TOOL);
+    }
+    Some(tools)
 }
 
 /// The default agent of the `task` tool.
@@ -526,6 +569,35 @@ mod tests {
     }
 
     /// delegation-defaults.md §4.5 test 1.
+    #[test]
+    fn a_bundled_read_only_agent_gets_agys_research_tools_only_on_gemini() {
+        let mut scout = bundled_agents().remove(1);
+        let choice = |model: &str| ModelChoice {
+            model: Some(model.into()),
+            ..ModelChoice::default()
+        };
+        let has_shell = |agent: &AgentDefinition, choice: &ModelChoice| {
+            agent
+                .tools_for(choice)
+                .is_some_and(|tools| tools.iter().any(|tool| tool == "run_command"))
+        };
+        assert!(has_shell(&scout, &choice("google/gemini-4-carbon")));
+        assert_eq!(scout.tools_for(&choice("openai/gpt-6")), scout.tools);
+        let reaches_mcp = |model: &str| {
+            let tools = scout.tools_for(&choice("google/gemini-4-carbon"));
+            run_tools(tools, Some(model)).is_some_and(|tools| tools.contains(&"mcp_*".to_owned()))
+        };
+        assert!(reaches_mcp("google/gemini-4-carbon"));
+        assert!(!reaches_mcp("openai/gpt-6"));
+        let denied = ModelChoice {
+            disabled_tools: vec!["bash".into()],
+            ..choice("google/gemini-4-carbon")
+        };
+        assert!(!has_shell(&scout, &denied));
+        scout.source = AgentSource::User;
+        assert!(!has_shell(&scout, &choice("google/gemini-4-carbon")));
+    }
+
     #[test]
     fn builtin_subagents_are_read_only_with_a_lane() {
         let agents = bundled_agents();

@@ -100,7 +100,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                         // A failed attach is reported by session_start and the next turn.
                         let _settled = wait_for_attach(attach).await;
                     }
-                    wait_for_startup_registration(&service).await
+                    wait_for_startup_registration(&service, SETTLE_TIMEOUT).await
                 })
             }),
             append_entry: Some(Arc::new(move |message| {
@@ -397,7 +397,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                         let publish_service = service_handle.clone();
                         let print_text = ctx.mode == maho_ext_api::ExtensionMode::Print;
                         let publisher = tokio::spawn(async move {
-                            wait_for_startup_registration(&publish_service).await;
+                            wait_for_startup_registration(&publish_service, SETTLE_TIMEOUT).await;
                             let service = publish_service.lock().await;
                             if print_text {
                                 report_unavailable_servers(&service, &reported).await;
@@ -587,6 +587,17 @@ pub fn register_mcp_lifecycle_with_tool_search(
                                 .remove(&session_id);
                             outcome.map_err(ExtensionFailure::new)?;
                         }
+                        if event.offers_agy_tools() && !event.preview {
+                            // agy sends its first request once every server has connected or failed;
+                            // each connect ends within its own `connectTimeoutMs`.
+                            wait_for_startup_registration(&service, std::time::Duration::MAX).await;
+                            service
+                                .lock()
+                                .await
+                                .connect_cached_servers()
+                                .await
+                                .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+                        }
                         if !event.preview {
                             // Upstream `setMcpElicitationUiProvider` and `bindMcpMrtrPresentation` are plain
                             // setters: neither waits behind a registration holding the service lock.
@@ -759,14 +770,18 @@ async fn report_unavailable_servers(service: &McpService, reported: &Mutex<BTree
     }
 }
 
-async fn wait_for_startup_registration(service_handle: &tokio::sync::Mutex<McpService>) {
+const SETTLE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(crate::startup_race::MCP_ATTACH_SETTLE_TIMEOUT_MS);
+
+async fn wait_for_startup_registration(
+    service_handle: &tokio::sync::Mutex<McpService>,
+    timeout: std::time::Duration,
+) {
     let (deferred, registration) = {
         let service = service_handle.lock().await;
         (service.deferred_attach(), service.deferred_registration())
     };
     // Registration takes the service lock and may be enqueued by a settling connect.
-    let timeout =
-        std::time::Duration::from_millis(crate::startup_race::MCP_ATTACH_SETTLE_TIMEOUT_MS);
     deferred.wait(timeout).await;
     registration.wait(timeout).await;
 }
