@@ -10,7 +10,7 @@
 use crate::host_ensure_lock::{
     create_host_lock_folder, host_ensure_lock_options, host_ensure_lock_target,
 };
-use crate::ownership_safe_lock::{LockError, LockRetries, acquire_ownership_safe_lock};
+use crate::ownership_safe_lock::{LockRetries, acquire_ownership_safe_lock};
 use crate::socket_ownership::{
     SocketFileIdentity, adopt_public_socket, shield_socket_during_close, unlink_owned_socket,
 };
@@ -70,21 +70,6 @@ fn fence_lock_file(socket: &str, platform: &str) -> PathBuf {
     target_with_suffix(socket, platform, ".fence.lock")
 }
 
-fn is_lock_busy(error: &LockError) -> bool {
-    match error {
-        LockError::Sqlite(sqlite_err) => {
-            sqlite_err.sqlite_error().is_some_and(|e| {
-                matches!(
-                    e.code,
-                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                )
-            }) || sqlite_err.to_string().to_lowercase().contains("busy")
-                || sqlite_err.to_string().to_lowercase().contains("locked")
-        }
-        _ => false,
-    }
-}
-
 async fn with_endpoint_fence<T>(
     socket: &str,
     platform: &str,
@@ -100,7 +85,7 @@ async fn with_endpoint_fence<T>(
     };
     let mut lock = match acquire_ownership_safe_lock(&fence, immediate).await {
         Ok(lock) => lock,
-        Err(err) if is_lock_busy(&err) => {
+        Err(err) if err.is_busy() => {
             if let Some(mut hooks) = hooks
                 && let Some(on_busy) = hooks.on_fence_busy.take()
             {

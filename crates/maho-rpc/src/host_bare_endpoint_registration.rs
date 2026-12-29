@@ -18,18 +18,20 @@ const REGISTRATION_LOCK_WAIT_MS: u64 = 10_000;
 pub(crate) async fn claim_bare_socket_secret(
     socket: &str,
 ) -> std::io::Result<(Vec<u8>, crate::ownership_safe_lock::OwnershipSafeLock)> {
-    use crate::ownership_safe_lock::LockError;
     let platform = crate::host_endpoint_names::platform();
     let file =
         crate::socket_transport::socket_secret_path(socket).map_err(std::io::Error::other)?;
     let lock = acquire_host_ensure_lock(socket, REGISTRATION_LOCK_WAIT_MS, platform)
         .await
-        .map_err(|error| match error {
-            LockError::Sqlite(_) => std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("another process is starting or removing the host of {socket}"),
-            ),
-            other => std::io::Error::other(other),
+        .map_err(|error| {
+            if error.is_busy() {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("another process is starting or removing the host of {socket}"),
+                )
+            } else {
+                std::io::Error::other(error)
+            }
         })?;
     let secret = crate::socket_transport::ensure_socket_secret(std::path::Path::new(&file))?;
     Ok((secret.to_vec(), lock))

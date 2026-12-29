@@ -134,10 +134,13 @@ pub async fn lock_host_endpoint(
         Ok::<_, LockError>((paths, lock))
     };
     locked.await.map_err(|error| match error {
-        LockError::Sqlite(_) => LockError::Io(std::io::Error::new(
+        error if error.is_busy() => LockError::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             crate::host_startup_policy::ensure_lock_wait_detail(wait_ms),
         )),
+        LockError::Sqlite(error) => LockError::Io(std::io::Error::other(format!(
+            "RPC host ensure lock cannot be used: {error}"
+        ))),
         other => other,
     })
 }
@@ -280,6 +283,25 @@ mod tests {
         earlier.release().unwrap();
         let (_, mut free) = lock_host_endpoint(&socket, &one, 0).await.unwrap();
         free.release().unwrap();
+    }
+
+    /// A lock file SQLite cannot use is reported as what it is: nobody holds the lock, and no wait has run out.
+    #[tokio::test]
+    async fn a_broken_lock_file_is_not_reported_as_an_expired_wait() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("h.sock").to_string_lossy().into_owned();
+        let paths = create_host_daemon_paths(&socket, temp.path());
+        create_daemon_directories(&paths).unwrap();
+        std::fs::write(&paths.lock_file, "not a database ".repeat(100)).unwrap();
+        let error = lock_host_endpoint(&socket, temp.path(), 60_000)
+            .await
+            .map(drop)
+            .unwrap_err();
+        assert!(
+            matches!(&error, LockError::Io(error) if error.kind() != std::io::ErrorKind::TimedOut),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("not a database"), "{error}");
     }
 
     #[tokio::test]

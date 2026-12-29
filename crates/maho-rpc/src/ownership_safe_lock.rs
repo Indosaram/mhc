@@ -11,6 +11,21 @@ pub enum LockError {
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
 }
+impl LockError {
+    /// Another holder has the lock. Every other error says that the lock itself cannot be used.
+    pub fn is_busy(&self) -> bool {
+        let Self::Sqlite(error) = self else {
+            return false;
+        };
+        error.sqlite_error().is_some_and(|error| {
+            matches!(
+                error.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+        }) || error.to_string().to_lowercase().contains("busy")
+            || error.to_string().to_lowercase().contains("locked")
+    }
+}
 pub struct LockRetries {
     pub retries: u32,
     pub min_timeout: Duration,
@@ -71,14 +86,8 @@ pub async fn acquire_ownership_safe_lock(
             }
             Err(error) => {
                 reject_legacy_directory(path)?;
-                let busy = error.sqlite_error().is_some_and(|error| {
-                    matches!(
-                        error.code,
-                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                    )
-                }) || error.to_string().to_lowercase().contains("busy")
-                    || error.to_string().to_lowercase().contains("locked");
-                if busy && tokio::time::Instant::now() < deadline {
+                let error = LockError::from(error);
+                if error.is_busy() && tokio::time::Instant::now() < deadline {
                     tokio::time::sleep(
                         retries
                             .min_timeout
@@ -87,7 +96,7 @@ pub async fn acquire_ownership_safe_lock(
                     )
                     .await;
                 } else {
-                    return Err(error.into());
+                    return Err(error);
                 }
             }
         }
