@@ -1,7 +1,7 @@
 //! Acceptance tests 3, 4, 5, 6, 8 and 27 of `docs/cleanroom/specs/ast-grep.md` §8, plus the
 //! command line of §1.
 
-mod common;
+use crate::common;
 
 use common::{call, code_of, server_with};
 use maho_ast_grep::resolve::Toolchain;

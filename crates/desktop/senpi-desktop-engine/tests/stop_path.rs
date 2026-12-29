@@ -3,7 +3,7 @@
 //! `allowHostRelayOnlyStop` and only while its heartbeat is fresh, a stop
 //! latches until `stopPath.resume` with the token of the `session.open` reply.
 
-mod common;
+use crate::common;
 
 use common::{error_code, fake_backend, Engine, TWO_DISPLAYS};
 use serde_json::{json, Value};

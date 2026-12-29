@@ -5,7 +5,6 @@
 //! hangup and a terminate. Releases go to a record file (the helper's env
 //! seam, which the engine strips from every helper it spawns) instead of the
 //! desktop.
-#![cfg(target_os = "macos")]
 
 #[allow(dead_code, reason = "these tests use the encoder, not the decoder")]
 #[path = "../../senpi-desktop-backend-macos/src/release_helper/wire.rs"]
@@ -222,7 +221,7 @@ fn a_killed_engine_leaves_the_helper_to_release_what_it_held() {
         .args([
             "--ignored",
             "--exact",
-            "engine_stand_in",
+            "release_helper::engine_stand_in",
             "--nocapture",
             "--test-threads=1",
         ])
@@ -233,8 +232,8 @@ fn a_killed_engine_leaves_the_helper_to_release_what_it_held() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("the engine stand-in starts");
-    // libtest prints `test engine_stand_in ... ` without a newline before the
-    // stand-in runs, so the marker is found anywhere in a line.
+    // libtest prints `test release_helper::engine_stand_in ... ` without a newline
+    // before the stand-in runs, so the marker is found anywhere in a line.
     let stdout = BufReader::new(engine.stdout.take().expect("stdout"));
     let (found, started) = mpsc::channel();
     thread::spawn(move || {

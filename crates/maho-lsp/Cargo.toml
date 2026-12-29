@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 publish = false
 license = "MIT"
+autotests = false
 
 [features]
 default = []
@@ -38,3 +39,7 @@ path = "src/bin/mhc-lsp.rs"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"

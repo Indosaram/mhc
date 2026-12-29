@@ -222,8 +222,8 @@ fn installed_file(fx: &Fixture, version: &str, name: &str) -> PathBuf {
     fx.root.join("versions").join(version).join(name)
 }
 
-/// Swaps in a new file without writing through the hard link to the built binary, which Windows may refuse to
-/// delete while another test runs it.
+/// Swaps in a new file without writing through the hard link to the file other tests stage, which Windows may
+/// refuse to delete while another test runs it.
 fn replace_executable(path: &Path, aside: &Path, bytes: &[u8]) {
     std::fs::rename(path, aside).expect("move the executable aside");
     std::fs::write(path, bytes).expect("write the replacement executable");

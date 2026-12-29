@@ -4,11 +4,12 @@
 //! stop path live exactly as the host does. Waits are bounded by the 30 s
 //! hang guard only; no assertion depends on latency.
 
-mod common;
 #[path = "headless/error_codes.rs"]
 mod error_codes;
 #[path = "headless/input_calls.rs"]
 mod input_calls;
+
+use crate::common;
 
 use common::scenario::{capture, headless, make_stop_path_live, snapshot_ref, Scenario, CHORD};
 use common::{error_code, fake_backend, Engine, TWO_DISPLAYS};

@@ -1,6 +1,5 @@
 //! Real runner on unix hosts, using `/bin/sh` in place of `bash.exe` (the runner itself is
 //! platform-neutral): output capture, timeout, workdir and temp-directory cleanup (spec §5.3).
-#![cfg(unix)]
 
 use maho_git_bash::RunRequest;
 use maho_git_bash::runner::run_command;

@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 publish = false
 license = "MIT"
+autotests = false
 
 [dependencies]
 maho-support = { path = "../maho-support" }
@@ -27,3 +28,13 @@ maho-tui = { path = "../maho-tui" }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+# Replaces the process-wide stderr writer and asserts that nothing was written to it, so it must
+# not share a process with the other tests.
+[[test]]
+name = "hot_reload_log"
+path = "tests/hot_reload_log.rs"

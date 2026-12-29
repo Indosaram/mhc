@@ -1,7 +1,7 @@
 //! Acceptance tests 2, 4, 5, 6, 7, 8 of `docs/cleanroom/specs/git-bash-mcp.md` §8, run against an
 //! injected host so they pass on any platform.
 
-mod common;
+use crate::common;
 
 use common::{FakeHost, GIT_BASH, PROGRAM_FILES_X86_BASH, WORKDIR, parse, server, tool_names};
 use maho_git_bash::lookup::{PATH_ENV, WINGET_INSTALL};

@@ -1,9 +1,5 @@
 //! Drives the built engine binary over stdio. Every wait is bounded by
 //! `HANG_GUARD`, a hang guard only: no assertion depends on latency.
-#![allow(
-    dead_code,
-    reason = "every integration-test crate compiles this module and uses a different subset of it"
-)]
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};

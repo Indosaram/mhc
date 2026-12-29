@@ -1,6 +1,7 @@
 //! Acceptance test 7 (resolver) and the path rules of test 11 (W part).
 
-mod common;
+#[cfg(unix)]
+use crate::common;
 
 #[cfg(unix)]
 #[tokio::test]

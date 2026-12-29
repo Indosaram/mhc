@@ -2,7 +2,7 @@
 //! `docs/cleanroom/specs/ast-grep.md` §8 against the real `ast-grep` program. They fail, not skip,
 //! when the program is missing.
 
-mod common;
+use crate::common;
 
 use common::{call, code_of, real_server, tree};
 use serde_json::{Value, json};

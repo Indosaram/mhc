@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 publish = false
 license = "MIT"
+autotests = false
 
 [dependencies]
 maho-ext-api = { path = "../maho-ext-api" }
@@ -32,3 +33,14 @@ tokio = { workspace = true, features = ["rt", "macros"] }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+# The only file that runs the scripted stand-in browser (tests/fixtures/fake_browser.py). It is unix-only
+# through its own `#![cfg(unix)]`, and the lock its tests hold serialises just those tests: no other
+# file of the crate shares that state or needs a process apart from it.
+[[test]]
+name = "fake_browser"
+path = "tests/fake_browser.rs"

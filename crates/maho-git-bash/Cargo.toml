@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 publish = false
 license = "MIT"
+autotests = false
 
 [dependencies]
 maho-agent = { path = "../maho-agent" }
@@ -27,3 +28,7 @@ path = "src/bin/mhc-git-bash.rs"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"

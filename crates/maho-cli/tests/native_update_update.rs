@@ -134,7 +134,7 @@ fn install_probe(fx: &Fixture) -> (PathBuf, PathBuf) {
     let directory = fx.root.join("versions").join("driver");
     std::fs::create_dir_all(&directory).expect("driver directory");
     let driver = directory.join(exe("mhc"));
-    copy_file_cheap(Path::new(env!("CARGO_BIN_EXE_mhc")), &driver).expect("driver mhc");
+    stage_executable(Path::new(env!("CARGO_BIN_EXE_mhc")), &driver).expect("driver mhc");
     (package, driver)
 }
 
@@ -142,8 +142,8 @@ fn installed_file(fx: &Fixture, name: &str) -> PathBuf {
     fx.root.join("versions").join(real_version()).join(name)
 }
 
-/// Writes `bytes` as a new file: package files share their inode with the built binaries, and Windows does not
-/// delete a name of a program that another test runs.
+/// Writes `bytes` as a new file: package files share their inode with what other tests stage, and Windows does
+/// not delete a name of a program that another test runs.
 fn replace(fx: &Fixture, path: &Path, bytes: &[u8]) {
     let aside = fx.dir.path().join("aside");
     std::fs::create_dir_all(&aside).expect("aside directory");
@@ -403,7 +403,7 @@ async fn force_replaces_a_damaged_pointer_and_keeps_a_copy() {
     // The version that runs the repair becomes the current one, so it has to be the installed one.
     let program = installed_file(&fx, &exe("mhc"));
     std::fs::rename(&program, fx.dir.path().join("probe")).expect("move the probe aside");
-    copy_file_cheap(Path::new(env!("CARGO_BIN_EXE_mhc")), &program).expect("real mhc");
+    stage_executable(Path::new(env!("CARGO_BIN_EXE_mhc")), &program).expect("real mhc");
     let damaged = format!(
         r#"{{"schemaVersion":1,"current":"{}","previous":"../outside"}}"#,
         real_version()

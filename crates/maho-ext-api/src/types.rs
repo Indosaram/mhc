@@ -799,6 +799,8 @@ pub struct ExtensionFailure {
     /// Original cancellation reason; its native payload preserves identity across clones.
     pub abort_reason: Option<Box<maho_ai::utils::abort::AbortReason>>,
 }
+/// `code` of the failure `CompactOptions::on_error` gets when the user cancelled the compaction.
+pub const COMPACTION_USER_ABORT_CODE: &str = "compaction_user_abort";
 impl ExtensionFailure {
     pub fn from_abort_reason(reason: maho_ai::utils::abort::AbortReason) -> Self {
         Self {

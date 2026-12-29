@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 publish = false
 license = "MIT"
+autotests = false
 
 [dependencies]
 maho-config = { path = "../maho-config" }
@@ -35,3 +36,7 @@ unsafe_code = "deny"
 
 [lints.clippy]
 unwrap_used = "deny"
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"

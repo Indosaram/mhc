@@ -1,6 +1,4 @@
-mod common;
-
-use common::Tree;
+use crate::common::Tree;
 use maho_config::*;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};

@@ -9,7 +9,7 @@
 //! twin (`packages/desktop-engine/test/conformance.test.ts`) reports the same
 //! `<case>: steps/<i>/expect/<j>` locator for the same mismatch.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

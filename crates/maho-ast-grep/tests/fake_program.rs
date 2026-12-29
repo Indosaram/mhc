@@ -1,8 +1,7 @@
 //! Acceptance tests 11, 16, 17, 18, 19 and 24 of `docs/cleanroom/specs/ast-grep.md` §8 with fake
 //! `ast-grep` programs (shell scripts), so exact outputs, exit codes and hangs can be produced.
-#![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use common::{call, code_of, fake, only, record, server_with, tree};
 use maho_ast_grep::{abort_channel, handle_message, serve};

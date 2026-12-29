@@ -1,7 +1,7 @@
 //! Acceptance tests 1, 2, 3 and 9 of `docs/cleanroom/specs/git-bash-mcp.md` §8: command line,
 //! serving lifecycle and the JSON-RPC surface.
 
-mod common;
+use crate::common;
 
 use common::{FakeHost, server};
 use maho_git_bash::protocol::handle_line;

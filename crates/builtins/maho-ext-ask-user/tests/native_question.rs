@@ -427,7 +427,7 @@ async fn scenario(opts: Scenario) -> Result<(), Box<dyn std::error::Error + Send
         let entries=session.with_session_manager(|manager|manager.entries());
         let injected=entries.iter().filter(|entry|entry["type"]=="message"&&entry["message"]["role"]=="user").any(|entry|{
             let content=&entry["message"]["content"];
-            let contains_frame=|text:&str|crate::maho_frame_matches(text,&request.request_id);
+            let contains_frame=|text:&str|maho_frame_matches(text,&request.request_id);
             content.as_str().is_some_and(contains_frame)||content.as_array().is_some_and(|parts|parts.iter().filter(|part|part["type"]=="text").filter_map(|part|part["text"].as_str()).any(contains_frame))
         });
         if injected{return Err("Cancelled question injected an answer frame".into());}

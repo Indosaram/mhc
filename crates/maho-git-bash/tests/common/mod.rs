@@ -1,7 +1,5 @@
 //! Injectable host for the acceptance tests (spec §8).
 
-#![allow(dead_code)]
-
 use maho_git_bash::{Host, RunOutput, RunRequest, Server, ServerOptions};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;

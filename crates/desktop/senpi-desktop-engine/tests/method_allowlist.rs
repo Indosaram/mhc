@@ -3,7 +3,7 @@
 //! control losing `hostOnly`, fails here until this snapshot is edited on
 //! purpose.
 
-mod common;
+use crate::common;
 
 use common::{fake_backend, Engine, TWO_DISPLAYS};
 use senpi_desktop_core::methods::{Effect, Exposure, METHODS};

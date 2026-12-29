@@ -81,15 +81,3 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync
 [[test]]
 name = "integration"
 path = "tests/main.rs"
-
-[[test]]
-name = "chatgpt_subscription_placement"
-path = "tests/chatgpt_subscription_placement.rs"
-
-[[test]]
-name = "siwc_errors"
-path = "tests/siwc_errors.rs"
-
-[[test]]
-name = "chatgpt_subscription_relogin_same_account"
-path = "tests/chatgpt_subscription_relogin_same_account.rs"

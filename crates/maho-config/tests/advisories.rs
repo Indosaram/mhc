@@ -1,9 +1,7 @@
 //! Legacy OpenCode-edition files and the Devin lane advisory at startup (spec
 //! profile-config-onboarding §9, D12).
 
-mod common;
-
-use common::Tree;
+use crate::common::Tree;
 use maho_config::ext::advisories::{LEGACY_FILES_DETECTED, is_unserved_devin_lane};
 use maho_config::ext::notices::{ConfigLoader, MigrationRunner, startup_notices};
 use maho_config::ext::{NoticeLevel, StartupNotice};

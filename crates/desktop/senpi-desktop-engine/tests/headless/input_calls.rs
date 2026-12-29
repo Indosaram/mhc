@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 
-use crate::WINDOW;
+use super::WINDOW;
 
 /// Every mutating method (pointer, keyboard, window, AX, clipboard write)
 /// with parseable params.
