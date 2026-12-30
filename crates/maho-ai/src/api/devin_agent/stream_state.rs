@@ -12,13 +12,15 @@ use crate::api::devin_agent::r#gen::cascade_pb::{
 };
 use crate::types::{AssistantMessage, ContentBlock, StopReason as MessageStopReason, ToolCall};
 use crate::utils::event_stream::AssistantMessageEventStream;
-use crate::utils::json_parse::parse_streaming_json;
+use crate::utils::json_parse::{parse_streaming_json, should_reparse_streaming_json};
 
 /// `DevinToolCallState`.
 pub struct DevinToolCallState {
     pub content_index: usize,
     /// Raw JSON accumulated across chunks; the content block holds the parsed view.
     pub arguments_json: String,
+    /// Byte length of `arguments_json` at the last `parse_streaming_json` call.
+    pub arguments_json_parsed_len: usize,
 }
 
 /// `DevinStreamState`.
@@ -201,6 +203,7 @@ fn append_tool_call(
             DevinToolCallState {
                 content_index,
                 arguments_json: String::new(),
+                arguments_json_parsed_len: 0,
             },
         );
         events.push(crate::types::AssistantMessageEvent::ToolcallStart {
@@ -244,8 +247,13 @@ fn append_tool_call(
         entry.arguments_json.push_str(&call.arguments_json);
         call.arguments_json.as_str()
     };
-    let arguments = parse_streaming_json(Some(&entry.arguments_json));
-    block.arguments = arguments.as_object().cloned().unwrap_or_default();
+    let total_len = entry.arguments_json.len();
+    // PERF-DIVERGENCE(senpi packages/ai/src/api/devin-agent/stream-state.ts): upstream re-parses the whole argument buffer on every delta; this port re-parses small buffers every delta and large ones at geometric intervals, and always at block finalization. Final arguments are identical.
+    if should_reparse_streaming_json(total_len, entry.arguments_json_parsed_len) {
+        entry.arguments_json_parsed_len = total_len;
+        let arguments = parse_streaming_json(Some(&entry.arguments_json));
+        block.arguments = arguments.as_object().cloned().unwrap_or_default();
+    }
     if !delta.is_empty() {
         events.push(crate::types::AssistantMessageEvent::ToolcallDelta {
             content_index,
@@ -313,11 +321,17 @@ pub fn finalize_blocks(
             partial: output.clone(),
         });
     }
-    for (_, entry) in state.tool_calls.iter() {
-        if let ContentBlock::ToolCall(block) = &output.content[entry.content_index] {
+    for (_, entry) in state.tool_calls.iter_mut() {
+        if let ContentBlock::ToolCall(block) = &mut output.content[entry.content_index] {
+            if entry.arguments_json_parsed_len < entry.arguments_json.len() {
+                let arguments = parse_streaming_json(Some(&entry.arguments_json));
+                block.arguments = arguments.as_object().cloned().unwrap_or_default();
+                entry.arguments_json_parsed_len = entry.arguments_json.len();
+            }
+            let tool_call = block.clone();
             events.push(crate::types::AssistantMessageEvent::ToolcallEnd {
                 content_index: entry.content_index,
-                tool_call: block.clone(),
+                tool_call,
                 partial: output.clone(),
             });
         }
@@ -332,5 +346,197 @@ fn map_stop_reason(reason: StopReason) -> MessageStopReason {
         StopReason::MaxTokens | StopReason::MaxNewlines => MessageStopReason::Length,
         StopReason::Error | StopReason::ContentFilter => MessageStopReason::Error,
         _ => MessageStopReason::Stop,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{StopReason as MsgStopReason, Usage};
+    use serde_json::{Map, Value, json};
+
+    fn empty_output() -> AssistantMessage {
+        AssistantMessage {
+            error_cause: None,
+            prompt_cache_breakpoint: None,
+            prompt_cache_diagnostics: None,
+            thinking_level: None,
+            provider_diagnostic: None,
+            content: Vec::new(),
+            api: "devin-agent".into(),
+            provider: "devin".into(),
+            model: "devin".into(),
+            response_model: None,
+            response_id: None,
+            provider_thinking_level: None,
+            diagnostics: None,
+            usage: Usage::default(),
+            stop_reason: MsgStopReason::Pending,
+            stop_details: None,
+            deferred: None,
+            error_message: None,
+            abort_source: None,
+            raw_stop_reason: None,
+            end_turn: None,
+            timestamp: 0,
+            failure_source: None,
+            credential_served_recently: None,
+            timing: None,
+        }
+    }
+
+    fn utf8_chunks(s: &str, step: usize) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        while start < s.len() {
+            let mut end = (start + step).min(s.len());
+            while end < s.len() && !s.is_char_boundary(end) {
+                end += 1;
+            }
+            out.push(&s[start..end]);
+            start = end;
+        }
+        out
+    }
+
+    #[test]
+    fn devin_stream_state_eager_under_8k_exact_at_256k_and_handles_truncation_and_malformed() {
+        // 1. Eager updates <= 8 KiB
+        let stream = AssistantMessageEventStream::assistant();
+        let mut output = empty_output();
+        let mut state = create_devin_stream_state();
+        apply_devin_response(
+            &GetChatMessageResponse {
+                delta_tool_calls: vec![ChatToolCall {
+                    id: "call_small".into(),
+                    name: "write_file".into(),
+                    arguments_json: r#"{"path":"a.rs","content":"hi"#.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            &mut output,
+            &stream,
+            &mut state,
+        );
+        match &output.content[0] {
+            ContentBlock::ToolCall(tc) => {
+                assert_eq!(tc.arguments.get("path"), Some(&json!("a.rs")));
+                assert_eq!(tc.arguments.get("content"), Some(&json!("hi")));
+            }
+            other => panic!("expected toolCall, got {other:?}"),
+        }
+
+        // 2. 256 KB write_file JSON in 48-byte chunks with nested escaped quotes & CJK
+        let prefix = r#"{"path":"src/한글.rs","content":""#;
+        let suffix = r#""}"#;
+        let unit = r#"let msg = \"안녕하세요 世界 \\\"quoted\\\"\";\n"#;
+        let mut payload = String::with_capacity(260 * 1024);
+        payload.push_str(prefix);
+        while payload.len() + suffix.len() < 256 * 1024 {
+            payload.push_str(unit);
+        }
+        payload.push_str(suffix);
+        let expected: Map<String, Value> = serde_json::from_str(&payload).expect("valid json");
+
+        let stream = AssistantMessageEventStream::assistant();
+        let mut output = empty_output();
+        let mut state = create_devin_stream_state();
+        for (i, chunk) in utf8_chunks(&payload, 48).iter().enumerate() {
+            apply_devin_response(
+                &GetChatMessageResponse {
+                    delta_tool_calls: vec![ChatToolCall {
+                        id: if i == 0 {
+                            "call_256k".into()
+                        } else {
+                            String::new()
+                        },
+                        name: if i == 0 {
+                            "write_file".into()
+                        } else {
+                            String::new()
+                        },
+                        arguments_json: (*chunk).to_owned(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                &mut output,
+                &stream,
+                &mut state,
+            );
+        }
+        finalize_blocks(&mut output, &stream, &mut state);
+        match &output.content[0] {
+            ContentBlock::ToolCall(tc) => assert_eq!(tc.arguments, expected),
+            other => panic!("expected toolCall, got {other:?}"),
+        }
+
+        // 3. Truncated stream > 8 KiB finalized accurately
+        let mut trunc_end = 20_000.min(payload.len());
+        while !payload.is_char_boundary(trunc_end) {
+            trunc_end -= 1;
+        }
+        let truncated = &payload[..trunc_end];
+        let expected_truncated = parse_streaming_json(Some(truncated))
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let stream = AssistantMessageEventStream::assistant();
+        let mut output = empty_output();
+        let mut state = create_devin_stream_state();
+        for (i, chunk) in utf8_chunks(truncated, 48).iter().enumerate() {
+            apply_devin_response(
+                &GetChatMessageResponse {
+                    delta_tool_calls: vec![ChatToolCall {
+                        id: if i == 0 {
+                            "call_trunc".into()
+                        } else {
+                            String::new()
+                        },
+                        name: if i == 0 {
+                            "write_file".into()
+                        } else {
+                            String::new()
+                        },
+                        arguments_json: (*chunk).to_owned(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                &mut output,
+                &stream,
+                &mut state,
+            );
+        }
+        finalize_blocks(&mut output, &stream, &mut state);
+        match &output.content[0] {
+            ContentBlock::ToolCall(tc) => assert_eq!(tc.arguments, expected_truncated),
+            other => panic!("expected toolCall, got {other:?}"),
+        }
+
+        // 4. Malformed JSON yields empty map cleanly
+        let stream = AssistantMessageEventStream::assistant();
+        let mut output = empty_output();
+        let mut state = create_devin_stream_state();
+        apply_devin_response(
+            &GetChatMessageResponse {
+                delta_tool_calls: vec![ChatToolCall {
+                    id: "call_bad".into(),
+                    name: "broken".into(),
+                    arguments_json: "not-json-{{{".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            &mut output,
+            &stream,
+            &mut state,
+        );
+        finalize_blocks(&mut output, &stream, &mut state);
+        match &output.content[0] {
+            ContentBlock::ToolCall(tc) => assert!(tc.arguments.is_empty()),
+            other => panic!("expected toolCall, got {other:?}"),
+        }
     }
 }

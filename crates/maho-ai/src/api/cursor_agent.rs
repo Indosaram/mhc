@@ -52,7 +52,9 @@ use crate::utils::diagnostics::now_ms;
 use crate::utils::dial::{connect, proxy_in_use};
 use crate::utils::event_stream::AssistantMessageEventStream;
 use crate::utils::headers::provider_headers_to_record;
-use crate::utils::json_parse::{parse_json_with_repair, parse_streaming_json};
+use crate::utils::json_parse::{
+    parse_json_with_repair, parse_streaming_json, should_reparse_streaming_json,
+};
 use crate::utils::sanitize_unicode::sanitize_surrogates;
 use crate::utils::uuid::uuidv7;
 
@@ -1854,7 +1856,7 @@ async fn pair_synthesized_exec_result(
     sink(synthesized).await;
 }
 
-/// Throttle threshold for mid-stream argument JSON parses.
+/// Minimum delta before mid-stream argument JSON reparses (for buffers <= 8 KiB).
 const STREAMING_ARGS_REPARSE_DELTA: usize = 1024;
 
 /// Exported for tests: drives one Cursor interaction update through the streaming state machine.
@@ -2287,7 +2289,10 @@ fn apply_streamed_args_delta(
     let buffer = entry.partial_json.get_or_insert_with(String::new);
     buffer.push_str(chunk);
     let next_len = buffer.len();
-    if next_len - last_parse_len >= STREAMING_ARGS_REPARSE_DELTA {
+    // PERF-DIVERGENCE(senpi packages/ai/src/api/cursor-agent.ts): upstream re-parses every 1024 bytes (quadratic on large tool calls); this port preserves the 1024-byte floor up to 8 KiB and switches to geometric `should_reparse_streaming_json` intervals above 8 KiB, always parsing at completion or flush. Final arguments are identical.
+    if next_len - last_parse_len >= STREAMING_ARGS_REPARSE_DELTA
+        && should_reparse_streaming_json(next_len, last_parse_len)
+    {
         let parsed = parse_streaming_json(Some(buffer.as_str()));
         if let Value::Object(map) = parsed {
             if let ContentBlock::ToolCall(call) = &mut output.content[target] {
@@ -7642,5 +7647,128 @@ mod tests {
             stream.queue().first(),
             Some(AssistantMessageEvent::ToolcallEnd { .. })
         ));
+    }
+
+    #[test]
+    fn streamed_mcp_args_eager_under_8k_exact_at_256k_and_flushes_on_truncation_and_malformed() {
+        let setup_mcp = |call_id: &str| {
+            let stream = AssistantMessageEventStream::assistant();
+            let mut output = assistant_for_tests();
+            let mut state = empty_block_state();
+            let block = ToolCall {
+                id: call_id.to_owned(),
+                name: "write_file".to_owned(),
+                arguments: Map::new(),
+                incomplete: None,
+                error_message: None,
+                thought_signature: None,
+                namespace: None,
+            };
+            output.content.push(ContentBlock::ToolCall(block.clone()));
+            state.streaming.insert(
+                0,
+                StreamingBlockState {
+                    block_index: Some(0),
+                    partial_json: Some(String::new()),
+                    block_kind: Some("mcp".to_owned()),
+                    envelope_id: Some(call_id.to_owned()),
+                    ..StreamingBlockState::default()
+                },
+            );
+            retain_streamed_call(&mut state, 0, &block, call_id);
+            (stream, output, state)
+        };
+
+        // 1. Reparses at Cursor's 1024-byte floor for buffers <= 8 KiB
+        let (stream, mut output, mut state) = setup_mcp("mcp-small");
+        let small_pad = "a".repeat(1024);
+        let small_snapshot = format!(r#"{{"path":"a.rs","content":"{small_pad}"#);
+        apply_streamed_args_delta(
+            &mut output,
+            &stream,
+            &mut state,
+            "mcp-small",
+            &small_snapshot,
+        );
+        match &output.content[0] {
+            ContentBlock::ToolCall(tc) => {
+                assert_eq!(tc.arguments.get("path"), Some(&json!("a.rs")));
+                assert_eq!(tc.arguments.get("content"), Some(&json!(small_pad)));
+            }
+            other => panic!("expected toolCall, got {other:?}"),
+        }
+
+        // 2. 256 KB write_file JSON in 64-byte cumulative snapshots with nested escaped quotes & CJK
+        let prefix = r#"{"path":"src/한글.rs","content":""#;
+        let suffix = r#""}"#;
+        let unit = r#"let msg = \"안녕하세요 世界 \\\"quoted\\\"\";\n"#;
+        let mut payload = String::with_capacity(260 * 1024);
+        payload.push_str(prefix);
+        while payload.len() + suffix.len() < 256 * 1024 {
+            payload.push_str(unit);
+        }
+        payload.push_str(suffix);
+        let expected: Map<String, Value> = serde_json::from_str(&payload).expect("valid json");
+
+        let (stream, mut output, mut state) = setup_mcp("mcp-256k");
+        let mut end = 0;
+        while end < payload.len() {
+            end = (end + 64).min(payload.len());
+            while end < payload.len() && !payload.is_char_boundary(end) {
+                end += 1;
+            }
+            apply_streamed_args_delta(
+                &mut output,
+                &stream,
+                &mut state,
+                "mcp-256k",
+                &payload[..end],
+            );
+        }
+        flush_open_tool_calls(&mut output, &stream, &mut state);
+        match &output.content[0] {
+            ContentBlock::ToolCall(tc) => assert_eq!(tc.arguments, expected),
+            other => panic!("expected toolCall, got {other:?}"),
+        }
+
+        // 3. Truncated stream > 8 KiB flushed cleanly
+        let mut trunc_end = 20_000.min(payload.len());
+        while !payload.is_char_boundary(trunc_end) {
+            trunc_end -= 1;
+        }
+        let truncated = &payload[..trunc_end];
+        let expected_truncated = parse_streaming_json(Some(truncated))
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let (stream, mut output, mut state) = setup_mcp("mcp-trunc");
+        let mut end = 0;
+        while end < truncated.len() {
+            end = (end + 64).min(truncated.len());
+            while end < truncated.len() && !truncated.is_char_boundary(end) {
+                end += 1;
+            }
+            apply_streamed_args_delta(
+                &mut output,
+                &stream,
+                &mut state,
+                "mcp-trunc",
+                &truncated[..end],
+            );
+        }
+        flush_open_tool_calls(&mut output, &stream, &mut state);
+        match &output.content[0] {
+            ContentBlock::ToolCall(tc) => assert_eq!(tc.arguments, expected_truncated),
+            other => panic!("expected toolCall, got {other:?}"),
+        }
+
+        // 4. Malformed JSON yields empty map cleanly
+        let (stream, mut output, mut state) = setup_mcp("mcp-bad");
+        apply_streamed_args_delta(&mut output, &stream, &mut state, "mcp-bad", "not-json-{{{");
+        flush_open_tool_calls(&mut output, &stream, &mut state);
+        match &output.content[0] {
+            ContentBlock::ToolCall(tc) => assert!(tc.arguments.is_empty()),
+            other => panic!("expected toolCall, got {other:?}"),
+        }
     }
 }

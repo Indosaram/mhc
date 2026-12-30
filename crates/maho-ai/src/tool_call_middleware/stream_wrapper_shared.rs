@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use crate::types::{AssistantMessage, AssistantMessageEvent, ContentBlock, TextContent, ToolCall};
 use crate::utils::diagnostics::AssistantMessageDiagnostic;
 use crate::utils::event_stream::AssistantMessageEventStream;
-use crate::utils::json_parse::parse_streaming_json;
+use crate::utils::json_parse::{parse_streaming_json, should_reparse_streaming_json};
 
 use super::stream_message_metadata::{
     clone_assistant_message_metadata, clone_message_with_content, sync_assistant_message_metadata,
@@ -21,6 +21,7 @@ use super::types::StreamParserEvent;
 #[derive(Debug, Clone, Default)]
 struct PartialToolCallState {
     partial_json: String,
+    partial_json_parsed_len: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -247,22 +248,31 @@ impl StreamMessageProjection {
             })
             .collect();
         for content_index in dangling {
+            let partial_state = self.partial_tool_calls.remove(&content_index);
             let Some(ContentBlock::ToolCall(existing)) =
                 self.message.content.get(content_index).cloned()
             else {
                 continue;
             };
+            let arguments = match partial_state {
+                Some(state) if state.partial_json_parsed_len < state.partial_json.len() => {
+                    match parse_streaming_json(Some(&state.partial_json)) {
+                        Value::Object(map) => map,
+                        _ => Map::new(),
+                    }
+                }
+                _ => existing.arguments,
+            };
             let final_tool_call = ToolCall {
                 id: existing.id,
                 name: existing.name,
-                arguments: existing.arguments,
+                arguments,
                 incomplete: Some(true),
                 error_message: Some("Tool call stream ended before completion".into()),
                 thought_signature: None,
                 namespace: None,
             };
             self.message.content[content_index] = ContentBlock::ToolCall(final_tool_call.clone());
-            self.partial_tool_calls.remove(&content_index);
             let stale_parser_indices: Vec<usize> = self
                 .tool_call_index_by_parser_index
                 .iter()
@@ -397,14 +407,20 @@ impl StreamMessageProjection {
             return;
         };
         state.partial_json.push_str(delta);
-        let arguments = parse_streaming_json(Some(&state.partial_json));
-        let arguments_map = match arguments {
-            Value::Object(map) => map,
-            _ => Map::new(),
-        };
-        if let Some(ContentBlock::ToolCall(tool_call)) = self.message.content.get_mut(content_index)
-        {
-            tool_call.arguments = arguments_map;
+        let total_len = state.partial_json.len();
+        // PERF-DIVERGENCE(senpi packages/ai/src/tool-call-middleware/stream-wrapper-shared.ts): upstream re-parses the whole argument buffer on every delta; this port re-parses small buffers every delta and large ones at geometric intervals, and always at block end or dangling finalization. Final arguments are identical.
+        if should_reparse_streaming_json(total_len, state.partial_json_parsed_len) {
+            state.partial_json_parsed_len = total_len;
+            let arguments = parse_streaming_json(Some(&state.partial_json));
+            let arguments_map = match arguments {
+                Value::Object(map) => map,
+                _ => Map::new(),
+            };
+            if let Some(ContentBlock::ToolCall(tool_call)) =
+                self.message.content.get_mut(content_index)
+            {
+                tool_call.arguments = arguments_map;
+            }
         }
         self.stream.push(AssistantMessageEvent::ToolcallDelta {
             content_index,
@@ -650,5 +666,153 @@ mod tests {
         done.stop_reason = StopReason::Stop;
         let finalized = projection.finalize(&done, false);
         assert_eq!(finalized.stop_reason, StopReason::Stop);
+    }
+
+    fn utf8_chunks(s: &str, step: usize) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        while start < s.len() {
+            let mut end = (start + step).min(s.len());
+            while end < s.len() && !s.is_char_boundary(end) {
+                end += 1;
+            }
+            out.push(&s[start..end]);
+            start = end;
+        }
+        out
+    }
+
+    #[test]
+    fn tool_call_streaming_is_eager_up_to_8k_and_exact_for_256k_cjk_and_dangling_truncation() {
+        // 1. Eager updates <= 8 KiB
+        let stream = AssistantMessageEventStream::assistant();
+        let mut projection = StreamMessageProjection::new(
+            stream,
+            message(),
+            StreamMessageProjectionOptions::default(),
+        );
+        projection.project_parser_events(&[
+            StreamParserEvent::ToolcallStart {
+                index: 0,
+                name: "write_file".into(),
+                id: "call_small".into(),
+            },
+            StreamParserEvent::ToolcallDelta {
+                index: 0,
+                arguments_delta: r#"{"path":"a.rs","content":"hi"#.into(),
+            },
+        ]);
+        match &projection.message.content[0] {
+            ContentBlock::ToolCall(tc) => {
+                assert_eq!(tc.arguments.get("path"), Some(&json!("a.rs")));
+                assert_eq!(tc.arguments.get("content"), Some(&json!("hi")));
+            }
+            other => panic!("expected tool call, got {other:?}"),
+        }
+
+        // 2. 256 KB write_file JSON in 48-byte chunks with nested escaped quotes & CJK
+        let prefix = r#"{"path":"src/한글.rs","content":""#;
+        let suffix = r#""}"#;
+        let unit = r#"let s = \"안녕하세요 世界 \\\"quoted\\\"\";\n"#;
+        let mut payload = String::with_capacity(260 * 1024);
+        payload.push_str(prefix);
+        while payload.len() + suffix.len() < 256 * 1024 {
+            payload.push_str(unit);
+        }
+        payload.push_str(suffix);
+        let expected: Map<String, Value> = serde_json::from_str(&payload).expect("valid json");
+
+        let stream = AssistantMessageEventStream::assistant();
+        let mut projection = StreamMessageProjection::new(
+            stream,
+            message(),
+            StreamMessageProjectionOptions::default(),
+        );
+        projection.project_parser_events(&[StreamParserEvent::ToolcallStart {
+            index: 0,
+            name: "write_file".into(),
+            id: "call_256k".into(),
+        }]);
+        for chunk in utf8_chunks(&payload, 48) {
+            projection.project_parser_events(&[StreamParserEvent::ToolcallDelta {
+                index: 0,
+                arguments_delta: chunk.to_owned(),
+            }]);
+        }
+        projection.project_parser_events(&[StreamParserEvent::ToolcallEnd {
+            index: 0,
+            name: "write_file".into(),
+            id: "call_256k".into(),
+            arguments: expected.clone(),
+            incomplete: false,
+            error_message: None,
+        }]);
+        match &projection.message.content[0] {
+            ContentBlock::ToolCall(tc) => assert_eq!(tc.arguments, expected),
+            other => panic!("expected tool call, got {other:?}"),
+        }
+
+        // 3. Truncated/dropped stream mid-tool-call > 8 KiB must finalize with exact up-to-date partial args
+        let truncated_end = {
+            let mut end = 20_000.min(payload.len());
+            while !payload.is_char_boundary(end) {
+                end -= 1;
+            }
+            end
+        };
+        let truncated = &payload[..truncated_end];
+        let expected_truncated = match parse_streaming_json(Some(truncated)) {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        };
+        let stream = AssistantMessageEventStream::assistant();
+        let mut projection = StreamMessageProjection::new(
+            stream,
+            message(),
+            StreamMessageProjectionOptions::default(),
+        );
+        projection.project_parser_events(&[StreamParserEvent::ToolcallStart {
+            index: 0,
+            name: "write_file".into(),
+            id: "call_trunc".into(),
+        }]);
+        for chunk in utf8_chunks(truncated, 48) {
+            projection.project_parser_events(&[StreamParserEvent::ToolcallDelta {
+                index: 0,
+                arguments_delta: chunk.to_owned(),
+            }]);
+        }
+        projection.finalize_dangling_tool_calls();
+        match &projection.message.content[0] {
+            ContentBlock::ToolCall(tc) => {
+                assert_eq!(tc.incomplete, Some(true));
+                assert_eq!(tc.arguments, expected_truncated);
+            }
+            other => panic!("expected tool call, got {other:?}"),
+        }
+
+        // 4. Malformed JSON yields empty map without panicking
+        let stream = AssistantMessageEventStream::assistant();
+        let mut projection = StreamMessageProjection::new(
+            stream,
+            message(),
+            StreamMessageProjectionOptions::default(),
+        );
+        projection.project_parser_events(&[
+            StreamParserEvent::ToolcallStart {
+                index: 0,
+                name: "broken".into(),
+                id: "call_bad".into(),
+            },
+            StreamParserEvent::ToolcallDelta {
+                index: 0,
+                arguments_delta: "not-json-{{{".into(),
+            },
+        ]);
+        projection.finalize_dangling_tool_calls();
+        match &projection.message.content[0] {
+            ContentBlock::ToolCall(tc) => assert!(tc.arguments.is_empty()),
+            other => panic!("expected tool call, got {other:?}"),
+        }
     }
 }
