@@ -393,6 +393,9 @@ impl GoalRuntime {
                         }
                         let tool_effect = monitor.record_tool_effect(messages);
                         monitor.last_turn_progress = (tool_effect, human_input);
+                        if !provider_error {
+                            monitor.settle_turn(messages, used_tools, (tool_effect, human_input));
+                        }
                     }
                 }
                 if route == crate::agent_end_continuation::GoalAgentEndRoute::ProviderFailure {

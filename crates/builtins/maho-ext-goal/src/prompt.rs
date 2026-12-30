@@ -100,6 +100,14 @@ Continue exactly where it stopped: resume the interrupted sentence, tool call, o
 - Keep the continuation focused so this response fits within the limit."###.into()
 }
 
+/// Asks for the one row a timed look at a wait may add when nothing happened (senpi#3877).
+pub fn build_goal_wait_look_notice() -> &'static str {
+    r###"<goal_wait_look>
+This is a timed look at a wait; no channel has reported anything since the last turn.
+If nothing changed, reply with exactly one short line, "Still waiting: <what for>", in the language of the conversation, and end the turn. No summary, no plan, no blocker you have already reported.
+</goal_wait_look>"###
+}
+
 pub fn build_goal_stall_notice(count: u64) -> String {
     r###"<goal_stall_check>
 System check: this is goal continuation #MAHO_COUNT_SENTINEL in a row with no tool use and no new user input. The current approach is making no visible progress - a stalled pattern, not steady work.

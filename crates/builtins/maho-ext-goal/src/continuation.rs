@@ -9,6 +9,10 @@ pub const GOAL_LENGTH_RECOVERY_LIMIT: u64 = 1;
 /// human-input monitor delivery); varied narration alone is not.
 pub const GOAL_NO_PROGRESS_CONTINUATION_LIMIT: u64 = 60;
 pub const GOAL_USER_GRACE_DELAY_MS: u64 = 10_000;
+/// Tool-less replies in a row that made no progress before the goal waits for input.
+pub const GOAL_IDLE_REPLY_STREAK: u64 = 8;
+/// Timed wakes a goal spends on an unanswered question before it waits for the answer.
+pub const GOAL_ASK_USER_WAIT_WAKE_LIMIT: u64 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GoalContinuationPath {
     Immediate,
@@ -38,6 +42,12 @@ pub struct GoalContinuationInput<'a> {
     /// wake of a session opened in the middle of that wait). Waiting out a limit is not a stall, so it spends neither
     /// the continuation cap nor the no-progress budget (senpi#4085).
     pub limit_wait: bool,
+    /// Consecutive tool-less replies without progress; replies to a monitor wake are not counted.
+    pub idle_reply_streak: u64,
+    /// Timed wakes, this one included, whose only live channel is the same unanswered question.
+    pub ask_user_wait_wakes: u64,
+    /// A timed look at a live channel with no question pending: checking on a wait spends no budget.
+    pub wait_look: bool,
 }
 impl GoalContinuationInput<'_> {
     /// `(path === "providerRecovery" || path === "sessionStart") && limitWait === true`.
@@ -59,6 +69,8 @@ pub enum DenyReason {
     LengthExhausted,
     NoProgress,
     ContextOverflow,
+    Idle,
+    AwaitingInput,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContinuationPrompt {
@@ -198,6 +210,18 @@ pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalCont
     {
         return Deny(DenyReason::Repetition);
     }
+    if matches!(
+        input.path,
+        GoalContinuationPath::Immediate | GoalContinuationPath::UserGrace
+    ) && input.idle_reply_streak >= GOAL_IDLE_REPLY_STREAK
+    {
+        return Deny(DenyReason::Idle);
+    }
+    if input.path == GoalContinuationPath::MonitorDelayed
+        && input.ask_user_wait_wakes > GOAL_ASK_USER_WAIT_WAKE_LIMIT
+    {
+        return Deny(DenyReason::AwaitingInput);
+    }
     // Monitor-delayed deliveries are exempt: armed-wake waiting is rate-limited by the cache-aware timer. So is a
     // wait on a provider limit (senpi#4085).
     let limit_wait = input.waits_out_limit();
@@ -216,6 +240,7 @@ pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalCont
     // recovery, which already backs off and still counts toward the no-progress budget (a limit
     // wait does not, above).
     if !limit_wait
+        && !input.wait_look
         && input.path != GoalContinuationPath::ProviderRecovery
         && input.consecutive_continuations >= GOAL_CONTINUATION_CAP
     {
@@ -328,6 +353,23 @@ fn call_arguments(name: &str, arguments: &serde_json::Map<String, serde_json::Va
             .into_owned()
     }
 }
+/// The calls a turn made, without their results: each tool's name and masked arguments. `None` when it made none.
+pub fn tool_call_fingerprint(messages: &[maho_agent::types::AgentMessage]) -> Option<String> {
+    let calls = messages
+        .iter()
+        .filter_map(maho_agent::types::AgentMessage::as_assistant)
+        .flat_map(|assistant| &assistant.content)
+        .filter_map(|content| match content {
+            maho_ai::types::ContentBlock::ToolCall(call) => Some(format!(
+                "{}:{}",
+                call.name,
+                call_arguments(&call.name, &call.arguments)
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    (!calls.is_empty()).then(|| hash_assistant_text(&calls.join("\u{0}")))
+}
 /// Fingerprint of what a turn's tools did: every call's name and arguments (numbers masked unless
 /// the tool mutates files), and every result's error flag and text with run-to-run noise masked.
 /// A turn whose tool results all failed has no fingerprint: failing is never progress.
@@ -409,7 +451,59 @@ mod tests {
             continuation_pending: false,
             last_turn_stuck_on_context_overflow: false,
             limit_wait: false,
+            idle_reply_streak: 0,
+            ask_user_wait_wakes: 0,
+            wait_look: false,
         }
+    }
+    #[test]
+    fn idle_replies_and_an_unanswered_question_stop_at_their_limits() {
+        let goal = goal();
+        for (path, idle, wakes, denied) in [
+            (GoalContinuationPath::Immediate, 7, 0, None),
+            (
+                GoalContinuationPath::Immediate,
+                8,
+                0,
+                Some(DenyReason::Idle),
+            ),
+            (
+                GoalContinuationPath::UserGrace,
+                8,
+                0,
+                Some(DenyReason::Idle),
+            ),
+            (GoalContinuationPath::MonitorDelayed, 8, 2, None),
+            (
+                GoalContinuationPath::MonitorDelayed,
+                0,
+                3,
+                Some(DenyReason::AwaitingInput),
+            ),
+        ] {
+            let mut input = input(&goal);
+            input.path = path;
+            input.idle_reply_streak = idle;
+            input.ask_user_wait_wakes = wakes;
+            let expected = denied.map(GoalContinuationVerdict::Deny);
+            let verdict = evaluate_goal_continuation(&input);
+            match expected {
+                Some(expected) => assert_eq!(verdict, expected),
+                None => assert!(matches!(verdict, GoalContinuationVerdict::Continue { .. })),
+            }
+        }
+    }
+    #[test]
+    fn a_timed_look_is_admitted_with_the_cap_spent() {
+        let goal = goal();
+        let mut input = input(&goal);
+        input.path = GoalContinuationPath::MonitorDelayed;
+        input.consecutive_continuations = GOAL_CONTINUATION_CAP;
+        input.wait_look = true;
+        assert!(matches!(
+            evaluate_goal_continuation(&input),
+            GoalContinuationVerdict::Continue { .. }
+        ));
     }
     #[test]
     fn persisted_cap_applies_to_every_path_but_provider_recovery() {

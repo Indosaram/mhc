@@ -52,6 +52,21 @@ pub struct MonitorAwareGoalContinuation {
     /// delivery owner combines these with it.
     pub last_turn_progress: (bool, bool),
     toolless_streak_goal_id: Option<String>,
+    recent_tool_calls: Vec<String>,
+    /// Consecutive tool-less replies without progress (`#idleReplyStreak`).
+    pub idle_reply_streak: u64,
+    /// Timed wakes spent on a question nobody has answered (`#askUserWaitWakes`).
+    pub ask_user_wait_wakes: u64,
+    /// The next wait on watched channels, grown because the last re-check found nothing new (`#quietWaitMs`).
+    quiet_wait_ms: Option<f64>,
+    /// How long the timer that fired last had waited.
+    fired_wait_ms: f64,
+    /// The running turn answers a monitor wake (`#awaitingMonitorWakeReply`).
+    awaiting_wake_reply: bool,
+    /// The running turn is a timed look after a wait this long (`#answeringWaitCheckMs`).
+    checked_wait_ms: Option<f64>,
+    /// A live channel ended since the last settled turn.
+    channel_lost: bool,
     pub consecutive_length_recoveries: BTreeMap<String, u64>,
     pending_system_recovery: Option<PendingGoalRecovery>,
     pending_provider_recovery: Option<PendingGoalRecovery>,
@@ -143,6 +158,12 @@ impl MonitorAwareGoalContinuation {
         // wake channels stay live and tells the model to stop "hung" sessions (kill_bash); a
         // toolless reply is the expected answer to a backstop wake during a healthy wait, so mhc
         // injects it only when no channel is live. Draining the channels resets the streak.
+        if self.checked_wait_ms.is_some() {
+            return format!(
+                "{}\n\n{content}",
+                crate::prompt::build_goal_wait_look_notice()
+            );
+        }
         if !verdict.stall_notice || self.has_active_wake_sources() {
             return content;
         }
@@ -370,6 +391,7 @@ impl MonitorAwareGoalContinuation {
         {
             return None;
         }
+        self.fired_wait_ms = timer.total_ms;
         let waited_ms = schedule.as_ref().map_or(timer.total_ms, |schedule| {
             (now - (schedule.due_at_ms - schedule.delay_ms)).max(0.0)
         });
@@ -430,7 +452,15 @@ impl MonitorAwareGoalContinuation {
             .map(|wait| wait.delay_ms)
             .or_else(|| self.ask_user_wait_ms(now, question_idle_ms))
             .unwrap_or_else(|| {
-                crate::cache_warm::resolve_goal_monitor_continuation_delay_ms(Some(backstop))
+                let period =
+                    crate::cache_warm::resolve_goal_monitor_continuation_delay_ms(Some(backstop));
+                let configured = backstop_seconds * 1000.0
+                    != crate::cache_warm::GOAL_MONITOR_BACKSTOP_DEFAULT_DELAY_MS;
+                if configured || !self.all_channels_watched() {
+                    period
+                } else {
+                    period.max(self.quiet_wait_ms.unwrap_or(0.0))
+                }
             });
         let (scheduled_at, remaining, cache) = if let Some(wait) = parked {
             self.cache_warm_iteration = wait.iteration;
@@ -468,6 +498,102 @@ impl MonitorAwareGoalContinuation {
             .filter(|(_, count)| **count > 0.0)
             .map(|(source, _)| source.clone())
             .collect()
+    }
+    /// Whether something reports every live channel that goes quiet or dies. Only then does silence mean that
+    /// nothing happened (`allWatched` in goal/wait-channels.ts).
+    ///
+    /// ADAPTATION(goal/wait-channels.ts): upstream recognizes a watched subagent by `stalled` on its reports; mhc's
+    /// task manager announces a silent child in a message of its own (`task.stall_notice_ms`).
+    fn all_channels_watched(&self) -> bool {
+        self.live_wake_sources().iter().all(|source| {
+            matches!(
+                source.as_str(),
+                "terminal-monitors" | "terminal-background-sessions" | "senpi-task" | "omo-dag"
+            )
+        })
+    }
+    pub fn question_pending(&self) -> bool {
+        self.wake_sources.get("ask-user").copied().unwrap_or(0.0) > 0.0
+    }
+    /// Counts a timed wake that only an unanswered question kept alive, and returns the count for its admission.
+    pub fn note_ask_user_wake(&mut self) -> u64 {
+        if !self.question_pending() {
+            return 0;
+        }
+        if self
+            .live_wake_sources()
+            .iter()
+            .all(|source| source == "ask-user")
+        {
+            self.ask_user_wait_wakes += 1;
+        }
+        self.ask_user_wait_wakes
+    }
+    /// An admitted continuation: the turn it starts is judged by what woke it.
+    pub fn note_wake_admitted(&mut self, monitor_wake: bool, wait_look: bool) {
+        self.awaiting_wake_reply = monitor_wake;
+        self.checked_wait_ms = wait_look.then_some(self.fired_wait_ms);
+    }
+    /// `/goal resume` and every other fresh start give a stopped goal its replies and reminders back.
+    pub fn reset_idle_counts(&mut self) {
+        self.idle_reply_streak = 0;
+        self.ask_user_wait_wakes = 0;
+    }
+    /// A todo change is progress the delivery owner sees first.
+    pub fn note_todo_progress(&mut self) {
+        self.reset_idle_counts();
+        self.end_quiet_wait();
+    }
+    /// The far re-check armed during a quiet wait would hide a goal that stopped early after new work.
+    fn end_quiet_wait(&mut self) {
+        if self.quiet_wait_ms.take().is_some()
+            && self
+                .armed_timer
+                .is_some_and(|timer| timer.kind == GoalWaitKind::Monitor && !timer.drain_fire)
+        {
+            self.armed_timer = None;
+            self.scheduled_cache = None;
+        }
+    }
+    /// The part of `afterAgentEnd` that decides whether the goal is only waiting: grows or ends the quiet wait and
+    /// counts replies that did nothing.
+    pub fn settle_turn(
+        &mut self,
+        messages: &[maho_agent::types::AgentMessage],
+        used_tools: bool,
+        (tool_effect, human_input): (bool, bool),
+    ) {
+        let checked_after_ms = self.checked_wait_ms.take();
+        let answered_wake = std::mem::take(&mut self.awaiting_wake_reply);
+        let channel_lost = std::mem::take(&mut self.channel_lost);
+        let new_call = self.record_tool_calls(messages);
+        if human_input || new_call || channel_lost || (checked_after_ms.is_none() && tool_effect) {
+            self.end_quiet_wait();
+        } else if let Some(waited) = checked_after_ms {
+            self.quiet_wait_ms = Some(crate::cache_warm::next_goal_wait_delay_ms(waited));
+        }
+        if self.ended_turn_was_user_initiated || tool_effect || human_input {
+            self.reset_idle_counts();
+            return;
+        }
+        let truncated = crate::last_assistant_message::last_assistant_message(messages)
+            .is_some_and(|message| message.stop_reason == maho_ai::types::StopReason::Length);
+        if !used_tools && !answered_wake && !truncated {
+            self.idle_reply_streak += 1;
+        }
+    }
+    fn record_tool_calls(&mut self, messages: &[maho_agent::types::AgentMessage]) -> bool {
+        let Some(fingerprint) = crate::continuation::tool_call_fingerprint(messages) else {
+            return false;
+        };
+        if self.recent_tool_calls.contains(&fingerprint) {
+            return false;
+        }
+        self.recent_tool_calls.push(fingerprint);
+        if self.recent_tool_calls.len() > crate::continuation::GOAL_TOOL_EFFECT_WINDOW {
+            self.recent_tool_calls.remove(0);
+        }
+        true
     }
     pub fn has_active_wake_sources(&self) -> bool {
         self.wake_sources.values().sum::<f64>() > 0.0
@@ -552,7 +678,10 @@ impl MonitorAwareGoalContinuation {
             self.recent_normalized_output_hashes.clear();
             return;
         }
-        if crate::continuation::normalize_assistant_text(text).is_empty() {
+        // Saying again that the wait goes on is the answer a monitor wake asks for, not a loop.
+        if self.awaiting_wake_reply
+            || crate::continuation::normalize_assistant_text(text).is_empty()
+        {
             return;
         }
         self.recent_normalized_output_hashes
@@ -600,6 +729,12 @@ impl MonitorAwareGoalContinuation {
         self.consecutive_length_recoveries.clear();
         self.recent_normalized_output_hashes.clear();
         self.recent_tool_effects.clear();
+        self.recent_tool_calls.clear();
+        self.reset_idle_counts();
+        self.quiet_wait_ms = None;
+        self.awaiting_wake_reply = false;
+        self.checked_wait_ms = None;
+        self.channel_lost = false;
         self.last_turn_progress = (false, false);
         self.toolless_continuation_streak = 0;
         self.toolless_streak_goal_id = None;
@@ -668,7 +803,11 @@ impl MonitorAwareGoalContinuation {
         if source == "ask-user" {
             self.note_ask_user_wait(count, deadlines, now, idle_timeout_ms);
         }
-        self.wake_sources.insert(source.into(), count);
+        let before = self.wake_sources.insert(source.into(), count);
+        self.channel_lost |= before.is_some_and(|before| count < before);
+        if source == "ask-user" && count <= 0.0 {
+            self.ask_user_wait_wakes = 0;
+        }
         if previous > 0.0 && self.wake_sources.values().sum::<f64>() == 0.0 {
             let kind = self
                 .armed_timer
@@ -681,6 +820,8 @@ impl MonitorAwareGoalContinuation {
             }
             self.toolless_continuation_streak = 0;
             self.toolless_streak_goal_id = None;
+            self.idle_reply_streak = 0;
+            self.quiet_wait_ms = None;
             return WakeSourceChange::Drained;
         }
         if deadline != self.ask_user_deadline_at_ms {
@@ -716,6 +857,122 @@ mod tests {
         monitor.reset_length_recovery_after_clean_stop(Some(&goal), &[message]);
         assert!(!monitor.consecutive_length_recoveries.contains_key("g"));
         assert_eq!(monitor.consecutive_length_recoveries["other"], 1);
+    }
+    fn reply(text: &str) -> Vec<maho_agent::types::AgentMessage> {
+        vec![maho_agent::types::AgentMessage::Llm(
+            maho_ai::types::Message::Assistant(std::sync::Arc::new(
+                maho_ai::providers::faux::faux_assistant_message(text, Default::default()),
+            )),
+        )]
+    }
+    fn call(path: &str) -> Vec<maho_agent::types::AgentMessage> {
+        let mut message = maho_ai::providers::faux::faux_assistant_message("", Default::default());
+        message.content = vec![maho_ai::types::ContentBlock::ToolCall(
+            serde_json::from_value(serde_json::json!({"type":"toolCall","id":"c","name":"read","arguments":{"path":path}})).unwrap(),
+        )];
+        vec![maho_agent::types::AgentMessage::Llm(
+            maho_ai::types::Message::Assistant(std::sync::Arc::new(message)),
+        )]
+    }
+    /// Arms the wait, lets it run out and answers the timed look with `messages`. Returns the wait.
+    fn look(
+        monitor: &mut MonitorAwareGoalContinuation,
+        backstop_seconds: f64,
+        messages: &[maho_agent::types::AgentMessage],
+    ) -> f64 {
+        monitor.rearm_monitor_backstop(&active_goal(), None, 0.0, backstop_seconds, 1000.0, None);
+        let wait = monitor.armed_timer.unwrap().total_ms;
+        assert!(monitor.take_due_continuation(wait, true, false).is_some());
+        monitor.note_wake_admitted(true, true);
+        monitor.settle_turn(messages, messages != reply("waiting"), (false, false));
+        wait
+    }
+    #[test]
+    fn a_wait_whose_looks_find_nothing_grows_until_new_work() {
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.set_wake_source_count("terminal-monitors", 1.0, &[], 0.0, 1000.0);
+        let quiet = reply("waiting");
+        let waits: Vec<f64> = (0..5).map(|_| look(&mut monitor, 270.0, &quiet)).collect();
+        assert_eq!(
+            waits,
+            [
+                270_000.0,
+                3_600_000.0,
+                7_200_000.0,
+                14_400_000.0,
+                14_400_000.0
+            ]
+        );
+        assert_eq!(monitor.idle_reply_streak, 0);
+        // The first new call ends the quiet wait; asking the same thing again does not.
+        look(&mut monitor, 270.0, &call("a"));
+        assert_eq!(look(&mut monitor, 270.0, &call("a")), 270_000.0);
+        assert_eq!(look(&mut monitor, 270.0, &quiet), 3_600_000.0);
+        // Neither does a channel that ended while others stay live keep the long wait.
+        monitor.set_wake_source_count("senpi-task", 1.0, &[], 0.0, 1000.0);
+        monitor.set_wake_source_count("senpi-task", 0.0, &[], 0.0, 1000.0);
+        look(&mut monitor, 270.0, &quiet);
+        assert_eq!(look(&mut monitor, 270.0, &quiet), 270_000.0);
+    }
+    #[test]
+    fn a_wait_with_its_own_period_or_an_unwatched_channel_does_not_grow() {
+        let quiet = reply("waiting");
+        for (source, seconds) in [("terminal-monitors", 600.0), ("senpi-codemode", 270.0)] {
+            let mut monitor = MonitorAwareGoalContinuation::default();
+            monitor.set_wake_source_count(source, 1.0, &[], 0.0, 1000.0);
+            for _ in 0..3 {
+                assert_eq!(look(&mut monitor, seconds, &quiet), seconds * 1000.0);
+            }
+        }
+    }
+    #[test]
+    fn new_work_drops_the_far_recheck_of_a_quiet_wait() {
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.set_wake_source_count("terminal-monitors", 1.0, &[], 0.0, 1000.0);
+        look(&mut monitor, 270.0, &reply("waiting"));
+        monitor.rearm_monitor_backstop(&active_goal(), None, 0.0, 270.0, 1000.0, None);
+        assert_eq!(monitor.armed_timer.unwrap().total_ms, 3_600_000.0);
+        monitor.settle_turn(&call("a"), true, (true, false));
+        assert!(monitor.armed_timer.is_none());
+    }
+    #[test]
+    fn idle_replies_count_only_turns_that_chose_to_do_nothing() {
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        let idle = reply("nothing left");
+        for _ in 0..3 {
+            monitor.settle_turn(&idle, false, (false, false));
+        }
+        assert_eq!(monitor.idle_reply_streak, 3);
+        monitor.settle_turn(&call("a"), true, (false, false));
+        monitor.note_wake_admitted(true, false);
+        monitor.settle_turn(&idle, false, (false, false));
+        assert_eq!(monitor.idle_reply_streak, 3);
+        monitor.settle_turn(&call("b"), true, (true, false));
+        assert_eq!(monitor.idle_reply_streak, 0);
+    }
+    #[test]
+    fn replies_to_a_monitor_wake_are_not_repeated_output() {
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.note_wake_admitted(true, true);
+        monitor.record_assistant_output("Still waiting: CI", false);
+        assert!(monitor.recent_normalized_output_hashes.is_empty());
+    }
+    #[test]
+    fn only_a_lone_question_counts_its_wakes_until_answered() {
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.set_wake_source_count("ask-user", 1.0, &[], 0.0, 1000.0);
+        monitor.set_wake_source_count("senpi-task", 1.0, &[], 0.0, 1000.0);
+        assert_eq!(monitor.note_ask_user_wake(), 0);
+        monitor.set_wake_source_count("senpi-task", 0.0, &[], 0.0, 1000.0);
+        assert_eq!(
+            (1..=3)
+                .map(|_| monitor.note_ask_user_wake())
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        monitor.set_wake_source_count("ask-user", 0.0, &[], 0.0, 1000.0);
+        assert_eq!(monitor.note_ask_user_wake(), 0);
+        assert_eq!(monitor.ask_user_wait_wakes, 0);
     }
     #[test]
     fn stall_content_emits_machine_event_and_wraps_selected_prompt() {
