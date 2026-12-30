@@ -66,6 +66,7 @@ pub mod secret_redaction;
 pub mod server_fallback_receipt;
 pub mod siwc_errors;
 pub mod sleep;
+pub(crate) mod sse_framing;
 pub mod stop_details;
 pub mod text;
 pub mod tool_argument_validator;

@@ -386,10 +386,74 @@ fn http_error(status: u16, headers: &HeaderMap, body: &str) -> OpenAiCompletions
     error
 }
 
+#[derive(Default)]
+struct SseLineDecoder {
+    buffer: Vec<u8>,
+    pos: usize,
+    search_from: usize,
+    pending: String,
+}
+
+enum SseLineStep {
+    Event(Result<Value, OpenAiCompletionsError>),
+    Done,
+    NeedMore,
+}
+
+impl SseLineDecoder {
+    fn push_chunk(&mut self, chunk: &[u8]) {
+        self.buffer.extend_from_slice(chunk);
+    }
+
+    fn next_step(&mut self) -> SseLineStep {
+        // PERF-DIVERGENCE(senpi openai-completions.ts): upstream scans from byte 0 per chunk and drains per line; this port advances a read cursor, resumes `\n` scans from `search_from`, and drains the consumed prefix once when a chunk is exhausted. Events and EOF handling are identical.
+        while let Some(index) = crate::utils::sse_framing::find_lf(&self.buffer, self.search_from) {
+            let line = String::from_utf8_lossy(&self.buffer[self.pos..index]);
+            let line = line.trim_end_matches('\r');
+            let emit = if line.is_empty() {
+                if self.pending.is_empty() {
+                    None
+                } else {
+                    Some(std::mem::take(&mut self.pending))
+                }
+            } else {
+                if let Some(rest) = line.strip_prefix("data:") {
+                    if !self.pending.is_empty() {
+                        self.pending.push('\n');
+                    }
+                    self.pending.push_str(rest.trim_start());
+                }
+                None
+            };
+            self.pos = index + 1;
+            self.search_from = self.pos;
+            if let Some(data) = emit {
+                if data == "[DONE]" {
+                    return SseLineStep::Done;
+                }
+                return SseLineStep::Event(parse_chunk(&data));
+            }
+        }
+        if self.pos > 0 {
+            self.buffer.drain(..self.pos);
+            self.pos = 0;
+        }
+        self.search_from = self.buffer.len();
+        SseLineStep::NeedMore
+    }
+
+    fn finish(&mut self) -> Option<Result<Value, OpenAiCompletionsError>> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let data = std::mem::take(&mut self.pending);
+        Some(parse_chunk(&data))
+    }
+}
+
 struct SseState {
     response: crate::utils::http_client::HttpResponse,
-    buffer: Vec<u8>,
-    pending: String,
+    decoder: SseLineDecoder,
     done: bool,
     failed: bool,
 }
@@ -400,8 +464,7 @@ fn sse_chunks(
     futures::stream::unfold(
         SseState {
             response,
-            buffer: Vec::new(),
-            pending: String::new(),
+            decoder: SseLineDecoder::default(),
             done: false,
             failed: false,
         },
@@ -410,41 +473,19 @@ fn sse_chunks(
                 return None;
             }
             loop {
-                if let Some(index) = state.buffer.iter().position(|byte| *byte == b'\n') {
-                    let line: Vec<u8> = state.buffer.drain(..=index).collect();
-                    let line = String::from_utf8_lossy(&line[..line.len() - 1])
-                        .trim_end_matches('\r')
-                        .to_owned();
-                    if line.is_empty() {
-                        if state.pending.is_empty() {
-                            continue;
-                        }
-                        let data = std::mem::take(&mut state.pending);
-                        if data == "[DONE]" {
-                            return None;
-                        }
-                        return Some((parse_chunk(&data), state));
-                    }
-                    if let Some(rest) = line.strip_prefix("data:") {
-                        if !state.pending.is_empty() {
-                            state.pending.push('\n');
-                        }
-                        state.pending.push_str(rest.trim_start());
-                    }
-                    continue;
+                match state.decoder.next_step() {
+                    SseLineStep::Event(item) => return Some((item, state)),
+                    SseLineStep::Done => return None,
+                    SseLineStep::NeedMore => {}
                 }
                 if state.failed {
                     return None;
                 }
                 match state.response.chunk().await {
-                    Ok(Some(chunk)) => state.buffer.extend_from_slice(&chunk),
+                    Ok(Some(chunk)) => state.decoder.push_chunk(&chunk),
                     Ok(None) => {
                         state.failed = true;
-                        if state.pending.is_empty() {
-                            return None;
-                        }
-                        let data = std::mem::take(&mut state.pending);
-                        return Some((parse_chunk(&data), state));
+                        return state.decoder.finish().map(|item| (item, state));
                     }
                     Err(error) => {
                         state.failed = true;
@@ -3724,5 +3765,103 @@ mod audit_compat_tests {
             }
             assert_eq!(params["min_p"], json!(0.1), "{id}");
         }
+    }
+
+    #[test]
+    fn sse_line_decoder_trickle_utf8_crlf_and_done() {
+        let wire = concat!(
+            "data: {\"n\":1,\"t\":\"\u{e9}\"}\n\n",
+            "data: {\"n\":2,\r\ndata: \"t\":\"\u{d55c}\u{ae00}\u{1f600}\"}\r\n\r\n",
+            ": comment ignored\n\n",
+            "data: {\"n\":3}\n\r\n",
+            "data: [DONE]\r\n\r\n",
+            "data: {\"n\":999}\n\n",
+        );
+        let expected = vec![
+            json!({"n": 1, "t": "\u{e9}"}),
+            json!({"n": 2, "t": "\u{d55c}\u{ae00}\u{1f600}"}),
+            json!({"n": 3}),
+        ];
+        for chunk_len in [1usize, 2, 3, 64] {
+            let mut decoder = SseLineDecoder::default();
+            let mut events = Vec::new();
+            let mut done = false;
+            for chunk in wire.as_bytes().chunks(chunk_len) {
+                decoder.push_chunk(chunk);
+                loop {
+                    match decoder.next_step() {
+                        SseLineStep::Event(Ok(val)) => events.push(val),
+                        SseLineStep::Event(Err(e)) => panic!("unexpected error: {e}"),
+                        SseLineStep::Done => {
+                            done = true;
+                            break;
+                        }
+                        SseLineStep::NeedMore => break,
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+            assert!(done, "chunk_len={chunk_len}");
+            assert_eq!(events, expected, "chunk_len={chunk_len}");
+        }
+    }
+
+    #[test]
+    fn sse_line_decoder_12k_single_chunk_burst() {
+        let mut wire = String::with_capacity(12_000 * 32);
+        for i in 0..12_000 {
+            use std::fmt::Write;
+            let _ = writeln!(wire, "data: {{\"i\":{i}}}\n");
+        }
+        wire.push_str("data: [DONE]\n\n");
+
+        let mut decoder = SseLineDecoder::default();
+        decoder.push_chunk(wire.as_bytes());
+        let mut count = 0usize;
+        let mut done = false;
+        loop {
+            match decoder.next_step() {
+                SseLineStep::Event(Ok(val)) => {
+                    assert_eq!(val["i"], json!(count));
+                    count += 1;
+                }
+                SseLineStep::Event(Err(e)) => panic!("unexpected error: {e}"),
+                SseLineStep::Done => {
+                    done = true;
+                    break;
+                }
+                SseLineStep::NeedMore => break,
+            }
+        }
+        assert!(done);
+        assert_eq!(count, 12_000);
+    }
+
+    #[test]
+    fn sse_line_decoder_truncated_mid_frame_and_eof_flush() {
+        // 1) Trailing complete data line without blank line flushes at EOF.
+        let mut decoder = SseLineDecoder::default();
+        decoder.push_chunk(b"data: {\"ok\":1}\n");
+        assert!(matches!(decoder.next_step(), SseLineStep::NeedMore));
+        let flushed = decoder
+            .finish()
+            .expect("flushed eof item")
+            .expect("valid json");
+        assert_eq!(flushed, json!({"ok": 1}));
+        assert!(decoder.finish().is_none());
+
+        // 2) Truncated mid-line without `\n` yields no event at EOF.
+        let mut decoder = SseLineDecoder::default();
+        decoder.push_chunk(b"data: {\"ok\":1}");
+        assert!(matches!(decoder.next_step(), SseLineStep::NeedMore));
+        assert!(decoder.finish().is_none());
+
+        // 3) Truncated JSON line terminated with `\n` surfaces protocol error at EOF.
+        let mut decoder = SseLineDecoder::default();
+        decoder.push_chunk(b"data: {\"ok\":\n");
+        assert!(matches!(decoder.next_step(), SseLineStep::NeedMore));
+        assert!(matches!(decoder.finish(), Some(Err(_))));
     }
 }
