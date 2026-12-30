@@ -62,15 +62,31 @@ struct RuntimeAuth {
 /// the lock across an OAuth exchange (the refresh runs the exchange before calling it).
 struct AuthStorageCredentialStore {
     credentials: Arc<crate::auth_storage::AuthStorage>,
-    auth_path: Option<PathBuf>,
+    normalized_auth_path: Option<String>,
 }
 
 impl AuthStorageCredentialStore {
+    fn new(credentials: Arc<crate::auth_storage::AuthStorage>, auth_path: Option<PathBuf>) -> Self {
+        let normalized_auth_path = auth_path.map(|path| {
+            crate::paths::normalize_path(
+                &path.to_string_lossy(),
+                &crate::paths::PathInputOptions::default(),
+            )
+        });
+        Self {
+            credentials,
+            normalized_auth_path,
+        }
+    }
+
     fn raw(&self, provider_id: &str) -> Option<serde_json::Value> {
-        self.auth_path
-            .as_ref()
+        // PERF-DIVERGENCE(packages/coding-agent/src/core/auth-storage.ts): pre-normalize
+        // `auth_path` once on store construction and query the stat-validated `auth.json` cache
+        // so batch availability refreshes avoid repeated path normalization and disk re-parses.
+        self.normalized_auth_path
+            .as_deref()
             .and_then(|path| {
-                crate::auth_storage::read_stored_credential(provider_id, &path.to_string_lossy())
+                crate::auth_storage::read_stored_credential_normalized(provider_id, path)
             })
             .or_else(|| self.credentials.get(provider_id))
     }
@@ -106,10 +122,9 @@ impl CredentialStore for AuthStorageCredentialStore {
         use maho_ai::auth::oauth_refresh::RefreshError;
         let signal = operation_signal(options.and_then(|options| options.signal));
         let auth_path = self
-            .auth_path
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned())
-            .or_else(|| self.credentials.storage_path().map(str::to_owned));
+            .normalized_auth_path
+            .as_deref()
+            .or_else(|| self.credentials.storage_path());
         let Some(auth_path) = auth_path else {
             let lock = self.credentials.refresh_lock(provider_id, slot_name);
             let _guard = maho_ai::utils::abort::race_with_abort_signal(lock.lock(), &signal)
@@ -117,7 +132,7 @@ impl CredentialStore for AuthStorageCredentialStore {
                 .map_err(|reason| RefreshError::Aborted(reason.to_string()))?;
             return operation(signal).await;
         };
-        let path = crate::lockfile_policy::refresh_lock_path(&auth_path, provider_id, slot_name);
+        let path = crate::lockfile_policy::refresh_lock_path(auth_path, provider_id, slot_name);
         let acquire = crate::lockfile_policy::acquire_lock_async(&path, 35_000);
         let _guard = maho_ai::utils::abort::race_with_abort_signal(acquire, &signal)
             .await
@@ -153,14 +168,10 @@ impl CredentialStore for AuthStorageCredentialStore {
                         .any(|account| account.get("key").is_some_and(serde_json::Value::is_object))
                 })
         {
-            let auth_path = self
-                .auth_path
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned());
             let mut resolved = crate::auth_credential_values::resolve_stored_credential(
                 raw,
                 provider_id,
-                auth_path.as_deref(),
+                self.normalized_auth_path.as_deref(),
             )
             .await
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -218,17 +229,13 @@ impl CredentialStore for AuthStorageCredentialStore {
         }
         let raw = self.raw(provider_id);
         check_abort(&options)?;
-        let auth_path = self
-            .auth_path
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned());
-        let flat_path = auth_path.clone();
+        let flat_path = self.normalized_auth_path.clone();
         let provider = provider_id.to_owned();
         crate::auth_credential_values::resolve_stored_slot(
             raw,
             provider_id,
             slot_name,
-            auth_path.as_deref(),
+            self.normalized_auth_path.as_deref(),
             |flat| async move {
                 crate::auth_credential_values::resolve_stored_credential(
                     flat,
@@ -801,10 +808,10 @@ impl ModelRuntime {
                 )
             },
         ));
-        let store: Arc<dyn CredentialStore> = Arc::new(AuthStorageCredentialStore {
-            credentials: credentials.clone(),
-            auth_path: options.auth_path,
-        });
+        let store: Arc<dyn CredentialStore> = Arc::new(AuthStorageCredentialStore::new(
+            credentials.clone(),
+            options.auth_path,
+        ));
         let auth = RuntimeAuth {
             config: config.clone(),
             extensions: extensions.clone(),
@@ -3058,11 +3065,13 @@ mod tests {
     async fn file_credential_stores_serialize_same_slot_refreshes() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("auth.json");
-        let make_store = || AuthStorageCredentialStore {
-            credentials: Arc::new(crate::auth_storage::AuthStorage::create(
-                &path.to_string_lossy(),
-            )),
-            auth_path: Some(path.clone()),
+        let make_store = || {
+            AuthStorageCredentialStore::new(
+                Arc::new(crate::auth_storage::AuthStorage::create(
+                    &path.to_string_lossy(),
+                )),
+                Some(path.clone()),
+            )
         };
         let first_store = make_store();
         let second_store = make_store();
@@ -3107,14 +3116,8 @@ mod tests {
         let credentials = Arc::new(crate::auth_storage::AuthStorage::in_memory(
             serde_json::Map::new(),
         ));
-        let first_store = AuthStorageCredentialStore {
-            credentials: credentials.clone(),
-            auth_path: None,
-        };
-        let second_store = AuthStorageCredentialStore {
-            credentials,
-            auth_path: None,
-        };
+        let first_store = AuthStorageCredentialStore::new(credentials.clone(), None);
+        let second_store = AuthStorageCredentialStore::new(credentials, None);
         let (entered, started) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         let first = first_store.with_refresh_lock(
@@ -3169,10 +3172,7 @@ mod tests {
         credentials
             .set("p", Some(serde_json::json!({"type":"api_key","key":"old"})))
             .expect("seed");
-        let store = AuthStorageCredentialStore {
-            credentials,
-            auth_path: None,
-        };
+        let store = AuthStorageCredentialStore::new(credentials, None);
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let deletion = store.modify_or_delete(
@@ -3309,10 +3309,7 @@ mod tests {
         let credentials = Arc::new(crate::auth_storage::AuthStorage::in_memory(
             serde_json::Map::from_iter([("p".to_owned(), raw.clone())]),
         ));
-        let store = AuthStorageCredentialStore {
-            credentials,
-            auth_path: None,
-        };
+        let store = AuthStorageCredentialStore::new(credentials, None);
         let credential = store
             .read("p", None)
             .await
