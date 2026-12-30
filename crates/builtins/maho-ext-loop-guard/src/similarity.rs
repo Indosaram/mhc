@@ -1,27 +1,82 @@
-use std::collections::BTreeMap;
-pub type BigramCounts = BTreeMap<[u16; 2], u32>;
-pub fn bigram_counts(text: &str) -> BigramCounts {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let mut counts = BigramCounts::new();
-    for pair in units.windows(2) {
-        *counts.entry([pair[0], pair[1]]).or_default() += 1;
-    }
-    counts
+use std::cmp::Ordering;
+
+// PERF-DIVERGENCE(loop-guard similarity.ts): upstream builds a Map<string, number> of UTF-16
+// bigrams; we sort and run-length encode UTF-16 bigram pairs in a Vec and merge-join them in
+// linear time. Bigram counts and Dice similarity scores are bit-for-bit identical.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BigramCounts {
+    counts: Vec<([u16; 2], u32)>,
+    total: u32,
 }
+
+impl BigramCounts {
+    pub fn values(&self) -> impl Iterator<Item = &u32> {
+        self.counts.iter().map(|(_, count)| count)
+    }
+
+    pub const fn total(&self) -> u32 {
+        self.total
+    }
+}
+
+pub fn bigram_counts(text: &str) -> BigramCounts {
+    let mut units = text.encode_utf16();
+    let Some(mut prev) = units.next() else {
+        return BigramCounts::default();
+    };
+    let mut bigrams = Vec::with_capacity(text.len().saturating_sub(1));
+    for unit in units {
+        bigrams.push([prev, unit]);
+        prev = unit;
+    }
+    if bigrams.is_empty() {
+        return BigramCounts::default();
+    }
+    let total = u32::try_from(bigrams.len()).unwrap_or(u32::MAX);
+    bigrams.sort_unstable();
+    let mut counts = Vec::with_capacity(bigrams.len().min(256));
+    let mut iter = bigrams.into_iter();
+    if let Some(mut current) = iter.next() {
+        let mut run = 1_u32;
+        for gram in iter {
+            if gram == current {
+                run += 1;
+            } else {
+                counts.push((current, run));
+                current = gram;
+                run = 1;
+            }
+        }
+        counts.push((current, run));
+    }
+    BigramCounts { counts, total }
+}
+
 pub fn dice_similarity(a: &BigramCounts, b: &BigramCounts) -> f64 {
-    let total_a: u32 = a.values().sum();
-    let total_b: u32 = b.values().sum();
+    let total_a = a.total;
+    let total_b = b.total;
     if total_a == 0 && total_b == 0 {
         return 1.0;
     }
     if total_a == 0 || total_b == 0 {
         return 0.0;
     }
-    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    let intersection: u32 = small
-        .iter()
-        .map(|(gram, count)| (*count).min(large.get(gram).copied().unwrap_or(0)))
-        .sum();
+    let mut i = 0_usize;
+    let mut j = 0_usize;
+    let mut intersection = 0_u32;
+    while i < a.counts.len() && j < b.counts.len() {
+        let (ga, ca) = a.counts[i];
+        let (gb, cb) = b.counts[j];
+        match ga.cmp(&gb) {
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+            Ordering::Equal => {
+                intersection += ca.min(cb);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
     2.0 * f64::from(intersection) / (f64::from(total_a) + f64::from(total_b))
 }
 pub fn mean_adjacent_similarity(args: &[String]) -> f64 {
