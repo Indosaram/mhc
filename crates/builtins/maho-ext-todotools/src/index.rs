@@ -1,4 +1,8 @@
 use crate::todo_types::{TodoAsk, TodoPhase, TodoState};
+use maho_ext_prompt_preset::{
+    active_preset::resolve_active_preset_name,
+    contract::{HandoffCueKind, preset_handoff_cue_kind, preset_owns_todo_rules},
+};
 use serde_json::Value;
 pub struct NativeTodotoolsExtension {
     pub actions: std::sync::Arc<dyn maho_ext_api::ExtensionActions>,
@@ -13,7 +17,7 @@ struct NativeTodoAccessors {
     session: std::sync::Mutex<Option<std::sync::Arc<dyn maho_ext_api::SessionManager>>>,
     phases: std::sync::Mutex<Vec<TodoPhase>>,
     ask: std::sync::Mutex<Option<TodoAsk>>,
-    surface: std::sync::Mutex<maho_ext_api::PromptSurface>,
+    handoff_cue: std::sync::atomic::AtomicBool,
     ui: std::sync::Mutex<Option<std::sync::Arc<dyn maho_ext_api::ExtensionUi>>>,
     widget_sender:
         tokio::sync::mpsc::UnboundedSender<maho_interactive::interactive_extension_ui::UiRequest>,
@@ -69,11 +73,8 @@ impl crate::tools_todo::TodoAccessors for NativeTodoAccessors {
             })
             .unwrap_or_default()
     }
-    fn prompt_surface(&self) -> maho_ext_api::PromptSurface {
-        *self
-            .surface
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn handoff_cue(&self) -> bool {
+        self.handoff_cue.load(std::sync::atomic::Ordering::Acquire)
     }
     fn sync_widget(
         &self,
@@ -108,7 +109,7 @@ impl maho_ext_api::Extension for NativeTodotoolsExtension {
             session: Default::default(),
             phases: Default::default(),
             ask: Default::default(),
-            surface: Default::default(),
+            handoff_cue: std::sync::atomic::AtomicBool::new(true),
             ui: Default::default(),
             widget_sender: self.widget_sender.clone(),
         });
@@ -144,11 +145,13 @@ impl maho_ext_api::Extension for NativeTodotoolsExtension {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) =
                             Some(ctx.session_manager.clone());
-                        *captured
-                            .surface
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            ctx.get_system_prompt_options().surface;
+                        captured.handoff_cue.store(
+                            ctx.get_system_prompt_options().surface
+                                != maho_ext_api::PromptSurface::Chat
+                                && preset_handoff_cue_kind(resolve_active_preset_name(ctx, None))
+                                    != HandoffCueKind::None,
+                            std::sync::atomic::Ordering::Release,
+                        );
                         Ok(maho_ext_api::EventResult::None)
                     })
                 }),
@@ -277,7 +280,15 @@ pub fn register_state_hooks(
 pub fn register_prompt_hook(api: &mut maho_ext_api::ExtensionApi) {
     api.on_with_options(
         maho_ext_api::EventKind::BeforeAgentStart,
-        std::sync::Arc::new(|event, _ctx| Box::pin(async move { Ok(prompt_hook_result(event)) })),
+        std::sync::Arc::new(|event, ctx| {
+            Box::pin(async move {
+                // A preset whose core states the todo rules gets no second copy of them (senpi#7101).
+                if preset_owns_todo_rules(resolve_active_preset_name(ctx, None)) {
+                    return Ok(maho_ext_api::EventResult::None);
+                }
+                Ok(prompt_hook_result(event))
+            })
+        }),
         maho_ext_api::ExtensionHandlerOptions {
             preview_safe: true,
             ..Default::default()
@@ -332,7 +343,13 @@ pub fn register_first_turn_hooks(api: &mut maho_ext_api::ExtensionApi) {
                         &home,
                         ctx.is_project_trusted(),
                     )
-                    .get_todo_first_turn_plan();
+                    .get_todo_first_turn_plan(
+                        if preset_owns_todo_rules(resolve_active_preset_name(ctx, None)) {
+                            "off"
+                        } else {
+                            "force"
+                        },
+                    );
                     let todo_active = runtime
                         .session_actions()
                         .and_then(|actions| actions.get_active_tools())
@@ -644,7 +661,7 @@ mod tests {
             session: std::sync::Mutex::new(Some(session.clone())),
             phases: Default::default(),
             ask: Default::default(),
-            surface: Default::default(),
+            handoff_cue: std::sync::atomic::AtomicBool::new(true),
             ui: Default::default(),
             widget_sender: tokio::sync::mpsc::unbounded_channel().0,
         };
@@ -688,7 +705,7 @@ mod tests {
             session: std::sync::Mutex::new(Some(session.clone())),
             phases: Default::default(),
             ask: Default::default(),
-            surface: Default::default(),
+            handoff_cue: std::sync::atomic::AtomicBool::new(true),
             ui: Default::default(),
             widget_sender: tokio::sync::mpsc::unbounded_channel().0,
         };

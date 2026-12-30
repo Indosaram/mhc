@@ -61,7 +61,7 @@ use maho_core::dynamic_prompt::{
     build::{
         BuildDynamicSystemPromptOptions, DynamicPromptCoreContext, build_dynamic_system_prompt,
     },
-    handoff::{CHAT_FINAL_MESSAGE, HandoffSectionOptions, build_handoff_section},
+    handoff::{BriefUpdates, CHAT_FINAL_MESSAGE, HandoffSectionOptions, build_handoff_section},
     tool_categorization::get_tools_prompt_display,
     verification::{APP_UNRUN_CHECK_RULE, build_test_discipline_section_for_sections},
     workstation::WorkstationDialect,
@@ -165,8 +165,9 @@ Say what you mean: when a literal phrase is available, use it instead of metapho
         },
         a6 = context.tool_section,
         a7 = build_handoff_section(HandoffSectionOptions {
+            language_rule_stated_elsewhere: false,
             turn_end_rule_stated_elsewhere: true,
-            brief_updates_between_handoffs: true,
+            brief_updates_between_handoffs: BriefUpdates::EveryWave,
             surface: context.surface,
             shared_sections: context.shared_sections,
         }),

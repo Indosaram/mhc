@@ -31,6 +31,38 @@ pub fn chat_replies_section() -> String {
 
 pub const CHAT_FINAL_MESSAGE: &str = "The final message is the answer itself";
 
+/// The label half of the handoff language rule, for a block whose core states the reply language itself.
+const HANDOFF_LABEL_RULE: &str = "Labels Ask, wanted, For you, Now, Next: exactly as written; Now/Next repeat todo labels verbatim.";
+const FULL_HANDOFF_LABEL_RULE: &str = "Keep the labels Ask, wanted, For you, Now, and Next exactly as written, with Now and Next repeating the todo labels verbatim.";
+
+/// `REPLY_LANGUAGE_RULE[terminalOrApp(surface)]`: the reply-language half, stated in a core's Style section so it
+/// covers every reply (senpi#7113). Chat states the language in `CHAT_REPLY_RULE`.
+pub fn reply_language_rule(surface: PromptSurface) -> &'static str {
+    match surface {
+        PromptSurface::Terminal | PromptSurface::Chat => {
+            "Write every reply in the user's language (the one their instructions name, else the one they write in), the routing line, handoff slots, and todo labels included; only the handoff labels stay as written."
+        }
+        PromptSurface::App => {
+            "Write every reply in the user's language (the one their instructions name, else the one they write in), handoff slots and todo labels included; only the handoff labels stay as written."
+        }
+    }
+}
+
+const ON_CHANGE_UPDATE_RULE: &str = "Between handoffs, write one line when a finding changes the picture or you launch something slow.";
+
+/// How much the model reports between handoffs (`briefUpdatesBetweenHandoffs`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BriefUpdates {
+    /// Work without narration.
+    #[default]
+    Quiet,
+    /// One line after each tool wave that changes what the model knows. The Claude Fable 5.1 and 5.2 presets
+    /// under-report during long tool chains by default (senpi#2681).
+    EveryWave,
+    /// One line only when a finding changes the picture or something slow starts (Claude Opus 5.6, senpi#9393).
+    OnChange,
+}
+
 /// `HandoffSectionOptions`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HandoffSectionOptions {
@@ -38,12 +70,10 @@ pub struct HandoffSectionOptions {
     /// so the block drops its own "a Next with nothing after it is a defect" clause instead of
     /// stating that rule twice.
     pub turn_end_rule_stated_elsewhere: bool,
-    /// The model under-reports during long tool chains by default (Claude Fable 5.1 guide, "Ask for
-    /// user-facing progress updates": remove narration-suppressing lines, then say when user-facing
-    /// text is wanted and what each update contains), so the quiet-between-handoffs sentence becomes
-    /// a brief-update instruction naming the moment and the shape. Rendered only by the Claude Fable
-    /// 5.1 preset (senpi#2681).
-    pub brief_updates_between_handoffs: bool,
+    /// The caller's core states the reply language in its Style section (`reply_language_rule`), so the block keeps
+    /// only the label half of its language rule.
+    pub language_rule_stated_elsewhere: bool,
+    pub brief_updates_between_handoffs: BriefUpdates,
     /// The app surface has no routing line, so the block stops referring to one; chat has no block at all.
     pub surface: PromptSurface,
     /// `full` renders the block as worded before the senpi#5335 diet (senpi#5665).
@@ -63,15 +93,22 @@ pub fn build_handoff_section(options: HandoffSectionOptions) -> String {
     } else {
         "The named Next is executed in this same response with tool calls; a Next with nothing after it is a defect."
     };
-    let between_rule = if options.brief_updates_between_handoffs {
-        "Between handoffs: after each tool wave that changes what you know, one line of reply text - what you found, then `Now: [task]. Next: [task].`"
-    } else {
-        "Between handoffs: work without narration."
+    let between_rule = match options.brief_updates_between_handoffs {
+        BriefUpdates::EveryWave => {
+            "Between handoffs: after each tool wave that changes what you know, one line of reply text - what you found, then `Now: [task]. Next: [task].`"
+        }
+        BriefUpdates::OnChange => ON_CHANGE_UPDATE_RULE,
+        BriefUpdates::Quiet => "Between handoffs: work without narration.",
     };
     let (moment, language_rule) = if surface == PromptSurface::App {
         (HANDOFF_MOMENTS_APP, app_handoff_language_rule())
     } else {
         (HANDOFF_MOMENTS_TERMINAL, HANDOFF_LANGUAGE_RULE.to_owned())
+    };
+    let language_rule = if options.language_rule_stated_elsewhere {
+        HANDOFF_LABEL_RULE.to_owned()
+    } else {
+        language_rule
     };
     format!(
         "## Handoff\n\n{moment} First weigh original ask + what user needs now; then one short block:\n\nAsk: [the user's original request] - wanted: [the outcome they asked for]. For you: [what they need to know now - ledger N/M done, findings, blockers]. Now: [the todo task in progress]. Next: [the next open task].\n\n{language_rule} {next_rule} {between_rule}"
@@ -85,10 +122,12 @@ fn build_full_handoff_section(options: HandoffSectionOptions) -> String {
     } else {
         "The Next you name is executed in this same response with tool calls; a Next with nothing after it is a defect."
     };
-    let between_rule = if options.brief_updates_between_handoffs {
-        "Between handoffs, after each tool wave that changes what you know, write one line of reply text: what you found, then `Now: [task]. Next: [task].`"
-    } else {
-        "Between handoffs, work without narration."
+    let between_rule = match options.brief_updates_between_handoffs {
+        BriefUpdates::EveryWave => {
+            "Between handoffs, after each tool wave that changes what you know, write one line of reply text: what you found, then `Now: [task]. Next: [task].`"
+        }
+        BriefUpdates::OnChange => ON_CHANGE_UPDATE_RULE,
+        BriefUpdates::Quiet => "Between handoffs, work without narration.",
     };
     let (moment, language_rule) = if surface == PromptSurface::App {
         (FULL_HANDOFF_MOMENTS_APP, full_app_handoff_language_rule())
@@ -97,6 +136,11 @@ fn build_full_handoff_section(options: HandoffSectionOptions) -> String {
             FULL_HANDOFF_MOMENTS_TERMINAL,
             FULL_HANDOFF_LANGUAGE_RULE.to_owned(),
         )
+    };
+    let language_rule = if options.language_rule_stated_elsewhere {
+        FULL_HANDOFF_LABEL_RULE.to_owned()
+    } else {
+        language_rule
     };
     format!(
         "## Handoff\n\n{moment} Before writing one, weigh what the user originally asked for and what they would want to know right now; then state it in one short block:\n\nAsk: [the user's original request] - wanted: [the outcome they asked for]. For you: [what they need to know now - ledger N/M done, findings, blockers]. Now: [the todo task in progress]. Next: [the next open task].\n\n{language_rule} {next_rule} {between_rule}"
@@ -141,7 +185,7 @@ mod tests {
     fn brief_updates_between_handoffs_is_opt_in() {
         let quiet = build_handoff_section(HandoffSectionOptions::default());
         let brief = build_handoff_section(HandoffSectionOptions {
-            brief_updates_between_handoffs: true,
+            brief_updates_between_handoffs: BriefUpdates::EveryWave,
             ..Default::default()
         });
         assert_ne!(quiet, brief);
@@ -149,5 +193,12 @@ mod tests {
         assert_eq!(quiet.matches("Between handoffs").count(), 1);
         assert!(!quiet.contains("Now: [task]. Next: [task]."));
         assert!(brief.contains("`Now: [task]. Next: [task].`"));
+        let on_change = build_handoff_section(HandoffSectionOptions {
+            brief_updates_between_handoffs: BriefUpdates::OnChange,
+            ..Default::default()
+        });
+        assert_eq!(on_change.matches("Between handoffs").count(), 1);
+        assert_ne!(on_change, brief);
+        assert_ne!(on_change, quiet);
     }
 }

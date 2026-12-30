@@ -38,6 +38,9 @@ pub fn resolve_preset(
         PromptPresetName::ClaudeFable51 => {
             crate::claude_fable_5_1::build_claude_fable51_prompt(options)
         }
+        PromptPresetName::ClaudeOpus56 => {
+            crate::claude_opus_5_6::build_claude_opus56_prompt(options)
+        }
         PromptPresetName::ClaudeOpus55 => {
             crate::claude_opus_5_5::build_claude_opus55_prompt(options)
         }

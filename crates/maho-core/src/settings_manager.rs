@@ -1116,8 +1116,8 @@ impl SettingsManager {
     }
 
     /// senpi `getTodoFirstTurnPlan`: `remind` and `off` are honored; anything else is `force`.
-    pub fn get_todo_first_turn_plan(&self) -> &'static str {
-        todo_first_turn_plan(&self.settings)
+    pub fn get_todo_first_turn_plan(&self, preset_default: &'static str) -> &'static str {
+        todo_first_turn_plan(&self.settings, preset_default)
     }
 
     /// senpi `getAskUserSettings`.
@@ -2390,9 +2390,12 @@ fn persist_state(storage: &dyn SettingsStorage, mutate: &dyn Fn(&mut Settings)) 
 }
 
 /// senpi `SettingsManager.migrateSettings`: rewrite old settings shapes to the current ones.
-/// senpi `getTodoFirstTurnPlan` over merged settings: `remind` and `off` are honored; anything
-/// else is `force`.
-pub(crate) fn todo_first_turn_plan(settings: &Settings) -> &'static str {
+/// senpi `getTodoFirstTurnPlan` over merged settings: a value the user set is honored; anything else is the
+/// default of the active prompt preset.
+pub(crate) fn todo_first_turn_plan(
+    settings: &Settings,
+    preset_default: &'static str,
+) -> &'static str {
     match settings
         .get("todo")
         .and_then(|todo| todo.get("firstTurnPlan"))
@@ -2400,7 +2403,8 @@ pub(crate) fn todo_first_turn_plan(settings: &Settings) -> &'static str {
     {
         Some("remind") => "remind",
         Some("off") => "off",
-        _ => "force",
+        Some("force") => "force",
+        _ => preset_default,
     }
 }
 

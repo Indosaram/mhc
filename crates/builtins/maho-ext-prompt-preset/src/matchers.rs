@@ -223,6 +223,7 @@ static CLAUDE_FABLE_52_PATTERN: LazyLock<Regex> =
 pub const CLAUDE_FABLE_51_MARKERS: &[&str] =
     &["fable-5-1", "fable-5.1", "mythos-5-1", "mythos-5.1"];
 pub const CLAUDE_FABLE_5_MARKERS: &[&str] = &["fable-5", "mythos-5"];
+pub const CLAUDE_OPUS_56_MARKERS: &[&str] = &["opus-5-6", "opus-5.6"];
 pub const CLAUDE_OPUS_55_MARKERS: &[&str] = &["opus-5-5", "opus-5.5"];
 pub const CLAUDE_SONNET_55_MARKERS: &[&str] = &["sonnet-5-5", "sonnet-5.5"];
 pub const CLAUDE_HAIKU_55_MARKERS: &[&str] = &["haiku-5-5", "haiku-5.5"];
@@ -240,6 +241,9 @@ pub fn is_claude_fable51_model(model_id: &str) -> bool {
 }
 pub fn is_claude_fable5_model(model_id: &str) -> bool {
     has_marker(model_id, CLAUDE_FABLE_5_MARKERS)
+}
+pub fn is_claude_opus56_model(model_id: &str) -> bool {
+    has_marker(model_id, CLAUDE_OPUS_56_MARKERS)
 }
 pub fn is_claude_opus55_model(model_id: &str) -> bool {
     has_marker(model_id, CLAUDE_OPUS_55_MARKERS)

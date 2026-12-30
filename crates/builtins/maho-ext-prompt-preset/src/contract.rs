@@ -170,7 +170,10 @@ pub fn resolve_preset_name(model: ContractModel<'_>) -> Option<PromptPresetName>
     if any_marker(id, &["fable-5", "mythos-5"]) {
         return Some(P::ClaudeFable5);
     }
-    // The dotted release must resolve before the generic opus-5 substring.
+    // The dotted releases must resolve before the generic opus-5 substring.
+    if any_marker(id, &["opus-5-6", "opus-5.6"]) {
+        return Some(P::ClaudeOpus56);
+    }
     if any_marker(id, &["opus-5-5", "opus-5.5"]) {
         return Some(P::ClaudeOpus55);
     }
@@ -232,6 +235,7 @@ const FULL_SHARED_SECTION_PRESETS: &[PromptPresetName] = {
         P::ClaudeFable5,
         P::ClaudeFable51,
         P::ClaudeFable52,
+        P::ClaudeOpus56,
         P::ClaudeOpus55,
         P::ClaudeOpus5,
         P::ClaudeOpus48,
@@ -250,8 +254,8 @@ pub fn preset_shared_sections(name: Option<PromptPresetName>) -> SharedSections 
 }
 
 /// The handoff block a preset's prompt defines, so the todo tool's cue can name that block in the prompt's own
-/// words (senpi#6977): the GPT block presets render the outcome-first block, gpt-6.3 and gpt-6.2 render no handoff block on
-/// any surface, and every other preset (and the default dynamic prompt) renders the Ask / For you / Now / Next block.
+/// words (senpi#6977): the GPT block presets render the outcome-first block, gpt-6.3, gpt-6.2 and
+/// deepseek-v4-1-flash render no handoff block on any surface, and every other preset (and the default dynamic prompt) renders the Ask / For you / Now / Next block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandoffCueKind {
     Default,
@@ -263,9 +267,20 @@ pub fn preset_handoff_cue_kind(name: Option<PromptPresetName>) -> HandoffCueKind
     use PromptPresetName as P;
     match name {
         Some(P::Gpt55 | P::Gpt56 | P::Gpt6Astra) => HandoffCueKind::GptBlock,
-        Some(P::Gpt63 | P::Gpt62) => HandoffCueKind::None,
+        Some(P::Gpt63 | P::Gpt62 | P::DeepseekV41Flash) => HandoffCueKind::None,
         _ => HandoffCueKind::Default,
     }
+}
+
+/// `presetOwnsTodoRules`: presets whose core states the todo rules itself, so the todotools extension adds neither the
+/// shared `Task_Management` block nor, unless the user set one, the first-turn plan opener, which makes these models
+/// write a list before they have read what the request points at (senpi#7100, senpi#7101). Upstream also lists gpt-6.2
+/// here; mhc's gpt-6.2 core is the first edition, which states no todo rules.
+pub fn preset_owns_todo_rules(name: Option<PromptPresetName>) -> bool {
+    matches!(
+        name,
+        Some(PromptPresetName::Gpt63 | PromptPresetName::DeepseekV41Flash)
+    )
 }
 
 /// `PromptPresetModelCase`.
@@ -317,6 +332,7 @@ pub const PROMPT_PRESET_MODEL_CASES: &[PromptPresetModelCase] = {
         case("anthropic", "claude-fable-5", P::ClaudeFable5),
         case("anthropic", "claude-fable-5.1", P::ClaudeFable51),
         case("anthropic", "claude-fable-5.2", P::ClaudeFable52),
+        case("anthropic", "claude-opus-5.6", P::ClaudeOpus56),
         case("anthropic", "claude-opus-5.5", P::ClaudeOpus55),
         case("anthropic", "claude-opus-5", P::ClaudeOpus5),
         case("anthropic", "claude-sonnet-5.5", P::ClaudeSonnet55),
@@ -361,6 +377,7 @@ pub const AUTO_RESOLVED_PRESET_NAMES: &[PromptPresetName] = {
         P::ClaudeFable5,
         P::ClaudeFable51,
         P::ClaudeFable52,
+        P::ClaudeOpus56,
         P::ClaudeOpus55,
         P::ClaudeOpus5,
         P::ClaudeSonnet55,
