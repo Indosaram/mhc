@@ -3249,8 +3249,8 @@
     "ultrawork": [
       {
         "path": "SKILL.md",
-        "bytes": 15599,
-        "sha256": "2daf1716ea3b7be51ce74af66bbbb21f68bc924da0650521e7975fd962fbccaa",
+        "bytes": 16007,
+        "sha256": "047bc0703c984004ce337ce6d26231d3cfea04aa97ea9a1cc7915d5651fe9317",
         "source": "mhc MIT contract/core.md (todo 15); skill metadata based on lazycodex@75b01747, adapted for O06"
       },
       {
@@ -3261,14 +3261,14 @@
       },
       {
         "path": "references/delegation-and-teams.md",
-        "bytes": 3915,
-        "sha256": "44f139f7482cb6ffd236785038938f1dc666cda0114015952bcf10fab0e34b19",
+        "bytes": 3799,
+        "sha256": "46106e8544d8faeba32dc1624d51ea6e985bd7d79ea8828d6ac4e6419b745dae",
         "source": null
       },
       {
         "path": "references/gpt.md",
-        "bytes": 2425,
-        "sha256": "dc5cb3568824a9151143ac6fa82ec357d01474b36fcd0b48ae7d3e2947eeef50",
+        "bytes": 2598,
+        "sha256": "1572da7cf274a92d1685bbfcfd43fa76235d5521c4d855651928a1b9bd0e0c6d",
         "source": "mhc-authored (MIT): independent whole directive based on the local ultrawork contract (O06)"
       },
       {
