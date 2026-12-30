@@ -14,12 +14,18 @@ pub type WeakMcpChangeListener =
 #[derive(Default)]
 pub struct McpServerRegistry {
     state: Mutex<RegistryState>,
+    // PERF-DIVERGENCE(senpi mcp-server-registry.ts): upstream rebuilds the deduplicated
+    // declaration list on every `createContext`; this port tracks an atomic non-empty flag and
+    // caches the deduplicated `Vec` in `RegistryState`, invalidating on every mutation.
+    has_declarations: std::sync::atomic::AtomicBool,
+    generation: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
 struct RegistryState {
     loaded: Vec<McpRegistrar>,
     bound: Option<Vec<McpRegistrar>>,
+    cached_declarations: Option<Vec<RegisteredMcpServerDeclaration>>,
     warned_clashes: BTreeSet<(String, String, String)>,
     change_listener: Option<WeakMcpChangeListener>,
 }
@@ -31,6 +37,20 @@ pub struct McpRegistrar {
 }
 
 impl McpServerRegistry {
+    fn sync_flags(&self, state: &mut RegistryState) {
+        state.cached_declarations = None;
+        let entries = state.bound.as_deref().unwrap_or(&state.loaded);
+        let non_empty = entries.iter().any(|entry| !entry.declarations.is_empty());
+        self.has_declarations
+            .store(non_empty, std::sync::atomic::Ordering::Release);
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn track(&self, path: &str, declarations: Vec<RegisteredMcpServerDeclaration>) {
         let mut state = self
             .state
@@ -44,6 +64,7 @@ impl McpServerRegistry {
                 declarations,
             });
         }
+        self.sync_flags(&mut state);
     }
 
     pub fn untrack(&self, path: &str) {
@@ -52,6 +73,7 @@ impl McpServerRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.loaded.retain(|entry| entry.path != path);
+        self.sync_flags(&mut state);
     }
 
     pub fn update_extension(&self, path: &str, declarations: Vec<RegisteredMcpServerDeclaration>) {
@@ -72,6 +94,7 @@ impl McpServerRegistry {
                 declarations,
             });
         }
+        self.sync_flags(&mut state);
     }
 
     /// The runner's final extension set; registrations of any other extension are no longer visible.
@@ -81,6 +104,7 @@ impl McpServerRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.bound = Some(extensions);
+        self.sync_flags(&mut state);
     }
 
     pub fn set_change_listener(&self, listener: Option<WeakMcpChangeListener>) {
@@ -109,6 +133,12 @@ impl McpServerRegistry {
 
     /// First declaration per name wins, in extension order.
     pub fn declarations(&self) -> Vec<RegisteredMcpServerDeclaration> {
+        if !self
+            .has_declarations
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Vec::new();
+        }
         let mut state = self
             .state
             .lock()
@@ -118,6 +148,12 @@ impl McpServerRegistry {
 
     /// Copies in upstream's `RegisteredMcpServer` shape, for extensions.
     pub fn list(&self) -> Vec<RegisteredMcpServer> {
+        if !self
+            .has_declarations
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Vec::new();
+        }
         let mut state = self
             .state
             .lock()
@@ -127,6 +163,9 @@ impl McpServerRegistry {
 }
 
 fn collect_declarations(state: &mut RegistryState) -> Vec<RegisteredMcpServerDeclaration> {
+    if let Some(cached) = &state.cached_declarations {
+        return cached.clone();
+    }
     let mut by_name: BTreeMap<String, RegisteredMcpServerDeclaration> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut clashes: Vec<(String, String, String)> = Vec::new();
@@ -153,10 +192,12 @@ fn collect_declarations(state: &mut RegistryState) -> Vec<RegisteredMcpServerDec
             ));
         }
     }
-    order
+    let result: Vec<RegisteredMcpServerDeclaration> = order
         .into_iter()
         .filter_map(|name| by_name.remove(&name))
-        .collect()
+        .collect();
+    state.cached_declarations = Some(result.clone());
+    result
 }
 
 fn collect_list(state: &mut RegistryState) -> Vec<RegisteredMcpServer> {
