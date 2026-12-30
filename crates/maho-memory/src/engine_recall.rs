@@ -7,10 +7,8 @@ use std::cell::Cell;
 
 use serde_json::Value;
 
-use sha1::{Digest, Sha1};
-
 use crate::bm25::RecallDocument;
-use crate::engine::{CommittedFile, MemoryStore, now_iso, write_atomic};
+use crate::engine::{CommittedFile, CorpusHasher, MemoryStore, now_iso, write_atomic};
 use crate::ledger::{SessionLedger, sanitize_session_filename};
 use crate::recall_planner::plan_recall_queries;
 use crate::select::PreparedRecallCorpus;
@@ -114,8 +112,8 @@ pub fn prepare_committed_corpus(
     PreparedRecallCorpus::new(documents(files), head_sha)
 }
 
-fn committed_files_fingerprint(files: &[CommittedFile]) -> [u8; 20] {
-    let mut hasher = Sha1::new();
+fn committed_files_fingerprint(files: &[CommittedFile]) -> [u64; 2] {
+    let mut hasher = CorpusHasher::new();
     let mut count = 0u64;
     for file in files {
         if file.path.starts_with("system/") {
@@ -125,28 +123,20 @@ fn committed_files_fingerprint(files: &[CommittedFile]) -> [u8; 20] {
             continue;
         };
         count += 1;
-        hasher.update((file.path.len() as u64).to_le_bytes());
-        hasher.update(file.path.as_bytes());
-        hasher.update((content.len() as u64).to_le_bytes());
-        hasher.update(content.as_bytes());
+        hasher.write_bytes(file.path.as_bytes());
+        hasher.write_bytes(content.as_bytes());
     }
-    hasher.update(count.to_le_bytes());
-    let digest = hasher.finalize();
-    let mut out = [0u8; 20];
-    out.copy_from_slice(&digest);
-    out
+    hasher.write_u64(count);
+    hasher.finish()
 }
 
-/// Run one recall pass for `session` over a pre-indexed [`PreparedRecallCorpus`] and render the
-/// hits, or `None` when nothing new matched.
-pub fn recall_notes_with_corpus(
+fn recall_notes_with_queries(
     store: &MemoryStore,
     session: &str,
-    input: &RecallInput,
+    queries: &[String],
     corpus: &PreparedRecallCorpus,
     max_items: usize,
 ) -> Result<Option<String>, String> {
-    let queries = plan_recall_queries(&input.user_texts, Some(&input.tool_texts));
     if queries.is_empty() || max_items == 0 {
         return Ok(None);
     }
@@ -169,7 +159,7 @@ pub fn recall_notes_with_corpus(
     let recall = crate::recall_wire::recall_for_session_prepared(
         &mut ledger,
         corpus,
-        &queries,
+        queries,
         max_items,
         &now_iso(),
     );
@@ -201,12 +191,25 @@ pub fn recall_notes_with_corpus(
     Ok(Some(text))
 }
 
+/// Run one recall pass for `session` over a pre-indexed [`PreparedRecallCorpus`] and render the
+/// hits, or `None` when nothing new matched.
+pub fn recall_notes_with_corpus(
+    store: &MemoryStore,
+    session: &str,
+    input: &RecallInput,
+    corpus: &PreparedRecallCorpus,
+    max_items: usize,
+) -> Result<Option<String>, String> {
+    let queries = plan_recall_queries(&input.user_texts, Some(&input.tool_texts));
+    recall_notes_with_queries(store, session, &queries, corpus, max_items)
+}
+
 /// Run one recall pass for `session` over the store's committed `files` (read by the caller for
 /// this turn's projection) and render the hits, or `None` when nothing new matched.
-// PERF-DIVERGENCE(memory-engine.md §6): caches the prepared inverted BM25 index and pre-normalized
-// haystacks per `(HEAD, committed_files_fingerprint)` on `MemoryStore`, avoiding full re-indexing
-// across consecutive turns on an unchanged commit while invalidating immediately on new commits or
-// any file/content change.
+// PERF-DIVERGENCE(memory-engine.md §6): caches the lazily-prepared inverted BM25 index and
+// pre-normalized haystacks per content/path fingerprint on `MemoryStore` without spawning `git`,
+// avoiding full re-indexing across consecutive turns on an unchanged corpus while invalidating
+// immediately on any file/content change or new commit.
 pub fn recall_notes(
     store: &MemoryStore,
     session: &str,
@@ -219,12 +222,9 @@ pub fn recall_notes(
         return Ok(None);
     }
     let files = files?;
-    let head = store.head();
     let fingerprint = committed_files_fingerprint(files);
-    let corpus = store.cached_recall_corpus(head, fingerprint, |head_sha| {
-        prepare_committed_corpus(files, head_sha)
-    });
-    recall_notes_with_corpus(store, session, input, &corpus, max_items)
+    let corpus = store.cached_recall_corpus(fingerprint, || prepare_committed_corpus(files, None));
+    recall_notes_with_queries(store, session, &queries, &corpus, max_items)
 }
 
 #[cfg(test)]
@@ -328,17 +328,12 @@ mod tests {
         commit_note(&store, "Initial kubernetes argocd pipeline.");
 
         let files_v1 = store.committed_files().expect("files v1");
-        let head_v1 = store.head();
         let fp_v1 = committed_files_fingerprint(&files_v1);
-        let c1 = store.cached_recall_corpus(head_v1.clone(), fp_v1, |h| {
-            prepare_committed_corpus(&files_v1, h)
-        });
-        let c2 = store.cached_recall_corpus(head_v1.clone(), fp_v1, |h| {
-            prepare_committed_corpus(&files_v1, h)
-        });
+        let c1 = store.cached_recall_corpus(fp_v1, || prepare_committed_corpus(&files_v1, None));
+        let c2 = store.cached_recall_corpus(fp_v1, || prepare_committed_corpus(&files_v1, None));
         assert!(
             std::sync::Arc::ptr_eq(&c1, &c2),
-            "same HEAD and files should hit the cached PreparedRecallCorpus"
+            "unchanged files should hit the cached PreparedRecallCorpus"
         );
 
         // Uncommitted / modified file slice at the same HEAD must bypass stale cache immediately.
@@ -361,8 +356,6 @@ mod tests {
         // New commit moves HEAD and invalidates the cache.
         commit_note(&store, "Migrated kubernetes pipeline to helmfile.");
         let files_v2 = store.committed_files().expect("files v2");
-        let head_v2 = store.head();
-        assert_ne!(head_v1, head_v2);
         let input_helm = recall_input(&ResidentHistory::new(Vec::new()), "helmfile pipeline");
         let hit_committed =
             recall_notes(&store, "s-commit", &input_helm, Ok(&files_v2), 2).expect("recall");
@@ -370,6 +363,163 @@ mod tests {
             hit_committed
                 .expect("newly committed note must be recalled")
                 .contains("notes/deploy.md")
+        );
+    }
+
+    #[test]
+    fn recall_cache_never_stale_across_same_len_mtime_add_delete_rename_and_external_commit() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let note_path = store.paths.repo.join("notes/deploy.md");
+        std::fs::create_dir_all(store.paths.repo.join("notes")).expect("dir");
+
+        // 1. Seed initial note and warm the cache.
+        let body_a = "---\ndescription: deploy pipeline\n---\nCluster rollout uses alpha1234.\n";
+        let body_b = "---\ndescription: deploy pipeline\n---\nCluster rollout uses bravo5678.\n";
+        assert_eq!(
+            body_a.len(),
+            body_b.len(),
+            "bodies must have identical byte length"
+        );
+        std::fs::write(&note_path, body_a).expect("write a");
+        let original_mtime = std::fs::metadata(&note_path)
+            .expect("meta")
+            .modified()
+            .expect("mtime");
+        store
+            .commit_paths(&["notes/deploy.md".to_owned()], "seed")
+            .expect("commit seed");
+
+        let files_a = store.committed_files().expect("files a");
+        let q_alpha = recall_input(&ResidentHistory::new(Vec::new()), "alpha1234");
+        let q_bravo = recall_input(&ResidentHistory::new(Vec::new()), "bravo5678");
+        assert!(
+            recall_notes(&store, "s-same-len-1", &q_alpha, Ok(&files_a), 2)
+                .expect("recall")
+                .expect("alpha hit")
+                .contains("notes/deploy.md")
+        );
+        assert_eq!(
+            recall_notes(&store, "s-same-len-2", &q_bravo, Ok(&files_a), 2).expect("recall"),
+            None
+        );
+
+        // 1b. Edit with the EXACT SAME byte length AND restore the EXACT SAME mtime.
+        std::fs::write(&note_path, body_b).expect("write b");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&note_path)
+            .expect("open")
+            .set_modified(original_mtime)
+            .expect("set_modified");
+        let after_mtime = std::fs::metadata(&note_path)
+            .expect("meta after")
+            .modified()
+            .expect("mtime after");
+        assert_eq!(original_mtime, after_mtime, "mtime must remain unchanged");
+        store
+            .commit_paths(&["notes/deploy.md".to_owned()], "same-len same-mtime edit")
+            .expect("commit b");
+        let files_b = store.committed_files().expect("files b");
+        assert_eq!(
+            recall_notes(&store, "s-same-len-3", &q_alpha, Ok(&files_b), 2).expect("recall"),
+            None,
+            "old token must disappear after same-length same-mtime edit"
+        );
+        assert!(
+            recall_notes(&store, "s-same-len-4", &q_bravo, Ok(&files_b), 2)
+                .expect("recall")
+                .expect("bravo hit")
+                .contains("notes/deploy.md")
+        );
+
+        // 2. Add a new note.
+        let added_path = store.paths.repo.join("notes/observability.md");
+        std::fs::write(
+            &added_path,
+            "---\ndescription: metrics\n---\nTracing collector uses opentelemetry99.\n",
+        )
+        .expect("write added");
+        store
+            .commit_paths(&["notes/observability.md".to_owned()], "add note")
+            .expect("commit added");
+        let files_added = store.committed_files().expect("files added");
+        let q_otel = recall_input(&ResidentHistory::new(Vec::new()), "opentelemetry99");
+        assert!(
+            recall_notes(&store, "s-add", &q_otel, Ok(&files_added), 2)
+                .expect("recall")
+                .expect("added note must be recalled")
+                .contains("notes/observability.md")
+        );
+
+        // 3. Rename the added note (identical content, new path).
+        let renamed_path = store.paths.repo.join("notes/telemetry.md");
+        std::fs::rename(&added_path, &renamed_path).expect("rename");
+        store
+            .commit_paths(
+                &[
+                    "notes/observability.md".to_owned(),
+                    "notes/telemetry.md".to_owned(),
+                ],
+                "rename note",
+            )
+            .expect("commit rename");
+        let files_renamed = store.committed_files().expect("files renamed");
+        let renamed_hit = recall_notes(&store, "s-rename", &q_otel, Ok(&files_renamed), 2)
+            .expect("recall")
+            .expect("renamed note must be recalled");
+        assert!(renamed_hit.contains("notes/telemetry.md"));
+        assert!(!renamed_hit.contains("notes/observability.md"));
+
+        // 4. Delete the renamed note.
+        std::fs::remove_file(&renamed_path).expect("remove");
+        store
+            .commit_paths(&["notes/telemetry.md".to_owned()], "delete note")
+            .expect("commit delete");
+        let files_deleted = store.committed_files().expect("files deleted");
+        assert_eq!(
+            recall_notes(&store, "s-delete", &q_otel, Ok(&files_deleted), 2).expect("recall"),
+            None,
+            "deleted note must not be recalled from stale cache"
+        );
+
+        // 5. Commit made by a completely separate external `git` process.
+        let external_path = store.paths.repo.join("notes/external.md");
+        std::fs::write(
+            &external_path,
+            "---\ndescription: external proc\n---\nExternal writer added zircon7777.\n",
+        )
+        .expect("write external");
+        let git_add = std::process::Command::new("git")
+            .current_dir(&store.paths.repo)
+            .args(["add", "notes/external.md"])
+            .status()
+            .expect("git add");
+        assert!(git_add.success());
+        let git_commit = std::process::Command::new("git")
+            .current_dir(&store.paths.repo)
+            .args([
+                "-c",
+                "user.name=External",
+                "-c",
+                "user.email=external@example.invalid",
+                "commit",
+                "-q",
+                "--no-verify",
+                "-m",
+                "external commit",
+            ])
+            .status()
+            .expect("git commit");
+        assert!(git_commit.success());
+
+        let files_external = store.committed_files().expect("files external");
+        let q_zircon = recall_input(&ResidentHistory::new(Vec::new()), "zircon7777");
+        assert!(
+            recall_notes(&store, "s-external", &q_zircon, Ok(&files_external), 2)
+                .expect("recall")
+                .expect("externally committed note must be recalled")
+                .contains("notes/external.md")
         );
     }
 }

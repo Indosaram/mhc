@@ -92,11 +92,12 @@ pub fn recall_for_session(
     SessionRecall { hits, unreadable }
 }
 
-/// Run one recall pass against a [`PreparedRecallCorpus`], reusing its cached inverted BM25 index,
-/// pre-normalized haystacks, and precomputed body content hashes.
-// PERF-DIVERGENCE(memory-recall-wiring.md): avoids re-hashing every note body and rebuilding the
-// BM25/haystack structures on every turn when the caller holds a prepared corpus for the current
-// snapshot.
+/// Run one recall pass against a [`PreparedRecallCorpus`], reusing its lazily-cached inverted
+/// BM25 index and pre-normalized haystacks, and hashing only bodies that are already recorded in
+/// `ledger` or newly surfaced as hits.
+// PERF-DIVERGENCE(memory-recall-wiring.md): avoids hashing untouched note bodies and rebuilding
+// the BM25/haystack structures on every turn when the caller holds a prepared corpus for the
+// current snapshot.
 pub fn recall_for_session_prepared(
     ledger: &mut SessionLedger,
     corpus: &PreparedRecallCorpus,
@@ -105,13 +106,18 @@ pub fn recall_for_session_prepared(
     at: &str,
 ) -> SessionRecall {
     let documents = corpus.documents();
-    let content_hashes = corpus.content_hashes();
-    let already_current: std::collections::BTreeSet<String> = documents
-        .iter()
-        .zip(content_hashes.iter())
-        .filter(|(document, hash)| ledger.is_current(&document.path, hash))
-        .map(|(document, _)| document.path.clone())
-        .collect();
+    let already_current: std::collections::BTreeSet<String> = if ledger.is_empty() {
+        std::collections::BTreeSet::new()
+    } else {
+        documents
+            .iter()
+            .filter(|document| {
+                ledger.surfaced_at(&document.path).is_some()
+                    && ledger.is_current(&document.path, &content_hash(&document.body))
+            })
+            .map(|document| document.path.clone())
+            .collect()
+    };
 
     let selected = select_candidates_prepared(
         corpus,
@@ -131,13 +137,12 @@ pub fn recall_for_session_prepared(
     for candidate in selected {
         match documents
             .iter()
-            .enumerate()
-            .find(|(_, document)| document.path == candidate.path)
+            .find(|document| document.path == candidate.path)
         {
-            Some((index, document)) => {
+            Some(document) => {
                 recorded.push(Surfaced {
                     path: candidate.path.clone(),
-                    hash: content_hashes[index].clone(),
+                    hash: content_hash(&document.body),
                 });
                 hits.push(SessionRecallHit {
                     path: candidate.path,

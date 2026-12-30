@@ -11,7 +11,8 @@ use maho_apply_patch::types::ParsedPatch;
 
 use crate::bm25::RecallDocument;
 use crate::engine::{
-    EngineConfig, MemoryStore, WriterGuard, is_content_path, restore_snapshot, snapshot_files,
+    CorpusHasher, EngineConfig, MemoryStore, WriterGuard, is_content_path, restore_snapshot,
+    snapshot_files,
 };
 use crate::paths::{ValidateMemoryPathOptions, validate_memory_path, validate_repository_path};
 use crate::select::{PreparedRecallCorpus, SelectOptions, select_candidates_prepared};
@@ -341,31 +342,26 @@ pub fn documents(files: &[(String, String)]) -> Vec<RecallDocument> {
         .collect()
 }
 
-fn working_files_fingerprint(files: &[(String, String)]) -> [u8; 20] {
-    use sha1::{Digest, Sha1};
-    let mut hasher = Sha1::new();
-    hasher.update((files.len() as u64).to_le_bytes());
+fn working_files_fingerprint(files: &[(String, String)]) -> [u64; 2] {
+    let mut hasher = CorpusHasher::new();
+    hasher.write_u64(files.len() as u64);
     for (path, text) in files {
-        hasher.update((path.len() as u64).to_le_bytes());
-        hasher.update(path.as_bytes());
-        hasher.update((text.len() as u64).to_le_bytes());
-        hasher.update(text.as_bytes());
+        hasher.write_bytes(path.as_bytes());
+        hasher.write_bytes(text.as_bytes());
     }
-    let digest = hasher.finalize();
-    let mut out = [0u8; 20];
-    out.copy_from_slice(&digest);
-    out
+    hasher.finish()
 }
 
 /// `memory_search` (§5.2).
 // PERF-DIVERGENCE(memory-engine.md §5.2): reuses the store's cached `PreparedRecallCorpus` when
-// `(HEAD, working_files_fingerprint)` is unchanged; any uncommitted edit or new working-tree note
-// changes the fingerprint and rebuilds immediately.
+// `working_files_fingerprint` is unchanged without spawning `git`; any uncommitted edit (including
+// same-length, same-mtime edits), addition, deletion, or rename changes the fingerprint and
+// rebuilds immediately.
 pub fn search(store: &MemoryStore, query: &str, limit: usize) -> String {
     let working = store.working_files();
     let fingerprint = working_files_fingerprint(&working);
-    let corpus = store.cached_recall_corpus(store.head(), fingerprint, |head_sha| {
-        PreparedRecallCorpus::new(documents(&working), head_sha)
+    let corpus = store.cached_recall_corpus(fingerprint, || {
+        PreparedRecallCorpus::new(documents(&working), None)
     });
     let hits = select_candidates_prepared(
         &corpus,
@@ -635,5 +631,35 @@ mod tests {
         )
         .expect("untracked write");
         assert!(search(&store, "istio traffic", 5).contains("notes/untracked.md"));
+
+        // Edit with the exact same byte length and exact same mtime: search must see it immediately.
+        let path = store.paths.repo.join("notes/untracked.md");
+        let mtime = std::fs::metadata(&path)
+            .expect("meta")
+            .modified()
+            .expect("mtime");
+        let before =
+            "---\ndescription: canary\n---\nCanary rollout uses istio traffic splitting.\n";
+        let after = "---\ndescription: canary\n---\nCanary rollout uses envoy traffic splitting.\n";
+        assert_eq!(before.len(), after.len());
+        std::fs::write(&path, after).expect("same-len write");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open")
+            .set_modified(mtime)
+            .expect("set_modified");
+        assert!(search(&store, "envoy", 5).contains("notes/untracked.md"));
+        assert!(search(&store, "istio", 5).starts_with("No memory file matches"));
+
+        // Rename and delete without committing: search must reflect both immediately.
+        let renamed = store.paths.repo.join("notes/renamed.md");
+        std::fs::rename(&path, &renamed).expect("rename");
+        let renamed_hit = search(&store, "envoy", 5);
+        assert!(renamed_hit.contains("notes/renamed.md"));
+        assert!(!renamed_hit.contains("notes/untracked.md"));
+
+        std::fs::remove_file(&renamed).expect("delete");
+        assert!(search(&store, "envoy", 5).starts_with("No memory file matches"));
     }
 }

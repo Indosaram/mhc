@@ -5,12 +5,11 @@
 //! removed. Excerpts are built only for the candidates that survive the cap, so a wide corpus does
 //! not pay for text nobody reads.
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use sha1::{Digest, Sha1};
 
 use crate::bm25::{InvertedBm25Index, QueryExpansions, RecallDocument, recall_terms};
-use crate::ledger::content_hash;
 use crate::recall_strategy::{RecallStrategy, choose_recall_strategy_with, corpus_cjk_share};
 
 /// Characters shown in one excerpt.
@@ -54,48 +53,37 @@ struct PreparedHaystack {
     char_len: usize,
 }
 
-/// Pre-indexed and pre-normalized recall corpus reusable across queries against the same snapshot.
+/// Lazily-indexed and pre-normalized recall corpus reusable across queries against the same
+/// snapshot.
 // PERF-DIVERGENCE(memory-select.md): avoids rebuilding the BM25 index, re-normalizing all
-// substring haystacks, recomputing CJK share, and re-hashing note bodies on every recall turn,
-// and reuses one BM25 index across both initial ranking and `widen()`.
+// substring haystacks, and recomputing CJK share on every recall turn, while initializing each
+// structure lazily so small non-CJK corpora never pay for a BM25 index they do not use and large
+// corpora never pay for a CJK share scan they do not use.
 #[derive(Clone, Debug)]
 pub struct PreparedRecallCorpus {
     documents: Vec<RecallDocument>,
-    bm25: Arc<InvertedBm25Index>,
-    haystacks: Vec<PreparedHaystack>,
-    corpus_cjk_share: f64,
-    content_hashes: Vec<String>,
+    bm25: OnceLock<Arc<InvertedBm25Index>>,
+    haystacks: OnceLock<Vec<PreparedHaystack>>,
+    corpus_cjk_share: OnceLock<f64>,
     head_sha: Option<String>,
-    fingerprint: [u8; 20],
+    fingerprint: OnceLock<[u8; 20]>,
 }
 
 impl PreparedRecallCorpus {
     /// Prepare `documents` for repeated recall queries, optionally tagged with the `HEAD` commit
     /// SHA they came from.
+    ///
+    /// Expensive derived structures (inverted BM25 index, normalized substring haystacks, CJK
+    /// share, and SHA-1 fingerprint) are built lazily on first use so cold calls only pay for the
+    /// scorer actually selected.
     pub fn new(documents: Vec<RecallDocument>, head_sha: Option<String>) -> Self {
-        let fingerprint = documents_fingerprint(&documents);
-        let bm25 = Arc::new(InvertedBm25Index::build(&documents));
-        let haystacks = documents
-            .iter()
-            .map(|document| {
-                let text = normalize(&format!("{} {}", document.description, document.body));
-                let char_len = text.chars().count().max(1);
-                PreparedHaystack { text, char_len }
-            })
-            .collect();
-        let corpus_cjk_share = corpus_cjk_share(&documents);
-        let content_hashes = documents
-            .iter()
-            .map(|document| content_hash(&document.body))
-            .collect();
         Self {
             documents,
-            bm25,
-            haystacks,
-            corpus_cjk_share,
-            content_hashes,
+            bm25: OnceLock::new(),
+            haystacks: OnceLock::new(),
+            corpus_cjk_share: OnceLock::new(),
             head_sha,
-            fingerprint,
+            fingerprint: OnceLock::new(),
         }
     }
 
@@ -104,14 +92,30 @@ impl PreparedRecallCorpus {
         &self.documents
     }
 
-    /// Shared inverted BM25 index over [`Self::documents`].
+    /// Shared inverted BM25 index over [`Self::documents`], built on first access.
     pub fn bm25(&self) -> &Arc<InvertedBm25Index> {
-        &self.bm25
+        self.bm25
+            .get_or_init(|| Arc::new(InvertedBm25Index::build(&self.documents)))
     }
 
-    /// Precomputed CJK letter share across the corpus.
+    fn haystacks(&self) -> &[PreparedHaystack] {
+        self.haystacks.get_or_init(|| {
+            self.documents
+                .iter()
+                .map(|document| {
+                    let text = normalize(&format!("{} {}", document.description, document.body));
+                    let char_len = text.chars().count().max(1);
+                    PreparedHaystack { text, char_len }
+                })
+                .collect()
+        })
+    }
+
+    /// Precomputed CJK letter share across the corpus, computed on first access.
     pub fn corpus_cjk_share(&self) -> f64 {
-        self.corpus_cjk_share
+        *self
+            .corpus_cjk_share
+            .get_or_init(|| corpus_cjk_share(&self.documents))
     }
 
     /// The `HEAD` commit SHA this corpus was built from, if any.
@@ -119,14 +123,11 @@ impl PreparedRecallCorpus {
         self.head_sha.as_deref()
     }
 
-    /// Content/path SHA-1 fingerprint of the documents in this corpus.
+    /// Content/path SHA-1 fingerprint of the documents in this corpus, computed on first access.
     pub fn fingerprint(&self) -> [u8; 20] {
-        self.fingerprint
-    }
-
-    /// Precomputed body content hashes aligned with [`Self::documents`].
-    pub(crate) fn content_hashes(&self) -> &[String] {
-        &self.content_hashes
+        *self
+            .fingerprint
+            .get_or_init(|| documents_fingerprint(&self.documents))
     }
 }
 
@@ -485,26 +486,26 @@ pub fn select_candidates_prepared(
     }
 
     let strategy = options.strategy.unwrap_or_else(|| {
-        choose_recall_strategy_with(documents.len(), queries, || corpus.corpus_cjk_share)
+        choose_recall_strategy_with(documents.len(), queries, || corpus.corpus_cjk_share())
     });
     let has_expansions = adds_terms(options.expansions.as_ref());
 
     let (unwidened, cached_substring, cached_bm25) = match strategy {
         RecallStrategy::Substring => {
             let substring =
-                substring_candidates_from_haystacks(documents, &corpus.haystacks, &terms, options);
+                substring_candidates_from_haystacks(documents, corpus.haystacks(), &terms, options);
             let scores = rank_to_scores(&substring);
             (scores, Some(substring), None)
         }
         RecallStrategy::Bm25 => {
-            let bm25 = bm25_candidates_from_index(documents, &corpus.bm25, queries, options);
+            let bm25 = bm25_candidates_from_index(documents, corpus.bm25(), queries, options);
             let scores = rank_to_scores(&bm25);
             (scores, None, Some(bm25))
         }
         RecallStrategy::Hybrid => {
             let substring =
-                substring_candidates_from_haystacks(documents, &corpus.haystacks, &terms, options);
-            let bm25 = bm25_candidates_from_index(documents, &corpus.bm25, queries, options);
+                substring_candidates_from_haystacks(documents, corpus.haystacks(), &terms, options);
+            let bm25 = bm25_candidates_from_index(documents, corpus.bm25(), queries, options);
             let scores = fuse(documents, &substring, &bm25);
             (scores, Some(substring), Some(bm25))
         }
@@ -512,11 +513,11 @@ pub fn select_candidates_prepared(
 
     let fused = if has_expansions {
         let widened = cached_bm25.unwrap_or_else(|| {
-            bm25_candidates_from_index(documents, &corpus.bm25, queries, options)
+            bm25_candidates_from_index(documents, corpus.bm25(), queries, options)
         });
         widen(
             documents,
-            Some(&corpus.haystacks),
+            Some(corpus.haystacks()),
             &terms,
             strategy,
             unwidened,
