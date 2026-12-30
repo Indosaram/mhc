@@ -1132,16 +1132,19 @@ pub struct ExtensionRunner {
     // handlers per call; this port pre-indexes static handlers by `EventKind` (already wrapped
     // with `owned_by` + `with_provider_exclude_path`), caches live merges by
     // `live_handlers_generation`, and precomputes `loaded_extension_paths` once at init.
-    // `indexed_extensions` keeps `Arc::strong_count(&self.extensions) >= 2` so any post-init
-    // `Arc::make_mut(&mut runner.extensions)` clones into a fresh allocation and `Arc::ptr_eq`
-    // detects the mutation in O(1).
-    indexed_extensions: Arc<Vec<LoadedExtension>>,
-    static_handlers: Arc<[PreIndexedHandlers; EventKind::COUNT]>,
-    static_has_handlers_mask: u64,
-    live_handler_cache: Arc<std::sync::Mutex<LiveHandlerCache>>,
-    loaded_extension_paths: Arc<Vec<String>>,
+    // `DispatchIndex::indexed_extensions` keeps `Arc::strong_count(&self.extensions) >= 2` so any
+    // post-init `Arc::make_mut(&mut runner.extensions)` clones into a fresh allocation and
+    // `Arc::ptr_eq` detects the mutation in O(1).
+    dispatch_index: Arc<DispatchIndex>,
 }
 type PreIndexedHandlers = Arc<[(String, ExtensionHandler)]>;
+struct DispatchIndex {
+    indexed_extensions: Arc<Vec<LoadedExtension>>,
+    static_handlers: Box<[PreIndexedHandlers]>,
+    static_has_handlers_mask: u64,
+    live_handler_cache: std::sync::Mutex<LiveHandlerCache>,
+    loaded_extension_paths: Vec<String>,
+}
 struct LiveHandlerCache {
     generation: u64,
     has_handlers_mask: u64,
@@ -1185,63 +1188,65 @@ impl LiveHandlerCache {
 fn build_static_handlers(
     extensions: &[LoadedExtension],
     handle_ledgers: &crate::extension_handle_ledger::RunnerHandleLedgers,
-) -> (Arc<[PreIndexedHandlers; EventKind::COUNT]>, u64) {
+) -> (Box<[PreIndexedHandlers]>, u64) {
     let mut mask = 0u64;
-    let table: [PreIndexedHandlers; EventKind::COUNT] = std::array::from_fn(|index| {
-        let kind = EventKind::ALL[index];
-        let raw: Vec<(String, ExtensionHandler)> = if kind == EventKind::BeforeAgentStart {
-            let mut ordinary = Vec::new();
-            let mut third_party_last = Vec::new();
-            let mut builtin_last = Vec::new();
-            for e in extensions {
-                let loaded = e.handlers.get(&kind).map_or(&[][..], Vec::as_slice);
-                if loaded.is_empty() {
-                    continue;
-                }
-                let loaded_opts = e.handler_options.get(&kind).map_or(&[][..], Vec::as_slice);
-                let is_builtin = e.identity.path.starts_with("<builtin:");
-                for (idx, handler) in loaded.iter().enumerate() {
-                    let run_last = loaded_opts.get(idx).is_some_and(|opts| opts.run_last);
-                    let target = if !run_last {
-                        &mut ordinary
-                    } else if is_builtin {
-                        &mut builtin_last
-                    } else {
-                        &mut third_party_last
-                    };
-                    target.push((e.identity.path.clone(), handler.clone()));
-                }
-            }
-            ordinary.extend(third_party_last);
-            ordinary.extend(builtin_last);
-            ordinary
-        } else {
-            let mut out = Vec::new();
-            for e in extensions {
-                if let Some(loaded) = e.handlers.get(&kind) {
-                    for handler in loaded {
-                        out.push((e.identity.path.clone(), handler.clone()));
+    let table: Vec<PreIndexedHandlers> = (0..EventKind::COUNT)
+        .map(|index| {
+            let kind = EventKind::ALL[index];
+            let raw: Vec<(String, ExtensionHandler)> = if kind == EventKind::BeforeAgentStart {
+                let mut ordinary = Vec::new();
+                let mut third_party_last = Vec::new();
+                let mut builtin_last = Vec::new();
+                for e in extensions {
+                    let loaded = e.handlers.get(&kind).map_or(&[][..], Vec::as_slice);
+                    if loaded.is_empty() {
+                        continue;
+                    }
+                    let loaded_opts = e.handler_options.get(&kind).map_or(&[][..], Vec::as_slice);
+                    let is_builtin = e.identity.path.starts_with("<builtin:");
+                    for (idx, handler) in loaded.iter().enumerate() {
+                        let run_last = loaded_opts.get(idx).is_some_and(|opts| opts.run_last);
+                        let target = if !run_last {
+                            &mut ordinary
+                        } else if is_builtin {
+                            &mut builtin_last
+                        } else {
+                            &mut third_party_last
+                        };
+                        target.push((e.identity.path.clone(), handler.clone()));
                     }
                 }
+                ordinary.extend(third_party_last);
+                ordinary.extend(builtin_last);
+                ordinary
+            } else {
+                let mut out = Vec::new();
+                for e in extensions {
+                    if let Some(loaded) = e.handlers.get(&kind) {
+                        for handler in loaded {
+                            out.push((e.identity.path.clone(), handler.clone()));
+                        }
+                    }
+                }
+                out
+            };
+            if !raw.is_empty() {
+                mask |= 1u64 << index;
             }
-            out
-        };
-        if !raw.is_empty() {
-            mask |= 1u64 << index;
-        }
-        let wrapped: Vec<(String, ExtensionHandler)> = raw
-            .into_iter()
-            .map(|(path, handler)| {
-                let handler = crate::extension_handle_ledger::owned_by(
-                    handle_ledgers.ledger_for(&path),
-                    handler,
-                );
-                (path.clone(), with_provider_exclude_path(path, handler))
-            })
-            .collect();
-        Arc::from(wrapped)
-    });
-    (Arc::new(table), mask)
+            let wrapped: Vec<(String, ExtensionHandler)> = raw
+                .into_iter()
+                .map(|(path, handler)| {
+                    let handler = crate::extension_handle_ledger::owned_by(
+                        handle_ledgers.ledger_for(&path),
+                        handler,
+                    );
+                    (path.clone(), with_provider_exclude_path(path, handler))
+                })
+                .collect();
+            Arc::from(wrapped)
+        })
+        .collect();
+    (table.into_boxed_slice(), mask)
 }
 /// senpi `QUEUED_LIFECYCLE_EVENTS` plus the boundary events `emitBoundary` walks under the same budget.
 const fn is_budgeted_event(kind: EventKind) -> bool {
@@ -1305,14 +1310,18 @@ impl ExtensionRunner {
         runtime.mcp_registry().bind(registrars);
         let (static_handlers, static_has_handlers_mask) =
             build_static_handlers(&extensions, &handle_ledgers);
-        let loaded_extension_paths = Arc::new(
-            extensions
-                .iter()
-                .map(|e| e.identity.resolved_path.clone())
-                .collect(),
-        );
+        let loaded_extension_paths = extensions
+            .iter()
+            .map(|e| e.identity.resolved_path.clone())
+            .collect();
         let extensions = Arc::new(extensions);
-        let indexed_extensions = Arc::clone(&extensions);
+        let dispatch_index = Arc::new(DispatchIndex {
+            indexed_extensions: Arc::clone(&extensions),
+            static_handlers,
+            static_has_handlers_mask,
+            live_handler_cache: std::sync::Mutex::new(LiveHandlerCache::default()),
+            loaded_extension_paths,
+        });
         let reload: ReloadState = Arc::new(std::sync::Mutex::new(None));
         let models_reload: ReloadState = Arc::new(std::sync::Mutex::new(None));
         let live_bindings: Arc<std::sync::Mutex<LiveBindings>> = Arc::default();
@@ -1374,11 +1383,7 @@ impl ExtensionRunner {
             shared_context_actions,
             login_start_guard: Arc::new(std::sync::Mutex::new(Some(login_hook))),
             mcp_change_guard: Arc::new(std::sync::Mutex::new(None)),
-            indexed_extensions,
-            static_handlers,
-            static_has_handlers_mask,
-            live_handler_cache: Arc::default(),
-            loaded_extension_paths,
+            dispatch_index,
         }
     }
     pub fn from_static(extensions: Vec<Box<dyn Extension>>, context: ExtensionContext) -> Self {
@@ -1964,15 +1969,15 @@ impl ExtensionRunner {
         // PERF-DIVERGENCE(senpi runner.ts): upstream rebuilds `loadedExtensionPaths` per
         // `createContext` call; this port clones the precomputed `Vec<String>` cached at init
         // when `self.extensions` has not been mutated after `ExtensionRunner::new`.
-        context.loaded_extension_paths = if Arc::ptr_eq(&self.extensions, &self.indexed_extensions)
-        {
-            (*self.loaded_extension_paths).clone()
-        } else {
-            self.extensions
-                .iter()
-                .map(|e| e.identity.resolved_path.clone())
-                .collect()
-        };
+        context.loaded_extension_paths =
+            if Arc::ptr_eq(&self.extensions, &self.dispatch_index.indexed_extensions) {
+                self.dispatch_index.loaded_extension_paths.clone()
+            } else {
+                self.extensions
+                    .iter()
+                    .map(|e| e.identity.resolved_path.clone())
+                    .collect()
+            };
         context.registered_mcp_servers = self.get_registered_mcp_servers();
         Ok(context)
     }
@@ -2169,7 +2174,7 @@ impl ExtensionRunner {
         // PERF-DIVERGENCE(senpi runner.ts): upstream scans all extensions on every call; this port
         // checks a precomputed 64-bit mask in O(1) when no live handlers exist and caches the
         // merged live bitmask by `live_handlers_generation` when dynamic handlers are registered.
-        if !Arc::ptr_eq(&self.extensions, &self.indexed_extensions) {
+        if !Arc::ptr_eq(&self.extensions, &self.dispatch_index.indexed_extensions) {
             return self.extensions.iter().any(|e| {
                 e.handlers.get(&kind).is_some_and(|h| !h.is_empty())
                     || self.runtime.has_live_handlers(&e.identity.path, kind)
@@ -2177,19 +2182,16 @@ impl ExtensionRunner {
         }
         let bit = 1u64 << kind.index();
         let generation = self.runtime.live_handlers_generation();
-        if generation == 0 || (self.static_has_handlers_mask & bit) != 0 {
-            return (self.static_has_handlers_mask & bit) != 0;
+        let static_mask = self.dispatch_index.static_has_handlers_mask;
+        if generation == 0 || (static_mask & bit) != 0 {
+            return (static_mask & bit) != 0;
         }
         let mut cache = self
+            .dispatch_index
             .live_handler_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.refresh_if_stale(
-            generation,
-            self.static_has_handlers_mask,
-            &self.extensions,
-            &self.runtime,
-        );
+        cache.refresh_if_stale(generation, static_mask, &self.extensions, &self.runtime);
         (cache.has_handlers_mask & bit) != 0
     }
     /// Whether a loaded extension handles `mcp_servers_change`, making it the owner that connects
@@ -2263,7 +2265,7 @@ impl ExtensionRunner {
         // PERF-DIVERGENCE(senpi runner.ts): returns a pre-indexed `Arc` slice of already-wrapped
         // handlers in O(1) when `live_handlers_generation == 0`, and caches merged live+static
         // wrapped slices per generation when dynamic handlers are present.
-        if !Arc::ptr_eq(&self.extensions, &self.indexed_extensions) {
+        if !Arc::ptr_eq(&self.extensions, &self.dispatch_index.indexed_extensions) {
             return Arc::from(
                 self.raw_handlers(kind)
                     .into_iter()
@@ -2280,15 +2282,16 @@ impl ExtensionRunner {
         let index = kind.index();
         let generation = self.runtime.live_handlers_generation();
         if generation == 0 {
-            return Arc::clone(&self.static_handlers[index]);
+            return Arc::clone(&self.dispatch_index.static_handlers[index]);
         }
         let mut cache = self
+            .dispatch_index
             .live_handler_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.refresh_if_stale(
             generation,
-            self.static_has_handlers_mask,
+            self.dispatch_index.static_has_handlers_mask,
             &self.extensions,
             &self.runtime,
         );
@@ -2297,7 +2300,7 @@ impl ExtensionRunner {
         }
         let bit = 1u64 << index;
         let built: PreIndexedHandlers = if (cache.live_kind_mask & bit) == 0 {
-            Arc::clone(&self.static_handlers[index])
+            Arc::clone(&self.dispatch_index.static_handlers[index])
         } else {
             Arc::from(
                 self.raw_handlers(kind)
@@ -2755,48 +2758,88 @@ impl ExtensionRunner {
         // (senpi extensions/runner.js:1329-1331).
         if event.kind() == EventKind::SessionStart {
             let gate = std::sync::Arc::clone(&self.session_start_turns);
-            return gate.dispatch(self.dispatch_emit(event)).await;
+            return gate.dispatch(Box::pin(self.dispatch_emit(event))).await;
         }
         self.dispatch_emit(event).await
     }
 
+    fn finish_emit_result(
+        event: ExtensionEvent,
+        kind: EventKind,
+        mut boundary: maho_ext_api::BoundaryResult,
+        result: EventResult,
+    ) -> Result<EventResult, ExtensionFailure> {
+        if let ExtensionEvent::AgentBeforeSettle {
+            entries,
+            should_continue,
+            ..
+        } = event
+        {
+            boundary.entries = Some(
+                entries
+                    .into_iter()
+                    .map(serde_json::from_value)
+                    .collect::<Result<_, _>>()
+                    .map_err(|error| {
+                        ExtensionFailure::new(format!("invalid boundary draft: {error}"))
+                    })?,
+            );
+            boundary.should_continue = Some(should_continue);
+        }
+        if matches!(kind, EventKind::TurnEnd | EventKind::AgentBeforeSettle) {
+            return Ok(EventResult::Boundary(boundary));
+        }
+        Ok(result)
+    }
+
     async fn dispatch_emit(
         &mut self,
-        mut event: ExtensionEvent,
+        event: ExtensionEvent,
     ) -> Result<EventResult, ExtensionFailure> {
         self.runtime.assert_active()?;
         let kind = event.kind();
         if kind == EventKind::SessionShutdown {
             return Box::pin(self.dispatch_session_shutdown(event)).await;
         }
+        let handlers = self.handlers(kind);
+        if handlers.is_empty() {
+            return Self::finish_emit_result(
+                event,
+                kind,
+                maho_ext_api::BoundaryResult::default(),
+                EventResult::None,
+            );
+        }
+        Box::pin(self.dispatch_emit_handlers(event, kind, handlers)).await
+    }
+
+    async fn dispatch_emit_handlers(
+        &mut self,
+        mut event: ExtensionEvent,
+        kind: EventKind,
+        handlers: PreIndexedHandlers,
+    ) -> Result<EventResult, ExtensionFailure> {
         let mut result = EventResult::None;
         let mut boundary = maho_ext_api::BoundaryResult::default();
-        let handlers = self.handlers(kind);
-        let budgeted = if handlers.is_empty() {
-            None
-        } else {
-            self.handler_budget_for(kind)
-        };
+        let budgeted = self.handler_budget_for(kind);
         // PERF-DIVERGENCE(senpi runner.ts): upstream builds `ExtensionContext` inside the handler
         // loop; because `_exclude_path` travels in `PROVIDER_EXCLUDE_PATH`, we construct it once
         // per emit outside the loop (except `SessionStart`, where a handler may mutate bindings
         // or MCP registrations observed by subsequent `SessionStart` handlers).
-        let mut shared_context = if handlers.is_empty() || kind == EventKind::SessionStart {
-            None
+        let is_session_start = kind == EventKind::SessionStart;
+        let mut context = Box::new(self.create_context_for_extension(if is_session_start {
+            Some(&handlers[0].0)
         } else {
-            Some(self.create_context_for_extension(None)?)
-        };
+            None
+        })?);
         for (index, (path, handler)) in handlers.iter().enumerate() {
-            let per_handler_context;
-            let context = if let Some(shared) = shared_context.as_mut() {
-                if index > 0 && self.context_actions.is_some() {
-                    shared.compaction_signal = Arc::new(std::sync::Mutex::new(None));
+            if index > 0 {
+                if is_session_start {
+                    *context = self.create_context_for_extension(Some(path))?;
+                } else if self.context_actions.is_some() {
+                    context.compaction_signal = Arc::new(std::sync::Mutex::new(None));
                 }
-                &*shared
-            } else {
-                per_handler_context = self.create_context_for_extension(Some(path))?;
-                &per_handler_context
-            };
+            }
             let handled = if let Some((budget, waits, scope)) = &budgeted {
                 let outcome = handler_budget::run_budgeted_handler(
                     path,
@@ -2804,7 +2847,7 @@ impl ExtensionRunner {
                     *budget,
                     Some((waits.as_ref(), *scope)),
                     self.handler_stall_listener.as_ref(),
-                    handler(&mut event, context),
+                    handler(&mut event, &context),
                 )
                 .await;
                 match outcome {
@@ -2816,7 +2859,7 @@ impl ExtensionRunner {
                     }
                 }
             } else {
-                handler(&mut event, context).await
+                handler(&mut event, &context).await
             };
             self.runtime.assert_active()?;
             match handled {
@@ -2860,27 +2903,7 @@ impl ExtensionRunner {
                 Err(error) => self.report(path, kind, error),
             }
         }
-        if let ExtensionEvent::AgentBeforeSettle {
-            entries,
-            should_continue,
-            ..
-        } = event
-        {
-            boundary.entries = Some(
-                entries
-                    .into_iter()
-                    .map(serde_json::from_value)
-                    .collect::<Result<_, _>>()
-                    .map_err(|error| {
-                        ExtensionFailure::new(format!("invalid boundary draft: {error}"))
-                    })?,
-            );
-            boundary.should_continue = Some(should_continue);
-        }
-        if matches!(kind, EventKind::TurnEnd | EventKind::AgentBeforeSettle) {
-            return Ok(EventResult::Boundary(boundary));
-        }
-        Ok(result)
+        Self::finish_emit_result(event, kind, boundary, result)
     }
     async fn dispatch_session_shutdown(
         &mut self,
@@ -3072,7 +3095,7 @@ impl ExtensionRunner {
         if handlers.is_empty() {
             return Ok(None);
         }
-        let mut context = self.create_context_for_extension(None)?;
+        let mut context = Box::new(self.create_context_for_extension(None)?);
         for (index, (path, handler)) in handlers.iter().enumerate() {
             if index > 0 && self.context_actions.is_some() {
                 context.compaction_signal = Arc::new(std::sync::Mutex::new(None));
@@ -3147,7 +3170,7 @@ impl ExtensionRunner {
             return Ok(InputEventResult::Continue);
         }
         let mut event = ExtensionEvent::Input(input);
-        let mut context = self.create_context_for_extension(None)?;
+        let mut context = Box::new(self.create_context_for_extension(None)?);
         for (index, (path, handler)) in handlers.iter().enumerate() {
             if index > 0 && self.context_actions.is_some() {
                 context.compaction_signal = Arc::new(std::sync::Mutex::new(None));
@@ -3227,7 +3250,7 @@ impl ExtensionRunner {
         let mut current_message = message;
         let mut modified = false;
         let budgeted = self.handler_budget_for(EventKind::MessageEnd);
-        let mut context = self.create_context_for_extension(None)?;
+        let mut context = Box::new(self.create_context_for_extension(None)?);
         for (index, (path, handler)) in handlers.iter().enumerate() {
             if index > 0 && self.context_actions.is_some() {
                 context.compaction_signal = Arc::new(std::sync::Mutex::new(None));
@@ -3456,7 +3479,7 @@ impl ExtensionRunner {
         };
         let handlers = self.handlers(EventKind::BeforeProviderRequest);
         if !handlers.is_empty() {
-            let mut context = self.create_context_for_extension(None)?;
+            let mut context = Box::new(self.create_context_for_extension(None)?);
             for (index, (path, handler)) in handlers.iter().enumerate() {
                 if exclude_path == Some(path.as_str()) {
                     continue;
@@ -3503,7 +3526,7 @@ impl ExtensionRunner {
             return Ok(headers);
         }
         let mut event = ExtensionEvent::BeforeProviderHeaders { headers };
-        let mut context = self.create_context_for_extension(None)?;
+        let mut context = Box::new(self.create_context_for_extension(None)?);
         for (index, (path, handler)) in handlers.iter().enumerate() {
             if index > 0 && self.context_actions.is_some() {
                 context.compaction_signal = Arc::new(std::sync::Mutex::new(None));
@@ -3528,7 +3551,7 @@ impl ExtensionRunner {
             return Ok(None);
         }
         let mut event = ExtensionEvent::ProjectTrust { cwd };
-        let mut context = self.create_context_for_extension(None)?;
+        let mut context = Box::new(self.create_context_for_extension(None)?);
         for (index, (path, handler)) in handlers.iter().enumerate() {
             if index > 0 && self.context_actions.is_some() {
                 context.compaction_signal = Arc::new(std::sync::Mutex::new(None));
@@ -3596,7 +3619,7 @@ impl ExtensionRunner {
             return Ok(DiscoveredResources::default());
         }
         let mut combined = DiscoveredResources::default();
-        let mut context = self.create_context_for_extension(None)?;
+        let mut context = Box::new(self.create_context_for_extension(None)?);
         for (index, (path, handler)) in handlers.iter().enumerate() {
             if index > 0 && self.context_actions.is_some() {
                 context.compaction_signal = Arc::new(std::sync::Mutex::new(None));
@@ -3646,7 +3669,7 @@ impl ExtensionRunner {
             exclude_from_context,
             cwd,
         };
-        let mut context = self.create_context_for_extension(None)?;
+        let mut context = Box::new(self.create_context_for_extension(None)?);
         for (index, (path, handler)) in handlers.iter().enumerate() {
             if index > 0 && self.context_actions.is_some() {
                 context.compaction_signal = Arc::new(std::sync::Mutex::new(None));
@@ -3765,7 +3788,7 @@ impl ExtensionRunner {
         // PERF-DIVERGENCE(senpi runner.ts): build `ExtensionContext` once per `emit_tool_call`
         // outside the handler loop; `begin_hook` updates `context.update_tool_hook_status` in
         // place while `PROVIDER_EXCLUDE_PATH` travels in the task-local.
-        let mut context = self.create_context_for_extension(None)?;
+        let mut context = Box::new(self.create_context_for_extension(None)?);
         for (index, (path, handler)) in handlers.iter().enumerate() {
             if index > 0 && self.context_actions.is_some() {
                 context.compaction_signal = Arc::new(std::sync::Mutex::new(None));
@@ -3837,7 +3860,7 @@ impl ExtensionRunner {
         // PERF-DIVERGENCE(senpi runner.ts): build `ExtensionContext` once per `emit_tool_result`
         // outside the handler loop; `begin_hook` updates `context.update_tool_hook_status` in
         // place while `PROVIDER_EXCLUDE_PATH` travels in the task-local.
-        let mut context = self.create_context_for_extension(None)?;
+        let mut context = Box::new(self.create_context_for_extension(None)?);
         for (index, (path, handler)) in handlers.iter().enumerate() {
             if index > 0 && self.context_actions.is_some() {
                 context.compaction_signal = Arc::new(std::sync::Mutex::new(None));
