@@ -1,12 +1,13 @@
 //! Port of senpi `packages/tui/src/components/markdown.ts`.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use indexmap::IndexMap;
 
 use crate::components::latex::latex_to_unicode;
-use crate::components::markdown_lexer::Lexer;
+use crate::components::markdown_lexer::{Lexer, Link};
 use crate::components::markdown_token::Token;
 use crate::terminal_image::{get_capabilities, hyperlink, is_image_line};
 use crate::utils::{apply_background_to_line, visible_width, wrap_text_with_ansi};
@@ -183,6 +184,96 @@ struct InlineStyleContext {
     style_prefix: String,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct StreamingStyleKey {
+    width: usize,
+    padding_x: usize,
+    padding_y: usize,
+    theme_id: u64,
+    style_id: u64,
+    code_block_indent: Option<String>,
+    flags: u8,
+    images_key: &'static str,
+    hyperlinks: bool,
+}
+
+/// Cached wrapped-and-padded lines for the growing trailing code block during streaming.
+/// Each entry in `prev_lines` corresponds to the slice `wrapped_padded[start..end]` defined
+/// by `line_ends`, so unchanged leading highlighted lines skip wrapping and padding.
+struct OpenCodeBlockCache {
+    lang: Option<String>,
+    prev_lines: Vec<String>,
+    wrapped_padded: Vec<String>,
+    line_ends: Vec<usize>,
+}
+
+/// Append-only streaming prefix cache for `Markdown::render` when `self.streaming == true`.
+struct StreamingPrefixCache {
+    style_key: StreamingStyleKey,
+    prev_raw_text: String,
+    normalized_text: String,
+    committed_norm_end: usize,
+    committed_content_lines: Vec<String>,
+    committed_links: HashMap<String, Link>,
+    open_code_cache: Option<OpenCodeBlockCache>,
+}
+
+/// Appends `delta` into `dest` with `\t` -> `"   "` and `\r\n`/`\r` -> `\n` normalization,
+/// preserving exact equivalence with full-document normalization across `\r` | `\n` chunk splits.
+fn append_normalized(dest: &mut String, prev_ended_with_cr: bool, delta: &str) {
+    let slice = if prev_ended_with_cr {
+        delta.strip_prefix('\n').unwrap_or(delta)
+    } else {
+        delta
+    };
+    dest.reserve(slice.len());
+    let mut chars = slice.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\t' => dest.push_str("   "),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                dest.push('\n');
+            }
+            other => dest.push(other),
+        }
+    }
+}
+
+fn collect_defs(tokens: &[Token], links: &mut HashMap<String, Link>) {
+    for token in tokens {
+        match token {
+            Token::Def {
+                tag, href, title, ..
+            } => {
+                links.entry(tag.clone()).or_insert_with(|| Link {
+                    href: href.clone(),
+                    title: title.clone(),
+                });
+            }
+            Token::Blockquote { tokens, .. } => collect_defs(tokens, links),
+            Token::List { items, .. } => collect_defs(items, links),
+            Token::ListItem { tokens, .. } => collect_defs(tokens, links),
+            _ => {}
+        }
+    }
+}
+
+fn contains_any_def(tokens: &[Token]) -> bool {
+    for token in tokens {
+        match token {
+            Token::Def { .. } => return true,
+            Token::Blockquote { tokens, .. } if contains_any_def(tokens) => return true,
+            Token::List { items, .. } if contains_any_def(items) => return true,
+            Token::ListItem { tokens, .. } if contains_any_def(tokens) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 pub struct Markdown {
     text: String,
     padding_x: usize,
@@ -196,6 +287,7 @@ pub struct Markdown {
     cached_width: Option<usize>,
     cached_lines: Option<Vec<String>>,
     streaming: bool,
+    streaming_cache: Option<StreamingPrefixCache>,
 }
 
 impl Markdown {
@@ -220,6 +312,7 @@ impl Markdown {
             cached_width: None,
             cached_lines: None,
             streaming: false,
+            streaming_cache: None,
         }
     }
 
@@ -227,17 +320,23 @@ impl Markdown {
     /// render caches, whose entries would never be hit again once the next delta arrives.
     pub fn set_streaming(&mut self, streaming: bool) {
         self.streaming = streaming;
+        if !streaming {
+            self.streaming_cache = None;
+        }
     }
 
     pub fn set_text(&mut self, text: &str) {
         self.text = text.to_string();
-        self.invalidate();
+        self.cached_text = None;
+        self.cached_width = None;
+        self.cached_lines = None;
     }
 
     pub fn invalidate(&mut self) {
         self.cached_text = None;
         self.cached_width = None;
         self.cached_lines = None;
+        self.streaming_cache = None;
     }
 
     fn theme_id(&self) -> u64 {
@@ -249,6 +348,362 @@ impl Markdown {
             Some(_) => self.style_id,
             None => u64::MAX,
         }
+    }
+
+    fn streaming_style_key(&self, width: usize) -> StreamingStyleKey {
+        let capabilities = get_capabilities();
+        let images_key = match capabilities.images {
+            Some(crate::terminal_capabilities::ImageProtocol::Kitty) => "kitty",
+            Some(crate::terminal_capabilities::ImageProtocol::Iterm2) => "iterm2",
+            None => "",
+        };
+        let flags = u8::from(self.options.preserve_ordered_list_markers)
+            | (u8::from(self.options.preserve_backslash_escapes) << 1)
+            | (u8::from(self.options.render_latex == Some(false)) << 2);
+        StreamingStyleKey {
+            width,
+            padding_x: self.padding_x,
+            padding_y: self.padding_y,
+            theme_id: self.theme_id(),
+            style_id: self.style_id(),
+            code_block_indent: self.theme.code_block_indent.clone(),
+            flags,
+            images_key,
+            hyperlinks: capabilities.hyperlinks,
+        }
+    }
+
+    fn wrap_and_pad_line(
+        line: &str,
+        content_width: usize,
+        width: usize,
+        left_margin: &str,
+        right_margin: &str,
+        bg_fn: Option<&ThemeFn>,
+        out: &mut Vec<String>,
+    ) {
+        if is_image_line(line) {
+            out.push(line.to_string());
+            return;
+        }
+        for wrapped in wrap_text_with_ansi(line, content_width) {
+            if is_image_line(&wrapped) {
+                out.push(wrapped);
+                continue;
+            }
+            let line_with_margins = format!("{left_margin}{wrapped}{right_margin}");
+            match bg_fn {
+                Some(bg_fn) => out.push(apply_background_to_line(
+                    &line_with_margins,
+                    width,
+                    &|text: &str| bg_fn(text),
+                )),
+                None => {
+                    let visible_len = visible_width(&line_with_margins);
+                    let padding_needed = width.saturating_sub(visible_len);
+                    out.push(format!("{line_with_margins}{}", " ".repeat(padding_needed)));
+                }
+            }
+        }
+    }
+
+    fn build_padding_lines(&self, width: usize, bg_fn: Option<&ThemeFn>) -> Vec<String> {
+        let empty_line = " ".repeat(width);
+        let mut empty_lines = Vec::with_capacity(self.padding_y);
+        for _ in 0..self.padding_y {
+            let line = match bg_fn {
+                Some(bg_fn) => {
+                    apply_background_to_line(&empty_line, width, &|text: &str| bg_fn(text))
+                }
+                None => empty_line.clone(),
+            };
+            empty_lines.push(line);
+        }
+        empty_lines
+    }
+
+    /// Incremental append-only streaming render path.
+    // PERF-DIVERGENCE(senpi markdown.ts): upstream re-normalizes, re-lexes, re-highlights,
+    // re-wraps, and re-pads the entire document on every streaming frame (O(N^2) per message).
+    // When `self.streaming` and text is strictly appended at unchanged width/style/capabilities,
+    // we commit rendered, wrapped, and padded lines for top-level blocks strictly before the last
+    // 2 tokens (guarding loose-list/indented-code continuations and invalidating cleanly on any
+    // new link reference definition), and reuse wrapped/padded lines for unchanged leading lines
+    // of a growing trailing code block. Rendered output is byte-identical to one-shot `render`.
+    fn render_streaming(&mut self, width: usize, content_width: usize) -> Vec<String> {
+        let style_key = self.streaming_style_key(width);
+        let mut cache = match self.streaming_cache.take() {
+            Some(mut cache)
+                if cache.style_key == style_key
+                    && self.text.len() >= cache.prev_raw_text.len()
+                    && self.text.starts_with(&cache.prev_raw_text) =>
+            {
+                let prev_ended_with_cr = cache.prev_raw_text.ends_with('\r');
+                let delta = &self.text[cache.prev_raw_text.len()..];
+                append_normalized(&mut cache.normalized_text, prev_ended_with_cr, delta);
+                cache.prev_raw_text.push_str(delta);
+                cache
+            }
+            _ => {
+                let mut normalized_text = String::with_capacity(self.text.len());
+                append_normalized(&mut normalized_text, false, &self.text);
+                StreamingPrefixCache {
+                    style_key,
+                    prev_raw_text: self.text.clone(),
+                    normalized_text,
+                    committed_norm_end: 0,
+                    committed_content_lines: Vec::new(),
+                    committed_links: HashMap::new(),
+                    open_code_cache: None,
+                }
+            }
+        };
+
+        let tail_src = &cache.normalized_text[cache.committed_norm_end..];
+        let mut lexer = Lexer::with_links(cache.committed_links.clone());
+        let (mut tail_tokens, mut tail_ends) = lexer.lex_normalized_with_offsets(tail_src);
+
+        // If a new link reference definition appeared in the tail while we already had a committed
+        // prefix, earlier committed blocks may reference it; invalidate and re-lex from byte 0.
+        if cache.committed_norm_end > 0 && lexer.links.len() > cache.committed_links.len() {
+            cache.committed_norm_end = 0;
+            cache.committed_content_lines.clear();
+            cache.committed_links.clear();
+            cache.open_code_cache = None;
+            let mut full_lexer = Lexer::new();
+            let (full_tokens, full_ends) =
+                full_lexer.lex_normalized_with_offsets(&cache.normalized_text);
+            tail_tokens = full_tokens;
+            tail_ends = full_ends;
+            lexer = full_lexer;
+        }
+
+        trim_partial_closing_fences(&mut tail_tokens);
+
+        // Commit top-level blocks strictly before the last 2 tokens so `next_type` spacing,
+        // setext headings (`---`/`===`), and partial closing fences remain byte-identical.
+        let mut commit_count = tail_tokens.len().saturating_sub(2);
+        // Guard against a tight list or indented code block followed by `Space` + partial next
+        // item/indented line that could later merge into a loose list or extended code block.
+        while commit_count > 0 {
+            let candidate = &tail_tokens[commit_count - 1];
+            let next_tok = &tail_tokens[commit_count];
+            let may_absorb_following_space = matches!(
+                candidate,
+                Token::List { .. }
+                    | Token::Code {
+                        code_block_style: Some("indented"),
+                        ..
+                    }
+            );
+            if may_absorb_following_space
+                && matches!(next_tok, Token::Space { .. })
+                && commit_count + 2 == tail_tokens.len()
+            {
+                commit_count -= 1;
+            } else {
+                break;
+            }
+        }
+        // If an uncommitted tail token defines a new link reference, defer committing until the
+        // definition itself is in the committed prefix so `committed_links` stays exact.
+        if commit_count > 0
+            && lexer.links.len() > cache.committed_links.len()
+            && contains_any_def(&tail_tokens[commit_count..])
+        {
+            commit_count = 0;
+        }
+
+        let left_margin = " ".repeat(self.padding_x);
+        let right_margin = " ".repeat(self.padding_x);
+        let bg_fn = self
+            .default_text_style
+            .as_ref()
+            .and_then(|style| style.bg_color.clone());
+
+        for index in 0..commit_count {
+            let next_type = tail_tokens.get(index + 1).map(Token::type_name);
+            let token_lines =
+                self.render_token(&tail_tokens[index], content_width, next_type, None);
+            for line in &token_lines {
+                Self::wrap_and_pad_line(
+                    line,
+                    content_width,
+                    width,
+                    &left_margin,
+                    &right_margin,
+                    bg_fn.as_ref(),
+                    &mut cache.committed_content_lines,
+                );
+            }
+        }
+        if commit_count > 0 {
+            if let Some(&end_rel) = tail_ends.get(commit_count - 1) {
+                cache.committed_norm_end += end_rel;
+            }
+            collect_defs(&tail_tokens[..commit_count], &mut cache.committed_links);
+        }
+
+        let mut tail_content_lines: Vec<String> = Vec::new();
+        for index in commit_count..tail_tokens.len() {
+            let is_last = index + 1 == tail_tokens.len();
+            let next_type = tail_tokens.get(index + 1).map(Token::type_name);
+            if is_last
+                && let Token::Code { text, lang, .. } = &tail_tokens[index]
+                && self.render_open_code_block_padded(
+                    text,
+                    lang.as_deref(),
+                    content_width,
+                    width,
+                    &left_margin,
+                    &right_margin,
+                    bg_fn.as_ref(),
+                    &mut cache.open_code_cache,
+                    &mut tail_content_lines,
+                )
+            {
+                continue;
+            }
+            if is_last {
+                cache.open_code_cache = None;
+            }
+            let token_lines =
+                self.render_token(&tail_tokens[index], content_width, next_type, None);
+            for line in &token_lines {
+                Self::wrap_and_pad_line(
+                    line,
+                    content_width,
+                    width,
+                    &left_margin,
+                    &right_margin,
+                    bg_fn.as_ref(),
+                    &mut tail_content_lines,
+                );
+            }
+        }
+
+        let empty_lines = self.build_padding_lines(width, bg_fn.as_ref());
+        let mut result = Vec::with_capacity(
+            empty_lines.len() * 2 + cache.committed_content_lines.len() + tail_content_lines.len(),
+        );
+        result.extend_from_slice(&empty_lines);
+        result.extend_from_slice(&cache.committed_content_lines);
+        result.extend(tail_content_lines);
+        result.extend(empty_lines);
+
+        self.streaming_cache = Some(cache);
+        self.cached_text = Some(self.text.clone());
+        self.cached_width = Some(width);
+        self.cached_lines = Some(result.clone());
+
+        if result.is_empty() {
+            vec![String::new()]
+        } else {
+            result
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_open_code_block_padded(
+        &self,
+        code: &str,
+        lang: Option<&str>,
+        content_width: usize,
+        width: usize,
+        left_margin: &str,
+        right_margin: &str,
+        bg_fn: Option<&ThemeFn>,
+        open_cache: &mut Option<OpenCodeBlockCache>,
+        out: &mut Vec<String>,
+    ) -> bool {
+        if self.theme.highlight_code.is_some() && self.exceeds_highlight_cap(code) {
+            *open_cache = None;
+            return false;
+        }
+        let indent = self
+            .theme
+            .code_block_indent
+            .clone()
+            .unwrap_or_else(|| "  ".to_string());
+        let top_border = (self.theme.code_block_border)(&format!("```{}", lang.unwrap_or("")));
+        Self::wrap_and_pad_line(
+            &top_border,
+            content_width,
+            width,
+            left_margin,
+            right_margin,
+            bg_fn,
+            out,
+        );
+
+        let body_lines: Vec<String> = match self.theme.highlight_code.as_ref() {
+            Some(highlight) => {
+                *HIGHLIGHT_CALL_COUNT
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+                highlight(code, lang)
+            }
+            None => code
+                .split('\n')
+                .map(|code_line| (self.theme.code_block)(code_line))
+                .collect(),
+        };
+
+        let mut cache = match open_cache.take() {
+            Some(c) if c.lang.as_deref() == lang => c,
+            _ => OpenCodeBlockCache {
+                lang: lang.map(str::to_owned),
+                prev_lines: Vec::new(),
+                wrapped_padded: Vec::new(),
+                line_ends: Vec::new(),
+            },
+        };
+
+        let common = cache
+            .prev_lines
+            .iter()
+            .zip(body_lines.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+
+        let kept_wrapped_len = if common == 0 {
+            0
+        } else {
+            cache.line_ends.get(common - 1).copied().unwrap_or(0)
+        };
+        cache.wrapped_padded.truncate(kept_wrapped_len);
+        cache.line_ends.truncate(common);
+        cache.prev_lines.truncate(common);
+
+        for line in body_lines.into_iter().skip(common) {
+            let indented = format!("{indent}{line}");
+            Self::wrap_and_pad_line(
+                &indented,
+                content_width,
+                width,
+                left_margin,
+                right_margin,
+                bg_fn,
+                &mut cache.wrapped_padded,
+            );
+            cache.line_ends.push(cache.wrapped_padded.len());
+            cache.prev_lines.push(line);
+        }
+
+        out.extend_from_slice(&cache.wrapped_padded);
+        *open_cache = Some(cache);
+
+        let bottom_border = (self.theme.code_block_border)("```");
+        Self::wrap_and_pad_line(
+            &bottom_border,
+            content_width,
+            width,
+            left_margin,
+            right_margin,
+            bg_fn,
+            out,
+        );
+        true
     }
 
     pub fn render(&mut self, width: usize) -> Vec<String> {
@@ -264,24 +719,22 @@ impl Markdown {
 
         if self.text.trim().is_empty() {
             let result: Vec<String> = Vec::new();
+            self.streaming_cache = None;
             self.cached_text = Some(self.text.clone());
             self.cached_width = Some(width);
             self.cached_lines = Some(result.clone());
             return result;
         }
 
+        if self.streaming {
+            return self.render_streaming(width, content_width);
+        }
+
+        self.streaming_cache = None;
         let normalized_text = self.text.replace('\t', "   ");
-        // PERF-DIVERGENCE(senpi markdown.ts): upstream looks up and inserts every rendered text in
-        // renderCache/parseCache; a streaming intermediate state is never rendered again once the
-        // next delta lands, so it skips the content hash, both lookups and both inserts (and the
-        // source and line copies they hold). The lexed tokens and rendered lines are the same.
-        let cache_keys = if self.streaming {
-            None
-        } else {
-            match self.cached_render(&normalized_text, width, content_width) {
-                Ok(keys) => Some(keys),
-                Err(lines) => return lines,
-            }
+        let cache_keys = match self.cached_render(&normalized_text, width, content_width) {
+            Ok(keys) => Some(keys),
+            Err(lines) => return lines,
         };
 
         let tokens: Arc<Vec<Token>> = match &cache_keys {

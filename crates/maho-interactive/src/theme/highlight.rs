@@ -1,6 +1,6 @@
 use super::theme::{Theme, ThemeColor};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use syntect::{
     parsing::{ParseState, ScopeStack, SyntaxSet},
     util::LinesWithEndings,
@@ -299,41 +299,111 @@ fn tokenize(
     }
     Some(runs)
 }
-pub fn highlight_code(theme: &Theme, code: &str, lang: Option<&str>) -> Vec<String> {
-    highlight_code_with(
-        theme,
-        code,
-        lang,
-        ALL_LANGUAGES_LOADED.load(Ordering::Relaxed),
-    )
-}
-fn highlight_code_with(
-    theme: &Theme,
-    code: &str,
-    lang: Option<&str>,
+const INCREMENTAL_HIGHLIGHT_SLOTS: usize = 4;
+
+struct IncrementalHighlightState {
+    theme_id: usize,
+    language: String,
     all_loaded: bool,
-) -> Vec<String> {
-    let Some((language, syntax)) = lang.and_then(|lang| resolve_language(lang, all_loaded)) else {
-        return code
-            .split('\n')
-            .map(|line| theme.fg(ThemeColor::MdCodeBlock, line))
+    /// Complete lines (always empty or ending with `'\n'`) parsed into `parser`/`stack`.
+    committed_code: String,
+    parser: ParseState,
+    stack: ScopeStack,
+    /// Highlighted output lines that are permanently finalized (never affected by appended lines).
+    finalized_lines: Vec<String>,
+    /// Unfinalized color runs after the last finalized line boundary (typically empty; non-empty
+    /// only during multi-line colored spans like `/* ... */` or after a Rust line ending in `let`).
+    pending_runs: Vec<(Option<ThemeColor>, String)>,
+}
+
+static INCREMENTAL_HIGHLIGHT_CACHE: LazyLock<Mutex<Vec<IncrementalHighlightState>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn refresh_scopes(
+    stack: &ScopeStack,
+    scopes: &mut Vec<String>,
+    in_meta: &mut bool,
+    stale: &mut bool,
+) {
+    if *stale {
+        *scopes = stack
+            .as_slice()
+            .iter()
+            .rev()
+            .map(|s| s.to_string())
             .collect();
-    };
-    let Some(class_runs) = tokenize(code, &language, syntax) else {
-        return code.split('\n').map(str::to_owned).collect();
-    };
-    let mut runs: Vec<(Option<ThemeColor>, String)> = Vec::new();
-    for (class, text) in &class_runs {
-        append_run(&mut runs, class.and_then(class_color), text);
+        *in_meta = scopes.iter().any(|scope| is_meta(scope));
+        *stale = false;
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_line_into_color_runs(
+    line: &str,
+    parser: &mut ParseState,
+    stack: &mut ScopeStack,
+    scopes: &mut Vec<String>,
+    in_meta: &mut bool,
+    scopes_stale: &mut bool,
+    language: &str,
+    syntax_set: &SyntaxSet,
+    runs: &mut Vec<(Option<ThemeColor>, String)>,
+) -> Option<()> {
+    let ops = parser.parse_line(line, syntax_set).ok()?;
+    let mut previous = 0;
+    for (index, op) in ops {
+        if index > previous {
+            let text = &line[previous..index];
+            refresh_scopes(stack, scopes, in_meta, scopes_stale);
+            let color = token_class(scopes, *in_meta, text, language).and_then(class_color);
+            append_run(runs, color, text);
+        }
+        stack.apply(&op).ok()?;
+        *scopes_stale = true;
+        previous = index;
+    }
+    if previous < line.len() {
+        let text = &line[previous..];
+        refresh_scopes(stack, scopes, in_meta, scopes_stale);
+        let color = token_class(scopes, *in_meta, text, language).and_then(class_color);
+        append_run(runs, color, text);
+    }
+    Some(())
+}
+
+fn can_finalize_line(
+    pending_runs: &[(Option<ThemeColor>, String)],
+    raw_line: &str,
+    language: &str,
+) -> bool {
+    let ends_uncolored_nl = pending_runs
+        .last()
+        .is_some_and(|(color, text)| color.is_none() && text.ends_with('\n'));
+    if !ends_uncolored_nl {
+        return false;
+    }
+    if language == "rust" {
+        let trimmed = raw_line.trim_end();
+        if trimmed.is_empty() || trimmed.ends_with("let") {
+            return false;
+        }
+    }
+    true
+}
+
+fn render_color_runs(
+    theme: &Theme,
+    runs: &[(Option<ThemeColor>, String)],
+    language: &str,
+) -> String {
     let mut output = String::new();
     for (color, text) in runs {
         if let Some(color) = color {
             let trimmed = text.trim_end_matches('\n');
-            output.push_str(&theme.fg(color, trimmed));
+            output.push_str(&theme.fg(*color, trimmed));
             output.push_str(&text[trimmed.len()..]);
         } else {
-            output.push_str(&text);
+            output.push_str(text);
         }
     }
     // highlight.js's Rust grammar marks the binding after `let` as a variable; the TextMate
@@ -356,6 +426,143 @@ fn highlight_code_with(
             })
             .into_owned();
     }
+    output
+}
+
+fn highlight_code_incremental(
+    theme: &Theme,
+    code: &str,
+    language: &str,
+    syntax: &syntect::parsing::SyntaxReference,
+    all_loaded: bool,
+    last_nl: usize,
+) -> Option<Vec<String>> {
+    let complete_prefix = &code[..=last_nl];
+    let incomplete_tail = &code[last_nl + 1..];
+    let theme_id = theme.identity();
+    let syntax_set = syntax_set();
+
+    let mut state = {
+        let mut cache = INCREMENTAL_HIGHLIGHT_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hit_idx = cache.iter().position(|entry| {
+            entry.theme_id == theme_id
+                && entry.all_loaded == all_loaded
+                && entry.language == language
+                && complete_prefix.len() >= entry.committed_code.len()
+                && complete_prefix.starts_with(&entry.committed_code)
+        });
+        match hit_idx {
+            Some(idx) => cache.remove(idx),
+            None => IncrementalHighlightState {
+                theme_id,
+                language: language.to_owned(),
+                all_loaded,
+                committed_code: String::new(),
+                parser: ParseState::new(syntax),
+                stack: ScopeStack::new(),
+                finalized_lines: Vec::new(),
+                pending_runs: Vec::new(),
+            },
+        }
+    };
+
+    let new_complete = &complete_prefix[state.committed_code.len()..];
+    let mut scopes: Vec<String> = Vec::new();
+    let mut in_meta = false;
+    let mut scopes_stale = true;
+    if !new_complete.is_empty() {
+        for line in LinesWithEndings::from(new_complete) {
+            parse_line_into_color_runs(
+                line,
+                &mut state.parser,
+                &mut state.stack,
+                &mut scopes,
+                &mut in_meta,
+                &mut scopes_stale,
+                language,
+                syntax_set,
+                &mut state.pending_runs,
+            )?;
+            if can_finalize_line(&state.pending_runs, line, language) {
+                let rendered = render_color_runs(theme, &state.pending_runs, language);
+                let stripped = rendered.strip_suffix('\n').unwrap_or(&rendered);
+                state
+                    .finalized_lines
+                    .extend(stripped.split('\n').map(str::to_owned));
+                state.pending_runs.clear();
+            }
+        }
+        state.committed_code.push_str(new_complete);
+    }
+
+    let mut result = state.finalized_lines.clone();
+    let mut tail_runs = state.pending_runs.clone();
+    if !incomplete_tail.is_empty() {
+        let mut tail_parser = state.parser.clone();
+        let mut tail_stack = state.stack.clone();
+        let mut tail_scopes_stale = true;
+        parse_line_into_color_runs(
+            incomplete_tail,
+            &mut tail_parser,
+            &mut tail_stack,
+            &mut scopes,
+            &mut in_meta,
+            &mut tail_scopes_stale,
+            language,
+            syntax_set,
+            &mut tail_runs,
+        )?;
+    }
+
+    let tail_output = render_color_runs(theme, &tail_runs, language);
+    result.extend(tail_output.split('\n').map(str::to_owned));
+
+    let mut cache = INCREMENTAL_HIGHLIGHT_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.insert(0, state);
+    if cache.len() > INCREMENTAL_HIGHLIGHT_SLOTS {
+        cache.truncate(INCREMENTAL_HIGHLIGHT_SLOTS);
+    }
+    Some(result)
+}
+
+pub fn highlight_code(theme: &Theme, code: &str, lang: Option<&str>) -> Vec<String> {
+    highlight_code_with(
+        theme,
+        code,
+        lang,
+        ALL_LANGUAGES_LOADED.load(Ordering::Relaxed),
+    )
+}
+fn highlight_code_with(
+    theme: &Theme,
+    code: &str,
+    lang: Option<&str>,
+    all_loaded: bool,
+) -> Vec<String> {
+    let Some((language, syntax)) = lang.and_then(|lang| resolve_language(lang, all_loaded)) else {
+        return code
+            .split('\n')
+            .map(|line| theme.fg(ThemeColor::MdCodeBlock, line))
+            .collect();
+    };
+    if let Some(last_nl) = code.rfind('\n')
+        && let Some(lines) =
+            highlight_code_incremental(theme, code, &language, syntax, all_loaded, last_nl)
+    {
+        return lines;
+    }
+    let Some(class_runs) = tokenize(code, &language, syntax) else {
+        return code.split('\n').map(str::to_owned).collect();
+    };
+    let mut runs: Vec<(Option<ThemeColor>, String)> = Vec::new();
+    for (class, text) in &class_runs {
+        append_run(&mut runs, class.and_then(class_color), text);
+    }
+    let output = render_color_runs(theme, &runs, &language);
     output.split('\n').map(str::to_owned).collect()
 }
 fn append_run<T: PartialEq>(runs: &mut Vec<(Option<T>, String)>, class: Option<T>, text: &str) {
@@ -510,5 +717,55 @@ mod tests {
             html[0].contains(&format!("{keyword}div\x1b[39m")),
             "{html:?}"
         );
+    }
+
+    fn oneshot_highlight(theme: &Theme, code: &str, lang: &str) -> Vec<String> {
+        let (language, syntax) = resolve_language(lang, true).expect("known language");
+        let class_runs = tokenize(code, &language, syntax).expect("tokenize");
+        let mut runs: Vec<(Option<ThemeColor>, String)> = Vec::new();
+        for (class, text) in &class_runs {
+            append_run(&mut runs, class.and_then(class_color), text);
+        }
+        let output = render_color_runs(theme, &runs, &language);
+        output.split('\n').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn incremental_highlight_matches_oneshot_byte_for_byte() {
+        let theme = theme();
+        let samples = [
+            (
+                "rust",
+                "fn main() {\n    let x = 1;\n    let\n\n    y = 2;\n    /* multi-line\n       comment\n       block */\n    let raw = r#\"line 1\nline 2\"#;\n    println!(\"{x} {y} {raw}\");\n}\n",
+            ),
+            (
+                "typescript",
+                "const re = /foo+/gi;\n/* block\n   comment */\nconst msg = `hello\n${re} world`;\nconsole.log(msg);\n",
+            ),
+            (
+                "json",
+                "{\n  \"name\": \"maho\",\n  \"items\": [1, 2, 3],\n  \"cjk\": \"한글 🚀\"\n}\n",
+            ),
+        ];
+
+        for (lang, code) in samples {
+            for chunk_size in [1usize, 7, 64] {
+                let mut pos = 0usize;
+                while pos < code.len() {
+                    let mut next = (pos + chunk_size).min(code.len());
+                    while next < code.len() && !code.is_char_boundary(next) {
+                        next += 1;
+                    }
+                    pos = next;
+                    let prefix = &code[..pos];
+                    let actual = highlight_code_with(&theme, prefix, Some(lang), true);
+                    let expected = oneshot_highlight(&theme, prefix, lang);
+                    assert_eq!(
+                        actual, expected,
+                        "incremental highlight mismatch for {lang} at chunk={chunk_size} pos={pos}"
+                    );
+                }
+            }
+        }
     }
 }
