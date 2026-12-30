@@ -3948,6 +3948,321 @@ impl SessionManager {
         )
     }
 
+    /// Returns the index offset of non-header entries in `self.file_entries` when the mirror is
+    /// untrimmed (or has no backing file) and contains at most a single `"session"` header at index 0.
+    fn resident_header_offset(&self) -> Option<usize> {
+        if self.mirror_trimmed && self.session_file.is_some() {
+            return None;
+        }
+        if self.file_entries.len() == self.full_entry_count {
+            Some(0)
+        } else if self.file_entries.len() == self.full_entry_count + 1
+            && self
+                .file_entries
+                .first()
+                .is_some_and(|entry| entry_type(entry) == "session")
+        {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    /// When `mirror_trimmed` is active, entries appended after `trimmed_entry_count` live verbatim
+    /// at the tail of `self.file_entries`. Returns the backing slice for `[start..end)` if the
+    /// entire range lies within that post-trim tail.
+    fn post_trim_tail_slice(&self, start: usize, end: usize) -> Option<&[Value]> {
+        if start < self.trimmed_entry_count {
+            return None;
+        }
+        let tail_len = self
+            .full_entry_count
+            .checked_sub(self.trimmed_entry_count)?;
+        let tail_start = self.file_entries.len().checked_sub(tail_len)?;
+        let file_start = tail_start + (start - self.trimmed_entry_count);
+        let file_end = tail_start + (end - self.trimmed_entry_count);
+        self.file_entries.get(file_start..file_end)
+    }
+
+    /// Materializes a single resident entry with the same eviction-repair and lost-token fallback
+    /// as `materialize_refs` (`materialize_session_entries`).
+    fn materialize_entry_repaired(&self, entry: &Value) -> Value {
+        let missing = std::cell::Cell::new(false);
+        let mut materialized = self.resident_store.materialize_with(
+            entry,
+            Some(&|_| {
+                missing.set(true);
+                None
+            }),
+        );
+        if missing.get() {
+            if self.session_file.is_some()
+                && let Some(persisted) =
+                    entry.get("id").and_then(|id| self.find_in_full_history(id))
+            {
+                return self.resident_store.materialize(&persisted);
+            }
+            crate::session_resident_store::replace_unresolved_tokens(&mut materialized);
+        }
+        materialized
+    }
+
+    /// Total non-header entry count in append order (alias of [`Self::get_entry_count`]).
+    pub fn entry_count(&self) -> usize {
+        self.full_entry_count
+    }
+
+    /// 0-based position of `id` in `entries()` (non-header append order).
+    // PERF-DIVERGENCE(senpi session-manager.ts): resolves `since`/`before` cursors in O(1) via
+    // `by_id` instead of materializing all entries and linearly scanning for `id`.
+    pub fn entry_index(&self, id: &str) -> Option<usize> {
+        if self.mirror_trimmed && self.session_file.is_some() {
+            let tail_len = self
+                .full_entry_count
+                .saturating_sub(self.trimmed_entry_count);
+            if tail_len > 0
+                && let Some(tail_start) = self.file_entries.len().checked_sub(tail_len)
+                && let Some(order) = self.entry_order(id)
+                && order >= tail_start
+                && order < self.file_entries.len()
+            {
+                return Some(self.trimmed_entry_count + (order - tail_start));
+            }
+            let mut non_header_idx = 0usize;
+            let mut found = None;
+            self.visit_full_history(&mut |entry| {
+                if entry_type(&entry) != "session" {
+                    if entry.get("id").and_then(Value::as_str) == Some(id) {
+                        found = Some(non_header_idx);
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    non_header_idx += 1;
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+            return found;
+        }
+        if let Some(offset) = self.resident_header_offset() {
+            return self
+                .entry_order(id)
+                .and_then(|order| order.checked_sub(offset));
+        }
+        self.file_entries
+            .iter()
+            .filter(|entry| entry_type(entry) != "session")
+            .position(|entry| entry.get("id").and_then(Value::as_str) == Some(id))
+    }
+
+    /// Materializes only the single non-header entry at `index` in `entries()`.
+    // PERF-DIVERGENCE(senpi session-manager.ts): avoids cloning and rehydrating the entire session
+    // when a caller only needs one entry by position.
+    pub fn entry_at(&self, index: usize) -> Option<Value> {
+        if index >= self.full_entry_count {
+            return None;
+        }
+        if self.mirror_trimmed && self.session_file.is_some() {
+            if let Some(slice) = self.post_trim_tail_slice(index, index + 1) {
+                return slice
+                    .first()
+                    .map(|entry| self.materialize_entry_repaired(entry));
+            }
+            let mut non_header_idx = 0usize;
+            let mut found = None;
+            self.visit_full_history(&mut |entry| {
+                if entry_type(&entry) != "session" {
+                    if non_header_idx == index {
+                        found = Some(self.resident_store.materialize(&entry));
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    non_header_idx += 1;
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+            return found;
+        }
+        if let Some(offset) = self.resident_header_offset() {
+            return self
+                .file_entries
+                .get(index + offset)
+                .map(|entry| self.materialize_entry_repaired(entry));
+        }
+        self.file_entries
+            .iter()
+            .filter(|entry| entry_type(entry) != "session")
+            .nth(index)
+            .map(|entry| self.materialize_entry_repaired(entry))
+    }
+
+    /// Materializes only the non-header entries in `[start..end)` (clamped to `entry_count()`).
+    // PERF-DIVERGENCE(senpi session-manager.ts): materializes and rehydrates only the requested
+    // window instead of cloning the entire history for paged RPC reads and snapshots.
+    pub fn entries_range(&self, start: usize, end: usize) -> Vec<Value> {
+        let clamped_end = end.min(self.full_entry_count);
+        if start >= clamped_end {
+            return Vec::new();
+        }
+        if self.mirror_trimmed && self.session_file.is_some() {
+            if let Some(slice) = self.post_trim_tail_slice(start, clamped_end) {
+                return self.materialize_refs(slice);
+            }
+            let mut result = Vec::with_capacity(clamped_end - start);
+            let mut non_header_idx = 0usize;
+            self.visit_full_history(&mut |entry| {
+                if entry_type(&entry) != "session" {
+                    if non_header_idx >= clamped_end {
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    if non_header_idx >= start {
+                        result.push(self.resident_store.materialize(&entry));
+                    }
+                    non_header_idx += 1;
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+            return result;
+        }
+        if let Some(offset) = self.resident_header_offset() {
+            return self.materialize_refs(&self.file_entries[start + offset..clamped_end + offset]);
+        }
+        self.materialize_refs(
+            self.file_entries
+                .iter()
+                .filter(|entry| entry_type(entry) != "session")
+                .skip(start)
+                .take(clamped_end - start),
+        )
+    }
+
+    /// Visits non-header entries in `[start..end)` in forward append order, materializing one
+    /// entry at a time and stopping immediately when `visit` returns `ControlFlow::Break(())`.
+    // PERF-DIVERGENCE(senpi session-manager.ts): streams bounded forward pages without
+    // materializing entries past `limit` or `maxBytes`.
+    pub fn for_each_entry_in_range(
+        &self,
+        start: usize,
+        end: usize,
+        visit: &mut dyn FnMut(Value) -> std::ops::ControlFlow<()>,
+    ) {
+        let clamped_end = end.min(self.full_entry_count);
+        if start >= clamped_end {
+            return;
+        }
+        if self.mirror_trimmed && self.session_file.is_some() {
+            if let Some(slice) = self.post_trim_tail_slice(start, clamped_end) {
+                for entry in slice {
+                    if visit(self.materialize_entry_repaired(entry)).is_break() {
+                        return;
+                    }
+                }
+                return;
+            }
+            let mut non_header_idx = 0usize;
+            self.visit_full_history(&mut |entry| {
+                if entry_type(&entry) != "session" {
+                    if non_header_idx >= clamped_end {
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    if non_header_idx >= start
+                        && visit(self.resident_store.materialize(&entry)).is_break()
+                    {
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    non_header_idx += 1;
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+            return;
+        }
+        if let Some(offset) = self.resident_header_offset() {
+            for entry in &self.file_entries[start + offset..clamped_end + offset] {
+                if visit(self.materialize_entry_repaired(entry)).is_break() {
+                    return;
+                }
+            }
+            return;
+        }
+        for entry in self
+            .file_entries
+            .iter()
+            .filter(|entry| entry_type(entry) != "session")
+            .skip(start)
+            .take(clamped_end - start)
+        {
+            if visit(self.materialize_entry_repaired(entry)).is_break() {
+                return;
+            }
+        }
+    }
+
+    /// Visits non-header entries in `[start..end)` in reverse (newest-first) order, materializing
+    /// one entry at a time and stopping immediately when `visit` returns `ControlFlow::Break(())`.
+    // PERF-DIVERGENCE(senpi session-manager.ts): streams bounded backward pages (`tail` /
+    // `get_snapshot`) without materializing entries outside the page or past `maxBytes`.
+    pub fn for_each_entry_in_range_rev(
+        &self,
+        start: usize,
+        end: usize,
+        visit: &mut dyn FnMut(Value) -> std::ops::ControlFlow<()>,
+    ) {
+        let clamped_end = end.min(self.full_entry_count);
+        if start >= clamped_end {
+            return;
+        }
+        if self.mirror_trimmed && self.session_file.is_some() {
+            if let Some(slice) = self.post_trim_tail_slice(start, clamped_end) {
+                for entry in slice.iter().rev() {
+                    if visit(self.materialize_entry_repaired(entry)).is_break() {
+                        return;
+                    }
+                }
+                return;
+            }
+            let mut window = Vec::with_capacity(clamped_end - start);
+            let mut non_header_idx = 0usize;
+            self.visit_full_history(&mut |entry| {
+                if entry_type(&entry) != "session" {
+                    if non_header_idx >= clamped_end {
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    if non_header_idx >= start {
+                        window.push(entry);
+                    }
+                    non_header_idx += 1;
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+            while let Some(entry) = window.pop() {
+                if visit(self.resident_store.materialize(&entry)).is_break() {
+                    return;
+                }
+            }
+            return;
+        }
+        if let Some(offset) = self.resident_header_offset() {
+            for entry in self.file_entries[start + offset..clamped_end + offset]
+                .iter()
+                .rev()
+            {
+                if visit(self.materialize_entry_repaired(entry)).is_break() {
+                    return;
+                }
+            }
+            return;
+        }
+        let window: Vec<&Value> = self
+            .file_entries
+            .iter()
+            .filter(|entry| entry_type(entry) != "session")
+            .skip(start)
+            .take(clamped_end - start)
+            .collect();
+        for entry in window.into_iter().rev() {
+            if visit(self.materialize_entry_repaired(entry)).is_break() {
+                return;
+            }
+        }
+    }
+
     /// Visits the same entries as `entries()`, in the same order, without materializing them:
     /// resident entries keep their spilled-string tokens. For readers that never look at large
     /// string content (types, roles, usage), so a footer refresh does not rehydrate the history.
@@ -9131,5 +9446,74 @@ mod discard_header_only_file_tests {
         manager.append_message(json!({"role": "user", "content": "hi", "timestamp": 1}));
         assert!(!manager.discard_header_only_file());
         assert!(exists(&file));
+    }
+
+    #[test]
+    fn range_and_index_reads_match_entries_for_resident_spilled_and_trimmed_sessions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        let big = "Z".repeat(40 * 1024);
+        let mut ids = Vec::new();
+        for i in 0..40usize {
+            let content = if i % 10 == 0 {
+                format!("big-{i}-{big}")
+            } else {
+                format!("msg-{i}")
+            };
+            let entry = manager.append_message(json!({
+                "role": if i % 2 == 0 { "user" } else { "assistant" },
+                "content": content,
+                "timestamp": i as i64 + 1,
+            }));
+            ids.push(entry["id"].as_str().expect("id").to_owned());
+        }
+        manager.resident_store.spill_resident();
+
+        let assert_parity = |m: &SessionManager| {
+            let all = m.entries();
+            assert_eq!(m.entry_count(), all.len());
+            for (idx, entry) in all.iter().enumerate() {
+                let id = entry["id"].as_str().expect("id");
+                assert_eq!(m.entry_index(id), Some(idx));
+                assert_eq!(m.entry_at(idx).as_ref(), Some(entry));
+            }
+            assert_eq!(m.entry_index("no-such-id"), None);
+            assert_eq!(m.entry_at(all.len()), None);
+            assert_eq!(m.entries_range(0, all.len()), all);
+            assert_eq!(m.entries_range(5, 25), all[5..25].to_vec());
+            assert!(m.entries_range(25, 5).is_empty());
+            assert!(m.entries_range(all.len(), all.len() + 10).is_empty());
+
+            let mut fwd = Vec::new();
+            m.for_each_entry_in_range(3, 18, &mut |entry| {
+                fwd.push(entry);
+                std::ops::ControlFlow::Continue(())
+            });
+            assert_eq!(fwd, all[3..18].to_vec());
+
+            let mut rev = Vec::new();
+            m.for_each_entry_in_range_rev(3, 18, &mut |entry| {
+                rev.push(entry);
+                std::ops::ControlFlow::Continue(())
+            });
+            rev.reverse();
+            assert_eq!(rev, all[3..18].to_vec());
+        };
+
+        assert_parity(&manager);
+
+        // Compact + trim mirror, then append post-trim tail entries.
+        manager.append_compaction("summary", &ids[30], 1000, None, None, None);
+        assert!(manager.mirror_trimmed);
+        for i in 0..10usize {
+            manager.append_message(json!({
+                "role": "assistant",
+                "content": if i == 5 { format!("post-{big}") } else { format!("post-{i}") },
+                "timestamp": 100 + i as i64,
+            }));
+        }
+        manager.resident_store.spill_resident();
+        assert_parity(&manager);
     }
 }
