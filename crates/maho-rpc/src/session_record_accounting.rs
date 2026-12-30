@@ -15,6 +15,42 @@ pub struct QueueNode {
     pub line: String,
     pub byte_length: usize,
     pub key: Option<String>,
+    /// True when `value` was updated in place via delta coalescing without yet re-serializing `line`.
+    pub dirty: bool,
+}
+
+impl QueueNode {
+    /// Materializes `self.line` if it was deferred while coalescing deltas.
+    // PERF-DIVERGENCE(senpi session-record-accounting): upstream eagerly stringifies on every delta
+    // merge; we defer `serde_json::to_string` until the node is popped or its line is read while
+    // keeping `byte_length` exact on every coalesce.
+    pub fn ensure_line(&mut self) -> Result<&str, serde_json::Error> {
+        if self.dirty {
+            let line = crate::jsonl::serialize_json_line(&self.value)?;
+            debug_assert_eq!(line.len(), self.byte_length);
+            self.byte_length = line.len();
+            self.line = line;
+            self.dirty = false;
+        }
+        Ok(&self.line)
+    }
+}
+
+/// Returns the exact UTF-8 byte length that `serde_json::to_string` emits for the contents of
+/// `text` inside a JSON string literal (excluding the surrounding quotes).
+pub(crate) fn json_escaped_str_len(text: &str) -> usize {
+    let mut extra = 0usize;
+    for &byte in text.as_bytes() {
+        if byte < 0x20 {
+            extra += match byte {
+                b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 1,
+                _ => 5,
+            };
+        } else if byte == b'"' || byte == b'\\' {
+            extra += 1;
+        }
+    }
+    text.len() + extra
 }
 
 /// The retained totals of every linked queue (senpi `SessionRecordAccounting`).
@@ -51,6 +87,7 @@ impl SessionRecordAccounting {
             line,
             byte_length,
             key,
+            dirty: false,
         });
         self.count += 1;
         self.bytes += byte_length;
@@ -62,7 +99,18 @@ impl SessionRecordAccounting {
         self.bytes = self.bytes + line.len() - node.byte_length;
         node.byte_length = line.len();
         node.line = line;
+        node.dirty = false;
         Ok(())
+    }
+
+    /// Records an in-place delta append without re-serializing `node.value`, keeping `self.bytes` exact.
+    // PERF-DIVERGENCE(senpi session-record-accounting): upstream calls `JSON.stringify` on the full
+    // merged record for every coalesced delta; we add the exact O(|delta|) JSON-escaped byte increment
+    // and mark the node dirty until `ensure_line()` on pop.
+    pub fn add_delta_bytes(&mut self, node: &mut QueueNode, delta_bytes: usize) {
+        node.byte_length += delta_bytes;
+        self.bytes += delta_bytes;
+        node.dirty = true;
     }
 
     /// Removes the node at `index` from `queue` and from the totals.
@@ -103,5 +151,21 @@ mod tests {
         assert!(accounting.unlink(&mut queue, 5).is_none());
         accounting.unlink(&mut queue, 0).unwrap();
         assert_eq!(accounting, SessionRecordAccounting::default());
+    }
+
+    #[test]
+    fn json_escaped_str_len_matches_serde_json_for_all_ascii_and_unicode() {
+        for byte in 0u8..=0x7f {
+            let s = String::from(byte as char);
+            let serialized = serde_json::to_string(&s).unwrap();
+            assert_eq!(
+                json_escaped_str_len(&s),
+                serialized.len() - 2,
+                "mismatch for ASCII byte 0x{byte:02x}"
+            );
+        }
+        let mixed = "a\"b\\c\x08\x0c\n\r\t\x00\x01\x1f\x7f日本語🚀✨\u{2028}\u{2029}";
+        let serialized = serde_json::to_string(mixed).unwrap();
+        assert_eq!(json_escaped_str_len(mixed), serialized.len() - 2);
     }
 }

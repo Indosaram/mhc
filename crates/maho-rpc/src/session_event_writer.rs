@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 pub const MAX_SHARED_STDIO_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_SHARED_STDIO_QUEUE_RECORDS: usize = 4096;
 #[derive(Default)]
@@ -71,7 +71,11 @@ use crate::session_record_accounting::{QueueNode, SessionRecordAccounting};
 #[derive(Default)]
 pub struct RecordQueue {
     records: VecDeque<QueueNode>,
-    latest: BTreeSet<String>,
+    // PERF-DIVERGENCE(senpi session-event-writer): upstream scans the queue linearly to find the
+    // latest keyed record and clear superseded keys; we track each key's latest monotonic absolute
+    // index relative to `head_offset` for O(1) lookup, pop, and barrier clears.
+    latest_by_key: HashMap<String, usize>,
+    head_offset: usize,
     accounting: SessionRecordAccounting,
 }
 impl RecordQueue {
@@ -79,7 +83,24 @@ impl RecordQueue {
         let _ = self.accounting.replace(&mut self.records[index]);
     }
     fn remove_at(&mut self, index: usize) {
-        self.accounting.unlink(&mut self.records, index);
+        let len_before = self.records.len();
+        let removed_abs = self.head_offset + index;
+        if self.accounting.unlink(&mut self.records, index).is_none() {
+            return;
+        }
+        if index == 0 {
+            self.head_offset += 1;
+        } else if index + 1 < len_before {
+            for abs_idx in self.latest_by_key.values_mut() {
+                if *abs_idx > removed_abs {
+                    *abs_idx -= 1;
+                }
+            }
+        }
+        if self.records.is_empty() {
+            debug_assert!(self.latest_by_key.is_empty());
+            self.head_offset = 0;
+        }
     }
     pub fn append(&mut self, value: Value) -> Result<(), serde_json::Error> {
         let line = crate::jsonl::serialize_json_line(&value)?;
@@ -100,53 +121,75 @@ impl RecordQueue {
             None
         };
         if let Some(key) = &key {
-            if self.latest.contains(key)
-                && let Some(index) = self
-                    .records
-                    .iter()
-                    .position(|record| record.key.as_ref() == Some(key))
+            if let Some(abs_idx) = self.latest_by_key.remove(key)
+                && let Some(index) = abs_idx.checked_sub(self.head_offset)
+                && index < self.records.len()
             {
                 if key == "message" {
                     self.records[index].value["message"] = Value::Null;
                     self.records[index].value["assistantMessageEvent"]["partial"] = Value::Null;
                     let mut merged_away = false;
                     if index > 0 {
-                        let current = compact_delta(&self.records[index].value);
-                        let previous = compact_delta(&self.records[index - 1].value);
-                        if let (
-                            Some((kind, content, delta)),
-                            Some((previous_kind, previous_content, previous_delta)),
-                        ) = (current, previous)
-                            && self.records[index - 1].value["message"].is_null()
-                            && kind == previous_kind
-                            && content == previous_content
+                        // PERF-DIVERGENCE(senpi session-event-writer): upstream allocates a new
+                        // concatenated string and re-serializes the entire accumulated record on
+                        // every coalesced delta; we append in place via `push_str` and update
+                        // `byte_length` / `accounting.bytes` in O(|delta|) without re-serializing
+                        // until `pop_node()`.
+                        let (first, second) = self.records.as_mut_slices();
+                        let (prev, curr) = if index < first.len() {
+                            let (left, right) = first.split_at_mut(index);
+                            (&mut left[index - 1], &mut right[0])
+                        } else if index == first.len() {
+                            (&mut first[index - 1], &mut second[0])
+                        } else {
+                            let s_idx = index - first.len();
+                            let (left, right) = second.split_at_mut(s_idx);
+                            (&mut left[s_idx - 1], &mut right[0])
+                        };
+                        let merge_delta = {
+                            let current = compact_delta(&curr.value);
+                            let previous = compact_delta(&prev.value);
+                            if let (
+                                Some((kind, content, delta)),
+                                Some((previous_kind, previous_content, _)),
+                            ) = (current, previous)
+                                && prev.value["message"].is_null()
+                                && kind == previous_kind
+                                && content == previous_content
+                            {
+                                Some((
+                                    delta,
+                                    crate::session_record_accounting::json_escaped_str_len(delta),
+                                ))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((delta, delta_bytes)) = merge_delta
+                            && let Some(Value::String(previous_delta)) = prev
+                                .value
+                                .get_mut("assistantMessageEvent")
+                                .and_then(|event| event.get_mut("delta"))
                         {
-                            let merged = format!("{previous_delta}{delta}");
-                            self.records[index - 1].value["assistantMessageEvent"]["delta"] =
-                                merged.into();
-                            self.resize(index - 1);
-                            self.remove_at(index);
+                            previous_delta.push_str(delta);
+                            self.accounting.add_delta_bytes(prev, delta_bytes);
                             merged_away = true;
                         }
                     }
-                    if !merged_away {
+                    if merged_away {
+                        self.remove_at(index);
+                    } else {
                         self.resize(index);
-                    }
-                    for record in &mut self.records {
-                        if record.key.as_ref() == Some(key) {
-                            record.key = None;
-                        }
+                        self.records[index].key = None;
                     }
                 } else {
                     self.remove_at(index);
                 }
             }
-            self.latest.insert(key.clone());
+            let new_abs = self.head_offset + self.records.len();
+            self.latest_by_key.insert(key.clone(), new_abs);
         } else {
-            self.latest.clear();
-            for record in &mut self.records {
-                record.key = None;
-            }
+            self.latest_by_key.clear();
         }
         self.accounting
             .append_line(&mut self.records, value, line, key);
@@ -155,10 +198,19 @@ impl RecordQueue {
         self.pop_node().map(|node| node.value)
     }
     fn pop_node(&mut self) -> Option<QueueNode> {
-        let node = self.accounting.unlink(&mut self.records, 0)?;
-        if let Some(key) = &node.key {
-            self.latest.remove(key);
+        let mut node = self.accounting.unlink(&mut self.records, 0)?;
+        let popped_abs = self.head_offset;
+        self.head_offset += 1;
+        if let Some(key) = &node.key
+            && self.latest_by_key.get(key) == Some(&popped_abs)
+        {
+            self.latest_by_key.remove(key);
         }
+        if self.records.is_empty() {
+            debug_assert!(self.latest_by_key.is_empty());
+            self.head_offset = 0;
+        }
+        let _ = node.ensure_line();
         Some(node)
     }
 }
@@ -878,5 +930,396 @@ mod tests {
         unbind.unbind(&presenters);
         assert!(presenters.binding("s").is_none());
         assert!(crate::mcp_form_types::private_mcp_forms("durable-writer-test").is_none());
+    }
+
+    #[test]
+    fn coalescing_byte_accounting_and_wire_parity_step_by_step_all_escapes() {
+        let mut queue = RecordQueue::default();
+        let mut payloads = Vec::new();
+        for b in 0u8..=0x1f {
+            payloads.push(format!("c{b:02x}:{}", b as char));
+        }
+        payloads.extend([
+            "quote\"here".to_owned(),
+            "back\\slash\\".to_owned(),
+            "multi\nline\r\ntab\t\x08\x0c".to_owned(),
+            "del\x7fchar".to_owned(),
+            "日本語と한국어".to_owned(),
+            "emoji🚀✨👨‍👩‍👧‍👦".to_owned(),
+            "sep\u{2028}and\u{2029}".to_owned(),
+            String::new(),
+        ]);
+
+        let assert_exact_accounting = |q: &RecordQueue| {
+            let eager_bytes: usize = q
+                .records
+                .iter()
+                .map(|node| {
+                    crate::jsonl::serialize_json_line(&node.value)
+                        .expect("serialize")
+                        .len()
+                })
+                .sum();
+            assert_eq!(q.buffered(), (q.records.len(), eager_bytes));
+        };
+
+        for (i, text) in payloads.iter().enumerate() {
+            let record = json!({
+                "type": "message_update",
+                "message": { "content": text },
+                "assistantMessageEvent": {
+                    "type": "text_delta",
+                    "contentIndex": 0,
+                    "delta": text,
+                    "partial": { "idx": i }
+                }
+            });
+            queue.append(record).expect("append");
+            assert_exact_accounting(&queue);
+        }
+
+        // Switch kind and contentIndex to verify non-coalescing transitions stay exact.
+        for (kind, idx, text) in [
+            ("thinking_delta", 0, "think\"1\n"),
+            ("thinking_delta", 0, "think\\2\x00"),
+            ("thinking_delta", 1, "think_idx1_日本語"),
+            ("toolcall_delta", 1, "tool\"call\x1f🚀"),
+            ("toolcall_delta", 1, "tool_part2\t"),
+        ] {
+            let record = json!({
+                "type": "message_update",
+                "message": { "content": text },
+                "assistantMessageEvent": {
+                    "type": kind,
+                    "contentIndex": idx,
+                    "delta": text,
+                    "partial": {}
+                }
+            });
+            queue.append(record).expect("append");
+            assert_exact_accounting(&queue);
+        }
+
+        let mut drained = Vec::new();
+        while let Some(node) = queue.pop_node() {
+            assert!(!node.dirty);
+            let eager = crate::jsonl::serialize_json_line(&node.value).expect("serialize");
+            assert_eq!(node.line, eager);
+            assert_eq!(node.byte_length, eager.len());
+            drained.push(node);
+            assert_exact_accounting(&queue);
+        }
+        assert_eq!(queue.buffered(), (0, 0));
+        let expected_text: String = payloads.into_iter().collect();
+        assert_eq!(
+            drained[0].value["assistantMessageEvent"]["delta"].as_str(),
+            Some(expected_text.as_str())
+        );
+    }
+
+    #[test]
+    fn backpressured_streaming_10k_deltas_exact_wire_and_step_accounting() {
+        let mut queue = RecordQueue::default();
+        // Advance VecDeque head/tail so the ring buffer wraps across both slices during coalescing.
+        for i in 0..7 {
+            queue
+                .append(json!({ "type": "warmup", "i": i }))
+                .expect("warmup");
+            let _ = queue.pop_node();
+        }
+
+        let mut corpus = vec![
+            "\"quoted\"\\path\\".to_owned(),
+            "line1\nline2\r\ntab\t\x08\x0c".to_owned(),
+            "日本語テスト한국어".to_owned(),
+            "emoji🔥🚀✨".to_owned(),
+        ];
+        for b in 0u8..=0x1f {
+            corpus.push(format!("ctrl_{b:02x}_{}", b as char));
+        }
+
+        let total = 10_000usize;
+        let mut expected_accumulated = String::new();
+        let mut expected_merged_bytes = 0usize;
+        let mut expected_last_record = Value::Null;
+
+        for i in 0..total {
+            let chunk = &corpus[i % corpus.len()];
+            let record = json!({
+                "type": "message_update",
+                "message": { "role": "assistant", "seq": i, "content": chunk },
+                "assistantMessageEvent": {
+                    "type": "text_delta",
+                    "contentIndex": 0,
+                    "delta": chunk,
+                    "partial": { "seq": i }
+                }
+            });
+            let full_line_len = crate::jsonl::serialize_json_line(&record)
+                .expect("serialize")
+                .len();
+
+            if i == 0 {
+                let mut demoted = record.clone();
+                demoted["message"] = Value::Null;
+                demoted["assistantMessageEvent"]["partial"] = Value::Null;
+                expected_merged_bytes = crate::jsonl::serialize_json_line(&demoted)
+                    .expect("serialize")
+                    .len();
+            } else if i >= 2 {
+                let prev_chunk = &corpus[(i - 1) % corpus.len()];
+                expected_merged_bytes +=
+                    crate::session_record_accounting::json_escaped_str_len(prev_chunk);
+            }
+
+            if i < total - 1 {
+                expected_accumulated.push_str(chunk);
+            } else {
+                expected_last_record = record.clone();
+            }
+
+            queue.append(record).expect("append");
+            if i == 0 {
+                assert_eq!(queue.buffered(), (1, full_line_len));
+            } else {
+                assert_eq!(queue.buffered(), (2, expected_merged_bytes + full_line_len));
+            }
+        }
+
+        // Verify exact final buffered bytes before popping matches eager serialization.
+        let expected_merged_value = json!({
+            "type": "message_update",
+            "message": Value::Null,
+            "assistantMessageEvent": {
+                "type": "text_delta",
+                "contentIndex": 0,
+                "delta": expected_accumulated,
+                "partial": Value::Null
+            }
+        });
+        let expected_merged_line =
+            crate::jsonl::serialize_json_line(&expected_merged_value).expect("serialize");
+        let expected_last_line =
+            crate::jsonl::serialize_json_line(&expected_last_record).expect("serialize");
+        assert_eq!(
+            queue.buffered(),
+            (2, expected_merged_line.len() + expected_last_line.len())
+        );
+
+        let first = queue.pop_node().expect("first");
+        assert!(!first.dirty);
+        assert_eq!(first.line, expected_merged_line);
+        assert_eq!(first.byte_length, expected_merged_line.len());
+
+        let second = queue.pop_node().expect("second");
+        assert!(!second.dirty);
+        assert_eq!(second.line, expected_last_line);
+        assert_eq!(second.byte_length, expected_last_line.len());
+
+        assert!(queue.pop_node().is_none());
+        assert_eq!(queue.buffered(), (0, 0));
+    }
+
+    #[test]
+    fn interleaved_non_keyed_barriers_and_multi_tool_supersession() {
+        let mut queue = RecordQueue::default();
+        let assert_exact = |q: &RecordQueue| {
+            let eager: usize = q
+                .records
+                .iter()
+                .map(|n| {
+                    crate::jsonl::serialize_json_line(&n.value)
+                        .expect("serialize")
+                        .len()
+                })
+                .sum();
+            assert_eq!(q.buffered(), (q.records.len(), eager));
+        };
+
+        // Tool t1 (idx 0), message d1 (idx 1), tool t2 (idx 2)
+        queue
+            .append(json!({"type":"tool_execution_update","toolCallId":"t1","seq":1}))
+            .expect("t1-1");
+        assert_exact(&queue);
+        queue.append(delta("d1")).expect("d1");
+        assert_exact(&queue);
+        queue
+            .append(json!({"type":"tool_execution_update","toolCallId":"t2","seq":1}))
+            .expect("t2-1");
+        assert_exact(&queue);
+
+        // Supersede t1 at index 0 (tests index == 0 removal shifting head_offset)
+        queue
+            .append(json!({"type":"tool_execution_update","toolCallId":"t1","seq":2}))
+            .expect("t1-2");
+        assert_exact(&queue);
+
+        // Supersede t2 in the middle (tests 0 < index < len - 1 middle removal)
+        queue
+            .append(json!({"type":"tool_execution_update","toolCallId":"t2","seq":2}))
+            .expect("t2-2");
+        assert_exact(&queue);
+
+        // Demote d1 and push d2, then d3 (coalesces d2 into d1? No, d1 is at 0, d2 at 3, d3 merges with d2!)
+        queue.append(delta("d2")).expect("d2");
+        assert_exact(&queue);
+        queue.append(delta("d3")).expect("d3");
+        assert_exact(&queue);
+        queue.append(delta("d4")).expect("d4");
+        assert_exact(&queue);
+
+        // Non-keyed ordering barrier clears latest_by_key
+        queue
+            .append(json!({"type":"response","id":"r1"}))
+            .expect("barrier");
+        assert_exact(&queue);
+
+        // Pop 2 records while queue is non-empty (advances head_offset)
+        let p0 = queue.pop_node().expect("p0");
+        assert!(p0.value["message"].is_null());
+        assert_eq!(p0.value["assistantMessageEvent"]["delta"], "d1");
+        assert_exact(&queue);
+
+        let p1 = queue.pop_node().expect("p1");
+        assert_eq!(p1.value["toolCallId"], "t1");
+        assert_eq!(p1.value["seq"], 2);
+        assert_exact(&queue);
+
+        // Post-barrier deltas & tools do not merge across the barrier
+        queue
+            .append(json!({"type":"tool_execution_update","toolCallId":"t2","seq":3}))
+            .expect("t2-3");
+        queue.append(delta("after1")).expect("after1");
+        queue.append(delta("after2")).expect("after2");
+        queue.append(delta("after3")).expect("after3");
+        assert_exact(&queue);
+
+        let mut remaining = Vec::new();
+        while let Some(node) = queue.pop_node() {
+            let eager = crate::jsonl::serialize_json_line(&node.value).expect("serialize");
+            assert_eq!(node.line, eager);
+            remaining.push(node.value);
+            assert_exact(&queue);
+        }
+        assert_eq!(queue.buffered(), (0, 0));
+
+        // Expected remaining: t2(seq=2), merged(d2d3), full(d4), response(r1), t2(seq=3), merged(after1after2), full(after3)
+        assert_eq!(remaining.len(), 7);
+        assert_eq!(remaining[0]["toolCallId"], "t2");
+        assert_eq!(remaining[0]["seq"], 2);
+        assert!(remaining[1]["message"].is_null());
+        assert_eq!(remaining[1]["assistantMessageEvent"]["delta"], "d2d3");
+        assert_eq!(remaining[2]["assistantMessageEvent"]["delta"], "d4");
+        assert_eq!(remaining[2]["message"]["content"], "d4");
+        assert_eq!(remaining[3]["type"], "response");
+        assert_eq!(remaining[4]["toolCallId"], "t2");
+        assert_eq!(remaining[4]["seq"], 3);
+        assert!(remaining[5]["message"].is_null());
+        assert_eq!(
+            remaining[5]["assistantMessageEvent"]["delta"],
+            "after1after2"
+        );
+        assert_eq!(remaining[6]["assistantMessageEvent"]["delta"], "after3");
+    }
+
+    #[tokio::test]
+    async fn slow_and_dropped_client_flush_and_compaction_watermarks() {
+        use tokio::io::AsyncReadExt;
+
+        // 1. Slow client with tiny duplex pipe: enqueue > MAX_SHARED_STDIO_QUEUE_RECORDS coalescable deltas.
+        let (writer, mut reader) = tokio::io::duplex(64);
+        let actor = SessionWriterActor::new(writer);
+        let burst = MAX_SHARED_STDIO_QUEUE_RECORDS + 500;
+        let mut expected_text = String::new();
+        for i in 0..burst {
+            let token = if i % 2 == 0 {
+                "tok\"\\n"
+            } else {
+                "日本語🚀"
+            };
+            expected_text.push_str(token);
+            actor
+                .enqueue("s1", delta(token))
+                .expect("coalescing must stay under MAX_SHARED_STDIO_QUEUE_RECORDS");
+        }
+        // Buffered count stays bounded well below MAX_SHARED_STDIO_QUEUE_RECORDS.
+        assert!(actor.buffered_size().0 <= 4);
+
+        let reader_task = tokio::spawn(async move {
+            let mut out = String::new();
+            reader.read_to_string(&mut out).await.expect("read");
+            out
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), actor.flush())
+            .await
+            .expect("flush timeout")
+            .expect("flush ok");
+        assert_eq!(actor.buffered_size(), (0, 0));
+        drop(actor);
+
+        let wire = reader_task.await.expect("reader join");
+        let mut reconstructed = String::new();
+        for line in wire.lines() {
+            let v: Value = serde_json::from_str(line).expect("valid jsonl");
+            if let Some(d) = v["assistantMessageEvent"]["delta"].as_str() {
+                reconstructed.push_str(d);
+            }
+        }
+        assert_eq!(reconstructed, expected_text);
+
+        // 2. Dropped client reader surfaces error cleanly on flush.
+        let (writer2, reader2) = tokio::io::duplex(64);
+        drop(reader2);
+        let actor2 = SessionWriterActor::new(writer2);
+        let _ = actor2.enqueue("s2", delta("dropped"));
+        let flush_res = tokio::time::timeout(std::time::Duration::from_secs(2), actor2.flush())
+            .await
+            .expect("flush2 timeout");
+        assert!(flush_res.is_err());
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark for RecordQueue delta coalescing"]
+    fn bench_record_queue_delta_coalescing() {
+        let chunks = [
+            "Hello ",
+            "\"world\"\\n",
+            "line\nnext\t",
+            "日本語",
+            "🚀✨",
+            "ctrl\x00\x07\x1f",
+            " normal token ",
+        ];
+        for &(count, iters) in &[(200usize, 20usize), (2_000, 3), (10_000, 1), (25_000, 1)] {
+            let start = std::time::Instant::now();
+            let mut total_bytes = 0usize;
+            for _ in 0..iters {
+                let mut queue = RecordQueue::default();
+                for i in 0..count {
+                    let text = chunks[i % chunks.len()];
+                    let record = json!({
+                        "type": "message_update",
+                        "message": { "role": "assistant", "content": [{ "type": "text", "text": text }] },
+                        "assistantMessageEvent": {
+                            "type": "text_delta",
+                            "contentIndex": 0,
+                            "delta": text,
+                            "partial": { "role": "assistant", "content": [] }
+                        }
+                    });
+                    if let Err(err) = queue.append(record) {
+                        panic!("append failed: {err}");
+                    }
+                }
+                while let Some(node) = queue.pop_node() {
+                    total_bytes += std::hint::black_box(node.line.len());
+                }
+            }
+            let elapsed = start.elapsed();
+            let per_iter_ms = elapsed.as_secs_f64() * 1000.0 / (iters as f64);
+            println!(
+                "BENCH deltas={count:>5} iters={iters:>2} per_iter_ms={per_iter_ms:>9.3} total_bytes={total_bytes}"
+            );
+        }
     }
 }
