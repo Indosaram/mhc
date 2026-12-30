@@ -272,7 +272,7 @@ pub async fn check_identity_access(
 }
 
 /// Whether `canonical`, an entry met while enumerating a directory, is a protected identity file, by any of its names.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) async fn is_identity(canonical: &Path) -> Result<bool, MachineOpError> {
     match check_canonical_identity(canonical, None).await {
         Ok(()) => Ok(false),
