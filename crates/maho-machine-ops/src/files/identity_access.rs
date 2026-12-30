@@ -99,6 +99,10 @@ fn names() -> Result<Vec<PathBuf>, MachineOpError> {
     Ok(names.into_iter().map(|name| resolve(&name)).collect())
 }
 
+pub(crate) fn identity_base_names() -> Result<Vec<PathBuf>, MachineOpError> {
+    Ok(unique(names()?))
+}
+
 pub fn identity_directories() -> Result<Vec<PathBuf>, MachineOpError> {
     Ok(unique(names()?.into_iter().map(|name| {
         name.parent().map(Path::to_path_buf).unwrap_or(name)
@@ -113,6 +117,10 @@ static NUMBERED_TMP_SUFFIX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9]+[.-].*tmp$").expect("numbered tmp pattern"));
 static NUMBERED_DOT_TMP_SUFFIX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9]+\.tmp$").expect("numbered .tmp pattern"));
+
+pub(crate) fn is_identity_variant(name: &str, base: &str) -> bool {
+    variant(name, base)
+}
 
 fn variant(name: &str, base: &str) -> bool {
     let device = base == "device-identity.json";
@@ -244,6 +252,10 @@ pub async fn is_same_file(path: &Path, other: &Path) -> Result<bool, MachineOpEr
     }
 }
 
+pub(crate) fn refused_identity(name: &Path) -> MachineOpError {
+    refused(name)
+}
+
 fn refused(name: &Path) -> MachineOpError {
     MachineOpError::new(
         OpErrorCode::PolicyDenied,
@@ -260,6 +272,7 @@ pub async fn check_identity_access(
 }
 
 /// Whether `canonical`, an entry met while enumerating a directory, is a protected identity file, by any of its names.
+#[cfg(test)]
 pub(crate) async fn is_identity(canonical: &Path) -> Result<bool, MachineOpError> {
     match check_canonical_identity(canonical, None).await {
         Ok(()) => Ok(false),

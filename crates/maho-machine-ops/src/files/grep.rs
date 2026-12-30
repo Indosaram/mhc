@@ -2,10 +2,11 @@
 
 use crate::errors::{MachineOpError, OpErrorCode};
 use crate::files::identity_access::{check_identity_access, open_tool_file};
-use crate::files::identity_walk::identity_walk;
+use crate::files::identity_walk::{IdentityWalk, identity_walk};
 use crate::types::{AbortSignal, GrepMatch, GrepResult};
 use regex::Regex;
 use std::collections::VecDeque;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt;
 
@@ -89,14 +90,17 @@ pub async fn local_grep(
     }
 
     let mut matches: Vec<GrepMatch> = Vec::new();
-    for file in files {
+    for (file_index, file) in files.into_iter().enumerate() {
         if signal.is_aborted() {
             return Err(MachineOpError::new(
                 OpErrorCode::Aborted,
                 "Operation aborted",
             ));
         }
-        let content = match read_grep_file(&file, root, read_max_bytes).await {
+        if file_index > 0 && file_index % 64 == 0 {
+            tokio::task::yield_now().await;
+        }
+        let content = match read_grep_file(&file, root, &walk, read_max_bytes).await {
             Ok(Some(content)) => content,
             Ok(None) => continue,
             Err(error) if file == root => return Err(error),
@@ -137,26 +141,30 @@ pub async fn local_grep(
 async fn read_grep_file(
     file: &Path,
     root: &Path,
+    walk: &IdentityWalk,
     read_max_bytes: Option<usize>,
 ) -> Result<Option<Vec<u8>>, MachineOpError> {
-    let mut options = tokio::fs::OpenOptions::new();
-    options.read(true);
-    let mut handle = open_tool_file(file, &options, None).await?;
-    if file != root
-        && let Some(max_bytes) = read_max_bytes
-    {
-        let meta = handle
-            .metadata()
+    if file == root {
+        let mut options = tokio::fs::OpenOptions::new();
+        options.read(true);
+        let mut handle = open_tool_file(file, &options, None).await?;
+        let mut content = Vec::new();
+        handle
+            .read_to_end(&mut content)
             .await
-            .map_err(|err| MachineOpError::from_io(&err, Some("fstat"), Some(file)))?;
-        if meta.len() > max_bytes as u64 {
-            return Ok(None);
-        }
+            .map_err(|err| MachineOpError::from_io(&err, Some("read"), Some(file)))?;
+        return Ok(Some(content));
     }
-    let mut content = Vec::new();
+
+    let (mut handle, meta) = walk.open_walked_read_file(file).await?;
+    if let Some(max_bytes) = read_max_bytes
+        && meta.len() > max_bytes as u64
+    {
+        return Ok(None);
+    }
+    let mut content = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     handle
         .read_to_end(&mut content)
-        .await
         .map_err(|err| MachineOpError::from_io(&err, Some("read"), Some(file)))?;
     Ok(Some(content))
 }
