@@ -2,8 +2,8 @@
 //!
 //! Behaviour spec: `docs/cleanroom/specs/memory-kibitzer.md`. A nudge is held per memory path, so
 //! a later nudge for the same path replaces the earlier one. Delivery happens at a tool-result
-//! boundary (steer), at an idle wake, or in the next prompt block, and a nudge is never delivered
-//! through two routes.
+//! boundary (steer) or in the next prompt block, never by starting a turn, and a nudge is never
+//! delivered through two routes.
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -31,8 +31,6 @@ impl Nudge {
 pub enum DeliveryVia {
     /// A hidden steer message between tool calls.
     Steer,
-    /// A wake that started a turn.
-    Wake,
     /// The next prompt block.
     Prompt,
 }
@@ -42,7 +40,6 @@ impl DeliveryVia {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Steer => "steer",
-            Self::Wake => "wake",
             Self::Prompt => "prompt",
         }
     }
@@ -512,7 +509,6 @@ mod tests {
     #[test]
     fn a_delivery_route_renders_as_its_recorded_label() {
         assert_eq!(DeliveryVia::Steer.as_str(), "steer");
-        assert_eq!(DeliveryVia::Wake.as_str(), "wake");
         assert_eq!(DeliveryVia::Prompt.as_str(), "prompt");
     }
 }

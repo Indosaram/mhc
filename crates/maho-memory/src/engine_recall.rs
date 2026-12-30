@@ -13,7 +13,7 @@ use crate::ledger::{SessionLedger, sanitize_session_filename};
 use crate::recall_planner::plan_recall_queries;
 
 /// Default `memory.recall.max_items`.
-pub const DEFAULT_MAX_ITEMS: u64 = 2;
+pub const DEFAULT_MAX_ITEMS: u64 = 1;
 const USER_TEXTS: usize = 6;
 const TOOL_TEXTS: usize = 20;
 const TOOL_ARGUMENTS: [&str; 5] = ["path", "file_path", "filePath", "command", "pattern"];

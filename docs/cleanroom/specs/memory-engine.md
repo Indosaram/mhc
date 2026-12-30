@@ -473,7 +473,7 @@ When `memory.recall.enabled` is not false, on a non-preview `before_agent_start`
    `bm25::RecallDocument {path, description, body}`.
 3. `recall_wire::recall_for_session` with the session ledger stored at
    `runtime/recall/ledger/<sanitize_session_filename(session)>.json` (written by rename),
-   `max_items = memory.recall.max_items` (default 2).
+   `max_items = memory.recall.max_items` (default 1).
 4. Hits are rendered as one block of new prose: per hit the path, description and excerpt, plus
    the reminder that these are reference notes. The block joins the existing `memory-recall` hidden
    custom message: when the mnemopi first-turn recall also produced text, both go in the same

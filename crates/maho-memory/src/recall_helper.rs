@@ -45,6 +45,9 @@ const TOOL_RESULTS_PER_EXTRA_WAKE: u64 = 5;
 const FAILURES_BEFORE_BACKOFF: u32 = 4;
 const BACKOFF_START: Duration = Duration::from_secs(2);
 const BACKOFF_CAP: Duration = Duration::from_secs(600);
+/// At most this many wakes that delivered a nudge per session inside [`NUDGE_COOLDOWN_WINDOW`].
+const NUDGE_COOLDOWN_LIMIT: usize = 2;
+const NUDGE_COOLDOWN_WINDOW: Duration = Duration::from_secs(600);
 const HIDDEN_TYPES: [&str; 2] = ["memory-recall", "memory-binding"];
 
 /// `memory.recall.event_caps`.
@@ -82,7 +85,12 @@ impl Settings {
             category: config
                 .text("/recall/category")
                 .unwrap_or_else(|| "quick".to_owned()),
-            max_items: size(config, "/recall/max_items", 2).max(1),
+            max_items: size(
+                config,
+                "/recall/max_items",
+                crate::engine_recall::DEFAULT_MAX_ITEMS,
+            )
+            .max(1),
             tool_budget: size(config, "/recall/tool_budget", 8).max(1),
             max_concurrent_wakes: config.number("/recall/max_concurrent_wakes", 2).max(1),
             sidecar_max_tokens: size(config, "/recall/sidecar_max_tokens", 48_000).max(1),
@@ -406,10 +414,14 @@ person's stored memory notes. You never speak to the agent. The one thing that c
 Each update lists candidate notes and the agent's latest activity. You may look closer with the \
 `memory` tool (search or read notes) and the `recent_activity` tool (recent entries of the main \
 session). Then decide:\n\
-- Usually no note matters for the next step. Then stop without calling `nudge`.\n\
-- When one note clearly bears on what the agent is about to do and the agent likely does not \
-have it in view, call `nudge` with that note's path and one short factual sentence about what \
-the note says.\n\n\
+- Silence is the normal result. Being about the same topic, tool or project is no reason to \
+speak, and neither is having candidates listed. Stop without calling `nudge`.\n\
+- Call `nudge` only when knowing the note would make the agent act differently in its very next \
+steps: the note shows that the current approach already failed, names a limit the agent is about \
+to break, or holds an answer the agent is about to work out again. Give that note's path and one \
+short factual sentence with the fact that matters.\n\
+- If the only thing to say is that a note is about something else, say nothing.\n\
+- A note you passed over stays passed over unless newer activity makes it matter.\n\n\
 A hint reports the note; it does not tell the agent what to do, does not judge the note, and \
 does not repeat what the agent already has in front of it. Never put passwords, keys or tokens in \
 a hint.";
@@ -813,6 +825,10 @@ struct SessionHelper {
     feed: Feed,
     conversation: Conversation,
     surfaced: BTreeSet<String>,
+    /// Candidate paths a completed wake already judged; listing them again starts no wake.
+    offered: BTreeSet<String>,
+    /// When the latest wakes that accepted a nudge ended, at most [`NUDGE_COOLDOWN_LIMIT`].
+    nudged_at: VecDeque<Instant>,
     running: bool,
     task: Option<tokio::task::AbortHandle>,
     wakes_this_turn: u64,
@@ -820,7 +836,6 @@ struct SessionHelper {
     failures: u32,
     backoff_until: Option<Instant>,
     unavailable_reported: bool,
-    idle: bool,
     scope: ProjectScope,
     links: Option<Vec<(PathBuf, PathBuf)>>,
 }
@@ -831,6 +846,22 @@ impl SessionHelper {
             && self.feed.has_fresh()
             && self.backoff_until.is_none_or(|until| now >= until)
             && self.wakes_this_turn < 1 + self.results_this_turn / TOOL_RESULTS_PER_EXTRA_WAKE
+            && !self.cooling_down(now)
+    }
+
+    fn cooling_down(&self, now: Instant) -> bool {
+        self.nudged_at.len() >= NUDGE_COOLDOWN_LIMIT
+            && self
+                .nudged_at
+                .front()
+                .is_some_and(|at| now.duration_since(*at) < NUDGE_COOLDOWN_WINDOW)
+    }
+
+    fn charge_cooldown(&mut self, now: Instant) {
+        self.nudged_at.push_back(now);
+        if self.nudged_at.len() > NUDGE_COOLDOWN_LIMIT {
+            self.nudged_at.pop_front();
+        }
     }
 }
 
@@ -849,11 +880,10 @@ pub struct WakeRequest {
     pub model: Arc<dyn HelperModel>,
 }
 
-/// What a finished wake asks the extension to do.
+/// What a finished wake asks the extension to do. Its accepted nudges are held for the next tool
+/// result or prompt; they never start a turn of their own.
 #[derive(Debug, Default)]
 pub struct WakeReport {
-    /// Send now (the session is idle): a wake delivery with `trigger_turn`.
-    pub delivery: Option<Delivery>,
     /// An `omo-kibitzer:gate` entry to append.
     pub gate: Option<Value>,
 }
@@ -898,7 +928,6 @@ impl Advisor {
             state.feed.push(line);
             state.wakes_this_turn = 0;
             state.results_this_turn = 0;
-            state.idle = false;
         });
     }
 
@@ -928,7 +957,6 @@ impl Advisor {
         let file = crate::project_scope::file_of(name, args);
         self.with(session, |state| {
             state.feed.push(line);
-            state.idle = false;
             let file = file?;
             if state.links.is_none() {
                 state.links = Some(crate::project_scope::symlink_roots(
@@ -972,18 +1000,13 @@ impl Advisor {
         }
     }
 
-    /// The outcome of sending a steer or wake delivery.
+    /// The outcome of sending a steer.
     pub fn delivered(&self, delivery: &Delivery, sent: bool) {
-        match delivery.via {
-            DeliveryVia::Steer if !sent => self.kibitzer.mark_steer_failed(&delivery.session),
-            DeliveryVia::Steer => {
-                self.kibitzer
-                    .mark_delivered(&delivery.session, &delivery.nudges);
-            }
-            DeliveryVia::Wake if !sent => {
-                self.kibitzer.accept(&delivery.session, &delivery.nudges);
-            }
-            _ => {}
+        if sent {
+            self.kibitzer
+                .mark_delivered(&delivery.session, &delivery.nudges);
+        } else {
+            self.kibitzer.mark_steer_failed(&delivery.session);
         }
     }
 
@@ -996,32 +1019,18 @@ impl Advisor {
         self.with(session, |state| state.feed.push(line));
     }
 
-    /// The session settled: later deliveries wake it.
-    pub fn on_settled(&self, session: &str) -> Option<Delivery> {
-        self.with(session, |state| state.idle = true);
-        let nudges = self.kibitzer.drain_for_prompt(session);
-        (!nudges.is_empty()).then(|| Delivery {
-            session: session.to_owned(),
-            via: DeliveryVia::Wake,
-            nudges,
-        })
-    }
-
     /// An accepted compaction: the notes surfaced so far (here and in the recall ledger) and the
-    /// project notices may be shown again.
+    /// project notices may be shown again. Notes the helper passed over stay passed over.
     pub fn on_compact(&self, session: &str, store: Option<&MemoryStore>) {
         self.with(session, |state| {
-            state.surfaced.clear();
+            for path in std::mem::take(&mut state.surfaced) {
+                state.offered.remove(&path);
+            }
             state.scope.reset_notices();
         });
         if let Some(store) = store {
             let _ignored = std::fs::remove_file(ledger_path(store, session));
         }
-    }
-
-    /// A turn begins, whatever started it: the session is busy again.
-    pub fn on_turn_start(&self, session: &str) {
-        self.with(session, |state| state.idle = false);
     }
 
     /// Session shutdown: drop held nudges and cancel a running wake.
@@ -1053,8 +1062,8 @@ impl Advisor {
         self.with(session, |state| state.scope.recent())
     }
 
-    /// Whether a wake could start now: new events, no wake running, inside the turn's allowance
-    /// and not backing off. Cheap, so callers check it before gathering a wake's inputs.
+    /// Whether a wake could start now: new events, no wake running, inside the turn's allowance,
+    /// not backing off and not cooling down after recent nudges. Cheap, so callers check it before gathering a wake's inputs.
     pub fn wake_due(&self, session: &str) -> bool {
         let now = Instant::now();
         self.with(session, |state| state.may_wake(now))
@@ -1096,10 +1105,11 @@ impl Advisor {
                 state.feed.render(),
                 state.feed.texts(),
                 state.surfaced.clone(),
+                state.offered.clone(),
                 std::mem::take(&mut state.conversation),
             ))
         });
-        let (events, texts, mut surfaced, mut conversation) = ready?;
+        let (events, texts, mut surfaced, offered, mut conversation) = ready?;
         // PERF-DIVERGENCE(memory-surface.md §6.3): the entries were read before admission, so a
         // refused wake paid for them too; they are read only for an admitted wake.
         let entries = read_entries();
@@ -1138,7 +1148,14 @@ impl Advisor {
             surfaced.extend(seen);
             let mut texts = texts;
             texts.retain(|text| !text.trim().is_empty());
-            let candidates = candidates(&notes, &texts, &surfaced);
+            // Judged notes are dropped after the ranking, not before it: excluding them from the
+            // ranking would only promote weaker matches to judge next.
+            let mut candidates = candidates(&notes, &texts, &surfaced);
+            candidates.retain(|note| !offered.contains(&note.key));
+            if candidates.is_empty() {
+                advisor.skip_wake(&request.session, conversation);
+                return WakeReport::default();
+            }
             let activity = activity_lines(&entries);
             let result = tokio::time::timeout(
                 WAKE_TIMEOUT,
@@ -1171,8 +1188,25 @@ impl Advisor {
                     crate::engine::warn(&format!("memory advisor ledger: {cause}"));
                 }
             }
-            advisor.finish_wake(&request, &settings, conversation, candidates.len(), result)
+            let count = candidates.len();
+            if result.is_ok() {
+                advisor.with(&request.session, |state| {
+                    state
+                        .offered
+                        .extend(candidates.into_iter().map(|note| note.key));
+                });
+            }
+            advisor.finish_wake(&request, &settings, conversation, count, result)
         }))
+    }
+
+    /// End a wake that had nothing new to judge: no model ran, so no failure streak changes.
+    fn skip_wake(&self, session: &str, conversation: Conversation) {
+        self.with(session, |state| {
+            state.running = false;
+            state.task = None;
+            state.conversation = conversation;
+        });
     }
 
     fn finish_wake(
@@ -1185,7 +1219,7 @@ impl Advisor {
     ) -> WakeReport {
         let session = request.session.as_str();
         let mut report = WakeReport::default();
-        let accepted = self.with(session, |state| {
+        self.with(session, |state| {
             state.running = false;
             state.task = None;
             match &result {
@@ -1196,7 +1230,9 @@ impl Advisor {
                     for nudge in &outcome.nudges {
                         state.surfaced.insert(nudge.path.clone());
                     }
-                    Some(state.idle)
+                    if !outcome.nudges.is_empty() {
+                        state.charge_cooldown(Instant::now());
+                    }
                 }
                 Err(cause) => {
                     state.failures = state.failures.saturating_add(1);
@@ -1213,22 +1249,11 @@ impl Advisor {
                             "wake": state.wakes_this_turn,
                         }));
                     }
-                    None
                 }
             }
         });
-        if let (Some(idle), Ok(outcome)) = (accepted, result) {
+        if let Ok(outcome) = result {
             self.kibitzer.accept(session, &outcome.nudges);
-            if idle {
-                let nudges = self.kibitzer.drain_for_prompt(session);
-                if !nudges.is_empty() {
-                    report.delivery = Some(Delivery {
-                        session: session.to_owned(),
-                        via: DeliveryVia::Wake,
-                        nudges,
-                    });
-                }
-            }
         }
         report
     }
@@ -1710,6 +1735,21 @@ mod tests {
         }
     }
 
+    fn commit_build_note(dir: &Path) -> MemoryStore {
+        let store = MemoryStore::new(dir, "proj-12345678");
+        store.open().expect("open");
+        std::fs::create_dir_all(store.paths.repo.join("notes")).expect("notes");
+        std::fs::write(
+            store.paths.repo.join("notes/build.md"),
+            "---\ndescription: how to run the tests\n---\nRun the tests with scripts/verify-local.sh.\n",
+        )
+        .expect("note");
+        store
+            .commit_paths(&["notes/build.md".to_owned()], "note")
+            .expect("commit");
+        store
+    }
+
     #[test]
     fn a_held_wake_slot_means_no_wake_starts() {
         let dir = tempfile::tempdir().expect("dir");
@@ -1754,22 +1794,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_idle_session_gets_the_accepted_nudge_as_a_wake_delivery() {
+    async fn a_nudge_accepted_after_the_last_tool_result_waits_for_the_next_prompt() {
         let dir = tempfile::tempdir().expect("dir");
         let advisor = advisor(dir.path());
-        let store = MemoryStore::new(dir.path(), "proj-12345678");
-        store.open().expect("open");
-        std::fs::create_dir_all(store.paths.repo.join("notes")).expect("notes");
-        std::fs::write(
-            store.paths.repo.join("notes/build.md"),
-            "---\ndescription: how to run the tests\n---\nRun the tests with scripts/verify-local.sh.\n",
-        )
-        .expect("note");
-        store
-            .commit_paths(&["notes/build.md".to_owned()], "note")
-            .expect("commit");
+        commit_build_note(dir.path());
         advisor.on_prompt("s1", "please run the tests", &settings());
-        assert!(advisor.on_settled("s1").is_none());
         let model: Arc<dyn HelperModel> = Arc::new(Scripted::new(vec![
             calls(&[(
                 MEMORY_TOOL,
@@ -1787,11 +1816,49 @@ mod tests {
                 Vec::new,
             )
             .expect("a wake");
-        let report = wake.await;
-        let delivery = report.delivery.expect("wake delivery");
-        assert_eq!(delivery.via, DeliveryVia::Wake);
-        assert_eq!(delivery.entry()["via"], "wake");
-        assert!(report.gate.is_none());
+        assert!(wake.await.gate.is_none());
+        let delivery = advisor.drain_for_prompt("s1").expect("held for the prompt");
+        assert_eq!(delivery.entry()["via"], "prompt");
+    }
+
+    #[tokio::test]
+    async fn a_note_the_helper_passed_over_does_not_reach_the_model_again() {
+        let dir = tempfile::tempdir().expect("dir");
+        let advisor = advisor(dir.path());
+        commit_build_note(dir.path());
+        let model = Arc::new(Scripted::new(Vec::new()));
+        for _ in 0..2 {
+            advisor.on_prompt("s1", "please run the tests", &settings());
+            let helper: Arc<dyn HelperModel> = Arc::<Scripted>::clone(&model);
+            advisor
+                .begin_wake(
+                    request(dir.path(), helper, EngineConfig::default()),
+                    false,
+                    Vec::new,
+                )
+                .expect("a wake")
+                .await;
+            assert_eq!(model.turns(), 1);
+        }
+        advisor.on_prompt("s1", "please run the tests", &settings());
+        assert!(
+            advisor.wake_due("s1"),
+            "a skipped wake leaves nothing running"
+        );
+    }
+
+    #[test]
+    fn two_nudging_wakes_silence_the_advisor_until_the_first_leaves_the_window() {
+        let start = Instant::now();
+        let mut state = SessionHelper::default();
+        state.feed.push("event".to_owned());
+        state.charge_cooldown(start);
+        assert!(state.may_wake(start));
+        state.charge_cooldown(start + Duration::from_secs(60));
+        assert!(!state.may_wake(start + NUDGE_COOLDOWN_WINDOW - Duration::from_secs(1)));
+        assert!(state.may_wake(start + NUDGE_COOLDOWN_WINDOW));
+        state.charge_cooldown(start + NUDGE_COOLDOWN_WINDOW);
+        assert!(!state.may_wake(start + NUDGE_COOLDOWN_WINDOW));
     }
 
     #[test]
@@ -1948,17 +2015,7 @@ mod tests {
     async fn an_accepted_nudge_is_recorded_in_the_recall_ledger_until_a_compaction() {
         let dir = tempfile::tempdir().expect("dir");
         let advisor = advisor(dir.path());
-        let store = MemoryStore::new(dir.path(), "proj-12345678");
-        store.open().expect("open");
-        std::fs::create_dir_all(store.paths.repo.join("notes")).expect("notes");
-        std::fs::write(
-            store.paths.repo.join("notes/build.md"),
-            "---\ndescription: how to run the tests\n---\nRun the tests with scripts/verify-local.sh.\n",
-        )
-        .expect("note");
-        store
-            .commit_paths(&["notes/build.md".to_owned()], "note")
-            .expect("commit");
+        let store = commit_build_note(dir.path());
         advisor.on_prompt("s1", "please run the tests", &settings());
         let model: Arc<dyn HelperModel> = Arc::new(Scripted::new(vec![
             calls(&[(

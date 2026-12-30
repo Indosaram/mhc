@@ -279,10 +279,11 @@ memory engine next to the `retain`/`recall` tools:
   `memory.projection.max_entries_per_directory`, `memory.compile_warn_tokens`).
 - **Tools.** `memory_apply_patch` edits the store with an apply_patch envelope and commits the
   change; `memory_search` (`memory.search.enabled`) searches it.
-- **Recall.** On each prompt, up to `memory.recall.max_items` matching notes join the hidden
+- **Recall.** On each prompt, up to `memory.recall.max_items` (default 1) matching notes join the hidden
   recall message, each shown once per session until it changes (`memory.recall.enabled`). While the
   agent works, a helper model (the model of `categories.<memory.recall.category>`, else the session
-  model) may point it at one stored note with an `Aha moment!` hint; `memory.recall.tool_budget`,
+  model) may point it at a stored note that would change its next step with an `Aha moment!` hint, at
+  most twice in 10 minutes and never by starting a turn; `memory.recall.tool_budget`,
   `.max_concurrent_wakes`, `.sidecar_max_tokens`, `.event_caps.*` and `.query_expansion` bound it,
   and `memory.project_scope.nudge`/`.recall` add the notes of another project's store the agent
   touches. `memory.nudge.every_user_turns` turns without a save add a reminder to use

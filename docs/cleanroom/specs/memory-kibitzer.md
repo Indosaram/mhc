@@ -18,13 +18,14 @@ every nudge in a batch is dropped, nothing is held and nothing is surfaced.
 
 ## When nudges are handed over
 
-There are three routes, tried in this order:
+There are two routes, tried in this order:
 
 1. **steer** — a hidden steer message sent while the session is running. This is used at a tool
    result boundary when all of these hold: nudges are held, no steer is already in flight, the
    session has no pending messages, and the session is not idle.
-2. **wake** — a new turn started for the session when it is idle and a nudge arrives.
-3. **prompt** — nudges are appended to the next prompt block.
+2. **prompt** — nudges are appended to the next prompt block.
+
+A nudge never starts a turn: one accepted while the session is idle stays held for the next prompt.
 
 `drain_for_prompt(session)` takes every held nudge and clears the held map, so a nudge is never
 delivered twice through two routes.

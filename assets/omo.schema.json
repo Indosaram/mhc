@@ -1938,7 +1938,7 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 5,
-              "default": 2
+              "default": 1
             },
             "category": {
               "type": "string",
@@ -2002,7 +2002,7 @@
           "additionalProperties": false,
           "default": {
             "enabled": true,
-            "max_items": 2,
+            "max_items": 1,
             "category": "quick",
             "event_caps": {
               "tool_args": 400,

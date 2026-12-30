@@ -542,9 +542,9 @@ Real-surface check: type `/memory` in a session: the committed view appears with
 ### 6.1 What the person sees
 
 While the agent works, a small helper model looks at recent activity and the identity's stored
-notes. When the helper judges a stored note relevant to the agent's next step, the main agent receives a hidden
+notes. When the helper judges that a stored note would change the agent's next step, the main agent receives a hidden
 hint (the agent reads it; it is not a user message) and the transcript shows a card titled
-`Aha moment!` with the one-sentence hint and the note path. Silence means nothing relevant.
+`Aha moment!` with the one-sentence hint and the note path. Silence means nothing would change it.
 
 This replaces nothing that exists: the deterministic per-turn recall (`memory-recall` message,
 `engine_recall.rs`) stays. The advisor is additional and is on when `memory.recall.enabled` is not
@@ -561,7 +561,7 @@ false and a helper model resolves (§6.4).
 | `tool_call` | `mark_tool_started` |
 | `tool_result` | `mark_tool_finished`; feed the event to the helper (§6.3); if `ToolResultGate{held>0, not steering, no pending messages, not idle}.admits_steer()` then `steer` and send one hidden custom message with `deliver_as: Steer` (`DeliverAs::Steer`, `maho-ext-api/src/types.rs:4164`) |
 | `before_agent_start` (prompt) | `drain_for_prompt`; held nudges join the existing hidden recall message as an extra block |
-| idle (no run, `agent_settled` observed) and a nudge accepted | wake: send the hidden message with `trigger_turn: true` |
+| a nudge accepted while the session is idle | nothing: it stays held for the next prompt. A nudge never starts a turn |
 | `session_compact` accepted | forget which paths were surfaced this session (they may be surfaced again) |
 | `session_shutdown` | `on_session_shutdown`; cancel a running wake |
 
@@ -570,7 +570,8 @@ recall-gate logic in old stores excludes it from transcripts). Required content 
 `<path>: <hint>` items; they are stored hints, possibly stale, to be verified before acting.
 
 After delivery append one session entry of type `omo-kibitzer:nudged` (interface fact; the
-`give-me-tips` skill names it) with data `{"version":1,"nudges":[{"path","hint"}],"via":"steer"|"prompt"|"wake"}`
+`give-me-tips` skill names it) with data `{"version":1,"nudges":[{"path","hint"}],"via":"steer"|"prompt"}`
+(old sessions may carry `"wake"`)
 and render it (§11).
 
 ### 6.3 Helper runs ("wakes")
@@ -587,6 +588,11 @@ Neutral module `recall_helper.rs`.
   wake of this session is running, the session is not a child session, and the machine-wide wake
   slots allow it (below). At most one wake per session at a time; at most one wake started per
   user turn plus one per 5 tool results within the turn.
+- Cooldown: after two wakes that each accepted a nudge within 10 minutes, no wake starts until the
+  older one is 10 minutes old. Wakes without a nudge are not charged. Not configurable.
+- Something new to judge: the model runs only when the ranked candidates (below) hold a note no
+  completed wake of this session was given. Judged notes are removed after the ranking, so weaker
+  matches are not promoted in their place. A wake whose model call failed judged nothing.
 - Machine-wide concurrency: `memory.recall.max_concurrent_wakes` (default 2) slot lock files under
   `<memory root>/recall-wake/slot-<k>.lock` using the existing lock module (record with pid/host,
   dead holders reclaimed). No free slot → skip this wake silently (no queue).
@@ -607,7 +613,7 @@ Neutral module `recall_helper.rs`.
   - `nudge` (interface fact: tool name) — parameters `path` (string, must be one of the offered or
     searched paths) and `hint` (string, one sentence, ≤ 180 characters, no secret-like material, no
     instruction to the agent beyond pointing at the note). Rejected calls return an error result
-    the helper can read. At most `memory.recall.max_items` accepted nudges per wake (default 2);
+    the helper can read. At most `memory.recall.max_items` accepted nudges per wake (default 1);
     the call that reaches the limit ends the helper's turn.
 - Budget: at most `memory.recall.tool_budget` tool calls per wake (default 8, schema default); the
   call beyond it is refused with an error result and the wake ends. Wall time: 120 s per wake, then
@@ -617,8 +623,8 @@ Neutral module `recall_helper.rs`.
   fresh seed (system text + candidates + current events) instead of continuing.
 - Helper instructions: write them fresh, in your own structure; do not model them on the earlier
   build's helper contract. Behaviour they must produce: the main agent sees nothing from the helper
-  except accepted `nudge` calls; most wakes end with no nudge; a nudge points at one note that bears
-  on the work in progress, in one short factual sentence, and does not repeat content the main
+  except accepted `nudge` calls; most wakes end with no nudge; sharing a topic is not enough; a nudge
+  points at one note that would change what the agent does next, in one short factual sentence, and does not repeat content the main
   prompt already carries.
 - Accepted nudges go to `Kibitzer::accept(session, nudges)`; delivery per §6.2.
 - Failures: a model error or timeout ends the wake; after 4 consecutive failed wakes the session

@@ -572,7 +572,7 @@ fn memory_fields(with_defaults: bool) -> Vec<Field> {
             "recall",
             obj(vec![
                 dd("enabled", Rule::Bool, json!(true)),
-                dd("max_items", int_range(1.0, 5.0), json!(2)),
+                dd("max_items", int_range(1.0, 5.0), json!(1)),
                 dd("category", s1(), json!("quick")),
                 dd(
                     "event_caps",

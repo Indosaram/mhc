@@ -167,6 +167,69 @@ fn has_korean_prohibition(text: &str) -> bool {
     false
 }
 
+/// An English hint whose subject is the note itself and which says the note is about something else, such as
+/// "This audit note is unrelated to the port". A fact the note reports ("the note records that the crash is
+/// unrelated to the GPU") sits behind a "that" and is admitted.
+fn declares_note_irrelevant(words: &[String]) -> bool {
+    const NOTE_NOUNS: [&str; 8] = [
+        "note",
+        "notes",
+        "memo",
+        "memory",
+        "memories",
+        "record",
+        "audit",
+        "checkpoint",
+    ];
+    const NOTE_NOUN_REACH: usize = 8;
+    let word = |index: usize| words.get(index).map(String::as_str);
+    let Some(phrase) = (0..words.len()).find(|&index| match word(index) {
+        Some("unrelated" | "irrelevant") => true,
+        Some("not") => matches!(
+            word(index + 1),
+            Some("related" | "cover" | "address" | "concern" | "pertain" | "discuss" | "mention")
+        ),
+        _ => false,
+    }) else {
+        return false;
+    };
+    let before = &words[..phrase];
+    let about_the_note = matches!(word(0), Some("this" | "these"))
+        || before
+            .iter()
+            .take(NOTE_NOUN_REACH)
+            .any(|word| NOTE_NOUNS.contains(&word.as_str()));
+    about_the_note && !before.iter().any(|word| word == "that")
+}
+
+/// The Korean counterpart: the hint says the note, or something about the current work, is unrelated. A fact the
+/// note reports ("…와 무관하다고 기록한다") is admitted unless it is about the current work.
+fn declares_note_irrelevant_in_korean(hint: &str) -> bool {
+    const IRRELEVANT: [&str; 9] = [
+        "무관",
+        "관련이 없",
+        "관련은 없",
+        "관련 없",
+        "관련되지 않",
+        "해당하지 않",
+        "다루지 않",
+        "내용은 없",
+        "내용이 없",
+    ];
+    const NOTE_NOUNS: [&str; 4] = ["메모", "노트", "기록", "문서"];
+    const CURRENT_WORK: [&str; 4] = ["현재", "이번", "지금", "진행 중"];
+    let Some(phrase) = IRRELEVANT
+        .iter()
+        .filter_map(|phrase| hint.find(phrase))
+        .min()
+    else {
+        return false;
+    };
+    let (before, after) = hint.split_at(phrase);
+    let about = |nouns: &[&str]| nouns.iter().any(|noun| before.contains(noun));
+    about(&CURRENT_WORK) || (about(&NOTE_NOUNS) && !after.contains("다고 "))
+}
+
 /// Commentary on whether a memory clears the bar is not a memory fact, and tells the model nothing it can use.
 fn has_decision_language(hint: &str) -> bool {
     let lower = hint.to_lowercase();
@@ -174,6 +237,9 @@ fn has_decision_language(hint: &str) -> bool {
         return true;
     }
     let words = words_of(&lower);
+    if declares_note_irrelevant(&words) || declares_note_irrelevant_in_korean(hint) {
+        return true;
+    }
     for (index, word) in words.iter().enumerate() {
         if (word == "no" || word == "not")
             && words.get(index + 1).is_some_and(|next| next == "relevant")
@@ -405,6 +471,39 @@ mod tests {
                 Some(InvalidHintReason::DecisionCommentary),
                 "{hint}"
             );
+        }
+    }
+
+    #[test]
+    fn a_hint_that_calls_its_own_note_irrelevant_is_decision_commentary() {
+        for hint in [
+            "This parity-gate note is unrelated to configuring the MCP connection.",
+            "This campaign note does not cover the MCP setup or SSH forwarding.",
+            "This note concerns an unrelated assembly lane.",
+            "The note records a logout diagnosis; it is unrelated to message-type support.",
+            "The record notes a completed border change, unrelated to app-server removal.",
+            "이 노트는 업로더 계약을 기록하며, 현재 로그 조사와는 관련이 없다.",
+            "이 메모는 페이지 레이아웃 내용이라, 현재 조사와는 무관하다고 기록한다.",
+            "메모는 로그인 문제의 수정을 기록하며, 메시지 타입 지원 범위와는 무관하다.",
+            "이 메모는 이행 내용을 기록하며, 장기 유지 여부는 다루지 않습니다.",
+        ] {
+            assert_eq!(
+                describe_invalid_hint(hint),
+                Some(InvalidHintReason::DecisionCommentary),
+                "{hint}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unrelatedness_the_note_reports_as_a_fact_is_admitted() {
+        for hint in [
+            "The note records that the crash is unrelated to the GPU driver.",
+            "The installer checks glibc and does not cover musl.",
+            "메모는 크래시가 GPU 드라이버와 무관하다고 기록한다.",
+            "테스트 타임아웃은 코드 변경과 무관하다.",
+        ] {
+            assert_eq!(describe_invalid_hint(hint), None, "{hint}");
         }
     }
 

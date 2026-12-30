@@ -365,9 +365,9 @@ Owner: Phase 2 memory
 - `memory.sync.enabled` : boolean default=true
 - `memory.search` : object default={"enabled": true}
 - `memory.search.enabled` : boolean default=true
-- `memory.recall` : object default={"enabled": true, "max_items": 2, "category": "quick", "event_caps": {"tool_args": 400, "result_head": 600, "assistant": 1500, "prompt": 4000}, "sidecar_max_tokens": 48000, "max_concurrent_wakes": 2, "tool_budget": 8, "query_expansion": false}
+- `memory.recall` : object default={"enabled": true, "max_items": 1, "category": "quick", "event_caps": {"tool_args": 400, "result_head": 600, "assistant": 1500, "prompt": 4000}, "sidecar_max_tokens": 48000, "max_concurrent_wakes": 2, "tool_budget": 8, "query_expansion": false}
 - `memory.recall.enabled` : boolean default=true
-- `memory.recall.max_items` : integer (minimum=1, maximum=5) default=2
+- `memory.recall.max_items` : integer (minimum=1, maximum=5) default=1
 - `memory.recall.category` : string (minLength=1) default="quick"
 - `memory.recall.event_caps` : object default={"tool_args": 400, "result_head": 600, "assistant": 1500, "prompt": 4000}
 - `memory.recall.event_caps.tool_args` : integer (minimum=0) default=400

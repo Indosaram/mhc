@@ -14,7 +14,6 @@ use crate::banks::{BankScope, Banks, DEFAULT_BANK, Scoping, bank_scope};
 use crate::commands::{self, CommandHost, Reply};
 use crate::engine_session::{Engine, publish_status};
 use crate::engine_tools;
-use crate::kibitzer::DeliveryVia;
 use crate::legacy::{ImportOptions, import};
 use crate::memory_command::MemoryCommand;
 use crate::recall::{RecallOptions, RecallResult};
@@ -858,9 +857,6 @@ impl MemoryExtension {
                         blocks.push(notes);
                         details["notes"] = json!(true);
                     }
-                    if !event.preview && engine.is_on() {
-                        engine.advisor().on_turn_start(&session);
-                    }
                     if !event.preview && event.trigger == "prompt" {
                         let advisor = engine.advisor();
                         if let Some((_, config)) = engine.bound_store(&session) {
@@ -899,16 +895,7 @@ impl MemoryExtension {
                     let engine = Arc::clone(&settle_engine);
                     let sender = Arc::clone(&settle_sender);
                     Box::pin(async move {
-                        let session = ctx.session_manager.session_id().to_owned();
                         engine.on_settled(ctx, &sender).await;
-                        // A session replaced while the settle awaited gets no advisor delivery.
-                        if !crate::engine_session::context_live(ctx) {
-                            return Ok(EventResult::None);
-                        }
-                        let advisor = engine.advisor();
-                        if let Some(delivery) = advisor.on_settled(&session) {
-                            send_delivery(&advisor, &sender, &delivery);
-                        }
                         Ok(EventResult::None)
                     })
                 }),
@@ -1639,17 +1626,11 @@ fn append_entry(sender: &ExtensionApi, kind: &str, data: Value) {
     }
 }
 
-/// Send an advisor delivery: a steer between tool calls, or a turn-starting wake message.
+/// Steer an advisor delivery in between tool calls. It never starts a turn.
 fn send_delivery(advisor: &Advisor, sender: &ExtensionApi, delivery: &Delivery) {
-    let options = match delivery.via {
-        DeliveryVia::Steer => SendMessageOptions {
-            trigger_turn: false,
-            deliver_as: Some(DeliverAs::Steer),
-        },
-        DeliveryVia::Wake | DeliveryVia::Prompt => SendMessageOptions {
-            trigger_turn: true,
-            deliver_as: None,
-        },
+    let options = SendMessageOptions {
+        trigger_turn: false,
+        deliver_as: Some(DeliverAs::Steer),
     };
     let sent = sender.send_message(delivery.message(), options);
     advisor.delivered(delivery, sent.is_ok());
@@ -1742,15 +1723,11 @@ fn start_wake(engine: &Arc<Engine>, sender: &Arc<ExtensionApi>, ctx: &ExtensionC
     }) else {
         return;
     };
-    let task_advisor = Arc::clone(&advisor);
     let task_sender = Arc::clone(sender);
     let task = tokio::spawn(async move {
         let report = wake.await;
         if let Some(gate) = report.gate {
             append_entry(&task_sender, crate::cards::KIBITZER_GATE, gate);
-        }
-        if let Some(delivery) = report.delivery {
-            send_delivery(&task_advisor, &task_sender, &delivery);
         }
     });
     advisor.track(&session, task.abort_handle());

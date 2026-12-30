@@ -44,6 +44,10 @@ Statements that a memory is or is not relevant are not facts: `No relevant memor
 unrelated to this task.`, `Memory does not cover this.`, `The memories cover the deploy path, but not the
 rollback.`, `Nothing here clears the bar.`
 
+Neither is a hint that calls its own note irrelevant: `This parity note is unrelated to the MCP setup.`, `이 노트는
+…를 기록하며, 현재 조사와는 관련이 없다.` An unrelatedness the note reports as a finding is a fact and is admitted: `The
+note records that the crash is unrelated to the GPU driver.`, `메모는 크래시가 GPU와 무관하다고 기록한다.`
+
 A genuine fact that happens to mention memory — `The memory directory holds each session separately.` — is
 admitted. The rule matches specific relevance statements, not the word "memory".
 
