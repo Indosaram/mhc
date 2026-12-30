@@ -765,6 +765,19 @@ pub async fn run(
             let resized = size != last_size;
             last_size = size;
             mode.set_terminal_dimensions(size.0, size.1);
+            if let maho_interactive::tui_renderer::InteractiveTui::Fullscreen(alt) = &*screen.borrow() {
+                let scrolled_up = !alt.is_following_output();
+                let searching = alt.is_search_active();
+                mode.set_transcript_rearm_on_resize_suppressed(scrolled_up || searching);
+                if (searching || (scrolled_up && alt.viewport_top() == 0))
+                    && mode.is_transcript_hydrating()
+                    && mode.publish_all_transcript()
+                {
+                    mode.mark_frame_dirty();
+                }
+            } else {
+                mode.set_transcript_rearm_on_resize_suppressed(false);
+            }
             let host_requested = host.render.replace(false);
             let backstop = now.saturating_sub(last_rebuild_ms) >= IDLE_REBUILD_BACKSTOP_MS;
             let mode_requested = mode.take_frame_rebuild(clock.elapsed().as_secs_f64() * 1000.0);
@@ -824,6 +837,9 @@ pub async fn run(
                 screen.borrow_mut().do_render(&mut terminal);
                 host.full_redraws.set(screen.borrow_mut().base_mut().full_redraws());
             }
+            if mode.can_warm_transcript() && mode.warm_transcript_chunk() {
+                mode.mark_frame_dirty();
+            }
             // First poll of a turn started this iteration, and any action parked so this frame
             // could paint, run only after paint. Input is read next (`terminal.pump`).
             parked_wake.woken.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -853,7 +869,7 @@ pub async fn run(
             // or that paint would trail by a whole idle interval.
             // An exit (`app.exit`, `/quit`) handled this frame ends the loop at its next check;
             // waiting for input first held the exit for a whole idle interval.
-            let wait_ms = if mode.shutdown_requested {
+            let wait_ms = if mode.shutdown_requested || (mode.can_warm_transcript() && !mode.frame_is_animating()) {
                 0
             } else if mode.frame_is_animating() || mode.has_parked_actions() || mode.has_pending_autocomplete() {
                 frame_ms

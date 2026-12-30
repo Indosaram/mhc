@@ -1548,6 +1548,31 @@ impl InteractiveMode {
         self.frame_animating()
     }
 
+    pub fn is_transcript_hydrating(&self) -> bool {
+        !self.chat.is_fully_hydrated()
+    }
+
+    pub fn can_warm_transcript(&self) -> bool {
+        self.chat.can_warm()
+    }
+
+    /// Advances background transcript hydration by one bounded chunk without
+    /// rebuilding the visible frame. Returns `true` when hydration just
+    /// completed so the host can publish the full transcript once.
+    pub fn warm_transcript_chunk(&mut self) -> bool {
+        let was_hydrated = self.chat.is_fully_hydrated();
+        self.chat.warm_next_chunk();
+        !was_hydrated && self.chat.is_fully_hydrated()
+    }
+
+    pub fn publish_all_transcript(&mut self) -> bool {
+        self.chat.publish_all()
+    }
+
+    pub fn set_transcript_rearm_on_resize_suppressed(&mut self, suppressed: bool) {
+        self.chat.set_rearm_on_resize_suppressed(suppressed);
+    }
+
     /// Installs the wake callback the extension UI signals after queueing a request, so a
     /// request raised off the render loop (an extension worker thread) cuts the input wait
     /// short instead of trailing to the next frame or idle interval.
@@ -1621,7 +1646,6 @@ impl InteractiveMode {
             || self.reveal.timer_fps.is_some()
             || self.tool_args_reveal.timer_fps.is_some()
             || self.tool_reveal.timer_fps.is_some()
-            || !self.chat.is_fully_hydrated()
             || self.keyword_turn_glow
             || crate::components::neon_border::has_glow_keyword(&self.editor.editor.get_text())
             || self

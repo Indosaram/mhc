@@ -97,6 +97,18 @@ impl ExplorationTranscriptContainer {
         self.display.is_fully_hydrated()
     }
 
+    pub fn can_warm(&self) -> bool {
+        self.display.can_warm()
+    }
+
+    pub fn publish_all(&mut self) -> bool {
+        self.display.publish_all()
+    }
+
+    pub fn set_rearm_on_resize_suppressed(&mut self, suppressed: bool) {
+        self.display.set_rearm_on_resize_suppressed(suppressed);
+    }
+
     pub fn add_child(&mut self, child: TranscriptChild) {
         self.children.push(child);
     }
@@ -427,12 +439,18 @@ mod tests {
         );
         assert_eq!(transcript.projection_walks, walks, "warm must not regroup");
         let second = transcript.render(48);
-        assert!(
-            second.len() > first.len(),
-            "the capped warm must still reveal older lines"
+        assert_eq!(
+            second.len(),
+            first.len(),
+            "intermediate warm ticks must keep the published tail stable to avoid scrollback replay storms"
         );
+        while !transcript.is_fully_hydrated() {
+            transcript.warm_next_chunk();
+        }
+        let settled = transcript.render(48);
+        assert_eq!(settled.len(), 200, "full transcript publishes once warmed");
         assert!(
-            second.ends_with(first.as_slice()),
+            settled.ends_with(first.as_slice()),
             "warming must extend the previous tail"
         );
     }

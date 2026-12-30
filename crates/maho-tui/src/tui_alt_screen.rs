@@ -888,6 +888,10 @@ impl TuiAltScreen {
         self.get_primary_scroll_view().borrow().is_following_end()
     }
 
+    pub fn is_search_active(&self) -> bool {
+        self.active_search.is_some()
+    }
+
     pub fn scroll_by(&mut self, lines: i64) {
         self.get_primary_scroll_view()
             .borrow_mut()
