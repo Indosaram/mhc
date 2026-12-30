@@ -896,4 +896,158 @@ mod single_pass_equivalence_and_bad_conditions {
             format!("{styled}    ")
         );
     }
+
+    #[test]
+    fn long_ascii_ansi_uses_width_cache_while_short_bypasses_it() {
+        use crate::process_env::with_overrides;
+
+        let stats = || {
+            with_overrides(&[("PI_TUI_TEST_SEAMS", Some("1"))], __width_cache_stats)
+                .expect("width cache stats seam must be enabled")
+        };
+
+        let short_ansi = "\x1b[31mshort-ansi-token\x1b[0m";
+        assert!(short_ansi.len() < 64);
+        let before_short = stats();
+        assert_eq!(visible_width(short_ansi), 16);
+        assert_eq!(visible_width(short_ansi), 16);
+        let after_short = stats();
+        assert_eq!(after_short.hits, before_short.hits);
+        assert_eq!(after_short.misses, before_short.misses);
+
+        let long_ansi = format!(
+            "\x1b[38;2;120;180;255m{}\x1b[0m",
+            "cached-ansi-segment-".repeat(6)
+        );
+        assert!(long_ansi.len() >= 64);
+        let before_long = stats();
+        assert_eq!(visible_width(&long_ansi), 120);
+        let after_first = stats();
+        assert_eq!(visible_width(&long_ansi), 120);
+        let after_second = stats();
+        assert_eq!(after_first.misses, before_long.misses + 1);
+        assert_eq!(after_second.hits, after_first.hits + 1);
+    }
+
+    #[test]
+    fn randomized_fixed_seed_parity_against_reference_pipeline() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+            fn pick<'a>(&mut self, items: &'a [&'a str]) -> &'a str {
+                let idx = (self.next_u64() as usize) % items.len();
+                items[idx]
+            }
+        }
+
+        const TOKENS: &[&str] = &[
+            // Printable ASCII & spaces
+            "a",
+            "Z",
+            " ",
+            "hello",
+            "world123",
+            "0123456789abcdef",
+            "---",
+            "#",
+            "1",
+            // Tabs & control chars
+            "\t",
+            "\x00",
+            "\x07",
+            "\x08",
+            "\x0a",
+            "\x0d",
+            "\x7f",
+            // ANSI SGR & CSI
+            "\x1b[0m",
+            "\x1b[1;31m",
+            "\x1b[32m",
+            "\x1b[38;5;208m",
+            "\x1b[38;2;120;180;255;48;2;10;20;30m",
+            "\x1b[2K",
+            "\x1b[1G",
+            "\x1b[H",
+            // OSC (BEL and ST, with ASCII, tabs, CJK)
+            "\x1b]8;;https://example.com/a?x=1\x07",
+            "\x1b]8;;\x07",
+            "\x1b]8;id=7;https://example.com/日本語\x1b\\",
+            "\x1b]8;;\x1b\\",
+            "\x1b]133;A\x07",
+            "\x1b]0;title\twith\ttab\x07",
+            // APC & DCS passthrough
+            "\x1b_Ga=T,f=100;AAAA\x07",
+            "\x1b_payload\x1b\\",
+            "\x1bPtmux;\x1b\x1b[31mhi\x1b\\",
+            // Malformed / partial escapes
+            "\x1b",
+            "\x1b[31",
+            "\x1b]8;;unterm",
+            "\x1bOA",
+            // CJK & Hangul (syllables and Jamo)
+            "汉",
+            "日本語",
+            "テスト",
+            "한국어",
+            "\u{1100}",
+            "\u{1161}",
+            "\u{11a8}",
+            // Emoji, ZWJ, modifiers, flags, keycaps
+            "🚀",
+            "👍",
+            "👍🏽",
+            "👨‍💻",
+            "🏳️‍🌈",
+            "👨‍👩‍👧‍👦",
+            "1️⃣",
+            "#️⃣",
+            "🇨",
+            "🇳",
+            "🇨🇳",
+            "🇺🇸",
+            "\u{200d}",
+            "\u{fe0f}",
+            "\u{20e3}",
+            // Combining marks, spacing marks, Thai/Lao AM, Prepend
+            "\u{0301}",
+            "\u{0308}",
+            "\u{0903}",
+            "\u{0e33}",
+            "\u{0eb3}",
+            "\u{0600}",
+        ];
+
+        for seed in [0x5eed_0001u64, 0x5eed_0002, 0x5eed_0003, 0x5eed_0004] {
+            let mut rng = SplitMix64(seed);
+            for case_idx in 0..1_000 {
+                let count = 1 + ((rng.next_u64() as usize) % 24);
+                let mut s = String::new();
+                for _ in 0..count {
+                    s.push_str(rng.pick(TOKENS));
+                }
+                let expected = visible_width_reference(&s);
+                let direct = visible_width_direct(&s);
+                let first = visible_width(&s);
+                let second = visible_width(&s);
+                assert_eq!(
+                    direct, expected,
+                    "direct mismatch seed={seed:#x} case={case_idx} input={s:?}"
+                );
+                assert_eq!(
+                    first, expected,
+                    "visible_width(miss) mismatch seed={seed:#x} case={case_idx} input={s:?}"
+                );
+                assert_eq!(
+                    second, expected,
+                    "visible_width(hit) mismatch seed={seed:#x} case={case_idx} input={s:?}"
+                );
+            }
+        }
+    }
 }

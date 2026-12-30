@@ -282,12 +282,12 @@ fn visible_width_ascii(s: &str) -> usize {
     while i < len {
         let b = bytes[i];
         if b.wrapping_sub(0x20) < 0x5f {
-            let run = bytes[i..]
-                .iter()
-                .take_while(|&&c| c.wrapping_sub(0x20) < 0x5f)
-                .count();
-            width += run;
-            i += run;
+            let mut j = i + 1;
+            while j < len && bytes[j].wrapping_sub(0x20) < 0x5f {
+                j += 1;
+            }
+            width += j - i;
+            i = j;
         } else if b == 0x1b {
             if let Some(code_len) = extract_ansi_code_len(bytes, i) {
                 i += code_len;
@@ -438,36 +438,47 @@ pub(crate) fn visible_width_direct(s: &str) -> usize {
     visible_width_unicode_direct(s)
 }
 
+/// Minimum byte length at which an ASCII+ANSI string benefits from `WIDTH_CACHE` lookup
+/// over a direct zero-allocation byte scan.
+const ANSI_ASCII_CACHE_MIN_LEN: usize = 64;
+
 /// Visible width of a string in terminal columns (tabs are 3, escape sequences are 0).
 pub fn visible_width(s: &str) -> usize {
     if s.is_empty() {
         return 0;
     }
-    // PERF-DIVERGENCE(senpi utils.ts): upstream only bypasses the width cache for pure printable ASCII and strips ANSI/tabs into owned Strings on every miss; we compute ASCII+ANSI strings in a single zero-allocation byte pass without cache churn and only cache non-ASCII strings while computing misses directly without stripping allocations.
-    if s.is_ascii() {
+    // Check pure printable ASCII first in one vectorized pass (matches upstream fast path).
+    if is_printable_ascii(s) {
+        return s.len();
+    }
+    // PERF-DIVERGENCE(senpi utils.ts): upstream routes every non-printable-ASCII string through
+    // the width cache and strips ANSI/tabs into owned Strings on every miss; we bypass the cache
+    // for short ASCII+ANSI strings where a direct zero-alloc byte scan beats a hash lookup, and
+    // keep the cache for longer repeated ANSI lines and non-ASCII strings while computing misses
+    // directly in a single pass without stripping allocations.
+    if s.len() < ANSI_ASCII_CACHE_MIN_LEN && s.is_ascii() {
         return visible_width_ascii(s);
     }
-    let cached = WIDTH_CACHE.with(|c| {
+    WIDTH_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if let Some(&w) = c.current.get(s) {
             c.hits += 1;
-            return Some(w);
+            return w;
         }
         if let Some(&w) = c.previous.get(s) {
             c.hits += 1;
             c.set(s, w);
-            return Some(w);
+            return w;
         }
         c.misses += 1;
-        None
-    });
-    if let Some(w) = cached {
-        return w;
-    }
-
-    let width = visible_width_unicode_direct(s);
-    WIDTH_CACHE.with(|c| c.borrow_mut().set(s, width));
-    width
+        let width = if s.is_ascii() {
+            visible_width_ascii(s)
+        } else {
+            visible_width_unicode_direct(s)
+        };
+        c.set(s, width);
+        width
+    })
 }
 
 /// Remove ANSI, OSC, DCS and APC control sequences while preserving visible text.
