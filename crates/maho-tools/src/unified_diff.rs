@@ -14,7 +14,7 @@ pub fn create_unified_patch(
     )
 }
 /// [`create_unified_patch`] over rows already computed by `diff_lines` for the same inputs.
-pub(crate) fn create_unified_patch_from_rows(
+pub fn create_unified_patch_from_rows(
     old_path: &str,
     new_path: &str,
     rows: &[(char, &str)],
