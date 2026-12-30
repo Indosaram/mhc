@@ -5,8 +5,12 @@
 //! removed. Excerpts are built only for the candidates that survive the cap, so a wide corpus does
 //! not pay for text nobody reads.
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use crate::bm25::{QueryExpansions, RecallDocument, rank_documents, recall_terms};
+use sha1::{Digest, Sha1};
+
+use crate::bm25::{InvertedBm25Index, QueryExpansions, RecallDocument, recall_terms};
+use crate::ledger::content_hash;
 use crate::recall_strategy::{RecallStrategy, choose_recall_strategy_with, corpus_cjk_share};
 
 /// Characters shown in one excerpt.
@@ -44,6 +48,106 @@ pub struct SelectOptions {
     pub strategy: Option<RecallStrategy>,
 }
 
+#[derive(Clone, Debug)]
+struct PreparedHaystack {
+    text: String,
+    char_len: usize,
+}
+
+/// Pre-indexed and pre-normalized recall corpus reusable across queries against the same snapshot.
+// PERF-DIVERGENCE(memory-select.md): avoids rebuilding the BM25 index, re-normalizing all
+// substring haystacks, recomputing CJK share, and re-hashing note bodies on every recall turn,
+// and reuses one BM25 index across both initial ranking and `widen()`.
+#[derive(Clone, Debug)]
+pub struct PreparedRecallCorpus {
+    documents: Vec<RecallDocument>,
+    bm25: Arc<InvertedBm25Index>,
+    haystacks: Vec<PreparedHaystack>,
+    corpus_cjk_share: f64,
+    content_hashes: Vec<String>,
+    head_sha: Option<String>,
+    fingerprint: [u8; 20],
+}
+
+impl PreparedRecallCorpus {
+    /// Prepare `documents` for repeated recall queries, optionally tagged with the `HEAD` commit
+    /// SHA they came from.
+    pub fn new(documents: Vec<RecallDocument>, head_sha: Option<String>) -> Self {
+        let fingerprint = documents_fingerprint(&documents);
+        let bm25 = Arc::new(InvertedBm25Index::build(&documents));
+        let haystacks = documents
+            .iter()
+            .map(|document| {
+                let text = normalize(&format!("{} {}", document.description, document.body));
+                let char_len = text.chars().count().max(1);
+                PreparedHaystack { text, char_len }
+            })
+            .collect();
+        let corpus_cjk_share = corpus_cjk_share(&documents);
+        let content_hashes = documents
+            .iter()
+            .map(|document| content_hash(&document.body))
+            .collect();
+        Self {
+            documents,
+            bm25,
+            haystacks,
+            corpus_cjk_share,
+            content_hashes,
+            head_sha,
+            fingerprint,
+        }
+    }
+
+    /// The documents in this corpus.
+    pub fn documents(&self) -> &[RecallDocument] {
+        &self.documents
+    }
+
+    /// Shared inverted BM25 index over [`Self::documents`].
+    pub fn bm25(&self) -> &Arc<InvertedBm25Index> {
+        &self.bm25
+    }
+
+    /// Precomputed CJK letter share across the corpus.
+    pub fn corpus_cjk_share(&self) -> f64 {
+        self.corpus_cjk_share
+    }
+
+    /// The `HEAD` commit SHA this corpus was built from, if any.
+    pub fn head_sha(&self) -> Option<&str> {
+        self.head_sha.as_deref()
+    }
+
+    /// Content/path SHA-1 fingerprint of the documents in this corpus.
+    pub fn fingerprint(&self) -> [u8; 20] {
+        self.fingerprint
+    }
+
+    /// Precomputed body content hashes aligned with [`Self::documents`].
+    pub(crate) fn content_hashes(&self) -> &[String] {
+        &self.content_hashes
+    }
+}
+
+fn documents_fingerprint(documents: &[RecallDocument]) -> [u8; 20] {
+    let mut hasher = Sha1::new();
+    hasher.update((documents.len() as u64).to_le_bytes());
+    for document in documents {
+        hasher.update((document.path.len() as u64).to_le_bytes());
+        hasher.update(document.path.as_bytes());
+        hasher.update((document.description.len() as u64).to_le_bytes());
+        hasher.update(document.description.as_bytes());
+        hasher.update((document.body.len() as u64).to_le_bytes());
+        hasher.update(document.body.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&digest);
+    out
+}
+
+#[derive(Clone, Copy)]
 struct Scored {
     position: usize,
     score: f64,
@@ -84,6 +188,31 @@ fn term_coverage(haystack: &str, terms: &[String]) -> Option<(usize, usize, usiz
     earliest.map(|index| (index, hits, terms.len()))
 }
 
+fn substring_candidates_from_haystacks(
+    documents: &[RecallDocument],
+    haystacks: &[PreparedHaystack],
+    terms: &[String],
+    options: &SelectOptions,
+) -> Vec<Scored> {
+    let mut scored = Vec::new();
+    for (position, (document, haystack)) in documents.iter().zip(haystacks.iter()).enumerate() {
+        if is_excluded(&document.path, options) {
+            continue;
+        }
+        let Some((index, hits, total)) = term_coverage(&haystack.text, terms) else {
+            continue;
+        };
+        let position_factor = 1.0 - (index as f64 / haystack.char_len as f64).min(1.0);
+        let coverage = hits as f64 / total.max(1) as f64;
+        scored.push(Scored {
+            position,
+            score: (position_factor * coverage).clamp(0.0, 1.0),
+        });
+    }
+    sort_descending(&mut scored, documents);
+    scored
+}
+
 fn substring_candidates(
     documents: &[RecallDocument],
     terms: &[String],
@@ -110,12 +239,13 @@ fn substring_candidates(
     scored
 }
 
-fn bm25_candidates(
+fn bm25_candidates_from_index(
     documents: &[RecallDocument],
+    index: &InvertedBm25Index,
     queries: &[String],
     options: &SelectOptions,
 ) -> Vec<Scored> {
-    let ranked = rank_documents(documents, queries, options.expansions.as_ref());
+    let ranked = index.rank(queries, options.expansions.as_ref());
     let best = ranked
         .iter()
         .map(|entry| entry.score)
@@ -187,28 +317,36 @@ fn adds_terms(expansions: Option<&QueryExpansions>) -> bool {
 ///
 /// Ranks are re-assigned from the fused order rather than kept, because the two lists were scored on
 /// different scales and only their relative positions are comparable.
+// PERF-DIVERGENCE(memory-select.md): reuses the already-computed BM25 and substring candidate lists
+// (and pre-normalized haystacks when available) instead of rebuilding the BM25 index a second time
+// and re-normalizing all haystacks inside `widen()`.
 fn widen(
     documents: &[RecallDocument],
+    haystacks: Option<&[PreparedHaystack]>,
     terms: &[String],
-    queries: &[String],
-    options: &SelectOptions,
     strategy: RecallStrategy,
     unwidened: Vec<(usize, f64)>,
+    widened: Vec<Scored>,
+    substring: Option<&[Scored]>,
 ) -> Vec<(usize, f64)> {
-    let widened = bm25_candidates(documents, queries, options);
     let mut holds_every_word: BTreeSet<String> = widened
         .iter()
         .filter(|entry| {
-            let haystack = {
+            if let Some(haystacks) = haystacks {
+                term_coverage(&haystacks[entry.position].text, terms)
+                    .is_some_and(|(_, hits, total)| hits == total)
+            } else {
                 let document = &documents[entry.position];
-                normalize(&format!("{} {}", document.description, document.body))
-            };
-            term_coverage(&haystack, terms).is_some_and(|(_, hits, total)| hits == total)
+                let haystack = normalize(&format!("{} {}", document.description, document.body));
+                term_coverage(&haystack, terms).is_some_and(|(_, hits, total)| hits == total)
+            }
         })
         .map(|entry| documents[entry.position].path.clone())
         .collect();
-    if strategy != RecallStrategy::Bm25 {
-        for entry in substring_candidates(documents, terms, options) {
+    if strategy != RecallStrategy::Bm25
+        && let Some(substring) = substring
+    {
+        for entry in substring {
             holds_every_word.insert(documents[entry.position].path.clone());
         }
     }
@@ -281,19 +419,7 @@ fn fuse(documents: &[RecallDocument], substring: &[Scored], bm25: &[Scored]) -> 
     fused
 }
 
-/// Select the best candidates for the queries.
-///
-/// Every returned score is a relevance in `0.0..=1.0`, higher is better, regardless of which ranker
-/// produced the candidate. Ties break on path, so the same corpus and query always return the same
-/// order.
-pub fn select_candidates(
-    documents: &[RecallDocument],
-    queries: &[String],
-    options: &SelectOptions,
-) -> Vec<RecallCandidate> {
-    if options.max_items == 0 || documents.is_empty() {
-        return Vec::new();
-    }
+fn collect_query_terms(queries: &[String]) -> Vec<String> {
     let mut terms: Vec<String> = Vec::new();
     for query in queries {
         for term in recall_terms(query) {
@@ -303,37 +429,19 @@ pub fn select_candidates(
             }
         }
     }
-    if terms.is_empty() {
-        return Vec::new();
-    }
+    terms
+}
 
-    let strategy = options.strategy.unwrap_or_else(|| {
-        choose_recall_strategy_with(documents.len(), queries, || corpus_cjk_share(documents))
-    });
-    let unwidened = match strategy {
-        RecallStrategy::Substring => {
-            rank_to_scores(&substring_candidates(documents, &terms, options))
-        }
-        RecallStrategy::Bm25 => rank_to_scores(&bm25_candidates(documents, queries, options)),
-        RecallStrategy::Hybrid => {
-            let substring = substring_candidates(documents, &terms, options);
-            let bm25 = bm25_candidates(documents, queries, options);
-            fuse(documents, &substring, &bm25)
-        }
-    };
-    // Added terms widen the search under every strategy. A substring-only pass never looks at a
-    // document sharing no query word, so a synonym the caller supplied would be ignored exactly when
-    // it was the only thing pointing at the right memory.
-    let fused = if adds_terms(options.expansions.as_ref()) {
-        widen(documents, &terms, queries, options, strategy, unwidened)
-    } else {
-        unwidened
-    };
-
+fn materialize_candidates(
+    documents: &[RecallDocument],
+    fused: Vec<(usize, f64)>,
+    terms: &[String],
+    options: &SelectOptions,
+) -> Vec<RecallCandidate> {
     // Terms the excerpt may center on: the query's own, then the added ones. A memory reached only
     // through a synonym has none of the query words in its body, so centering on the query terms
     // alone would show the reader a window on text that does not explain why it was returned.
-    let mut excerpt_terms = terms.clone();
+    let mut excerpt_terms = terms.to_vec();
     for expansion in expansion_texts(options.expansions.as_ref()) {
         for term in recall_terms(&expansion) {
             let term = normalize(&term);
@@ -356,6 +464,150 @@ pub fn select_candidates(
             }
         })
         .collect()
+}
+
+/// Select the best candidates for `queries` against a [`PreparedRecallCorpus`].
+///
+/// Produces identical candidates, order, excerpts, and scores as [`select_candidates`] while
+/// reusing the corpus's cached inverted BM25 index, pre-normalized haystacks, and CJK share.
+pub fn select_candidates_prepared(
+    corpus: &PreparedRecallCorpus,
+    queries: &[String],
+    options: &SelectOptions,
+) -> Vec<RecallCandidate> {
+    let documents = &corpus.documents;
+    if options.max_items == 0 || documents.is_empty() {
+        return Vec::new();
+    }
+    let terms = collect_query_terms(queries);
+    if terms.is_empty() {
+        return Vec::new();
+    }
+
+    let strategy = options.strategy.unwrap_or_else(|| {
+        choose_recall_strategy_with(documents.len(), queries, || corpus.corpus_cjk_share)
+    });
+    let has_expansions = adds_terms(options.expansions.as_ref());
+
+    let (unwidened, cached_substring, cached_bm25) = match strategy {
+        RecallStrategy::Substring => {
+            let substring =
+                substring_candidates_from_haystacks(documents, &corpus.haystacks, &terms, options);
+            let scores = rank_to_scores(&substring);
+            (scores, Some(substring), None)
+        }
+        RecallStrategy::Bm25 => {
+            let bm25 = bm25_candidates_from_index(documents, &corpus.bm25, queries, options);
+            let scores = rank_to_scores(&bm25);
+            (scores, None, Some(bm25))
+        }
+        RecallStrategy::Hybrid => {
+            let substring =
+                substring_candidates_from_haystacks(documents, &corpus.haystacks, &terms, options);
+            let bm25 = bm25_candidates_from_index(documents, &corpus.bm25, queries, options);
+            let scores = fuse(documents, &substring, &bm25);
+            (scores, Some(substring), Some(bm25))
+        }
+    };
+
+    let fused = if has_expansions {
+        let widened = cached_bm25.unwrap_or_else(|| {
+            bm25_candidates_from_index(documents, &corpus.bm25, queries, options)
+        });
+        widen(
+            documents,
+            Some(&corpus.haystacks),
+            &terms,
+            strategy,
+            unwidened,
+            widened,
+            cached_substring.as_deref(),
+        )
+    } else {
+        unwidened
+    };
+
+    materialize_candidates(documents, fused, &terms, options)
+}
+
+/// Select the best candidates for the queries.
+///
+/// Every returned score is a relevance in `0.0..=1.0`, higher is better, regardless of which ranker
+/// produced the candidate. Ties break on path, so the same corpus and query always return the same
+/// order.
+pub fn select_candidates(
+    documents: &[RecallDocument],
+    queries: &[String],
+    options: &SelectOptions,
+) -> Vec<RecallCandidate> {
+    if options.max_items == 0 || documents.is_empty() {
+        return Vec::new();
+    }
+    let terms = collect_query_terms(queries);
+    if terms.is_empty() {
+        return Vec::new();
+    }
+
+    let strategy = options.strategy.unwrap_or_else(|| {
+        choose_recall_strategy_with(documents.len(), queries, || corpus_cjk_share(documents))
+    });
+    let has_expansions = adds_terms(options.expansions.as_ref());
+
+    // Build the inverted BM25 index at most once even on uncached calls with `widen()`.
+    let bm25_index = if strategy != RecallStrategy::Substring || has_expansions {
+        Some(InvertedBm25Index::build(documents))
+    } else {
+        None
+    };
+
+    let (unwidened, cached_substring, cached_bm25) = match strategy {
+        RecallStrategy::Substring => {
+            let substring = substring_candidates(documents, &terms, options);
+            let scores = rank_to_scores(&substring);
+            (scores, Some(substring), None)
+        }
+        RecallStrategy::Bm25 => {
+            let bm25 = bm25_index
+                .as_ref()
+                .map(|index| bm25_candidates_from_index(documents, index, queries, options))
+                .unwrap_or_default();
+            let scores = rank_to_scores(&bm25);
+            (scores, None, Some(bm25))
+        }
+        RecallStrategy::Hybrid => {
+            let substring = substring_candidates(documents, &terms, options);
+            let bm25 = bm25_index
+                .as_ref()
+                .map(|index| bm25_candidates_from_index(documents, index, queries, options))
+                .unwrap_or_default();
+            let scores = fuse(documents, &substring, &bm25);
+            (scores, Some(substring), Some(bm25))
+        }
+    };
+    // Added terms widen the search under every strategy. A substring-only pass never looks at a
+    // document sharing no query word, so a synonym the caller supplied would be ignored exactly when
+    // it was the only thing pointing at the right memory.
+    let fused = if has_expansions {
+        let widened = cached_bm25.unwrap_or_else(|| {
+            bm25_index
+                .as_ref()
+                .map(|index| bm25_candidates_from_index(documents, index, queries, options))
+                .unwrap_or_default()
+        });
+        widen(
+            documents,
+            None,
+            &terms,
+            strategy,
+            unwidened,
+            widened,
+            cached_substring.as_deref(),
+        )
+    } else {
+        unwidened
+    };
+
+    materialize_candidates(documents, fused, &terms, options)
 }
 
 /// Build an excerpt centered on the earliest occurrence of any term.
@@ -775,5 +1027,101 @@ mod tests {
             excerpt.contains("worker"),
             "a document reached through an added term must show that term, got {excerpt:?}"
         );
+    }
+
+    #[test]
+    fn prepared_corpus_matches_select_candidates_on_1200_mixed_notes_and_widen() {
+        let topics = [
+            "kubernetes",
+            "argocd",
+            "deployment",
+            "sqlite",
+            "postgres",
+            "redis",
+            "kafka",
+            "terraform",
+            "prometheus",
+            "failover",
+        ];
+        let cjk = [
+            "메모리 시스템은 검색 속도와 정확도를 보장한다",
+            "记忆系统支持中英文混合检索与快速缓存",
+            "日本語のメモリ検索はバイグラム展開を使う",
+        ];
+        let documents: Vec<RecallDocument> = (0..1200)
+            .map(|i| {
+                let t1 = topics[i % topics.len()];
+                let t2 = topics[(i * 7 + 3) % topics.len()];
+                let body = if i % 5 == 0 {
+                    format!(
+                        "Note {i} about {t1} and {t2}. {} rollback canary health.",
+                        cjk[i % cjk.len()]
+                    )
+                } else {
+                    format!("Note {i} covers {t1} {t2} latency failover and retry budgets.")
+                };
+                RecallDocument {
+                    path: format!("notes/n-{i:04}.md"),
+                    description: format!("Desc {i} for {t1}"),
+                    body,
+                }
+            })
+            .collect();
+        let corpus = PreparedRecallCorpus::new(documents.clone(), Some("deadbeef".to_owned()));
+        assert_eq!(corpus.head_sha(), Some("deadbeef"));
+
+        let queries = vec![
+            "kubernetes deployment rollback".to_owned(),
+            "메모리 검색".to_owned(),
+        ];
+        let expansions = QueryExpansions {
+            synonyms: Some(vec!["argocd".to_owned(), "canary".to_owned()]),
+            keywords: Some(vec!["failover".to_owned()]),
+            related: Some(vec!["prometheus".to_owned()]),
+            note_line: Some("retry budgets".to_owned()),
+        };
+        let surfaced: BTreeSet<String> = ["notes/n-0000.md".to_owned()].into_iter().collect();
+        let exclude: BTreeSet<String> = ["notes/n-0010.md".to_owned()].into_iter().collect();
+
+        for strategy in [
+            None,
+            Some(RecallStrategy::Substring),
+            Some(RecallStrategy::Bm25),
+            Some(RecallStrategy::Hybrid),
+        ] {
+            for exp in [None, Some(expansions.clone())] {
+                let opts = SelectOptions {
+                    max_items: 10,
+                    surfaced: surfaced.clone(),
+                    exclude_paths: Some(exclude.clone()),
+                    expansions: exp,
+                    strategy,
+                };
+                let direct = select_candidates(&documents, &queries, &opts);
+                let prepared = select_candidates_prepared(&corpus, &queries, &opts);
+                assert_eq!(direct.len(), prepared.len());
+                for (left, right) in direct.iter().zip(prepared.iter()) {
+                    assert_eq!(left.path, right.path);
+                    assert_eq!(left.description, right.description);
+                    assert_eq!(left.excerpt, right.excerpt);
+                    assert!((left.score - right.score).abs() < 1e-12);
+                    assert!(!surfaced.contains(&right.path));
+                    assert!(!exclude.contains(&right.path));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_corpus_handles_empty_and_single_note_corpus() {
+        let empty = PreparedRecallCorpus::new(Vec::new(), None);
+        assert!(select_candidates_prepared(&empty, &["rust".to_owned()], &options(5)).is_empty());
+
+        let single_doc = vec![document("notes/solo.md", "solo rust memory note")];
+        let single = PreparedRecallCorpus::new(single_doc.clone(), None);
+        let direct = select_candidates(&single_doc, &["rust".to_owned()], &options(5));
+        let prepared = select_candidates_prepared(&single, &["rust".to_owned()], &options(5));
+        assert_eq!(direct, prepared);
+        assert_eq!(prepared.len(), 1);
     }
 }

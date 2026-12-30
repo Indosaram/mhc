@@ -14,7 +14,7 @@ use crate::engine::{
     EngineConfig, MemoryStore, WriterGuard, is_content_path, restore_snapshot, snapshot_files,
 };
 use crate::paths::{ValidateMemoryPathOptions, validate_memory_path, validate_repository_path};
-use crate::select::{SelectOptions, select_candidates};
+use crate::select::{PreparedRecallCorpus, SelectOptions, select_candidates_prepared};
 use crate::soul_paths::{MEMORY_SOUL_EDIT_RESULT_TOKEN, touches_soul_path};
 
 pub const APPLY_PATCH_TOOL: &str = "memory_apply_patch";
@@ -341,11 +341,34 @@ pub fn documents(files: &[(String, String)]) -> Vec<RecallDocument> {
         .collect()
 }
 
+fn working_files_fingerprint(files: &[(String, String)]) -> [u8; 20] {
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update((files.len() as u64).to_le_bytes());
+    for (path, text) in files {
+        hasher.update((path.len() as u64).to_le_bytes());
+        hasher.update(path.as_bytes());
+        hasher.update((text.len() as u64).to_le_bytes());
+        hasher.update(text.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&digest);
+    out
+}
+
 /// `memory_search` (§5.2).
+// PERF-DIVERGENCE(memory-engine.md §5.2): reuses the store's cached `PreparedRecallCorpus` when
+// `(HEAD, working_files_fingerprint)` is unchanged; any uncommitted edit or new working-tree note
+// changes the fingerprint and rebuilds immediately.
 pub fn search(store: &MemoryStore, query: &str, limit: usize) -> String {
-    let documents = documents(&store.working_files());
-    let hits = select_candidates(
-        &documents,
+    let working = store.working_files();
+    let fingerprint = working_files_fingerprint(&working);
+    let corpus = store.cached_recall_corpus(store.head(), fingerprint, |head_sha| {
+        PreparedRecallCorpus::new(documents(&working), head_sha)
+    });
+    let hits = select_candidates_prepared(
+        &corpus,
         &[query.to_owned()],
         &SelectOptions {
             max_items: limit.clamp(1, 20),
@@ -578,5 +601,39 @@ mod tests {
         )
         .expect("write");
         assert!(search(&store, "stable cluster deploy", 5).contains("notes/deploy.md"));
+    }
+
+    #[test]
+    fn search_reflects_dirty_uncommitted_note_edits_immediately() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        std::fs::create_dir_all(store.paths.repo.join("notes")).expect("dir");
+        std::fs::write(
+            store.paths.repo.join("notes/deploy.md"),
+            "---\ndescription: deploy target\n---\nInitial deploy target uses argocd.\n",
+        )
+        .expect("write");
+        store
+            .commit_paths(&["notes/deploy.md".to_owned()], "initial")
+            .expect("commit");
+
+        assert!(search(&store, "argocd", 5).contains("notes/deploy.md"));
+        assert!(search(&store, "fluxcd", 5).starts_with("No memory file matches"));
+
+        // Edit the note in the working tree WITHOUT committing: search must see it immediately.
+        std::fs::write(
+            store.paths.repo.join("notes/deploy.md"),
+            "---\ndescription: deploy target\n---\nUpdated deploy target uses fluxcd.\n",
+        )
+        .expect("dirty write");
+        assert!(search(&store, "fluxcd", 5).contains("notes/deploy.md"));
+
+        // Add a brand-new untracked note WITHOUT committing: search must see it immediately.
+        std::fs::write(
+            store.paths.repo.join("notes/untracked.md"),
+            "---\ndescription: canary\n---\nCanary rollout uses istio traffic splitting.\n",
+        )
+        .expect("untracked write");
+        assert!(search(&store, "istio traffic", 5).contains("notes/untracked.md"));
     }
 }

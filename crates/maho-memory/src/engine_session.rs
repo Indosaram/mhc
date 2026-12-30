@@ -32,6 +32,12 @@ pub struct TurnAdditions {
     pub recall: Option<String>,
 }
 
+struct CachedCommitted {
+    head: String,
+    files: Arc<Vec<CommittedFile>>,
+    recall_corpus: Option<Arc<crate::select::PreparedRecallCorpus>>,
+}
+
 struct SessionState {
     store: MemoryStore,
     config: EngineConfig,
@@ -44,8 +50,9 @@ struct SessionState {
     turn_started: tokio::sync::Notify,
     /// Runs this session launched or reserved, for the completion and health cards.
     tracker: Mutex<crate::cards::CompletionTracker>,
-    /// The committed files last read for the projection, with the `HEAD` they were read at.
-    committed: Mutex<Option<(String, Arc<Vec<CommittedFile>>)>>,
+    /// The committed files last read for the projection, with the `HEAD` they were read at and
+    /// their lazily built recall corpus.
+    committed: Mutex<Option<CachedCommitted>>,
 }
 
 impl SessionState {
@@ -80,14 +87,60 @@ impl SessionState {
             .committed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((sha, files)) = committed.as_ref()
-            && *sha == head
+        if let Some(cached) = committed.as_ref()
+            && cached.head == head
         {
-            return Ok(Arc::clone(files));
+            return Ok(Arc::clone(&cached.files));
         }
         let files = Arc::new(self.store.committed_files_at(&head)?);
-        *committed = Some((head, Arc::clone(&files)));
+        *committed = Some(CachedCommitted {
+            head,
+            files: Arc::clone(&files),
+            recall_corpus: None,
+        });
         Ok(files)
+    }
+
+    /// The prepared recall corpus for `HEAD`, built at most once per commit SHA and shared across
+    /// every prompt turn until `HEAD` moves.
+    // PERF-DIVERGENCE(memory-engine.md §6): caches the inverted BM25 index, pre-normalized
+    // haystacks, CJK share, and body hashes per `HEAD` commit alongside `committed_files`.
+    fn recall_corpus(&self) -> Result<Arc<crate::select::PreparedRecallCorpus>, String> {
+        let Some(head) = self.store.head() else {
+            return Ok(Arc::new(crate::select::PreparedRecallCorpus::new(
+                Vec::new(),
+                None,
+            )));
+        };
+        let mut committed = self
+            .committed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let files = match committed.as_mut() {
+            Some(cached) if cached.head == head => {
+                if let Some(corpus) = cached.recall_corpus.as_ref() {
+                    return Ok(Arc::clone(corpus));
+                }
+                Arc::clone(&cached.files)
+            }
+            _ => {
+                let files = Arc::new(self.store.committed_files_at(&head)?);
+                *committed = Some(CachedCommitted {
+                    head: head.clone(),
+                    files: Arc::clone(&files),
+                    recall_corpus: None,
+                });
+                files
+            }
+        };
+        let corpus = Arc::new(crate::engine_recall::prepare_committed_corpus(
+            &files,
+            Some(head),
+        ));
+        if let Some(cached) = committed.as_mut() {
+            cached.recall_corpus = Some(Arc::clone(&corpus));
+        }
+        Ok(corpus)
     }
 }
 
@@ -1069,13 +1122,19 @@ impl Engine {
                     .number("/recall/max_items", crate::engine_recall::DEFAULT_MAX_ITEMS),
             )
             .unwrap_or(2);
-            match crate::engine_recall::recall_notes(
-                store,
-                ctx.session_manager.session_id(),
-                &input,
-                files.as_deref().map(Vec::as_slice).map_err(String::clone),
-                max_items,
-            ) {
+            let recall = match files {
+                Ok(_) => state.recall_corpus().and_then(|corpus| {
+                    crate::engine_recall::recall_notes_with_corpus(
+                        store,
+                        ctx.session_manager.session_id(),
+                        &input,
+                        &corpus,
+                        max_items,
+                    )
+                }),
+                Err(error) => Err(error),
+            };
+            match recall {
                 Ok(recall) => additions.recall = recall,
                 Err(error) => crate::engine::warn(&format!("memory recall: {error}")),
             }
@@ -2454,6 +2513,47 @@ mod tests {
         let third = state.committed_files().expect("files");
         assert!(third.iter().any(|file| file.path == "notes/a.md"));
         assert_eq!(*third, state.store.committed_files().expect("files"));
+    }
+
+    #[test]
+    fn the_recall_corpus_is_reused_until_head_moves() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        store.open().expect("open");
+        let state = SessionState {
+            config: EngineConfig::default(),
+            store,
+            reminders: Mutex::default(),
+            reported_omitted: AtomicBool::new(false),
+            warned_size: AtomicBool::new(false),
+            settles: AtomicU64::new(0),
+            turn_generation: AtomicU64::new(0),
+            turn_started: tokio::sync::Notify::new(),
+            tracker: Mutex::default(),
+            committed: Mutex::default(),
+        };
+        let first = state.recall_corpus().expect("corpus 1");
+        let second = state.recall_corpus().expect("corpus 2");
+        assert!(Arc::ptr_eq(&first, &second));
+
+        std::fs::create_dir_all(state.store.paths.repo.join("notes")).expect("notes");
+        std::fs::write(
+            state.store.paths.repo.join("notes/fresh.md"),
+            "---\ndescription: fresh\n---\nbody with unique token zephyr\n",
+        )
+        .expect("note");
+        state
+            .store
+            .commit_paths(&["notes/fresh.md".to_owned()], "memory: add notes/fresh.md")
+            .expect("commit");
+        let third = state.recall_corpus().expect("corpus 3");
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert!(
+            third
+                .documents()
+                .iter()
+                .any(|doc| doc.path == "notes/fresh.md")
+        );
     }
 
     #[test]

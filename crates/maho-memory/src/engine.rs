@@ -647,11 +647,19 @@ impl LineEndingChange {
     }
 }
 
+#[derive(Clone, Debug)]
+struct CachedRecallCorpus {
+    head_sha: Option<String>,
+    fingerprint: [u8; 20],
+    corpus: Arc<crate::select::PreparedRecallCorpus>,
+}
+
 /// One identity's store: `repo/` plus its `runtime/` directories.
 #[derive(Clone, Debug)]
 pub struct MemoryStore {
     pub identity: String,
     pub paths: MemoryIdentityPaths,
+    recall_cache: Arc<Mutex<Option<CachedRecallCorpus>>>,
 }
 
 impl MemoryStore {
@@ -659,7 +667,39 @@ impl MemoryStore {
         Self {
             identity: identity.to_owned(),
             paths: build_identity_paths(root, identity),
+            recall_cache: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Return a cached [`crate::select::PreparedRecallCorpus`] matching `(head_sha, fingerprint)`,
+    /// or build and cache a fresh one when `HEAD` moved or any note path/content changed.
+    // PERF-DIVERGENCE(memory-engine.md §5.2, §6): caches the inverted BM25 index and
+    // pre-normalized haystacks per `(HEAD, corpus_fingerprint)` so repeated recall/search turns
+    // against an unchanged corpus skip full re-indexing while any new commit or uncommitted edit
+    // invalidates the cache immediately.
+    pub(crate) fn cached_recall_corpus(
+        &self,
+        head_sha: Option<String>,
+        fingerprint: [u8; 20],
+        build: impl FnOnce(Option<String>) -> crate::select::PreparedRecallCorpus,
+    ) -> Arc<crate::select::PreparedRecallCorpus> {
+        let mut cache = self
+            .recall_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = cache.as_ref()
+            && entry.head_sha == head_sha
+            && entry.fingerprint == fingerprint
+        {
+            return Arc::clone(&entry.corpus);
+        }
+        let corpus = Arc::new(build(head_sha.clone()));
+        *cache = Some(CachedRecallCorpus {
+            head_sha,
+            fingerprint,
+            corpus: Arc::clone(&corpus),
+        });
+        corpus
     }
 
     pub(crate) fn hooks_dir(&self) -> PathBuf {

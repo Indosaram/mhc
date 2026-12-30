@@ -7,10 +7,13 @@ use std::cell::Cell;
 
 use serde_json::Value;
 
+use sha1::{Digest, Sha1};
+
 use crate::bm25::RecallDocument;
 use crate::engine::{CommittedFile, MemoryStore, now_iso, write_atomic};
 use crate::ledger::{SessionLedger, sanitize_session_filename};
 use crate::recall_planner::plan_recall_queries;
+use crate::select::PreparedRecallCorpus;
 
 /// Default `memory.recall.max_items`.
 pub const DEFAULT_MAX_ITEMS: u64 = 2;
@@ -103,20 +106,50 @@ fn documents(files: &[CommittedFile]) -> Vec<RecallDocument> {
         .collect()
 }
 
-/// Run one recall pass for `session` over the store's committed `files` (read by the caller for
-/// this turn's projection) and render the hits, or `None` when nothing new matched.
-pub fn recall_notes(
+/// Build a [`PreparedRecallCorpus`] from committed files (excluding `system/`).
+pub fn prepare_committed_corpus(
+    files: &[CommittedFile],
+    head_sha: Option<String>,
+) -> PreparedRecallCorpus {
+    PreparedRecallCorpus::new(documents(files), head_sha)
+}
+
+fn committed_files_fingerprint(files: &[CommittedFile]) -> [u8; 20] {
+    let mut hasher = Sha1::new();
+    let mut count = 0u64;
+    for file in files {
+        if file.path.starts_with("system/") {
+            continue;
+        }
+        let Some(content) = file.content.as_ref() else {
+            continue;
+        };
+        count += 1;
+        hasher.update((file.path.len() as u64).to_le_bytes());
+        hasher.update(file.path.as_bytes());
+        hasher.update((content.len() as u64).to_le_bytes());
+        hasher.update(content.as_bytes());
+    }
+    hasher.update(count.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Run one recall pass for `session` over a pre-indexed [`PreparedRecallCorpus`] and render the
+/// hits, or `None` when nothing new matched.
+pub fn recall_notes_with_corpus(
     store: &MemoryStore,
     session: &str,
     input: &RecallInput,
-    files: Result<&[CommittedFile], String>,
+    corpus: &PreparedRecallCorpus,
     max_items: usize,
 ) -> Result<Option<String>, String> {
     let queries = plan_recall_queries(&input.user_texts, Some(&input.tool_texts));
     if queries.is_empty() || max_items == 0 {
         return Ok(None);
     }
-    let documents = documents(files?);
     let suppressions = match crate::owner_requests::Suppressions::load(store) {
         Ok(suppressions) => suppressions,
         Err(error) => {
@@ -133,9 +166,9 @@ pub fn recall_notes(
     let mut ledger = std::fs::read_to_string(&path)
         .map(|text| SessionLedger::parse(&text))
         .unwrap_or_default();
-    let recall = crate::recall_wire::recall_for_session(
+    let recall = crate::recall_wire::recall_for_session_prepared(
         &mut ledger,
-        &documents,
+        corpus,
         &queries,
         max_items,
         &now_iso(),
@@ -166,6 +199,32 @@ pub fn recall_notes(
     }
     text.push_str("</memory_notes>");
     Ok(Some(text))
+}
+
+/// Run one recall pass for `session` over the store's committed `files` (read by the caller for
+/// this turn's projection) and render the hits, or `None` when nothing new matched.
+// PERF-DIVERGENCE(memory-engine.md §6): caches the prepared inverted BM25 index and pre-normalized
+// haystacks per `(HEAD, committed_files_fingerprint)` on `MemoryStore`, avoiding full re-indexing
+// across consecutive turns on an unchanged commit while invalidating immediately on new commits or
+// any file/content change.
+pub fn recall_notes(
+    store: &MemoryStore,
+    session: &str,
+    input: &RecallInput,
+    files: Result<&[CommittedFile], String>,
+    max_items: usize,
+) -> Result<Option<String>, String> {
+    let queries = plan_recall_queries(&input.user_texts, Some(&input.tool_texts));
+    if queries.is_empty() || max_items == 0 {
+        return Ok(None);
+    }
+    let files = files?;
+    let head = store.head();
+    let fingerprint = committed_files_fingerprint(files);
+    let corpus = store.cached_recall_corpus(head, fingerprint, |head_sha| {
+        prepare_committed_corpus(files, head_sha)
+    });
+    recall_notes_with_corpus(store, session, input, &corpus, max_items)
 }
 
 #[cfg(test)]
@@ -259,6 +318,58 @@ mod tests {
                 .materialized
                 .load(std::sync::atomic::Ordering::Relaxed),
             13
+        );
+    }
+
+    #[test]
+    fn recall_cache_invalidates_on_new_commit_and_modified_files() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        commit_note(&store, "Initial kubernetes argocd pipeline.");
+
+        let files_v1 = store.committed_files().expect("files v1");
+        let head_v1 = store.head();
+        let fp_v1 = committed_files_fingerprint(&files_v1);
+        let c1 = store.cached_recall_corpus(head_v1.clone(), fp_v1, |h| {
+            prepare_committed_corpus(&files_v1, h)
+        });
+        let c2 = store.cached_recall_corpus(head_v1.clone(), fp_v1, |h| {
+            prepare_committed_corpus(&files_v1, h)
+        });
+        assert!(
+            std::sync::Arc::ptr_eq(&c1, &c2),
+            "same HEAD and files should hit the cached PreparedRecallCorpus"
+        );
+
+        // Uncommitted / modified file slice at the same HEAD must bypass stale cache immediately.
+        let mut modified = files_v1.clone();
+        modified.push(CommittedFile {
+            path: "notes/uncommitted.md".to_owned(),
+            content: Some("---\ndescription: fresh\n---\nbrand new fluxcd rollout\n".to_owned()),
+            bytes: 52,
+            damaged: false,
+        });
+        let input_flux = recall_input(&ResidentHistory::new(Vec::new()), "fluxcd rollout");
+        let hit_uncommitted =
+            recall_notes(&store, "s-dirty", &input_flux, Ok(&modified), 2).expect("recall");
+        assert!(
+            hit_uncommitted
+                .expect("uncommitted note must be recalled immediately")
+                .contains("notes/uncommitted.md")
+        );
+
+        // New commit moves HEAD and invalidates the cache.
+        commit_note(&store, "Migrated kubernetes pipeline to helmfile.");
+        let files_v2 = store.committed_files().expect("files v2");
+        let head_v2 = store.head();
+        assert_ne!(head_v1, head_v2);
+        let input_helm = recall_input(&ResidentHistory::new(Vec::new()), "helmfile pipeline");
+        let hit_committed =
+            recall_notes(&store, "s-commit", &input_helm, Ok(&files_v2), 2).expect("recall");
+        assert!(
+            hit_committed
+                .expect("newly committed note must be recalled")
+                .contains("notes/deploy.md")
         );
     }
 }
