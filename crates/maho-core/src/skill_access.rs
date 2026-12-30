@@ -157,6 +157,27 @@ impl std::fmt::Display for BlockedSkillLinkError {
 
 impl std::error::Error for BlockedSkillLinkError {}
 
+/// Fast-path containment check against an already-canonical absolute root string.
+///
+/// Because `canonical` was just returned by `std::fs::canonicalize`, it exists on disk right now
+/// and has no symlink, `.`, or `..` components. Any exact or strict component prefix of `canonical`
+/// spelled in canonical form therefore also exists on disk with no symlinks and canonicalizes to
+/// itself. Non-canonical spellings (relative paths, trailing separators, duplicate separators, `.`)
+/// return `false` so callers fall back to `std::fs::canonicalize`.
+fn inside_canonical_root_fast(canonical: &Path, root: &str) -> bool {
+    let root_path = Path::new(root);
+    if !root_path.is_absolute() {
+        return false;
+    }
+    if root.len() > 1 && root.ends_with(std::path::MAIN_SEPARATOR) {
+        return false;
+    }
+    if root.contains("//") || root.ends_with("/.") || root.contains("/./") {
+        return false;
+    }
+    inside_skill_root(canonical, root_path)
+}
+
 pub fn authorize_skill_path(
     path: &Path,
     provenance: Option<&SkillProvenance>,
@@ -181,26 +202,37 @@ pub fn authorize_skill_path(
         }
     };
 
-    let mut allowed_roots = Vec::new();
+    // PERF-DIVERGENCE(senpi packages/coding-agent/src/core/skill-access.ts): upstream collects and
+    // re-canonicalizes `project_root`, `selected_root`, and every entry in `allowed.roots` before
+    // testing containment, causing O(skills * allowed_roots) `canonicalize` calls per walk. We
+    // short-circuit on each root in order and check already-canonical root prefixes without syscalls
+    // before falling back to `std::fs::canonicalize` for any non-canonical root spelling. Every
+    // candidate path is still freshly canonicalized and no root canonicalization is cached across
+    // calls, so allow/deny decisions and diagnostics are identical.
     if let Some(ref pr) = prov.project_root
-        && let Ok(c) = std::fs::canonicalize(pr)
+        && (inside_canonical_root_fast(&canonical, pr)
+            || std::fs::canonicalize(pr).is_ok_and(|c| inside_skill_root(&canonical, &c)))
     {
-        allowed_roots.push(c);
+        return Ok(canonical);
     }
     if prov.kind == SkillProvenanceKind::ProjectSelected
-        && let Ok(c) = std::fs::canonicalize(&prov.selected_root)
+        && (inside_canonical_root_fast(&canonical, &prov.selected_root)
+            || std::fs::canonicalize(&prov.selected_root)
+                .is_ok_and(|c| inside_skill_root(&canonical, &c)))
     {
-        allowed_roots.push(c);
+        return Ok(canonical);
     }
-    for root in &allowed.roots {
-        if let Ok(c) = std::fs::canonicalize(root) {
-            allowed_roots.push(c);
-        }
-    }
-
-    if allowed_roots
+    if allowed
+        .roots
         .iter()
-        .any(|root| inside_skill_root(&canonical, root))
+        .any(|root| inside_canonical_root_fast(&canonical, root))
+    {
+        return Ok(canonical);
+    }
+    if allowed
+        .roots
+        .iter()
+        .any(|root| std::fs::canonicalize(root).is_ok_and(|c| inside_skill_root(&canonical, &c)))
     {
         return Ok(canonical);
     }
@@ -365,5 +397,386 @@ mod tests {
         assert!(realpath(&dir.path().join("missing")).is_err());
         assert!(realpath(&dir.path().join("missing")).is_err());
         assert_eq!(calls.lock().expect("calls").len(), 4);
+    }
+
+    /// Previous unoptimized implementation retained in tests for parity checks and in-one-run
+    /// before/after benchmarking.
+    fn authorize_skill_path_legacy(
+        path: &Path,
+        provenance: Option<&SkillProvenance>,
+        allowed: &SkillAllowedSet,
+        directory: bool,
+    ) -> Result<PathBuf, BlockedSkillLinkError> {
+        if provenance.is_none()
+            || matches!(provenance.map(|p| p.kind), Some(SkillProvenanceKind::User))
+        {
+            return Ok(path.to_path_buf());
+        }
+
+        let Some(prov) = provenance else {
+            return Ok(path.to_path_buf());
+        };
+        let canonical = match std::fs::canonicalize(path) {
+            Ok(c) => c,
+            Err(_) => {
+                return Err(BlockedSkillLinkError::new(
+                    path,
+                    Path::new("unresolvable target"),
+                ));
+            }
+        };
+
+        let mut allowed_roots = Vec::new();
+        if let Some(ref pr) = prov.project_root
+            && let Ok(c) = std::fs::canonicalize(pr)
+        {
+            allowed_roots.push(c);
+        }
+        if prov.kind == SkillProvenanceKind::ProjectSelected
+            && let Ok(c) = std::fs::canonicalize(&prov.selected_root)
+        {
+            allowed_roots.push(c);
+        }
+        for root in &allowed.roots {
+            if let Ok(c) = std::fs::canonicalize(root) {
+                allowed_roots.push(c);
+            }
+        }
+
+        if allowed_roots
+            .iter()
+            .any(|root| inside_skill_root(&canonical, root))
+        {
+            return Ok(canonical);
+        }
+
+        let canonical_str = canonical.to_string_lossy();
+        if allowed.files.iter().any(|f| f == canonical_str.as_ref()) {
+            return Ok(canonical);
+        }
+
+        if directory
+            && allowed
+                .files
+                .iter()
+                .any(|f| inside_skill_root(Path::new(f), &canonical))
+        {
+            return Ok(canonical);
+        }
+
+        Err(BlockedSkillLinkError::new(path, &canonical))
+    }
+
+    #[test]
+    fn authorize_skill_path_matches_legacy_across_root_and_file_cases() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("project");
+        let selected = tmp.path().join("selected");
+        let user_root = tmp.path().join("user_root");
+        let external = tmp.path().join("external");
+        let allowed_file_dir = tmp.path().join("allowed_file_dir");
+        for dir in [&project, &selected, &user_root, &external, &allowed_file_dir] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+
+        let proj_skill = project.join("SKILL.md");
+        let sel_skill = selected.join("SKILL.md");
+        let user_skill = user_root.join("SKILL.md");
+        let ext_skill = external.join("SKILL.md");
+        let single_file = allowed_file_dir.join("SKILL.md");
+        for file in [&proj_skill, &sel_skill, &user_skill, &ext_skill, &single_file] {
+            std::fs::write(file, "content").expect("write");
+        }
+
+        let canonical_project = std::fs::canonicalize(&project).expect("canonical project");
+        let allowed = build_skill_allowed_set(&[user_root.clone(), single_file.clone()]);
+
+        let prov_auto = SkillProvenance {
+            kind: SkillProvenanceKind::ProjectAuto,
+            selected_root: selected.to_string_lossy().into_owned(),
+            project_root: Some(canonical_project.to_string_lossy().into_owned()),
+        };
+        let prov_selected = SkillProvenance {
+            kind: SkillProvenanceKind::ProjectSelected,
+            selected_root: selected.to_string_lossy().into_owned(),
+            project_root: Some(canonical_project.to_string_lossy().into_owned()),
+        };
+
+        let missing = project.join("does-not-exist");
+        let cases: Vec<(&Path, Option<&SkillProvenance>, &SkillAllowedSet, bool)> = vec![
+            (&proj_skill, Some(&prov_auto), &allowed, false),
+            (&sel_skill, Some(&prov_auto), &allowed, false),
+            (&sel_skill, Some(&prov_selected), &allowed, false),
+            (&user_skill, Some(&prov_auto), &allowed, false),
+            (&ext_skill, Some(&prov_auto), &allowed, false),
+            (&single_file, Some(&prov_auto), &allowed, false),
+            (&allowed_file_dir, Some(&prov_auto), &allowed, true),
+            (&allowed_file_dir, Some(&prov_auto), &allowed, false),
+            (&missing, Some(&prov_auto), &allowed, false),
+            (&ext_skill, None, &allowed, false),
+        ];
+
+        for (path, prov, set, is_dir) in cases {
+            assert_eq!(
+                authorize_skill_path(path, prov, set, is_dir),
+                authorize_skill_path_legacy(path, prov, set, is_dir),
+                "mismatch for path={} is_dir={is_dir}",
+                path.display()
+            );
+        }
+
+        // Edge cases: empty root, trailing slash on a regular file, and `/./` spelling.
+        let canonical_ext_skill = std::fs::canonicalize(&ext_skill).expect("canonical ext_skill");
+        let weird_allowed = SkillAllowedSet {
+            roots: vec![
+                String::new(),
+                format!("{}/", canonical_ext_skill.display()),
+                format!("{}/.", canonical_ext_skill.display()),
+            ],
+            files: Vec::new(),
+            digest: String::new(),
+        };
+        let prov_no_proj = SkillProvenance {
+            kind: SkillProvenanceKind::ProjectAuto,
+            selected_root: String::new(),
+            project_root: None,
+        };
+        assert_eq!(
+            authorize_skill_path(&ext_skill, Some(&prov_no_proj), &weird_allowed, false),
+            authorize_skill_path_legacy(&ext_skill, Some(&prov_no_proj), &weird_allowed, false),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn authorize_skill_path_symlink_retarget_deletion_and_recreation() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("project");
+        let user_allowed = tmp.path().join("user_allowed");
+        let forbidden = tmp.path().join("forbidden");
+        let target_a = tmp.path().join("target_a");
+        let target_b = tmp.path().join("target_b");
+        for dir in [&project, &user_allowed, &forbidden, &target_a, &target_b] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+
+        let allowed_file = user_allowed.join("SKILL.md");
+        let forbidden_file = forbidden.join("SKILL.md");
+        let target_a_file = target_a.join("SKILL.md");
+        let target_b_file = target_b.join("SKILL.md");
+        for file in [&allowed_file, &forbidden_file, &target_a_file, &target_b_file] {
+            std::fs::write(file, "content").expect("write");
+        }
+
+        let allowed = build_skill_allowed_set(std::slice::from_ref(&user_allowed));
+        let prov = SkillProvenance {
+            kind: SkillProvenanceKind::ProjectAuto,
+            selected_root: project.to_string_lossy().into_owned(),
+            project_root: Some(
+                std::fs::canonicalize(&project)
+                    .expect("canonical project")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        };
+
+        // 1. Skill symlink retarget, deletion, and re-creation.
+        let link = project.join("linked-skill.md");
+        symlink(&allowed_file, &link).expect("symlink allowed");
+        assert!(authorize_skill_path(&link, Some(&prov), &allowed, false).is_ok());
+        assert_eq!(
+            authorize_skill_path(&link, Some(&prov), &allowed, false),
+            authorize_skill_path_legacy(&link, Some(&prov), &allowed, false),
+        );
+
+        // Retarget symlink to forbidden directory: must deny.
+        std::fs::remove_file(&link).expect("unlink");
+        symlink(&forbidden_file, &link).expect("symlink forbidden");
+        assert!(authorize_skill_path(&link, Some(&prov), &allowed, false).is_err());
+        assert_eq!(
+            authorize_skill_path(&link, Some(&prov), &allowed, false),
+            authorize_skill_path_legacy(&link, Some(&prov), &allowed, false),
+        );
+
+        // Delete symlink: must deny as unresolvable.
+        std::fs::remove_file(&link).expect("unlink");
+        assert!(authorize_skill_path(&link, Some(&prov), &allowed, false).is_err());
+        assert_eq!(
+            authorize_skill_path(&link, Some(&prov), &allowed, false),
+            authorize_skill_path_legacy(&link, Some(&prov), &allowed, false),
+        );
+
+        // Re-create symlink back to allowed target: must allow.
+        symlink(&allowed_file, &link).expect("symlink allowed again");
+        assert!(authorize_skill_path(&link, Some(&prov), &allowed, false).is_ok());
+        assert_eq!(
+            authorize_skill_path(&link, Some(&prov), &allowed, false),
+            authorize_skill_path_legacy(&link, Some(&prov), &allowed, false),
+        );
+
+        // 2. Root symlink retarget, deletion, and re-creation (manually constructed root symlink).
+        let root_link = tmp.path().join("root_link");
+        symlink(&target_a, &root_link).expect("symlink root_link -> target_a");
+        let manual_allowed = SkillAllowedSet {
+            roots: vec![root_link.to_string_lossy().into_owned()],
+            files: Vec::new(),
+            digest: String::new(),
+        };
+        let prov_with_link_root = SkillProvenance {
+            kind: SkillProvenanceKind::ProjectSelected,
+            selected_root: root_link.to_string_lossy().into_owned(),
+            project_root: None,
+        };
+
+        let prov_link = Some(&prov_with_link_root);
+        assert!(authorize_skill_path(&target_a_file, prov_link, &manual_allowed, false).is_ok());
+        assert!(authorize_skill_path(&target_b_file, prov_link, &manual_allowed, false).is_err());
+
+        // Retarget root_link from target_a to target_b: target_a must now be denied!
+        std::fs::remove_file(&root_link).expect("unlink root_link");
+        symlink(&target_b, &root_link).expect("symlink root_link -> target_b");
+        assert!(authorize_skill_path(&target_a_file, prov_link, &manual_allowed, false).is_err());
+        assert!(authorize_skill_path(&target_b_file, prov_link, &manual_allowed, false).is_ok());
+        assert_eq!(
+            authorize_skill_path(&target_a_file, prov_link, &manual_allowed, false),
+            authorize_skill_path_legacy(&target_a_file, prov_link, &manual_allowed, false),
+        );
+        assert_eq!(
+            authorize_skill_path(&target_b_file, prov_link, &manual_allowed, false),
+            authorize_skill_path_legacy(&target_b_file, prov_link, &manual_allowed, false),
+        );
+
+        // Delete root_link: both must be denied.
+        std::fs::remove_file(&root_link).expect("unlink root_link");
+        assert!(authorize_skill_path(&target_a_file, prov_link, &manual_allowed, false).is_err());
+        assert!(authorize_skill_path(&target_b_file, prov_link, &manual_allowed, false).is_err());
+
+        // Re-create root_link as a symlink back to target_a.
+        symlink(&target_a, &root_link).expect("recreate root_link -> target_a");
+        assert!(authorize_skill_path(&target_a_file, prov_link, &manual_allowed, false).is_ok());
+        assert!(authorize_skill_path(&target_b_file, prov_link, &manual_allowed, false).is_err());
+
+        // 3. Previously real directory in `allowed.roots` deleted and replaced with a symlink.
+        let mutable_root = tmp.path().join("mutable_root");
+        std::fs::create_dir_all(&mutable_root).expect("mkdir mutable_root");
+        let mutable_set = build_skill_allowed_set(std::slice::from_ref(&mutable_root));
+        let prov_no_root = SkillProvenance {
+            kind: SkillProvenanceKind::ProjectAuto,
+            selected_root: String::new(),
+            project_root: None,
+        };
+        std::fs::remove_dir_all(&mutable_root).expect("rmdir mutable_root");
+        symlink(&target_b, &mutable_root).expect("replace dir with symlink");
+        assert_eq!(
+            authorize_skill_path(&target_b_file, Some(&prov_no_root), &mutable_set, false),
+            authorize_skill_path_legacy(&target_b_file, Some(&prov_no_root), &mutable_set, false),
+        );
+        assert_eq!(
+            authorize_skill_path(&target_a_file, Some(&prov_no_root), &mutable_set, false),
+            authorize_skill_path_legacy(&target_a_file, Some(&prov_no_root), &mutable_set, false),
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_skill_access_canonicalize_storm() {
+        use std::collections::HashMap;
+        use std::time::Instant;
+
+        let scales = [(5usize, 10usize), (50, 100), (200, 200)];
+        for (user_root_count, proj_skill_count) in scales {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let project = tmp.path().join("project");
+            std::fs::create_dir_all(project.join(".git")).expect("mkdir .git");
+            let skills_root = project.join(".agents").join("skills");
+            std::fs::create_dir_all(&skills_root).expect("mkdir skills_root");
+
+            let mut user_skill_roots = Vec::with_capacity(user_root_count);
+            for i in 0..user_root_count {
+                let uroot = tmp.path().join("user_roots").join(format!("root-{i:04}"));
+                std::fs::create_dir_all(&uroot).expect("mkdir user root");
+                user_skill_roots.push(uroot.to_string_lossy().into_owned());
+            }
+
+            let mut auth_paths = Vec::with_capacity(proj_skill_count * 2);
+            for i in 0..proj_skill_count {
+                let sdir = skills_root.join(format!("skill-{i:04}"));
+                std::fs::create_dir_all(&sdir).expect("mkdir skill dir");
+                let sfile = sdir.join("SKILL.md");
+                std::fs::write(
+                    &sfile,
+                    format!("---\nname: skill-{i:04}\ndescription: test skill {i}\n---\nbody\n"),
+                )
+                .expect("write SKILL.md");
+                auth_paths.push((sdir, true));
+                auth_paths.push((sfile, false));
+            }
+
+            let prov = SkillProvenance {
+                kind: SkillProvenanceKind::ProjectAuto,
+                selected_root: skills_root.to_string_lossy().into_owned(),
+                project_root: Some(project.to_string_lossy().into_owned()),
+            };
+            let allowed = build_skill_allowed_set(
+                &user_skill_roots
+                    .iter()
+                    .map(PathBuf::from)
+                    .collect::<Vec<_>>(),
+            );
+
+            let mut provenance_by_path = HashMap::new();
+            provenance_by_path.insert(skills_root.to_string_lossy().into_owned(), prov.clone());
+            let opts = crate::skills::LoadSkillsOptions {
+                cwd: project.to_string_lossy().into_owned(),
+                agent_dir: tmp.path().join("agent").to_string_lossy().into_owned(),
+                skill_paths: vec![skills_root.to_string_lossy().into_owned()],
+                include_defaults: false,
+            };
+
+            // Warmup
+            let res = crate::skills::load_skills_with_provenance(
+                &opts,
+                &provenance_by_path,
+                &user_skill_roots,
+            );
+            assert_eq!(res.skills.len(), proj_skill_count);
+
+            let iters = 3;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let res = crate::skills::load_skills_with_provenance(
+                    &opts,
+                    &provenance_by_path,
+                    &user_skill_roots,
+                );
+                assert_eq!(res.skills.len(), proj_skill_count);
+            }
+            let e2e_ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                for (p, is_dir) in &auth_paths {
+                    let ok = authorize_skill_path_legacy(p, Some(&prov), &allowed, *is_dir).is_ok();
+                    assert!(ok);
+                }
+            }
+            let auth_before_ms = t1.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+            let t2 = Instant::now();
+            for _ in 0..iters {
+                for (p, is_dir) in &auth_paths {
+                    let ok = authorize_skill_path(p, Some(&prov), &allowed, *is_dir).is_ok();
+                    assert!(ok);
+                }
+            }
+            let auth_after_ms = t2.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+            eprintln!(
+                "scale={user_root_count}x{proj_skill_count} e2e_after={e2e_ms:.3}ms auth_before={auth_before_ms:.3}ms auth_after={auth_after_ms:.3}ms auth_speedup={:.1}x",
+                auth_before_ms / auth_after_ms.max(1e-9)
+            );
+        }
     }
 }

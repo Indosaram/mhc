@@ -248,9 +248,16 @@ pub fn collect_skill_entries_with_options(
     }
 
     if let Some(ref prov) = options.provenance {
-        let allowed = options.allowed_set.as_ref().cloned().unwrap_or_default();
+        let default_allowed;
+        let allowed = match options.allowed_set.as_ref() {
+            Some(allowed) => allowed,
+            None => {
+                default_allowed = crate::skill_access::SkillAllowedSet::default();
+                &default_allowed
+            }
+        };
         if let Err(e) =
-            crate::skill_access::authorize_skill_path(Path::new(dir), Some(prov), &allowed, true)
+            crate::skill_access::authorize_skill_path(Path::new(dir), Some(prov), allowed, true)
         {
             let _ = e;
             return vec![dir.to_string()];

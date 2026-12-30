@@ -393,11 +393,18 @@ pub fn load_skill_from_file_internal(
 
     let raw_content = match provenance {
         Some(p) if p.kind != crate::skill_access::SkillProvenanceKind::User => {
-            let allowed = allowed_set.cloned().unwrap_or_default();
+            let default_allowed;
+            let allowed = match allowed_set {
+                Some(allowed) => allowed,
+                None => {
+                    default_allowed = crate::skill_access::SkillAllowedSet::default();
+                    &default_allowed
+                }
+            };
             match crate::skill_access::read_skill_file_checked(
                 Path::new(file_path),
                 Some(p),
-                &allowed,
+                allowed,
             ) {
                 Ok(content) => content,
                 Err(err) => return (None, vec![*err.diagnostic]),
