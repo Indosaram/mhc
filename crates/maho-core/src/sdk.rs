@@ -1577,6 +1577,7 @@ mod tests {
         .expect("session");
         let messages = vec![
             AgentMessage::Llm(Message::User(UserMessage {
+                details: None,
                 content: UserContent::Text("hi".into()),
                 timestamp: 1,
             })),
@@ -1673,6 +1674,7 @@ mod tests {
         .await
         .expect("session");
         let messages = vec![AgentMessage::Llm(Message::User(UserMessage {
+            details: None,
             content: UserContent::Blocks(vec![ContentBlock::Image(ImageContent {
                 data: "aGk=".into(),
                 mime_type: "image/png".into(),

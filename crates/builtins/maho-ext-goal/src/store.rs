@@ -72,6 +72,7 @@ fn fresh_goal(
         no_progress_continuations: Some(0),
         last_continuation_signature: None,
         continuation_stopped_at: None,
+        continuation_stopped_detail: None,
         created_at: now,
         updated_at: now,
         last_started_at: (status == GoalStatus::Active).then_some(now),
@@ -167,6 +168,7 @@ pub async fn update_goal(
                 next.no_progress_continuations = Some(0);
                 next.last_continuation_signature = None;
                 next.continuation_stopped_at = None;
+                next.continuation_stopped_detail = None;
             }
             if source == GoalUpdateSource::User && requested_status == Some(GoalStatus::Active) {
                 next.consecutive_continuations = Some(0);
@@ -174,6 +176,7 @@ pub async fn update_goal(
                 next.no_progress_continuations = Some(0);
                 next.last_continuation_signature = None;
                 next.continuation_stopped_at = None;
+                next.continuation_stopped_detail = None;
                 next.last_started_at.get_or_insert(now);
             }
             next.token_budget = token_budget;
@@ -274,6 +277,11 @@ pub async fn record_continuation_delivered(
         if expected_goal_id.is_some_and(|id| id != goal.id) {
             return Ok(None);
         }
+        // A timer can hold a snapshot from before another caller persisted the stop; only input or a resume may
+        // clear it, never delivery of the old wake.
+        if goal.awaits_input() {
+            return Ok(None);
+        }
         goal.consecutive_continuations = Some(
             goal.consecutive_continuations
                 .unwrap_or(0)
@@ -291,6 +299,7 @@ pub async fn record_continuation_delivered(
         );
         goal.last_continuation_signature = Some(signature.into());
         goal.continuation_stopped_at = None;
+        goal.continuation_stopped_detail = None;
         // Upstream `recordContinuationDelivered` restarts the elapsed window of an active goal, so a
         // stop after a cleared window charges only the interval since this delivery.
         if goal.status == GoalStatus::Active && goal.last_started_at.is_none() {
@@ -327,6 +336,7 @@ pub async fn reset_continuation_streak_with_progress(
         }
         goal.last_continuation_signature = None;
         goal.continuation_stopped_at = None;
+        goal.continuation_stopped_detail = None;
         // Upstream `resetContinuationStreak` restarts the elapsed window on human input only.
         if unattended && goal.status == GoalStatus::Active && goal.last_started_at.is_none() {
             goal.last_started_at = Some(now_seconds());
@@ -344,6 +354,7 @@ pub async fn record_goal_continuation_stopped(
     expected: &Goal,
     at: u64,
     blocked_reason: Option<&str>,
+    stop_reason: &str,
 ) -> Result<(Option<Goal>, bool), GoalError> {
     with_goal_file_lock(reference, |held| async move {
         let current = read_goal_file(reference)?;
@@ -383,6 +394,12 @@ pub async fn record_goal_continuation_stopped(
         };
         next.last_started_at = None;
         next.continuation_stopped_at = Some(at);
+        next.continuation_stopped_detail = Some(crate::types::GoalContinuationStoppedDetail {
+            reason: stop_reason.into(),
+            consecutive_continuations: expected.consecutive_continuations.unwrap_or(0),
+            unattended_continuations: expected.unattended_continuations.unwrap_or(0),
+            no_progress_continuations: expected.no_progress_continuations.unwrap_or(0),
+        });
         held.write(Some(&next))?;
         if blocked_reason.is_some() {
             crate::lifecycle_facts::notify_transition(reference, Some(&next));
@@ -714,15 +731,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let reference = reference(&dir);
         let goal = create_goal(&reference, "work", None, 1).await.unwrap();
-        let (stopped, recorded) = record_goal_continuation_stopped(&reference, &goal, 5000, None)
-            .await
-            .unwrap();
+        let (stopped, recorded) =
+            record_goal_continuation_stopped(&reference, &goal, 5000, None, "stale")
+                .await
+                .unwrap();
         assert!(recorded);
         let stopped = stopped.unwrap();
         assert_eq!(stopped.continuation_stopped_at, Some(5000));
         assert_eq!(stopped.last_started_at, None);
         assert!(
-            !record_goal_continuation_stopped(&reference, &stopped, 6000, None)
+            !record_goal_continuation_stopped(&reference, &stopped, 6000, None, "stale")
                 .await
                 .unwrap()
                 .1
@@ -734,7 +752,7 @@ mod tests {
                 .unwrap();
         assert_eq!(delivered.continuation_stopped_at, None);
         assert!(
-            record_goal_continuation_stopped(&reference, &delivered, 7000, None)
+            record_goal_continuation_stopped(&reference, &delivered, 7000, None, "stale")
                 .await
                 .unwrap()
                 .1
@@ -760,9 +778,10 @@ mod tests {
         let reference = reference(&dir);
         let goal = create_goal(&reference, "work", None, 1).await.unwrap();
         assert_eq!(goal.last_started_at, Some(1));
-        let (stopped, recorded) = record_goal_continuation_stopped(&reference, &goal, 5_000, None)
-            .await
-            .unwrap();
+        let (stopped, recorded) =
+            record_goal_continuation_stopped(&reference, &goal, 5_000, None, "stale")
+                .await
+                .unwrap();
         assert!(recorded);
         let stopped = stopped.unwrap();
         assert_eq!(stopped.last_started_at, None);
@@ -784,7 +803,7 @@ mod tests {
             .expect("human input restarts the elapsed window");
         assert!(restarted > 1);
         let (stopped_again, recorded) =
-            record_goal_continuation_stopped(&reference, &human, 9_000, None)
+            record_goal_continuation_stopped(&reference, &human, 9_000, None, "stale")
                 .await
                 .unwrap();
         assert!(recorded);
@@ -1067,6 +1086,7 @@ mod tests {
             &current,
             5_000,
             Some(crate::continuation_recovery::NO_PROGRESS_BLOCKED_REASON),
+            "no-progress",
         )
         .await
         .unwrap();

@@ -165,7 +165,7 @@ pub fn failed_stream(model: &Model, message: &str) -> AssistantMessageEventStrea
 
 pub fn stream_anthropic_subscription(
     model: Model,
-    context: Context,
+    mut context: Context,
     options: Option<SimpleStreamOptions>,
     deps: StreamDeps,
 ) -> AssistantMessageEventStream {
@@ -203,6 +203,15 @@ pub fn stream_anthropic_subscription(
                 .as_deref()
                 .or(options.stream.session_id.as_deref())
         });
+        let senpi_owns_compaction =
+            crate::settings::resolve_compaction_owner(&deps.settings) == "senpi";
+        crate::sent_once::send_once_per_request(
+            &mut context.messages,
+            options
+                .as_ref()
+                .and_then(|options| options.stream.session_id.as_deref()),
+            senpi_owns_compaction,
+        );
         let account_fallback = crate::settings::account_fallback(&deps.settings);
         let rechecked_accounts = options
             .as_ref()
@@ -280,8 +289,6 @@ pub fn stream_anthropic_subscription(
         let mut cold_seed_attempt = false;
         let mut cold_seed_estimate = None;
         let mut native_compaction_stopped = false;
-        let senpi_owns_compaction =
-            crate::settings::resolve_compaction_owner(&deps.settings) == "senpi";
         let context_window =
             crate::context_window::planned_context_window_now(&model.id, model.context_window);
         let mut started_at = 0.0;

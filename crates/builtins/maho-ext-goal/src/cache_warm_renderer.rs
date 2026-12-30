@@ -111,6 +111,9 @@ pub fn why_line(data: &GoalCacheWarmupEntryData, expected_wake: &str) -> String 
             Some("sources-drained") => {
                 "Wake sources finished; queued the goal continuation.".into()
             }
+            Some("channel") => {
+                "A wake source stalled or went away; queued the goal continuation.".into()
+            }
             _ => "Queued the goal continuation; the wake trigger was not recorded.".into(),
         },
         GoalCacheWarmupPhase::Scheduled => {

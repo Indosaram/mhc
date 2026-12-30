@@ -355,6 +355,7 @@ fn hello_context() -> Context {
         active_tool_names: None,
         system_prompt: None,
         messages: vec![Message::User(UserMessage {
+            details: None,
             content: UserContent::Text("Hello".into()),
             timestamp: 0,
         })],

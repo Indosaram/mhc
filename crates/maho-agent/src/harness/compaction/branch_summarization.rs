@@ -374,6 +374,7 @@ pub async fn generate_branch_summary_with_request(
         format!("<conversation>\n{conversation_text}\n</conversation>\n\n{instructions}");
 
     let summarization_messages = vec![Message::User(maho_ai::types::UserMessage {
+        details: None,
         content: UserContent::Blocks(vec![ContentBlock::text(prompt_text)]),
         timestamp: now_ms(),
     })];

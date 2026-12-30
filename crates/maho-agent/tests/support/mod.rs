@@ -302,6 +302,7 @@ impl RecordingStreamFn {
 
 pub fn user_message(text: &str) -> AgentMessage {
     AgentMessage::Llm(Message::User(UserMessage {
+        details: None,
         content: UserContent::Text(text.to_owned()),
         timestamp: 0,
     }))

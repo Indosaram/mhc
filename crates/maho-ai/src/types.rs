@@ -983,6 +983,9 @@ pub enum UserContent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UserMessage {
     pub content: UserContent,
+    /// Hints for this process about the text, such as `repeatableText`; no provider receives them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
     /// Unix timestamp in milliseconds
     pub timestamp: i64,
 }

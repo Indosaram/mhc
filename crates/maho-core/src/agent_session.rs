@@ -5099,6 +5099,7 @@ fn with_user_text(message: &AgentMessage, text: &str) -> AgentMessage {
     )];
     content.extend(images.into_iter().map(maho_ai::types::ContentBlock::Image));
     maho_ai::types::Message::User(maho_ai::types::UserMessage {
+        details: None,
         content: maho_ai::types::UserContent::Blocks(content),
         timestamp: user.timestamp,
     })
@@ -12694,6 +12695,7 @@ impl AgentSession {
                     active_tool_names: None,
                     system_prompt: Some("Reply with OK.".to_owned()),
                     messages: vec![maho_ai::types::Message::User(maho_ai::types::UserMessage {
+                        details: None,
                         content: maho_ai::types::UserContent::Text("OK".to_owned()),
                         timestamp: session.fallback_now() as i64,
                     })],
@@ -24899,6 +24901,7 @@ fn make_user_message(text: &str, images: Option<Vec<ImageContent>>) -> AgentMess
             .map(maho_ai::types::ContentBlock::Image),
     );
     maho_ai::types::Message::User(maho_ai::types::UserMessage {
+        details: None,
         content: maho_ai::types::UserContent::Blocks(content),
         timestamp: maho_ai::utils::diagnostics::now_ms(),
     })

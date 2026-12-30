@@ -58,6 +58,7 @@ async fn turn_with_request_env(request: BTreeMap<String, String>) -> String {
         &model,
         &Context {
             messages: vec![Message::User(UserMessage {
+                details: None,
                 content: UserContent::Text("hello".into()),
                 timestamp: 1,
             })],

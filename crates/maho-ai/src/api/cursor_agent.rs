@@ -6875,6 +6875,7 @@ mod tests {
     fn builds_root_prompt_history_with_paired_tool_calls_and_results() {
         let messages = vec![
             Message::User(crate::types::UserMessage {
+                details: None,
                 content: crate::types::UserContent::Text("read the file".to_owned()),
                 timestamp: 0,
             }),
@@ -6897,6 +6898,7 @@ mod tests {
                 "call-1", "read", "contents", false, None,
             )),
             Message::User(crate::types::UserMessage {
+                details: None,
                 content: crate::types::UserContent::Text("now summarize".to_owned()),
                 timestamp: 0,
             }),
@@ -6933,6 +6935,7 @@ mod tests {
     fn keeps_orphan_tool_results_as_bracketed_assistant_steps() {
         let messages = vec![
             Message::User(crate::types::UserMessage {
+                details: None,
                 content: crate::types::UserContent::Text("hi".to_owned()),
                 timestamp: 0,
             }),
@@ -6944,6 +6947,7 @@ mod tests {
                 None,
             )),
             Message::User(crate::types::UserMessage {
+                details: None,
                 content: crate::types::UserContent::Text("next".to_owned()),
                 timestamp: 0,
             }),
@@ -7334,6 +7338,7 @@ mod tests {
             active_tool_names: None,
             system_prompt: Some("Be terse.".to_owned()),
             messages: vec![Message::User(crate::types::UserMessage {
+                details: None,
                 content: crate::types::UserContent::Text("hello".to_owned()),
                 timestamp: 0,
             })],
@@ -7378,6 +7383,7 @@ mod tests {
             active_tool_names: None,
             system_prompt: None,
             messages: vec![Message::User(crate::types::UserMessage {
+                details: None,
                 content: crate::types::UserContent::Text("hello".to_owned()),
                 timestamp: 0,
             })],

@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex};
 
 fn user_message(text: &str) -> Message {
     Message::User(UserMessage {
+        details: None,
         content: UserContent::Text(text.to_owned()),
         timestamp: 0,
     })

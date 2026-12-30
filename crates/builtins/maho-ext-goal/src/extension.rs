@@ -38,6 +38,7 @@ impl GoalExtension {
         ));
         let queue = continuation.queue_callback();
         runtime.register_command(api, queue);
+        crate::goal_wake::register_goal_wake_command(api, continuation.clone());
         api.register_entry_renderer(
             crate::cache_warm::GOAL_CACHE_WARMUP_ENTRY_TYPE,
             crate::cache_warm_renderer::render_goal_cache_warmup_entry(),

@@ -233,6 +233,7 @@ fn output(model: &Model) -> AssistantMessage {
 
 fn user_message(text: &str) -> Message {
     Message::User(UserMessage {
+        details: None,
         content: UserContent::Text(text.into()),
         timestamp: 0,
     })
@@ -2167,6 +2168,7 @@ fn responses_message_conversion_keeps_the_system_role_and_image_inputs() {
     let mut model = model("openai-responses", "openai", "gpt-4o-mini");
     model.reasoning = false;
     let mut context = context_with(vec![Message::User(UserMessage {
+        details: None,
         content: UserContent::Blocks(vec![
             ContentBlock::text("describe"),
             ContentBlock::Image(maho_ai::types::ImageContent {
@@ -2784,6 +2786,7 @@ fn configuration_updates_place_the_update_immediately_before_the_next_user_messa
         Message::Assistant(std::sync::Arc::new(produced)),
         configuration_update("high", 2),
         Message::User(UserMessage {
+            details: None,
             content: UserContent::Text("next".into()),
             timestamp: 3,
         }),

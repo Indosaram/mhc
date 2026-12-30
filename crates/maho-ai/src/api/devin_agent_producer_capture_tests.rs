@@ -62,6 +62,7 @@ fn context() -> Context {
         active_tool_names: None,
         system_prompt: Some("sys".into()),
         messages: vec![Message::User(UserMessage {
+            details: None,
             content: UserContent::Text("hi".into()),
             timestamp: 0,
         })],

@@ -56,6 +56,7 @@ mod tests {
 
     fn user(content: UserContent) -> Message {
         Message::User(UserMessage {
+            details: None,
             content,
             timestamp: 0,
         })

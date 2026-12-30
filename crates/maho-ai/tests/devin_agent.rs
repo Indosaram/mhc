@@ -66,6 +66,7 @@ fn context() -> Context {
         active_tool_names: None,
         system_prompt: Some("sys".into()),
         messages: vec![Message::User(UserMessage {
+            details: None,
             content: UserContent::Text("hi".into()),
             timestamp: 0,
         })],
@@ -78,6 +79,7 @@ fn wire_context() -> Context {
         active_tool_names: None,
         system_prompt: Some("You are senpi.\n\nBe precise.".into()),
         messages: vec![Message::User(UserMessage {
+            details: None,
             content: UserContent::Text("hello".into()),
             timestamp: 0,
         })],
@@ -312,6 +314,7 @@ fn request_context() -> Context {
         system_prompt: Some("You are senpi.\n\nBe precise.".into()),
         messages: vec![
             Message::User(UserMessage {
+                details: None,
                 content: UserContent::Blocks(vec![ContentBlock::Text(
                     maho_ai::types::TextContent {
                         text: "hello".into(),
@@ -548,6 +551,7 @@ fn replays_a_native_devin_assistant_turn_under_its_own_response_id_and_thinking_
         system_prompt: Some("sys".into()),
         messages: vec![
             Message::User(UserMessage {
+                details: None,
                 content: UserContent::Text("hi".into()),
                 timestamp: 0,
             }),
@@ -571,6 +575,7 @@ fn carries_inline_images_on_user_prompts_and_tool_results() {
         system_prompt: Some("sys".into()),
         messages: vec![
             Message::User(UserMessage {
+                details: None,
                 content: UserContent::Blocks(vec![
                     ContentBlock::Text(maho_ai::types::TextContent {
                         text: "look".into(),

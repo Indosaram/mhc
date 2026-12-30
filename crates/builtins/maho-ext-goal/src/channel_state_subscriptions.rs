@@ -18,7 +18,7 @@ pub fn subscribe_goal_channel_state(
                     .and_then(Value::as_f64)
                     .filter(|count| count.is_finite() && count.fract() == 0.0 && *count >= 0.0)
                 {
-                    monitor("terminal-monitors", count, None);
+                    monitor("terminal-monitors", count, Some(data));
                 }
             }),
         ),
@@ -86,7 +86,7 @@ mod tests {
         );
         assert_eq!(
             *seen.lock().unwrap(),
-            [("terminal-monitors".into(), 2.0, false)]
+            [("terminal-monitors".into(), 2.0, true)]
         );
         drop(subscriptions);
         events.emit(

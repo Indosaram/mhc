@@ -109,6 +109,7 @@ pub(crate) fn aws_event_frame(event_type: &str, payload: &Value) -> Vec<u8> {
 pub(crate) fn fixture_context() -> Context {
     Context {
         messages: vec![Message::User(UserMessage {
+            details: None,
             content: UserContent::Text("fixture".into()),
             timestamp: 1,
         })],

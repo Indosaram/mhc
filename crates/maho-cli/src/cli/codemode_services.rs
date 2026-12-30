@@ -100,6 +100,7 @@ pub async fn complete(
                         .unwrap_or_else(|| "You are a helpful assistant.".into()),
                 ),
                 messages: vec![maho_ai::types::Message::User(maho_ai::types::UserMessage {
+                    details: None,
                     content: maho_ai::types::UserContent::Blocks(vec![
                         maho_ai::types::ContentBlock::text(prompt),
                     ]),

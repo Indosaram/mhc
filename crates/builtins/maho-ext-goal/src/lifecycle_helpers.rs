@@ -10,13 +10,15 @@ use maho_ext_api::{ExtensionContext, ExtensionFailure};
 pub fn queue_hidden_goal_prompt(
     api: &maho_ext_api::ExtensionApi,
     content: String,
+    repeatable_text: &[maho_agent::harness::repeated_text::RepeatableText],
 ) -> Result<(), ExtensionFailure> {
     api.send_message(
         maho_ext_api::CustomMessage {
             custom_type: "goal-continuation".into(),
             content: vec![maho_ext_api::ToolContent::text(content)],
             display: false,
-            details: None,
+            details: (!repeatable_text.is_empty())
+                .then(|| serde_json::json!({"repeatableText": repeatable_text})),
         },
         maho_ext_api::SendMessageOptions {
             trigger_turn: true,
@@ -67,6 +69,7 @@ pub async fn admit_and_record_goal_continuation(
                 goal,
                 now.saturating_mul(1000),
                 blocked_reason_for_continuation_guard(reason),
+                deny_reason_name(reason),
             )
             .await
             .map_err(|error| ExtensionFailure::new(error.to_string()))?;
@@ -125,7 +128,7 @@ pub async fn admit_and_queue_goal_continuation(
         )
     {
         mark_pending();
-        queue_hidden_goal_prompt(api, content(verdict))?;
+        queue_hidden_goal_prompt(api, content(verdict), &[])?;
     }
     Ok(recorded)
 }
@@ -680,7 +683,7 @@ mod tests {
             EventBus::default(),
             runtime,
         );
-        queue_hidden_goal_prompt(&api, "payload".into()).unwrap();
+        queue_hidden_goal_prompt(&api, "payload".into(), &[]).unwrap();
         let (message, options) = capture.0.lock().unwrap().take().unwrap();
         assert_eq!(message.custom_type, "goal-continuation");
         assert!(!message.display);

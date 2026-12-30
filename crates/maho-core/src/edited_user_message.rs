@@ -102,6 +102,7 @@ pub fn build_edited_user_message(
     })];
     content.extend(attachments);
     Ok(UserMessage {
+        details: None,
         content: UserContent::Blocks(content),
         timestamp: chrono::Utc::now().timestamp_millis(),
     })

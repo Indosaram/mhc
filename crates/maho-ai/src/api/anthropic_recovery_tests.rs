@@ -150,11 +150,13 @@ async fn invalid_thinking_signature_rebuilds_once_without_signed_thinking_and_re
     let context = Context {
         messages: vec![
             Message::User(UserMessage {
+                details: None,
                 content: UserContent::Text("hi".into()),
                 timestamp: 1,
             }),
             Message::Assistant(Arc::new(assistant)),
             Message::User(UserMessage {
+                details: None,
                 content: UserContent::Text("again".into()),
                 timestamp: 3,
             }),
@@ -303,11 +305,13 @@ fn build_params_caps_replayed_cache_markers_at_four() -> anyhow::Result<()> {
     let context = Context {
         messages: vec![
             Message::User(crate::types::UserMessage {
+                details: None,
                 content: UserContent::Text("upload".into()),
                 timestamp: 1,
             }),
             Message::Assistant(Arc::new(assistant)),
             Message::User(crate::types::UserMessage {
+                details: None,
                 content: UserContent::Text("continue".into()),
                 timestamp: 2,
             }),

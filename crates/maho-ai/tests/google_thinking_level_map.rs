@@ -18,6 +18,7 @@ fn context() -> Context {
         active_tool_names: None,
         system_prompt: None,
         messages: vec![maho_ai::types::Message::User(maho_ai::types::UserMessage {
+            details: None,
             content: UserContent::Text("Hello".into()),
             timestamp: 0,
         })],

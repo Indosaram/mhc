@@ -44,6 +44,7 @@ pub fn transition_goal_status(
     next.updated_at = updated_at;
     if status == GoalStatus::Active && source == GoalUpdateSource::User {
         next.continuation_stopped_at = None;
+        next.continuation_stopped_detail = None;
     }
     if status == GoalStatus::Blocked {
         if current.status != GoalStatus::Blocked {
@@ -89,6 +90,7 @@ mod tests {
             no_progress_continuations: None,
             last_continuation_signature: None,
             continuation_stopped_at: None,
+            continuation_stopped_detail: None,
             created_at: 1,
             updated_at: 1,
             last_started_at: Some(1),

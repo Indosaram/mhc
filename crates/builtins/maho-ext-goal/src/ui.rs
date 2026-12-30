@@ -194,6 +194,7 @@ mod stopped_display_tests {
         goal.status = GoalStatus::Paused;
         assert_eq!(goal_status_text(&goal, None), expected);
         goal.continuation_stopped_at = None;
+        goal.continuation_stopped_detail = None;
         assert_eq!(goal_status_text(&goal, None), "goal paused /goal resume");
     }
 }

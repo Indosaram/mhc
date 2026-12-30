@@ -1840,6 +1840,7 @@ async fn session_context_entry_ids_stamp_projected_messages_only() {
     let mut messages = session.messages();
     messages.push(AgentMessage::Llm(maho_ai::types::Message::User(
         maho_ai::types::UserMessage {
+            details: None,
             content: maho_ai::types::UserContent::Text("live".into()),
             timestamp: 1,
         },
@@ -7485,6 +7486,7 @@ fn session_stats_aggregate_over_entries() {
 #[test]
 fn message_fingerprint_formats_correctly() {
     let msg = AgentMessage::Llm(maho_ai::types::Message::User(maho_ai::types::UserMessage {
+        details: None,
         content: maho_ai::types::UserContent::Text("hello".to_owned()),
         timestamp: 0,
     }));
@@ -16499,6 +16501,7 @@ fn a_session_without_compact_updates_mints_no_recovery_carrier() {
     let session = test_session();
     *lock(&session.recovery_identity) = None;
     let message = AgentMessage::Llm(maho_ai::types::Message::User(maho_ai::types::UserMessage {
+        details: None,
         content: maho_ai::types::UserContent::Text("hi".into()),
         timestamp: 1,
     }));

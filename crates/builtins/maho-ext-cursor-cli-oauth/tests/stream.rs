@@ -311,6 +311,7 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"chat","model":"te
         model,
         Context {
             messages: vec![Message::User(UserMessage {
+                details: None,
                 content: UserContent::Text("hello".into()),
                 timestamp: 1,
             })],
@@ -417,6 +418,7 @@ signal.pause()
     let model:Model=serde_json::from_value(serde_json::json!({"id":model.id,"name":model.name,"api":"cursor-agent","provider":"cursor-cli-oauth","baseUrl":"cursor-cli-oauth","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":200000,"maxTokens":64000})).expect("model");
     let context = Context {
         messages: vec![Message::User(UserMessage {
+            details: None,
             content: UserContent::Text("hello".into()),
             timestamp: 1,
         })],

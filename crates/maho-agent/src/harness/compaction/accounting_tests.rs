@@ -12,6 +12,7 @@ use crate::types::AgentMessage;
 
 fn user(text: &str) -> AgentMessage {
     AgentMessage::Llm(Message::User(UserMessage {
+        details: None,
         content: UserContent::Text(text.to_owned()),
         timestamp: 0,
     }))
@@ -76,6 +77,7 @@ fn media_bytes_sum_only_image_payloads() {
         })
     };
     let user_image = AgentMessage::Llm(Message::User(UserMessage {
+        details: None,
         content: UserContent::Blocks(vec![image("abcd")]),
         timestamp: 0,
     }));

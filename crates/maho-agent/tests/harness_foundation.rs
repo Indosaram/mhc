@@ -45,6 +45,7 @@ fn usage() -> Usage {
 
 fn user(text: &str) -> AgentMessage {
     AgentMessage::Llm(Message::User(UserMessage {
+        details: None,
         content: UserContent::Blocks(vec![ContentBlock::Text(TextContent {
             text: text.to_string(),
             ..TextContent::default()

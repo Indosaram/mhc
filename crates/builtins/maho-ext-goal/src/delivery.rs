@@ -31,6 +31,8 @@ pub struct GoalDelivery {
     /// The id of an entry such that no entry on the branch up to and including it holds a
     /// non-empty todo state, as of the last `agent_end` (see `agent_end_branch`).
     todo_free_through: Mutex<Option<String>>,
+    /// This generation showed the `goal-wake` footer; default mode never touches it otherwise.
+    goal_wake_footer: AtomicBool,
 }
 impl GoalDelivery {
     pub fn new(
@@ -71,7 +73,44 @@ impl GoalDelivery {
             last_agent_end: Default::default(),
             last_todo_outcome: Default::default(),
             todo_free_through: Mutex::new(None),
+            goal_wake_footer: AtomicBool::new(false),
         }
+    }
+    pub fn goal_wake_state(&self) -> Result<crate::goal_wake::GoalWakeState, ExtensionFailure> {
+        Ok(self
+            .runtime
+            .monitor
+            .lock()
+            .map_err(failure)?
+            .goal_wake_state())
+    }
+    pub async fn set_goal_wake_mode(
+        self: &Arc<Self>,
+        ctx: &ExtensionContext,
+        mode: crate::goal_wake::GoalWakeMode,
+    ) -> Result<(), ExtensionFailure> {
+        self.api.append_entry(
+            crate::goal_wake::GOAL_WAKE_MODE_ENTRY_TYPE,
+            Some(crate::goal_wake::goal_wake_mode_entry_data(
+                mode,
+                ctx.session_manager.session_id(),
+            )),
+        )?;
+        self.runtime
+            .monitor
+            .lock()
+            .map_err(failure)?
+            .set_goal_wake_mode(mode, (self.now)());
+        self.reconcile(ctx).await
+    }
+    fn render_goal_wake_footer(&self, ctx: &ExtensionContext) -> Result<(), ExtensionFailure> {
+        let text = crate::goal_wake::goal_wake_status_text(&self.goal_wake_state()?);
+        let shown = ctx.has_ui && text.is_some();
+        if (self.goal_wake_footer.swap(shown, Ordering::AcqRel) || shown) && ctx.has_ui {
+            ctx.ui
+                .set_status(crate::goal_wake::GOAL_WAKE_STATUS_KEY, text.as_deref());
+        }
+        Ok(())
     }
     /// `session_tree` in goal/index.ts: a tree move restarts the todo-owed reminder chain.
     pub fn reset_todo_chain(&self) {
@@ -159,7 +198,10 @@ impl GoalDelivery {
                 monitor.limit_wait,
                 monitor.idle_reply_streak,
                 question_wakes,
-                monitor_wake && monitor.has_active_wake_sources() && !monitor.question_pending(),
+                monitor_wake
+                    && !monitor.is_channel_look()
+                    && monitor.has_active_wake_sources()
+                    && !monitor.question_pending(),
             )
         };
         let input = GoalContinuationInput {
@@ -203,7 +245,9 @@ impl GoalDelivery {
             crate::monitor_continuation_types::ContinuingGoalContinuationVerdict::try_from(verdict),
         ) {
             self.pending.store(true, Ordering::Release);
-            let content = {
+            let branch = ctx.session_manager.get_branch();
+            let todos = crate::todo_gate::branch_todo_state(&branch).phases;
+            let (content, repeatable_text) = {
                 let mut monitor = self.runtime.monitor.lock().map_err(failure)?;
                 monitor.note_wake_admitted(monitor_wake, wait_look);
                 if verdict.prompt == ContinuationPrompt::Minimal {
@@ -212,11 +256,15 @@ impl GoalDelivery {
                         .entry(goal.id.clone())
                         .or_default() += 1;
                 }
-                monitor.build_continuation_content(&self.api, ctx, recorded, verdict)
+                let content = monitor.build_continuation_content(&self.api, ctx, recorded, verdict);
+                let repeatable_text = monitor.repeatable_instructions(recorded, &todos, &content);
+                (content, repeatable_text)
             };
-            if let Err(error) =
-                crate::lifecycle_helpers::queue_hidden_goal_prompt(&self.api, content)
-            {
+            if let Err(error) = crate::lifecycle_helpers::queue_hidden_goal_prompt(
+                &self.api,
+                content,
+                &repeatable_text,
+            ) {
                 self.pending.store(false, Ordering::Release);
                 return Err(error);
             }
@@ -365,8 +413,12 @@ impl GoalDelivery {
             .await?;
         let (timer, counts) = {
             let monitor = self.runtime.monitor.lock().map_err(failure)?;
-            (monitor.armed_timer, monitor.wake_sources.clone())
+            (
+                monitor.next_fire().and(monitor.armed_timer),
+                monitor.wake_sources.clone(),
+            )
         };
+        self.render_goal_wake_footer(ctx)?;
         let mut wait = self.wait.lock().await;
         if let Some(timer) = timer.filter(|_| ctx.has_ui) {
             wait.sync(
@@ -500,6 +552,15 @@ impl GoalDelivery {
                 return Ok(());
             }
             ExtensionEvent::SessionStart(start) => {
+                let mode = crate::goal_wake::read_goal_wake_mode(
+                    &ctx.session_manager.get_entries(),
+                    ctx.session_manager.session_id(),
+                );
+                self.runtime
+                    .monitor
+                    .lock()
+                    .map_err(failure)?
+                    .set_goal_wake_mode(mode, (self.now)());
                 let neutral = maho_ext_api::goal_lifecycle::goal_lifecycle_service(
                     ctx.session_manager.session_id(),
                 );
@@ -948,6 +1009,10 @@ impl GoalDelivery {
             }
             ExtensionEvent::SessionShutdown(_) => {
                 self.lifecycle.retire();
+                if self.goal_wake_footer.swap(false, Ordering::AcqRel) && ctx.has_ui {
+                    ctx.ui
+                        .set_status(crate::goal_wake::GOAL_WAKE_STATUS_KEY, None);
+                }
                 self.neutral_lifecycle.lock().map_err(failure)?.take();
                 *self.last_facts.lock().map_err(failure)? = None;
                 *self.todo_free_through.lock().map_err(failure)? = None;
@@ -2686,7 +2751,36 @@ mod tests {
             assert_eq!(harness.sent(), 2);
             let goal = harness.goal();
             assert_eq!(goal.status, GoalStatus::Active);
-            assert!(goal.continuation_stopped_at.is_some());
+            assert!(goal.awaits_input());
+            // A reload starts with fresh counters and still sends no further reminder.
+            harness
+                .runtime
+                .monitor
+                .lock()
+                .unwrap()
+                .reset_continuation_state();
+            for path in [
+                GoalContinuationPath::SessionStart,
+                GoalContinuationPath::MonitorDelayed,
+            ] {
+                harness
+                    .owner
+                    .queue(&harness.context, &goal, path)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(harness.sent(), 2);
+            assert!(harness.goal().awaits_input());
+            // Input resumes it.
+            crate::store::reset_continuation_streak(&harness.reference, true)
+                .await
+                .unwrap();
+            harness
+                .owner
+                .queue(&harness.context, &goal, GoalContinuationPath::SessionStart)
+                .await
+                .unwrap();
+            assert_eq!(harness.sent(), 3);
             harness.finish().await;
         }
         #[tokio::test]

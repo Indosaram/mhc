@@ -65,8 +65,14 @@ pub struct MonitorAwareGoalContinuation {
     awaiting_wake_reply: bool,
     /// The running turn is a timed look after a wait this long (`#answeringWaitCheckMs`).
     checked_wait_ms: Option<f64>,
-    /// A live channel ended since the last settled turn.
-    channel_lost: bool,
+    channels: crate::wait_channels::WaitChannels,
+    goal_wake_mode: crate::goal_wake::GoalWakeMode,
+    /// The state the last goal instructions were sent for, and the name they went out under.
+    instructions: Option<(String, String)>,
+    /// When the armed wait is looked at early, because a channel stalled or went away (`#channelTimer`).
+    channel_look_at_ms: Option<f64>,
+    /// The continuation being delivered is such an early look, not a timed one.
+    channel_look: bool,
     pub consecutive_length_recoveries: BTreeMap<String, u64>,
     pending_system_recovery: Option<PendingGoalRecovery>,
     pending_provider_recovery: Option<PendingGoalRecovery>,
@@ -102,6 +108,7 @@ pub struct DueGoalContinuation {
     pub schedule: Option<crate::cache_warm::GoalCacheWarmScheduleData>,
     pub waited_ms: f64,
     pub drain_fire: bool,
+    pub channel_look: bool,
 }
 pub fn publish_monitor_schedule(
     api: &maho_ext_api::ExtensionApi,
@@ -126,7 +133,7 @@ pub fn publish_monitor_resume(
     let Some(schedule) = &due.schedule else {
         return Ok(());
     };
-    let mut data = serde_json::json!({"goalId":due.goal.id,"delayMs":schedule.delay_ms,"dueAtMs":schedule.due_at_ms,"waitedMs":due.waited_ms,"wakeCause":if due.drain_fire { "sources-drained" } else { "timer" },"iteration":schedule.iteration,"activeMonitorCount":wake_sources.values().sum::<f64>(),"wakeSources":wake_sources});
+    let mut data = serde_json::json!({"goalId":due.goal.id,"delayMs":schedule.delay_ms,"dueAtMs":schedule.due_at_ms,"waitedMs":due.waited_ms,"wakeCause":if due.drain_fire { "sources-drained" } else if due.channel_look { "channel" } else { "timer" },"iteration":schedule.iteration,"activeMonitorCount":wake_sources.values().sum::<f64>(),"wakeSources":wake_sources});
     if let Some(cache) = &schedule.cache {
         data["cache"] = serde_json::to_value(cache)
             .map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
@@ -136,8 +143,28 @@ pub fn publish_monitor_resume(
     api.append_entry(crate::cache_warm::GOAL_CACHE_WARMUP_ENTRY_TYPE, Some(data))
 }
 impl MonitorAwareGoalContinuation {
+    /// Names the goal instructions a request may send once. The name is new, so the next continuation goes out whole,
+    /// in a new process and whenever the objective or the todo list changed.
+    pub fn repeatable_instructions(
+        &mut self,
+        goal: &crate::types::Goal,
+        todos: &[maho_ext_todotools::todo_types::TodoPhase],
+        content: &str,
+    ) -> Vec<maho_agent::harness::repeated_text::RepeatableText> {
+        let state = serde_json::json!([goal.id, goal.objective, todos]).to_string();
+        let source = match &self.instructions {
+            Some((sent, source)) if *sent == state => source.clone(),
+            _ => {
+                let id = uuid::Uuid::new_v4().simple().to_string();
+                let source = format!("the goal instructions (copy {})", &id[..8]);
+                self.instructions = Some((state, source.clone()));
+                source
+            }
+        };
+        crate::prompt::repeatable_continuation_text(content, goal, &source)
+    }
     pub fn build_continuation_content(
-        &self,
+        &mut self,
         api: &maho_ext_api::ExtensionApi,
         context: &maho_ext_api::ExtensionContext,
         goal: &crate::types::Goal,
@@ -158,6 +185,13 @@ impl MonitorAwareGoalContinuation {
         // wake channels stay live and tells the model to stop "hung" sessions (kill_bash); a
         // toolless reply is the expected answer to a backstop wake during a healthy wait, so mhc
         // injects it only when no channel is live. Draining the channels resets the streak.
+        let notices = self.channels.take_notices(&self.wake_sources);
+        if !notices.is_empty() {
+            return format!(
+                "{}\n\n{content}",
+                crate::prompt::build_goal_wait_notice(&notices)
+            );
+        }
         if self.checked_wait_ms.is_some() {
             return format!(
                 "{}\n\n{content}",
@@ -375,10 +409,13 @@ impl MonitorAwareGoalContinuation {
         idle: bool,
         pending_messages: bool,
     ) -> Option<DueGoalContinuation> {
-        let timer = self.armed_timer?;
+        let timer = self.next_fire()?;
         if now < timer.due_at_ms {
             return None;
         }
+        let channel_look = self.channel_look_at_ms == Some(timer.due_at_ms);
+        self.channel_look = channel_look;
+        self.channel_look_at_ms = None;
         self.armed_timer = None;
         let schedule = self.scheduled_cache.take();
         let goal = self.goal.as_ref()?;
@@ -388,6 +425,7 @@ impl MonitorAwareGoalContinuation {
         if timer.kind == GoalWaitKind::Monitor
             && !self.has_active_wake_sources()
             && !timer.drain_fire
+            && !channel_look
         {
             return None;
         }
@@ -407,7 +445,108 @@ impl MonitorAwareGoalContinuation {
             schedule,
             waited_ms,
             drain_fire: timer.drain_fire,
+            channel_look,
         })
+    }
+    /// `/goal-wake lanes` holds the periodic look back while a child lane that will notify is live.
+    fn lanes_hold_monitor(&self) -> bool {
+        self.goal_wake_mode == crate::goal_wake::GoalWakeMode::Lanes
+            && self.channels.children(&self.wake_sources) > 0.0
+            && !self.question_pending()
+    }
+    /// A wait `/goal-wake lanes` held back starts over once nothing holds it.
+    fn release_held_monitor(&mut self, was_held: bool, now: f64) {
+        if !was_held || self.lanes_hold_monitor() {
+            return;
+        }
+        if let Some(timer) = self
+            .armed_timer
+            .as_mut()
+            .filter(|timer| timer.kind == GoalWaitKind::Monitor && !timer.drain_fire)
+        {
+            timer.due_at_ms = now + timer.total_ms;
+            if let Some(schedule) = &mut self.scheduled_cache {
+                schedule.due_at_ms = timer.due_at_ms;
+            }
+        }
+    }
+    pub fn set_goal_wake_mode(&mut self, mode: crate::goal_wake::GoalWakeMode, now: f64) {
+        let was_held = self.lanes_hold_monitor();
+        self.goal_wake_mode = mode;
+        self.release_held_monitor(was_held, now);
+        self.watch_channels(now);
+    }
+    pub fn goal_wake_state(&self) -> crate::goal_wake::GoalWakeState {
+        let goal_active = self
+            .goal
+            .as_ref()
+            .is_some_and(|goal| goal.status == crate::types::GoalStatus::Active);
+        crate::goal_wake::GoalWakeState {
+            mode: self.goal_wake_mode,
+            goal_active,
+            child_count: self.channels.children(&self.wake_sources),
+            wake_source_count: self.wake_sources.values().sum(),
+            question_pending: self.question_pending(),
+            scheduled: self.scheduled_continuation(),
+            effective: goal_active && self.lanes_hold_monitor(),
+        }
+    }
+    /// The armed timer, due early while a channel has something to say, or nothing while `/goal-wake lanes` holds it.
+    pub fn next_fire(&self) -> Option<ArmedTimer> {
+        let held = self.lanes_hold_monitor();
+        self.armed_timer
+            .filter(|timer| {
+                !held
+                    || timer.kind != GoalWaitKind::Monitor
+                    || timer.drain_fire
+                    || self.channel_look_at_ms.is_some()
+            })
+            .map(|timer| ArmedTimer {
+                due_at_ms: self
+                    .channel_look_at_ms
+                    .filter(|_| timer.kind == GoalWaitKind::Monitor)
+                    .map_or(timer.due_at_ms, |at| at.min(timer.due_at_ms)),
+                ..timer
+            })
+    }
+    /// `#watchChannels`: plans the early look at a channel that stalled, has been silent for long, or went away. One
+    /// that went away gets time to deliver: a turn that starts meanwhile, or a queue that takes its place, calls it off.
+    fn watch_channels(&mut self, now: f64) {
+        let grace_ms = if self.channels.has_untold_notice() {
+            crate::cache_warm::GOAL_CHANNEL_NOTICE_GRACE_MS
+        } else if self.channels.has_loss(&self.wake_sources) && !self.lanes_hold_monitor() {
+            crate::cache_warm::GOAL_LOSS_GRACE_MS
+        } else {
+            self.channel_look_at_ms = None;
+            return;
+        };
+        let at = now + grace_ms;
+        self.channel_look_at_ms = Some(
+            self.channel_look_at_ms
+                .map_or(at, |planned| planned.min(at)),
+        );
+    }
+    /// One report of a wake source: only the channels that can still deliver count as live.
+    pub fn report_channels(
+        &mut self,
+        source: &str,
+        active: f64,
+        event: Option<&serde_json::Value>,
+        deadlines: &[f64],
+        now: f64,
+        idle_timeout_ms: f64,
+    ) -> WakeSourceChange {
+        let was_held = self.lanes_hold_monitor();
+        let live = self
+            .channels
+            .report(&self.wake_sources, source, active, event);
+        let change = self.set_wake_source_count(source, live, deadlines, now, idle_timeout_ms);
+        self.release_held_monitor(was_held, now);
+        self.watch_channels(now);
+        change
+    }
+    pub fn is_channel_look(&self) -> bool {
+        self.channel_look
     }
     pub fn sync_goal(&mut self, goal: Option<&crate::types::Goal>) {
         if goal.map(|goal| goal.id.as_str()) != self.goal.as_ref().map(|goal| goal.id.as_str()) {
@@ -484,7 +623,8 @@ impl MonitorAwareGoalContinuation {
         );
         self.scheduled_cache = Some(schedule.clone());
         self.arm_timer(GoalWaitKind::Monitor, remaining, delay, false, now);
-        Some(schedule)
+        self.watch_channels(now);
+        (!self.lanes_hold_monitor()).then_some(schedule)
     }
     pub fn scheduled_continuation(&self) -> Option<GoalWaitKind> {
         self.armed_timer.map(|timer| timer.kind)
@@ -509,7 +649,7 @@ impl MonitorAwareGoalContinuation {
             matches!(
                 source.as_str(),
                 "terminal-monitors" | "terminal-background-sessions" | "senpi-task" | "omo-dag"
-            )
+            ) || self.channels.reports_stalls(source)
         })
     }
     pub fn question_pending(&self) -> bool {
@@ -517,7 +657,7 @@ impl MonitorAwareGoalContinuation {
     }
     /// Counts a timed wake that only an unanswered question kept alive, and returns the count for its admission.
     pub fn note_ask_user_wake(&mut self) -> u64 {
-        if !self.question_pending() {
+        if !self.question_pending() || self.channel_look {
             return 0;
         }
         if self
@@ -565,7 +705,11 @@ impl MonitorAwareGoalContinuation {
     ) {
         let checked_after_ms = self.checked_wait_ms.take();
         let answered_wake = std::mem::take(&mut self.awaiting_wake_reply);
-        let channel_lost = std::mem::take(&mut self.channel_lost);
+        self.channel_look = false;
+        let told = crate::wait_channels::paused_monitors_told_in(messages);
+        self.channels
+            .note_told("terminal-monitors", told.iter().map(String::as_str));
+        let channel_lost = self.channels.explain_losses(&self.wake_sources);
         let new_call = self.record_tool_calls(messages);
         if human_input || new_call || channel_lost || (checked_after_ms.is_none() && tool_effect) {
             self.end_quiet_wait();
@@ -734,7 +878,7 @@ impl MonitorAwareGoalContinuation {
         self.quiet_wait_ms = None;
         self.awaiting_wake_reply = false;
         self.checked_wait_ms = None;
-        self.channel_lost = false;
+        self.channel_look = false;
         self.last_turn_progress = (false, false);
         self.toolless_continuation_streak = 0;
         self.toolless_streak_goal_id = None;
@@ -803,8 +947,7 @@ impl MonitorAwareGoalContinuation {
         if source == "ask-user" {
             self.note_ask_user_wait(count, deadlines, now, idle_timeout_ms);
         }
-        let before = self.wake_sources.insert(source.into(), count);
-        self.channel_lost |= before.is_some_and(|before| count < before);
+        self.wake_sources.insert(source.into(), count);
         if source == "ask-user" && count <= 0.0 {
             self.ask_user_wait_wakes = 0;
         }
@@ -909,9 +1052,9 @@ mod tests {
         assert_eq!(look(&mut monitor, 270.0, &call("a")), 270_000.0);
         assert_eq!(look(&mut monitor, 270.0, &quiet), 3_600_000.0);
         // Neither does a channel that ended while others stay live keep the long wait.
-        monitor.set_wake_source_count("senpi-task", 1.0, &[], 0.0, 1000.0);
-        monitor.set_wake_source_count("senpi-task", 0.0, &[], 0.0, 1000.0);
-        look(&mut monitor, 270.0, &quiet);
+        monitor.report_channels("senpi-task", 1.0, None, &[], 0.0, 1000.0);
+        monitor.report_channels("senpi-task", 0.0, None, &[], 0.0, 1000.0);
+        monitor.settle_turn(&quiet, false, (false, false));
         assert_eq!(look(&mut monitor, 270.0, &quiet), 270_000.0);
     }
     #[test]
@@ -924,6 +1067,54 @@ mod tests {
                 assert_eq!(look(&mut monitor, seconds, &quiet), seconds * 1000.0);
             }
         }
+    }
+    #[test]
+    fn a_paused_or_vanished_channel_brings_the_look_forward() {
+        let paused = serde_json::json!({"stalled":[{"id":"m","reason":"it is paused"}]});
+        for (event, active, grace) in [(Some(&paused), 1.0, 1_000.0), (None, 0.0, 30_000.0)] {
+            let mut monitor = MonitorAwareGoalContinuation::default();
+            monitor.report_channels("terminal-monitors", 1.0, None, &[], 0.0, 1000.0);
+            monitor.report_channels("senpi-task", 1.0, None, &[], 0.0, 1000.0);
+            monitor.rearm_monitor_backstop(&active_goal(), None, 0.0, 270.0, 1000.0, None);
+            assert_eq!(monitor.next_fire().unwrap().due_at_ms, 270_000.0);
+            monitor.report_channels("terminal-monitors", active, event, &[], 0.0, 1000.0);
+            assert_eq!(monitor.next_fire().unwrap().due_at_ms, grace);
+            assert!(
+                monitor
+                    .take_due_continuation(grace, true, false)
+                    .unwrap()
+                    .channel_look
+            );
+        }
+    }
+    #[test]
+    fn lanes_mode_holds_the_periodic_look_while_a_child_is_live() {
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.set_goal_wake_mode(crate::goal_wake::GoalWakeMode::Lanes, 0.0);
+        monitor.report_channels("senpi-task", 1.0, None, &[], 0.0, 1000.0);
+        monitor.report_channels("terminal-monitors", 1.0, None, &[], 0.0, 1000.0);
+        monitor.rearm_monitor_backstop(&active_goal(), None, 0.0, 270.0, 1000.0, None);
+        assert!(monitor.next_fire().is_none());
+        assert!(monitor.goal_wake_state().effective);
+        // The last lane is gone but a monitor is not: the wait starts over, after the grace of the loss.
+        monitor.report_channels("senpi-task", 0.0, None, &[], 500_000.0, 1000.0);
+        assert_eq!(monitor.armed_timer.unwrap().due_at_ms, 770_000.0);
+        assert_eq!(monitor.next_fire().unwrap().due_at_ms, 530_000.0);
+        // With every channel gone the drain wakes the goal, held or not.
+        monitor.report_channels("senpi-task", 1.0, None, &[], 500_000.0, 1000.0);
+        monitor.report_channels("terminal-monitors", 0.0, None, &[], 500_000.0, 1000.0);
+        assert!(monitor.next_fire().is_none());
+        monitor.report_channels("senpi-task", 0.0, None, &[], 500_000.0, 1000.0);
+        assert!(monitor.next_fire().unwrap().drain_fire);
+    }
+    #[test]
+    fn a_turn_that_delivers_calls_the_early_look_off() {
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.report_channels("senpi-task", 2.0, None, &[], 0.0, 1000.0);
+        monitor.report_channels("senpi-task", 1.0, None, &[], 0.0, 1000.0);
+        monitor.settle_turn(&reply("got the result"), false, (false, false));
+        monitor.rearm_monitor_backstop(&active_goal(), None, 0.0, 270.0, 1000.0, None);
+        assert_eq!(monitor.next_fire().unwrap().due_at_ms, 270_000.0);
     }
     #[test]
     fn new_work_drops_the_far_recheck_of_a_quiet_wait() {
@@ -989,7 +1180,7 @@ mod tests {
             GOAL_MONITOR_STALL_EVENT,
             std::sync::Arc::new(move |data| captured.lock().unwrap().push(data.clone())),
         );
-        let monitor = MonitorAwareGoalContinuation {
+        let mut monitor = MonitorAwareGoalContinuation {
             toolless_continuation_streak: 3,
             ..Default::default()
         };

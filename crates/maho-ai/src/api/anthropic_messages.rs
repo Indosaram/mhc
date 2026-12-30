@@ -4164,6 +4164,7 @@ mod cache_checkpoint_tests {
             context
                 .messages
                 .push(Message::User(crate::types::UserMessage {
+                    details: None,
                     content: UserContent::Text("Inspect the repository".into()),
                     timestamp: 1,
                 }));

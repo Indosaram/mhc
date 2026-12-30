@@ -471,6 +471,7 @@ impl FxEngineHost {
         let streaming_behavior = obj.get("streamingBehavior").and_then(Value::as_str);
 
         let user_prompt = AgentMessage::Llm(Message::User(UserMessage {
+            details: None,
             content: UserContent::Text(message_text.to_owned()),
             timestamp: maho_ai::wasm_rt::now_ms(),
         }));
@@ -678,6 +679,7 @@ impl FxEngineHost {
             return;
         };
         let msg = AgentMessage::Llm(Message::User(UserMessage {
+            details: None,
             content: UserContent::Text(message_text.to_owned()),
             timestamp: maho_ai::wasm_rt::now_ms(),
         }));

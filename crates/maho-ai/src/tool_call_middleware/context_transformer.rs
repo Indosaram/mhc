@@ -256,6 +256,7 @@ fn transform_tool_result_message(
     let formatted_response =
         protocol.format_tool_response(&message.tool_name, &message.tool_call_id, &content);
     UserMessage {
+        details: None,
         content: UserContent::Text(formatted_response),
         timestamp: message.timestamp,
     }
@@ -414,6 +415,7 @@ mod tests {
     #[test]
     fn transform_message_passes_through_user_and_configuration_update() {
         let user = Message::User(UserMessage {
+            details: None,
             content: UserContent::Text("hi".into()),
             timestamp: 1,
         });
@@ -513,6 +515,7 @@ mod tests {
 
     fn user_message(content: &str) -> Message {
         Message::User(UserMessage {
+            details: None,
             content: UserContent::Text(content.into()),
             timestamp: 0,
         })

@@ -176,6 +176,10 @@ pub fn did_agent_end_cleanly(messages: &[maho_agent::types::AgentMessage]) -> bo
 }
 pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalContinuationVerdict {
     use GoalContinuationVerdict::Deny;
+    // A reloaded session starts with fresh counters; the saved stop lasts until input or an explicit resume.
+    if input.goal.is_some_and(Goal::awaits_input) {
+        return Deny(DenyReason::NotEligible);
+    }
     let active = input.goal.is_some_and(|g| g.status == GoalStatus::Active);
     if active && input.last_turn_stuck_on_context_overflow {
         return Deny(DenyReason::ContextOverflow);
@@ -426,6 +430,7 @@ mod tests {
             no_progress_continuations: None,
             last_continuation_signature: None,
             continuation_stopped_at: None,
+            continuation_stopped_detail: None,
             created_at: 1,
             updated_at: 1,
             last_started_at: None,

@@ -206,6 +206,7 @@ async fn fixture_with_storage(
         None,
         maho_agent::types::AgentMessage::from(maho_ai::types::Message::User(
             maho_ai::types::UserMessage {
+                details: None,
                 content: maho_ai::types::UserContent::Text("question".into()),
                 timestamp: 1,
             },
@@ -1370,6 +1371,7 @@ async fn before_run_injected_messages_are_committed_and_published() {
                 Ok(maho_agent::harness::hooks::HookResult::BeforeRun {
                     messages: vec![
                         maho_ai::types::Message::User(maho_ai::types::UserMessage {
+                            details: None,
                             content: maho_ai::types::UserContent::Text("injected".into()),
                             timestamp: 2,
                         })

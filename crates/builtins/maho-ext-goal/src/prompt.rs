@@ -91,6 +91,42 @@ pub fn build_continuation_prompt(goal: &Goal) -> String {
         )
         .replace("MAHO_OBJECTIVE_SENTINEL", &escaped)
 }
+/// Where `content`, a prompt `build_continuation_prompt` ends, holds the text every continuation of the goal repeats:
+/// all but the usage lines. A short prompt (GPT-6 Astra, truncation recovery) declares nothing.
+pub fn repeatable_continuation_text(
+    content: &str,
+    goal: &Goal,
+    source: &str,
+) -> Vec<maho_agent::harness::repeated_text::RepeatableText> {
+    const RULES: &str = "Continuation behavior:";
+    let prompt = build_continuation_prompt(goal);
+    let Some(notice) = content.strip_suffix(prompt.as_str()) else {
+        return Vec::new();
+    };
+    // The objective is escaped, so the closing tag is the template's own.
+    let (Some((objective, _)), Some((_, rules))) = (
+        prompt.split_once("\n\nUsage so far:\n- Time"),
+        prompt.rsplit_once(RULES),
+    ) else {
+        return Vec::new();
+    };
+    let units = |text: &str| text.encode_utf16().count();
+    let rules = units(RULES) + units(rules);
+    [
+        (units(notice), units(objective)),
+        (units(content) - rules, rules),
+    ]
+    .into_iter()
+    .map(
+        |(start, length)| maho_agent::harness::repeated_text::RepeatableText {
+            source: source.to_owned(),
+            start,
+            length,
+            block: None,
+        },
+    )
+    .collect()
+}
 pub fn build_truncation_recovery_prompt() -> String {
     r###"Your previous response was cut off by the output-token limit before it finished.
 
@@ -98,6 +134,17 @@ Continue exactly where it stopped: resume the interrupted sentence, tool call, o
 - Do not restart, restate, or re-plan the work; the earlier content is already in the conversation.
 - Do not repeat completed sections; produce only the missing remainder.
 - Keep the continuation focused so this response fits within the limit."###.into()
+}
+
+/// What changed about the channels a goal waited for; the continuation prompt follows it.
+pub fn build_goal_wait_notice(notices: &[String]) -> String {
+    let lines = notices
+        .iter()
+        .map(|notice| format!("- {}\n", escape_xml_text(notice)))
+        .collect::<String>();
+    format!(
+        "<goal_wait_notice>\nThis wait was checked early because of the channels it depends on:\n{lines}Do not go on waiting for a channel that cannot deliver: re-arm it, replace it, or continue without it.\n</goal_wait_notice>"
+    )
 }
 
 /// Asks for the one row a timed look at a wait may add when nothing happened (senpi#3877).
@@ -146,6 +193,38 @@ mod refusal_tests {
     use super::*;
     fn goal() -> Goal {
         serde_json::from_value(serde_json::json!({"id":"g","threadId":"s","objective":"Fix","status":"active","tokensUsed":5,"timeUsedSeconds":12,"createdAt":0,"updatedAt":0})).unwrap()
+    }
+    #[test]
+    fn only_the_usage_lines_of_a_repeated_continuation_go_out_again() {
+        use maho_ai::types::{Message, UserContent, UserMessage};
+        let first = goal();
+        let mut second = goal();
+        second.tokens_used += 1000;
+        let mut messages = [&first, &second].map(|goal| {
+            let content = format!("알림 🙂\n\n{}", build_continuation_prompt(goal));
+            Message::User(UserMessage {
+                details: Some(serde_json::json!({
+                    "repeatableText": repeatable_continuation_text(&content, goal, "g")
+                })),
+                content: UserContent::Text(content),
+                timestamp: 0,
+            })
+        });
+        maho_agent::harness::repeated_text::project_repeated_text(&mut messages);
+        let Message::User(UserMessage {
+            content: UserContent::Text(sent),
+            ..
+        }) = &messages[1]
+        else {
+            panic!("a user text")
+        };
+        assert_eq!(sent.matches("not repeated.]").count(), 2);
+        assert!(sent.contains("- Tokens used: "));
+        assert!(!sent.contains("Completion audit"));
+        assert!(
+            repeatable_continuation_text(&build_truncation_recovery_prompt(), &first, "g")
+                .is_empty()
+        );
     }
     #[test]
     fn refusal_is_final_in_both_variants() {

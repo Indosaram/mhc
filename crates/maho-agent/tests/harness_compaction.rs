@@ -35,6 +35,7 @@ fn usage(input: u64, output: u64, cache_read: u64, cache_write: u64) -> Usage {
 
 fn user_message(text: &str) -> AgentMessage {
     AgentMessage::Llm(Message::User(UserMessage {
+        details: None,
         content: UserContent::Blocks(vec![ContentBlock::text(text)]),
         timestamp: 1,
     }))
@@ -353,6 +354,7 @@ fn estimates_context_tokens_from_usage_plus_trailing_messages() {
 fn serializes_a_conversation_for_summarization() {
     let messages = vec![
         Message::User(UserMessage {
+            details: None,
             content: UserContent::Blocks(vec![ContentBlock::text("hello")]),
             timestamp: 1,
         }),

@@ -3448,6 +3448,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "dirs",
+ "maho-agent",
  "maho-ai",
  "maho-core",
  "maho-ext-api",

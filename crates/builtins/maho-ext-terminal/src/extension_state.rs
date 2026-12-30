@@ -314,13 +314,24 @@ pub fn send_age_notice(
     );
 }
 
+/// `pausedMonitorStalls`: the watches that count but drop their lines, by the id their pause notice carries.
+fn paused_monitor_stalls(snapshot: &[MonitorSnapshotEntry]) -> Value {
+    snapshot
+        .iter()
+        .filter(|entry| entry.paused)
+        .map(|entry| {
+            json!({"id":entry.id,"description":entry.description,"reason":"the monitor is paused and drops its output"})
+        })
+        .collect()
+}
+
 pub fn monitor_state_payload(snapshot: &[MonitorSnapshotEntry]) -> Value {
     let monitors=snapshot.iter().map(|entry| {
         let mut value=json!({"id":entry.id,"description":entry.description,"paused":entry.paused,"startedAtMs":entry.started_at_ms,"command":entry.command,"filter":entry.filter,"deadlineMs":entry.deadline_ms,"lastFiredAtMs":entry.last_fired_at_ms});
         for (key,field) in [("command",entry.command.as_ref().map(|value|json!(value))),("filter",entry.filter.as_ref().map(|value|json!(value))),("persistent",entry.persistent.map(|value|json!(value))),("deadlineMs",entry.deadline_ms.map(|value|json!(value))),("fireCount",entry.fire_count.map(|value|json!(value))),("lastFiredAtMs",entry.last_fired_at_ms.map(|value|json!(value)))] {if let Some(field)=field {value[key]=field;}}
         value
     }).collect::<Vec<_>>();
-    json!({"activeCount":snapshot.len(),"monitors":monitors})
+    json!({"activeCount":snapshot.len(),"monitors":monitors,"stalled":paused_monitor_stalls(snapshot)})
 }
 
 /// `onMonitorState` minus the manifest sync: the state event on the bus and over RPC, and on a
@@ -348,7 +359,7 @@ pub fn emit_monitor_state(
     } else {
         0
     };
-    let _ = sender.events.try_emit(crate::shared::WAKE_SOURCE_STATE_EVENT,&json!({"source":"terminal-monitors","activeCount":snapshot.len(),"awaitedCount":awaited,"monitors":snapshot.iter().map(|entry|json!({"id":entry.monitor_id.as_ref().unwrap_or(&entry.id),"description":entry.description,"startedAtMs":entry.started_at_ms})).collect::<Vec<_>>()}));
+    let _ = sender.events.try_emit(crate::shared::WAKE_SOURCE_STATE_EVENT,&json!({"source":"terminal-monitors","activeCount":snapshot.len(),"awaitedCount":awaited,"stalled":paused_monitor_stalls(snapshot),"monitors":snapshot.iter().map(|entry|json!({"id":entry.monitor_id.as_ref().unwrap_or(&entry.id),"description":entry.description,"startedAtMs":entry.started_at_ms})).collect::<Vec<_>>()}));
 }
 
 /// Whether a fire-window change is fire bookkeeping: a fire only grows the window count, or rolls

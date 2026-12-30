@@ -1748,6 +1748,7 @@ mod wire_tests {
                 run_id: None,
                 message: crate::types::AgentMessage::Llm(maho_ai::types::Message::User(
                     maho_ai::types::UserMessage {
+                        details: None,
                         content: maho_ai::types::UserContent::Text("hi".into()),
                         timestamp: 1,
                     },

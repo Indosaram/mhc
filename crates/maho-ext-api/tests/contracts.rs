@@ -1434,6 +1434,7 @@ fn extension_side_filters_handlers_and_tools_by_profile_side() {
 fn context_entry_ids_realign_the_same_before_and_after_the_first_read() {
     let user = |text: &str| {
         AgentMessage::Llm(Message::User(UserMessage {
+            details: None,
             content: UserContent::Text(text.into()),
             timestamp: 1,
         }))

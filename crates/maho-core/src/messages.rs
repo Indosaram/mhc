@@ -183,10 +183,13 @@ pub fn convert_to_llm(messages: Vec<Value>) -> Vec<Value> {
                     Some(Value::Array(blocks)) => blocks,
                     _ => Vec::new(),
                 };
-                converted.push(with_context_provenance(
-                    &message,
-                    user_message(content, timestamp),
-                ));
+                let mut user = user_message(content, timestamp);
+                if let Some(details) = maho_agent::harness::repeated_text::repeatable_text_details(
+                    message.get("details"),
+                ) {
+                    user["details"] = details;
+                }
+                converted.push(with_context_provenance(&message, user));
             }
             "branchSummary" => {
                 let summary = message

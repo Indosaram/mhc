@@ -225,6 +225,7 @@ async fn preserves_message_array_and_prompt_entry_ids() {
         .map(|timestamp| {
             maho_agent::types::AgentMessage::Llm(maho_ai::types::Message::User(
                 maho_ai::types::UserMessage {
+                    details: None,
                     content: maho_ai::types::UserContent::Text(timestamp.to_string()),
                     timestamp,
                 },
@@ -720,6 +721,7 @@ async fn accepts_standalone_compaction_with_durable_preparation() {
     let lane = fixture().await.unwrap();
     let message = maho_agent::types::AgentMessage::Llm(maho_ai::types::Message::User(
         maho_ai::types::UserMessage {
+            details: None,
             content: maho_ai::types::UserContent::Text("history".into()),
             timestamp: 1,
         },
@@ -1356,6 +1358,7 @@ async fn acceptance_commits_exact_write_families_and_event_context() {
         .map(|timestamp| {
             maho_agent::types::AgentMessage::Llm(maho_ai::types::Message::User(
                 maho_ai::types::UserMessage {
+                    details: None,
                     content: maho_ai::types::UserContent::Text(timestamp.to_string()),
                     timestamp,
                 },

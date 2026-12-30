@@ -87,6 +87,7 @@ mod tests {
             active_tool_names: None,
             system_prompt: None,
             messages: vec![Message::User(UserMessage {
+                details: None,
                 content: UserContent::Text("x".repeat(chars)),
                 timestamp: 0,
             })],
