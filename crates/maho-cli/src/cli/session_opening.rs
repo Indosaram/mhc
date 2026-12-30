@@ -119,6 +119,10 @@ pub async fn admit_startup_session(
         ));
         return StartupAdmission::Cancelled;
     }
+    (io.err)(&format!(
+        "Stopping the other process ({})...",
+        describe_session_holders(&bare_holders)
+    ));
     let stop_result = if let Some(stop) = io.stop.as_mut() {
         stop(session_file.to_owned(), holders).await
     } else if let Some(native) = native_holder_probes() {

@@ -180,12 +180,20 @@ pub fn host_attach_socket(holders: &[CheckedSessionHolder]) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Explicit take-over of a session another live process holds (senpi#5744).
+/// How long a holder has to save and exit by itself. A healthy one needs a fraction of a second; one
+/// that does not answer gives up by itself a little earlier (`UNANSWERED_LIMIT` in maho-cli).
+const EXIT_GRACE: Duration = Duration::from_secs(3);
+/// How long the system may take to remove a killed process.
+const KILL_WAIT: Duration = Duration::from_secs(2);
+
+/// Explicit take-over of a session another live process holds (senpi#5744): asks the confirmed holders
+/// to exit and, unlike senpi, kills those that are still there after `grace`. The person already
+/// agreed to stop them, and a holder whose main thread hangs never handles SIGTERM.
 pub async fn stop_session_holders(
     session_file: &str,
     confirmed: &[CheckedSessionHolder],
     probes: &dyn SessionHolderProbes,
-    timeout: Option<Duration>,
+    grace: Option<Duration>,
 ) -> bool {
     let confirmed_pids: HashSet<u32> = confirmed.iter().map(|c| c.holder.pid).collect();
     let Ok(current) = foreign_session_holders_checked(Some(session_file), None, probes).await
@@ -200,40 +208,65 @@ pub async fn stop_session_holders(
         return false;
     }
     for checked in &current {
-        send_sigterm(checked.holder.pid);
+        stop_process(checked.holder.pid, false);
     }
     let stopping: HashSet<u32> = current.iter().map(|c| c.holder.pid).collect();
-    let deadline = Instant::now() + timeout.unwrap_or(Duration::from_secs(10));
+    let mut deadline = Instant::now() + grace.unwrap_or(EXIT_GRACE);
+    let mut killed = false;
     loop {
-        let Ok(holders) = foreign_session_holders(Some(session_file), None, probes).await else {
+        // Each read proves the identity again, so a reused pid is never killed.
+        let Ok(holders) = foreign_session_holders_checked(Some(session_file), None, probes).await
+        else {
             return false;
         };
-        if !holders.iter().any(|h| stopping.contains(&h.pid)) {
-            return holders.is_empty();
+        let none_left = holders.is_empty();
+        let remaining: Vec<CheckedSessionHolder> = holders
+            .into_iter()
+            .filter(|c| stopping.contains(&c.holder.pid))
+            .collect();
+        if remaining.is_empty() {
+            return none_left;
         }
         if Instant::now() >= deadline {
-            return false;
+            if killed || take_over_refusal(&remaining, None).is_some() {
+                return false;
+            }
+            for checked in &remaining {
+                stop_process(checked.holder.pid, true);
+            }
+            killed = true;
+            deadline = Instant::now() + KILL_WAIT;
         }
         // A foreign process offers no exit event to await; its holder record is the only signal.
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
+/// Asks `pid` to exit, or ends it at once with `force`. A failure shows in the holder record, which
+/// then stays.
 #[cfg(unix)]
-fn send_sigterm(pid: u32) {
+fn stop_process(pid: u32, force: bool) {
+    use nix::sys::signal::{Signal, kill};
     if let Ok(pid) = i32::try_from(pid)
         && pid > 0
     {
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        let signal = if force {
+            Signal::SIGKILL
+        } else {
+            Signal::SIGTERM
+        };
+        let _ = kill(nix::unistd::Pid::from_raw(pid), signal);
     }
 }
 
-#[cfg(not(unix))]
-fn send_sigterm(_pid: u32) {}
+/// Windows has no request to exit that reaches another console, so both ways end the process, like
+/// `process.kill` in senpi.
+#[cfg(windows)]
+fn stop_process(pid: u32, _force: bool) {
+    if let Some(process) = maho_support::process_probe::KnownProcess::find(pid) {
+        let _ = maho_agent::harness::env::windows_process_probe::terminate_known(&process);
+    }
+}
 
 /// The post-switch advisory line, or `None` when no other process holds the session.
 pub async fn session_holder_warning(

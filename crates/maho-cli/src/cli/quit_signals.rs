@@ -57,10 +57,63 @@ pub struct QuitSignals {
     shutdown: tokio::signal::windows::CtrlShutdown,
 }
 
+/// How long the main thread may take to notice SIGTERM. A process that takes the session over kills
+/// this one after 3 s (`EXIT_GRACE` in maho-core), so the cleanup below has to come before that.
+#[cfg(unix)]
+const UNANSWERED_LIMIT: Duration = Duration::from_secs(2);
+/// Whether the main thread took a SIGTERM and now quits in order.
+#[cfg(unix)]
+static ANSWERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ends mhc when SIGTERM arrives while the main thread hangs, for example in a system call on a
+/// drive that does not answer: that thread also runs the event loop that handles the signal.
+#[cfg(unix)]
+fn end_when_unanswered() -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let mut started = Ok(());
+    STARTED.call_once(|| {
+        started = std::thread::Builder::new()
+            .name("quit-watch".to_owned())
+            .spawn(|| {
+                let terminated = tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .build()
+                    .and_then(|runtime| {
+                        runtime.block_on(async {
+                            use tokio::signal::unix::{SignalKind, signal};
+                            signal(SignalKind::terminate())?.recv().await;
+                            Ok(())
+                        })
+                    });
+                if let Err(error) = terminated {
+                    maho_core::hidden_stdout_log::append_debug_note(&format!(
+                        "cannot watch for an unanswered SIGTERM: {error}"
+                    ));
+                    return;
+                }
+                std::thread::sleep(UNANSWERED_LIMIT);
+                if ANSWERED.load(Ordering::SeqCst) {
+                    return;
+                }
+                crate::utils::shell::kill_tracked_detached_children();
+                maho_core::hidden_stdout_log::append_debug_note(
+                    "the main thread did not answer SIGTERM; ended without the session cleanup",
+                );
+                maho_tui::terminal::reset_abandoned_terminal();
+                std::process::exit(QuitSignal::Terminate.exit_code());
+            })
+            .map(drop)
+            .map_err(|error| error.to_string());
+    });
+    started
+}
+
 impl QuitSignals {
     #[cfg(unix)]
     pub fn listen() -> Result<Self, String> {
         use tokio::signal::unix::{SignalKind, signal};
+        end_when_unanswered()?;
         let listen = |kind: SignalKind| signal(kind).map_err(|error| error.to_string());
         Ok(Self {
             terminate: listen(SignalKind::terminate())?,
@@ -90,6 +143,7 @@ impl QuitSignals {
     #[cfg(unix)]
     fn poll_recv(&mut self, context: &mut Context<'_>) -> Poll<QuitSignal> {
         if self.terminate.poll_recv(context).is_ready() {
+            ANSWERED.store(true, std::sync::atomic::Ordering::SeqCst);
             Poll::Ready(QuitSignal::Terminate)
         } else if self.hangup.poll_recv(context).is_ready() {
             Poll::Ready(QuitSignal::Hangup)

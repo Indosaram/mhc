@@ -38,6 +38,8 @@ const TERMINAL_PROGRESS_ACTIVE_SEQUENCE: &str = "\x1b]9;4;3\x07";
 const TERMINAL_PROGRESS_CLEAR_SEQUENCE: &str = "\x1b]9;4;0\x07";
 /// What [`ENTER_ALT_SCREEN`] and [`EXIT_ALT_SCREEN`] have in common.
 const ALT_SCREEN_SWITCH: &str = "\x1b[?1049";
+/// Whether this process shows the alternate screen, for [`reset_abandoned_terminal`].
+static ALT_SCREEN_OPEN: AtomicBool = AtomicBool::new(false);
 const NATIVE_SHIFT_ENTER_SEQUENCE: &str = "\x1b[13;2u";
 const DESIRED_KITTY_KEYBOARD_PROTOCOL_FLAGS: u32 = 7;
 const DEAD_TERMINAL_ERROR_CODES: [&str; 4] = ["EIO", "EPIPE", "ENOTCONN", "ENXIO"];
@@ -1001,6 +1003,29 @@ fn note_external_write(observers: &Observers) {
     }
 }
 
+/// Hands the terminal back from another thread, for a process that ends while the thread that owns
+/// its [`ProcessTerminal`] hangs. Does nothing while a program such as an editor has the terminal.
+#[cfg(unix)]
+pub fn reset_abandoned_terminal() {
+    if !crossterm::terminal::is_raw_mode_enabled().unwrap_or(false) {
+        return;
+    }
+    let screen = if ALT_SCREEN_OPEN.load(Ordering::SeqCst) {
+        EXIT_ALT_SCREEN
+    } else {
+        "\r\n\x1b[J"
+    };
+    // The terminal itself: stdout and stderr are redirected while the UI runs. A terminal that is
+    // gone needs no reset.
+    if let Ok(mut terminal) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+        let _ = write!(
+            terminal,
+            "{DISABLE_MOUSE}{DISABLE_TERMINAL_COLOR_SCHEME_NOTIFICATIONS}{TERMINAL_PROGRESS_CLEAR_SEQUENCE}\x1b[?2004l\x1b[<u\x1b[>4;0m\x1b[0m{FRAME_END}{screen}\x1b[?25h"
+        );
+    }
+    let _ = crossterm::terminal::disable_raw_mode();
+}
+
 /// Real terminal on the process stdin/stdout.
 pub struct ProcessTerminal {
     io: Box<dyn TerminalIo>,
@@ -1848,6 +1873,7 @@ impl Terminal for ProcessTerminal {
         self.raw_write(data);
         if let Some(open) = opens_alt_screen {
             self.alt_screen_open = open;
+            ALT_SCREEN_OPEN.store(open, Ordering::SeqCst);
             self.restore_windows_console_output();
         }
         if !self.write_log_path.is_empty()

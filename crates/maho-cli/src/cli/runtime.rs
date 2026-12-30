@@ -1512,10 +1512,14 @@ async fn admit_or_exit(
     let can_ask = mode == AppMode::Interactive
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal();
+    // The loading line gives way to what is said about a held session, and returns once it opens.
+    let shared_indicator = std::cell::RefCell::new(&mut *indicator);
     let mut confirm = |question: String| -> super::session_opening::ConfirmFuture<'_> {
+        shared_indicator.borrow_mut().pause();
         Box::pin(async move { prompt_confirm(&question) })
     };
     let mut err = |line: &str| {
+        shared_indicator.borrow_mut().pause();
         maho_core::output_guard::maho_write_stderr(&format!("{line}\n"));
     };
     let mut io = super::session_opening::StartupAdmissionIo {
@@ -1559,6 +1563,7 @@ async fn admit_or_exit(
                 &mut err,
             )
             .await;
+            indicator.resume();
         }
         super::session_opening::StartupAdmission::Cancelled => {
             indicator.stop();

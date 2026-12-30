@@ -434,3 +434,82 @@ fn native_output_while_the_ui_runs_goes_to_the_log_and_the_exit_hint_to_the_term
         assert!(text.contains(&format!("native line {fd}\n")), "{log:?}");
     }
 }
+
+/// Reports the end of `mhc`, which the shell also waits for: until then a killed one keeps its pid.
+const REPORT_END: &str = "\"$@\"\nprintf '\\nENDED %s;\\n' \"$?\"";
+
+fn open_session(home: &Path, file: &Path, editor: &str) -> Session {
+    let mut command = isolated("/bin/sh", home);
+    command.env("VISUAL", editor);
+    command.args(["-c", REPORT_END, "sh", env!("CARGO_BIN_EXE_mhc")]);
+    command.args(["--offline", "--no-approve", "--model", "openai/gpt-4o"]);
+    command.arg("--session");
+    command.arg(file);
+    Session::run(command)
+}
+
+fn saved_session(home: &Path) -> std::path::PathBuf {
+    let file = home.join("held.jsonl");
+    let header = serde_json::json!({
+        "type": "session", "version": 3, "id": "01a2c20e-74d6-7410-99af-f3a2d57ad1dd",
+        "timestamp": "2026-12-30T00:00:00.000Z", "cwd": home,
+    });
+    std::fs::write(&file, format!("{header}\n")).expect("session");
+    file
+}
+
+#[test]
+fn one_yes_takes_a_session_over_from_a_process_that_does_not_react() {
+    let home = tempfile::tempdir().expect("home");
+    let file = saved_session(home.path());
+    let mut frozen = open_session(home.path(), &file, "unused");
+    frozen.until("gpt-4o");
+
+    let mut next = open_session(home.path(), &file, "unused");
+    next.until("is open in another process (pid ");
+    let holder = next.until(")").parse().expect("process id");
+    next.until("Take over (stop it there)? [y/N]");
+    // A stopped process gets SIGTERM only when it continues, which nobody makes it do.
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(holder),
+        nix::sys::signal::Signal::SIGSTOP,
+    )
+    .expect("stop");
+    next.send("y\n");
+    let taking_over = next.until(TERMINAL_STARTED);
+    assert!(
+        taking_over.contains(&format!("Stopping the other process (pid {holder}")),
+        "{}",
+        taking_over.escape_debug()
+    );
+    frozen.until("ENDED ");
+    let killed = 128 + nix::sys::signal::Signal::SIGKILL as i32;
+    assert_eq!(frozen.until(";"), killed.to_string());
+}
+
+#[test]
+fn sigterm_ends_a_session_whose_event_loop_does_not_look_at_signals() {
+    let home = tempfile::tempdir().expect("home");
+    let editor = home.path().join("ed.sh");
+    std::fs::write(
+        &editor,
+        "#!/bin/sh\necho \"EDITING pid=$PPID;\"\nwhile read -r _; do :; done\n",
+    )
+    .expect("editor");
+    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    let file = saved_session(home.path());
+    let mut session = open_session(home.path(), &file, &editor.to_string_lossy());
+    session.until("gpt-4o");
+    // The event loop waits for the editor.
+    session.send("\x07");
+    session.until("EDITING pid=");
+    let mhc = session.until(";").parse().expect("process id");
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(mhc),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .expect("signal");
+    session.until("ENDED ");
+    let terminated = 128 + nix::sys::signal::Signal::SIGTERM as i32;
+    assert_eq!(session.until(";"), terminated.to_string());
+}
