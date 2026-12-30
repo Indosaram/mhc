@@ -535,6 +535,7 @@ mod tests {
     }
     fn user(text: &str) -> maho_ai::types::Message {
         maho_ai::types::Message::User(maho_ai::types::UserMessage {
+            details: None,
             content: maho_ai::types::UserContent::Text(text.into()),
             timestamp: 0,
         })

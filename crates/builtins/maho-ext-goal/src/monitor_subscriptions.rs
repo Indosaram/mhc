@@ -28,7 +28,14 @@ pub fn subscribe_monitor_channels(
             wake_monitor
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .set_wake_source_count(source, count, &deadlines, wake_now(), question_idle_ms);
+                .report_channels(
+                    source,
+                    count,
+                    event,
+                    &deadlines,
+                    wake_now(),
+                    question_idle_ms,
+                );
             wake_changed();
         }),
         Arc::new(move |source, active| {

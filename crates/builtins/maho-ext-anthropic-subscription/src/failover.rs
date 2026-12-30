@@ -1535,6 +1535,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("recheck root");
         let make_turn = |timestamp| maho_ai::types::Context {
             messages: vec![maho_ai::types::Message::User(maho_ai::types::UserMessage {
+                details: None,
                 content: maho_ai::types::UserContent::Text("check".into()),
                 timestamp,
             })],

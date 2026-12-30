@@ -1426,6 +1426,7 @@ mod tests {
             system_prompt: Some("initial".into()),
             messages: vec![
                 Message::User(crate::types::UserMessage {
+                    details: None,
                     content: crate::types::UserContent::Text("go".into()),
                     timestamp: 0,
                 }),

@@ -3595,6 +3595,7 @@ mod audit_compat_tests {
             system_prompt: Some("initial".into()),
             messages: vec![
                 Message::User(crate::types::UserMessage {
+                    details: None,
                     content: UserContent::Text("go".into()),
                     timestamp: 0,
                 }),
@@ -3635,6 +3636,7 @@ mod audit_compat_tests {
         Context {
             messages: vec![
                 Message::User(crate::types::UserMessage {
+                    details: None,
                     content: UserContent::Text("go".into()),
                     timestamp: 0,
                 }),

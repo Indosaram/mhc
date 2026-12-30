@@ -1023,6 +1023,7 @@ mod tests {
             )))
         };
         let user = AgentMessage::from(Message::User(UserMessage {
+            details: None,
             content: UserContent::Text("Hi".into()),
             timestamp: 1,
         }));

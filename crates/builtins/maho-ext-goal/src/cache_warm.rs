@@ -13,6 +13,19 @@ pub fn resolve_goal_monitor_continuation_delay_ms(seconds: Option<f64>) -> f64 {
         .map_or(GOAL_MONITOR_BACKSTOP_DEFAULT_DELAY_MS, |s| s * 1000.0)
         .clamp(1000.0, 3_600_000.0)
 }
+/// How long a channel that went away has to deliver before the goal looks early, and how soon a stalled one is told.
+pub const GOAL_LOSS_GRACE_MS: f64 = 30_000.0;
+pub const GOAL_CHANNEL_NOTICE_GRACE_MS: f64 = 1_000.0;
+/// The waits that follow one whose re-check found nothing new.
+const GOAL_QUIET_WAIT_STEPS_MS: [f64; 3] = [3_600_000.0, 7_200_000.0, 14_400_000.0];
+/// The next quiet wait: the first step at least twice the wait just checked, then the last one over and over.
+pub fn next_goal_wait_delay_ms(checked_after_ms: f64) -> f64 {
+    let [.., last] = GOAL_QUIET_WAIT_STEPS_MS;
+    GOAL_QUIET_WAIT_STEPS_MS
+        .into_iter()
+        .find(|step| *step >= checked_after_ms * 2.0)
+        .unwrap_or(last)
+}
 pub fn resolve_goal_backstop_seconds_for_cache(
     seconds: Option<f64>,
     best_effort: bool,

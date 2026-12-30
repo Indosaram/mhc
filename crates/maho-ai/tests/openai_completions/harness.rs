@@ -208,6 +208,7 @@ pub fn context(messages: Vec<Message>, tools: Option<Vec<Tool>>) -> Context {
 
 pub fn user_message(text: &str) -> Message {
     Message::User(maho_ai::types::UserMessage {
+        details: None,
         content: UserContent::Text(text.to_owned()),
         timestamp: 0,
     })
@@ -215,6 +216,7 @@ pub fn user_message(text: &str) -> Message {
 
 pub fn user_blocks(blocks: Vec<ContentBlock>) -> Message {
     Message::User(maho_ai::types::UserMessage {
+        details: None,
         content: UserContent::Blocks(blocks),
         timestamp: 0,
     })

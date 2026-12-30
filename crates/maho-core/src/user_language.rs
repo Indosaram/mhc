@@ -476,6 +476,7 @@ fn noted_summary(summary: &CompactionSummaryMessage) -> Option<Message> {
         requested: summary.user_language_requested == Some(true),
     });
     Some(Message::User(UserMessage {
+        details: None,
         content: UserContent::Blocks(vec![ContentBlock::text(format!(
             "{COMPACTION_SUMMARY_PREFIX}{}{COMPACTION_SUMMARY_SUFFIX}\n\n{note}",
             summary.summary
@@ -535,6 +536,7 @@ pub fn convert_to_llm_with_reply_language<'a>(
         if let Some((_, language)) = notes.next_if(|(position, _)| *position == index) {
             // A typed tool result carries no request-local provenance, so its note is a plain user turn.
             converted.push(Message::User(UserMessage {
+                details: None,
                 content: UserContent::Blocks(vec![ContentBlock::text(reply_language_note(
                     &language,
                 ))]),

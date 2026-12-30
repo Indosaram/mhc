@@ -254,6 +254,7 @@ fn user(id: &str, parent: Option<String>) -> NewEntry {
         id,
         parent,
         maho_ai::types::Message::User(maho_ai::types::UserMessage {
+            details: None,
             content: maho_ai::types::UserContent::Text(id.into()),
             timestamp: 2,
         })
@@ -625,6 +626,7 @@ async fn returns_snapshot_before_plus_buffered_events_when_watch_wins_the_lane_l
             .append_message(
                 maho_agent::types::AgentMessage::Llm(maho_ai::types::Message::User(
                     maho_ai::types::UserMessage {
+                        details: None,
                         content: maho_ai::types::UserContent::Text("later".into()),
                         timestamp: 2,
                     },

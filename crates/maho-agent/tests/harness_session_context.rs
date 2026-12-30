@@ -22,6 +22,7 @@ use serde_json::Map;
 
 fn user_message(text: &str, timestamp: i64) -> AgentMessage {
     AgentMessage::Llm(Message::User(UserMessage {
+        details: None,
         content: UserContent::Blocks(vec![ContentBlock::text(text)]),
         timestamp,
     }))

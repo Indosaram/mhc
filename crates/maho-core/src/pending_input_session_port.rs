@@ -276,6 +276,7 @@ pub(crate) mod test_support {
     /// A queued user message whose text doubles as its client id in these tests.
     pub fn queued_user(text: &str) -> AgentMessage {
         AgentMessage::Llm(Message::User(UserMessage {
+            details: None,
             content: UserContent::Text(text.to_owned()),
             timestamp: 1,
         }))

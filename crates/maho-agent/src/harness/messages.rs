@@ -285,6 +285,7 @@ impl CompactionSummaryMessage {
 
 fn summary_to_llm(summary: &str, prefix: &str, suffix: &str, timestamp: i64) -> Message {
     Message::User(UserMessage {
+        details: None,
         content: UserContent::Blocks(vec![ContentBlock::text(format!(
             "{prefix}{summary}{suffix}"
         ))]),
@@ -302,6 +303,7 @@ fn custom_message_to_llm(message: &CustomMessage) -> Message {
     };
     Message::User(UserMessage {
         content: UserContent::Blocks(content),
+        details: super::repeated_text::repeatable_text_details(message.details.as_ref()),
         timestamp: message.timestamp,
     })
 }
@@ -310,6 +312,7 @@ fn custom_message_to_llm(message: &CustomMessage) -> Message {
 pub fn custom_agent_message_to_llm(message: &CustomAgentMessage) -> Message {
     match message {
         CustomAgentMessage::BashExecution(bash) => Message::User(UserMessage {
+            details: None,
             content: UserContent::Blocks(vec![ContentBlock::text(bash_execution_to_text(bash))]),
             timestamp: bash.timestamp,
         }),

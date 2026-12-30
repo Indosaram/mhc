@@ -264,6 +264,7 @@ pub fn build_user_message(
         ..Default::default()
     }));
     maho_ai::types::UserMessage {
+        details: None,
         content: maho_ai::types::UserContent::Blocks(content),
         timestamp,
     }

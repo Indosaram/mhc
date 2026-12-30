@@ -21,9 +21,10 @@ pub trait TodoAccessors: Send + Sync {
     fn list_ask_entries(&self) -> Vec<serde_json::Value> {
         Vec::new()
     }
-    /// senpi `ctx.getSystemPromptOptions().surface`; a chat surface gets no handoff cue.
-    fn prompt_surface(&self) -> maho_ext_api::PromptSurface {
-        maho_ext_api::PromptSurface::default()
+    /// Whether a todo result may ask for a handoff block: not on a chat surface, nor for a prompt preset that
+    /// states no handoff rules.
+    fn handoff_cue(&self) -> bool {
+        true
     }
     fn sync_widget(
         &self,
@@ -209,7 +210,7 @@ pub fn create_todo_tool(
                     &previous,
                     current_ask.as_ref(),
                     next_ask.as_ref(),
-                    accessors.prompt_surface() != maho_ext_api::PromptSurface::Chat,
+                    accessors.handoff_cue(),
                     storage,
                 )
                 .map_err(ToolError::Message)?;

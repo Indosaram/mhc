@@ -1307,6 +1307,7 @@ fn provider_messages(conversation: &[HelperMessage]) -> Vec<maho_ai::types::Mess
         .iter()
         .filter_map(|message| match message {
             HelperMessage::User(text) => Some(Message::User(UserMessage {
+                details: None,
                 content: UserContent::Text(text.clone()),
                 timestamp: now,
             })),

@@ -71,6 +71,7 @@ pub fn context(messages: Vec<Message>) -> Context {
 
 pub fn user_text(text: &str) -> Message {
     Message::User(UserMessage {
+        details: None,
         content: UserContent::Text(text.to_owned()),
         timestamp: 0,
     })

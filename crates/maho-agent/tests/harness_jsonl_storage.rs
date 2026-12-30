@@ -75,6 +75,7 @@ fn user_entry(id: &str, content: &str) -> NewEntry {
         None,
         maho_agent::types::AgentMessage::Llm(maho_ai::types::Message::User(
             maho_ai::types::UserMessage {
+                details: None,
                 content: maho_ai::types::UserContent::Text(content.to_owned()),
                 timestamp: 1,
             },

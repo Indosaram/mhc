@@ -115,6 +115,7 @@ fn case_context(spec: &Value) -> Context {
         .map(|message| {
             let content = message["content"].as_str().expect("a string user message");
             Message::User(UserMessage {
+                details: None,
                 content: UserContent::Text(content.to_owned()),
                 timestamp: 0,
             })
@@ -248,6 +249,7 @@ async fn a_529_overloaded_response_is_retried_as_a_transient_http_failure() {
         active_tool_names: None,
         system_prompt: None,
         messages: vec![Message::User(UserMessage {
+            details: None,
             content: UserContent::Text("Hello".into()),
             timestamp: 0,
         })],

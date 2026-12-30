@@ -324,6 +324,7 @@ async fn agent_forwards_commit_step_to_prompt_queued_followup_and_continue() {
             if matches!(event, AgentEvent::AgentEnd { .. }) && !q_clone.swap(true, Ordering::SeqCst)
             {
                 agent_sub.follow_up(AgentMessage::Llm(Message::User(UserMessage {
+                    details: None,
                     content: UserContent::Text("next".to_owned()),
                     timestamp: 2,
                 })));

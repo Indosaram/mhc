@@ -174,6 +174,34 @@ pub fn parse_goal_file(raw: &str, legacy: bool) -> Result<GoalFile, GoalError> {
     if fields.get("continuationStoppedAt").is_none_or(|v| !safe(v)) {
         fields.remove("continuationStoppedAt");
     }
+    // The detail means something only with its claim, a known reason and valid counters.
+    let detail_valid = fields.contains_key("continuationStoppedAt")
+        && fields
+            .get("continuationStoppedDetail")
+            .is_some_and(|detail| {
+                matches!(
+                    detail["reason"].as_str(),
+                    Some(
+                        "cap"
+                            | "stale"
+                            | "repetition"
+                            | "idle"
+                            | "awaiting-input"
+                            | "length-exhausted"
+                            | "no-progress"
+                            | "context-overflow"
+                    )
+                ) && [
+                    "consecutiveContinuations",
+                    "unattendedContinuations",
+                    "noProgressContinuations",
+                ]
+                .iter()
+                .all(|key| detail[*key].is_u64())
+            });
+    if !detail_valid {
+        fields.remove("continuationStoppedDetail");
+    }
     for key in [
         "tokensUsed",
         "createdAt",

@@ -206,6 +206,7 @@ fn project_from(
 
 fn user(text: &str) -> AgentMessage {
     Message::User(UserMessage {
+        details: None,
         content: UserContent::Text(text.into()),
         timestamp: 42,
     })

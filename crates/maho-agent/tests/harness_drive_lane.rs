@@ -673,6 +673,7 @@ async fn options_constructor_installs_custom_provider_messages_and_projectors() 
     assert!(config.entry_projectors.contains_key("note"));
     let messages = vec![maho_agent::types::AgentMessage::Llm(
         maho_ai::types::Message::User(maho_ai::types::UserMessage {
+            details: None,
             content: maho_ai::types::UserContent::Blocks(vec![maho_ai::types::ContentBlock::text(
                 "hi",
             )]),
@@ -1434,6 +1435,7 @@ async fn compact_composes_admission_with_drive() {
     lane.append_message(
         maho_agent::types::AgentMessage::from(maho_ai::types::Message::User(
             maho_ai::types::UserMessage {
+                details: None,
                 content: maho_ai::types::UserContent::Text("history".into()),
                 timestamp: 1,
             },

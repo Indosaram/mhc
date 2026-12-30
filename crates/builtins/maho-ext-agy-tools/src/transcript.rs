@@ -33,6 +33,7 @@ pub async fn transcribe(
     options.stream.extra_body = auth.extra_body;
     let context = Context {
         messages: vec![Message::User(UserMessage {
+            details: None,
             content: UserContent::Blocks(vec![ContentBlock::text(REQUEST), track]),
             timestamp: jiff::Timestamp::now().as_millisecond(),
         })],

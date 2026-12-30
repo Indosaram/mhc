@@ -82,6 +82,7 @@ pub fn register(api: &mut ExtensionApi, registry: Arc<tokio::sync::Mutex<Session
                         }
                     },
                     ExtensionEvent::SessionCompact(SessionCompactEvent::Accepted { .. }) => {
+                        crate::sent_once::forget_claude_code_ownership(&session);
                         crate::session_entry_annotations::annotate_pending_fork(registry.entries.get_mut(&session), "compaction", None, now);
                         registry.bindings.forget(&session); registry.bindings.remember_invalidation(&session, Some("compaction"));
                     },

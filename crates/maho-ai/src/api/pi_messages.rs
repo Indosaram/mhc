@@ -702,6 +702,12 @@ fn context_payload(context: &Context) -> Value {
         .messages
         .iter()
         .map(|message| match message {
+            // `details` of a user message holds hints for this process only.
+            Message::User(user) if user.details.is_some() => {
+                let mut user = user.clone();
+                user.details = None;
+                serde_json::to_value(Message::User(user)).unwrap_or(Value::Null)
+            }
             Message::ToolResult(result) => {
                 let content: Vec<Value> = result
                     .content

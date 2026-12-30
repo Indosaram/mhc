@@ -105,6 +105,10 @@ fn dated_deepseek_snapshot_precedes_retired_alias() {
 #[test]
 fn specific_claude_release_precedes_generic_family() {
     assert_eq!(
+        resolve_preset_name(model("claude-opus-5-6"), P::Auto),
+        Some(P::ClaudeOpus56)
+    );
+    assert_eq!(
         resolve_preset_name(model("claude-opus-5.5"), P::Auto),
         Some(P::ClaudeOpus55)
     );

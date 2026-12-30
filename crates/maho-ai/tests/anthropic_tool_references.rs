@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 
 fn user_message(content: &str) -> Message {
     Message::User(UserMessage {
+        details: None,
         content: UserContent::Text(content.into()),
         timestamp: 0,
     })

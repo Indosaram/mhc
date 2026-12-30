@@ -57,6 +57,7 @@ fn make_context_with_error(
 
 fn user_blocks(blocks: Vec<ContentBlock>) -> Message {
     Message::User(UserMessage {
+        details: None,
         content: UserContent::Blocks(blocks),
         timestamp: 0,
     })

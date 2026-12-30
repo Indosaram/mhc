@@ -81,6 +81,7 @@ fn all_explicit_presets_dispatch_to_nonempty_prompts() {
         ClaudeFable5,
         ClaudeFable51,
         ClaudeFable52,
+        ClaudeOpus56,
         ClaudeOpus55,
         ClaudeSonnet55,
         ClaudeHaiku55,

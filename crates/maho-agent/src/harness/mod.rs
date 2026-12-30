@@ -14,6 +14,7 @@ pub mod hooks;
 pub mod messages;
 pub mod pico3;
 pub mod prompt_templates;
+pub mod repeated_text;
 pub mod result;
 pub mod runtime;
 pub mod session;

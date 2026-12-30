@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 
 fn user(content: &str, timestamp: i64) -> AgentMessage {
     AgentMessage::Llm(Message::User(UserMessage {
+        details: None,
         content: UserContent::Text(content.to_owned()),
         timestamp,
     }))

@@ -2195,6 +2195,7 @@ mod tests {
         let context = Context {
             messages: vec![
                 crate::types::Message::User(crate::types::UserMessage {
+                    details: None,
                     content: crate::types::UserContent::Text("  ".into()),
                     timestamp: 0,
                 }),

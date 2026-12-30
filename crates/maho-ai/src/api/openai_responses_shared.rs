@@ -2341,6 +2341,7 @@ mod tests {
         let model = test_model("openai-responses", "m", None);
         let user = |text: &str| {
             Message::User(crate::types::UserMessage {
+                details: None,
                 content: UserContent::Text(text.into()),
                 timestamp: 0,
             })

@@ -94,6 +94,7 @@ pub fn build_title_context(first_prompt: &str) -> Context {
     Context {
         system_prompt: Some(TITLE_SYSTEM_PROMPT.to_owned()),
         messages: vec![maho_ai::types::Message::User(maho_ai::types::UserMessage {
+            details: None,
             content: maho_ai::types::UserContent::Blocks(vec![ContentBlock::Text(TextContent {
                 text: first_prompt.to_owned(),
                 audience: None,

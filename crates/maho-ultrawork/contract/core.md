@@ -54,6 +54,7 @@ Software modifications follow a disciplined execution loop: inspect existing tes
 - **Teardown of Test Processes and Daemons**: Terminate all spawned background test processes, mock servers, ephemeral listeners, containers, and test drivers immediately upon completing scenario validation.
 - **Clean Language Server Diagnostics**: Verify that semantic language server diagnostics, compiler checks, and type analysis are completely clean across all modified and touched files before completing verification.
 - **Two-Tiered Verification Cadence**: Follow an efficient two-tiered verification economy: execute fast local checks (LSP diagnostics and targeted unit tests) after each edit step, while deferring expensive full-workspace compilation and comprehensive integration suites to a single merged pass before final delivery. External CI failures must be batched and resolved together.
+- **Evidence Reuse**: A passing result stays valid until something it covers changes. Cite it instead of running it again, results reported by delegated lanes included. After an edit, rerun only the checks that edit can affect; after a failure, gather every failure, fix them in one batch, and rerun what failed. The merged pass runs once, and only a later edit or failure justifies repeating any part of it.
 
 ---
 

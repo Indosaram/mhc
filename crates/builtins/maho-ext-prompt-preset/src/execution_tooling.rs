@@ -107,6 +107,20 @@ pub fn build_execution_tooling_section(
     }
 }
 
+/// `READ_BREADTH_RATIONALE`: pushes toward extra reads, in the full Claude wording only.
+const READ_BREADTH_RATIONALE: &str =
+    " - an extra read-only call in that wave is nearly free, a stale assumption costs the turn -";
+
+/// The Claude paragraph without the push toward extra reads (`omitReadBreadthRationale`), for a model that
+/// already reads more than it needs (Claude Opus 5.6).
+pub fn build_focused_execution_tooling_paragraph(
+    tool_names: &[String],
+    shared_sections: SharedSections,
+) -> String {
+    build_execution_tooling_paragraph(tool_names, ExecutionToolingDialect::Claude, shared_sections)
+        .replace(READ_BREADTH_RATIONALE, ",")
+}
+
 /// Same as `build_execution_tooling_section` but followed by a paragraph gap, for inline placement.
 pub fn build_execution_tooling_paragraph(
     tool_names: &[String],

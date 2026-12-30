@@ -2865,6 +2865,7 @@ mod provider_context_tests {
             stream
         });
         let prompt = Message::User(maho_ai::types::UserMessage {
+            details: None,
             content: UserContent::Text("input".into()),
             timestamp: 0,
         })
@@ -3055,6 +3056,7 @@ mod audit_gap_tests {
 
     fn user() -> AgentMessage {
         Message::User(maho_ai::types::UserMessage {
+            details: None,
             content: maho_ai::types::UserContent::Text("input".into()),
             timestamp: 0,
         })

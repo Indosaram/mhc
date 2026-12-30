@@ -88,6 +88,7 @@ async fn turn_after(
         &model,
         &Context {
             messages: vec![Message::User(UserMessage {
+                details: None,
                 content: UserContent::Text("hello".into()),
                 timestamp: 1,
             })],
@@ -167,6 +168,7 @@ async fn a_transcript_system_message_exposes_its_tools_to_claude_code() {
                 timestamp: 0,
             }),
             Message::User(UserMessage {
+                details: None,
                 content: UserContent::Text("hello".into()),
                 timestamp: 1,
             }),
@@ -336,6 +338,7 @@ async fn managed_native_failure_rotates_only_before_visible_delta() {
             &model,
             &Context {
                 messages: vec![Message::User(UserMessage {
+                    details: None,
                     content: UserContent::Text("hello".into()),
                     timestamp: 1,
                 })],
@@ -442,6 +445,7 @@ async fn rotation_consent_gates_anthropic_subscription_stream() {
                 &model,
                 &Context {
                     messages: vec![Message::User(UserMessage {
+                        details: None,
                         content: UserContent::Text("hello".into()),
                         timestamp: 1,
                     })],
@@ -611,6 +615,7 @@ for line in sys.stdin: pass
             .clone();
         let context = Context {
             messages: vec![Message::User(UserMessage {
+                details: None,
                 content: UserContent::Text("hello".into()),
                 timestamp: 1,
             })],
@@ -792,10 +797,12 @@ async fn managed_turn(
         &Context {
             messages: vec![
                 Message::User(UserMessage {
+                    details: None,
                     content: UserContent::Text("earlier".into()),
                     timestamp: 1,
                 }),
                 Message::User(UserMessage {
+                    details: None,
                     content: UserContent::Text("hello".into()),
                     timestamp: 2,
                 }),

@@ -13,7 +13,7 @@
   - No `/home/indo/code/oh-my-openagent` or `~/.bun/install/cache/omo-ai*` paths.
   - No repository git history outside the clean-room export.
 - **Deliverables Authored in Fresh Prose**:
-  - `crates/maho-ultrawork/contract/core.md`: Complete core execution contract covering all 45 rules with disposition `core` and `condensed-core`, measured at 13,894 bytes, within the spec cap (14,000-16,000 is a target, not a floor).
+  - `crates/maho-ultrawork/contract/core.md`: Complete core execution contract covering all 45 rules with disposition `core` and `condensed-core`, measured at 14,761 bytes, within the spec cap (14,000-16,000 is a target, not a floor).
   - `crates/maho-ultrawork/contract/references/qa-channels.md`: Reference covering manual QA, protocol-level HTTP, browser, desktop GUI, and visual captures.
   - `crates/maho-ultrawork/contract/references/delegation-and-teams.md`: Reference covering subagent dispatch, disjoint write scopes, task boards, and adversarial falsification.
   - `crates/maho-ultrawork/contract/references/commits.md`: Reference covering conventional commit formatting and explicit authorization rules.
@@ -37,7 +37,7 @@
 - **Original implementation**: used one contract for all models and needed no context transform.
 
 - **Deviations and notes (fix round 1)**:
-  - The mass block is about 1.4 KB (1,411 bytes) (spec section 5.2 says about 1.5 KB); its content follows spec section 5.3 wave by wave. The test accepts 1,300-1,700 bytes.
+  - The mass block is about 1.3 KB (1,300 bytes) (spec section 5.2 says about 1.5 KB); its content follows spec section 5.3. The test accepts 1,300-1,700 bytes.
   - Arming state lives in process memory only. A session resumed in a new process is treated as unarmed and receives the full contract again on its first ulw mention. Record this in the integration doc.
 
 ## v5.1.81 integration (O06)
@@ -46,3 +46,10 @@ The default remains the original MIT contract. The second whole contract is fres
 prose in `assets/omo-latest/skills/ultrawork/references/gpt.md`, based on the local
 contract's verification and authority rules. The runtime embeds that shipped file
 directly. Neither the default nor the GPT contract embeds upstream directive text.
+
+## Verification scope (2026-12-30)
+
+The mass block, the core contract's evidence-reuse rule and the falsification section of
+`delegation-and-teams` were reworded so that a run does not repeat checks nobody asked for. This edit was not
+clean-room: its author had read the current upstream ultrawork text to compare how much each one verifies. The
+wording is this repository's own and copies no upstream sentence. Everything above describes the original authoring.

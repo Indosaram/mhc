@@ -48,8 +48,8 @@ impl SettingsSnapshot {
     }
 
     /// Same as `SettingsManager::get_todo_first_turn_plan`.
-    pub fn get_todo_first_turn_plan(&self) -> &'static str {
-        todo_first_turn_plan(&self.merged)
+    pub fn get_todo_first_turn_plan(&self, preset_default: &'static str) -> &'static str {
+        todo_first_turn_plan(&self.merged, preset_default)
     }
 }
 
@@ -207,7 +207,7 @@ mod tests {
 
         let first = load_settings_snapshot(&cwd, &agent, &home, true);
         assert_eq!(first.get_global()["promptPreset"], "auto");
-        assert_eq!(first.get_todo_first_turn_plan(), "off");
+        assert_eq!(first.get_todo_first_turn_plan("force"), "off");
         let fresh = SettingsManager::create(&cwd, &agent, &home, true);
         assert_eq!(first.get(), fresh.get());
         assert_eq!(first.get_project(), fresh.get_project());
@@ -222,7 +222,7 @@ mod tests {
 
         let untrusted = load_settings_snapshot(&cwd, &agent, &home, false);
         assert!(untrusted.get_project().is_empty());
-        assert_eq!(untrusted.get_todo_first_turn_plan(), "force");
+        assert_eq!(untrusted.get_todo_first_turn_plan("force"), "force");
     }
 
     #[test]

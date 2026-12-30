@@ -1189,6 +1189,7 @@ impl Agent {
                 let mut content = vec![ContentBlock::text(text)];
                 content.extend(images.into_iter().map(ContentBlock::Image));
                 vec![AgentMessage::Llm(Message::User(UserMessage {
+                    details: None,
                     content: UserContent::Blocks(content),
                     timestamp: now_ms(),
                 }))]

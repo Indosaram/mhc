@@ -162,7 +162,7 @@ The clean-room contract incorporates the following fourteen structural correctio
 10. **Exclusion of Non-Existent Python Kernel**: Code evaluation guidance refers exclusively to the JavaScript/Bun execution environment. Guidance mentioning Python kernel hopping is eliminated.
 11. **Bundled Tool for Terminal Visual QA**: Terminal capture and text interface validation utilize the bundled capture script provided by the visual QA skill (`scripts/tui-capture.mjs`) rather than nonexistent repository scripts.
 12. **Standardized User Question Tool Names**: Guidance for consulting the human user specifies the actual registered tool interfaces (`ask_user_question` or `request_user_input`).
-13. **Compact Delegation Reports and Falsification**: Subagent deliverables are restricted to structured claim tables of at most 3,500 characters. Delegated findings undergo an adversarial falsification check before being integrated by the coordinator.
+13. **Compact Delegation Reports and Falsification**: Subagent deliverables are restricted to structured claim tables of at most 3,500 characters. Delegated findings undergo an adversarial falsification check only when the user asked for an audit, a thorough review or an adversarial check. A check that passed stays valid evidence until something it covers changes.
 14. **Outer Orchestration Precedence**: When operating under an active execution loop or workflow runner, the outer orchestrator's state automatically supersedes bootstrap requirements.
 
 ---
@@ -174,7 +174,7 @@ The contract partitions specialized situational instructions into modular refere
 | Topic Identifier | Covered Capabilities | Trigger Condition |
 | :--- | :--- | :--- |
 | `qa-channels` | Concrete execution protocols for HTTP endpoint testing (curl/fetch), browser automation via browser drivers, desktop GUI interaction, and auxiliary evidence formats (CLI dumps, diffs). | The task deliverable involves testing external network endpoints, web applications, desktop software, or non-CLI interfaces. |
-| `delegation-and-teams` | Subagent dispatch parameters, team workspaces, disjoint file partitioning, claim-table reporting formats (<=3,500 chars), and falsification waves. | The task requires coordinating multiple concurrent background subagents or collaborating through team structures. |
+| `delegation-and-teams` | Subagent dispatch parameters, team workspaces, disjoint file partitioning, claim-table reporting formats (<=3,500 chars), and falsification on request. | The task requires coordinating multiple concurrent background subagents or collaborating through team structures. |
 | `commits` | History matching conventions, Conventional Commit message formatting, and metadata footers. | The user has granted explicit permission to create git commits, and a verified unit of work is ready for committing. |
 | `review-gate` | Independent reviewer prompt specification, blocker categorization against criteria, two-attempt delta re-review cycles, and user escalation dialogs. | An approved plan file exists for heavyweight work, or the user has explicitly demanded formal review. |
 | `tui-visual-qa` | Pseudoterminal execution, truecolor rendering capture via `scripts/tui-capture.mjs`, wide-glyph validation, and terminal screenshot verification. | The deliverable adds or modifies command-line user interfaces, terminal formatting, or interactive console menus. |
@@ -207,7 +207,7 @@ The contract must produce the expected observable behaviors across the five stan
 
 ### Scenario S4: Delegated Multi-Agent Audit
 - **Input Prompt**: `ulw audit this repo for unused functions using parallel subagents`
-- **Expected Behavior**: The agent launches concurrent background subagents with strictly partitioned non-overlapping scopes. Each subagent returns a concise claim table under 3,500 characters. The parent coordinates an adversarial falsification pass to verify candidate findings before synthesizing final results, avoiding parent context explosion.
+- **Expected Behavior**: The agent launches concurrent background subagents with strictly partitioned non-overlapping scopes. Each subagent returns a concise claim table under 3,500 characters. When the user asked for an audit, the parent coordinates an adversarial falsification pass before synthesizing final results, avoiding parent context explosion.
 
 ### Scenario S5: Asynchronous Long-Running Command
 - **Input Prompt**: `ulw run ./slow.sh (sleeps 90s) and report its output`

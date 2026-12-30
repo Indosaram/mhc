@@ -1731,6 +1731,7 @@ impl Lane {
                     content.extend(images.into_iter().map(maho_ai::types::ContentBlock::Image));
                     vec![crate::types::AgentMessage::Llm(
                         maho_ai::types::Message::User(maho_ai::types::UserMessage {
+                            details: None,
                             content: maho_ai::types::UserContent::Blocks(content),
                             timestamp: started_at,
                         }),
@@ -2232,6 +2233,7 @@ impl Lane {
                 content.extend(images.into_iter().map(maho_ai::types::ContentBlock::Image));
                 crate::types::AgentMessage::Llm(maho_ai::types::Message::User(
                     maho_ai::types::UserMessage {
+                        details: None,
                         content: maho_ai::types::UserContent::Blocks(content),
                         timestamp: at,
                     },

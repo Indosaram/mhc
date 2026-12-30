@@ -460,6 +460,7 @@ async fn stream_fixture(format: &str, input: &str, stop_reason: StopReason) -> A
         let context = Context {
             system_prompt: None,
             messages: vec![Message::User(UserMessage {
+                details: None,
                 content: UserContent::Text("Use the available tool.".into()),
                 timestamp: 0,
             })],

@@ -459,6 +459,7 @@ mod tests {
 
     fn user_image_message() -> Message {
         Message::User(crate::types::UserMessage {
+            details: None,
             content: UserContent::Blocks(vec![
                 ContentBlock::text("hi"),
                 ContentBlock::Image(ImageContent {
@@ -473,6 +474,7 @@ mod tests {
     #[test]
     fn collapses_consecutive_unsupported_images_into_one_placeholder() {
         let messages = vec![Message::User(crate::types::UserMessage {
+            details: None,
             content: UserContent::Blocks(vec![
                 ContentBlock::Image(ImageContent {
                     data: "AA==".into(),
@@ -509,6 +511,7 @@ mod tests {
     #[test]
     fn video_placeholder_precedes_the_image_placeholder() {
         let messages = vec![Message::User(crate::types::UserMessage {
+            details: None,
             content: UserContent::Blocks(vec![ContentBlock::Image(ImageContent {
                 data: "AA==".into(),
                 mime_type: "video/mp4".into(),

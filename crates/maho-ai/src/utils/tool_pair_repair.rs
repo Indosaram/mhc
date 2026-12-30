@@ -108,6 +108,7 @@ mod tests {
 
     fn user(text: &str, timestamp: i64) -> Message {
         Message::User(UserMessage {
+            details: None,
             content: UserContent::Text(text.into()),
             timestamp,
         })

@@ -22,7 +22,7 @@ impl GoalContinuationTimer {
         let armed = monitor
             .lock()
             .map_err(|error| ExtensionFailure::new(error.to_string()))?
-            .armed_timer;
+            .next_fire();
         let Some(armed) = armed else {
             return self.cancel().await;
         };
@@ -44,7 +44,7 @@ impl GoalContinuationTimer {
                         let mut monitor = monitor
                             .lock()
                             .map_err(|error| ExtensionFailure::new(error.to_string()))?;
-                        if monitor.armed_timer != Some(expected) {
+                        if monitor.next_fire() != Some(expected) {
                             return Ok(());
                         }
                         monitor.take_due_continuation(now(), idle, pending)

@@ -53,6 +53,7 @@ pub mod provider_id;
 pub mod refusal;
 pub mod sdk_boundary;
 pub mod seat_digest;
+pub mod sent_once;
 pub mod session_binding;
 pub mod session_binding_store;
 pub mod session_checkpoint_recovery;

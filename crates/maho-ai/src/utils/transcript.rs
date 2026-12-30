@@ -390,6 +390,7 @@ mod tests {
     #[test]
     fn context_tool_placement_matches_the_normalized_transcript() {
         let user = Message::User(UserMessage {
+            details: None,
             content: UserContent::Text("hi".into()),
             timestamp: 1,
         });

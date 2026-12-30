@@ -1543,6 +1543,7 @@ async fn context_clones_and_isolates_original_messages() {
         })
     });
     let messages = vec![AgentMessage::Llm(Message::User(UserMessage {
+        details: None,
         content: UserContent::Text("original".into()),
         timestamp: 1,
     }))];
@@ -1557,6 +1558,7 @@ async fn context_clones_and_isolates_original_messages() {
 }
 fn user(text: &str) -> AgentMessage {
     AgentMessage::Llm(Message::User(UserMessage {
+        details: None,
         content: UserContent::Text(text.into()),
         timestamp: 1,
     }))
@@ -1670,6 +1672,7 @@ async fn borrowed_context_entrypoint_keeps_readonly_input_isolated() {
 async fn context_entry_ids_drop_for_replaced_messages() {
     let user = |text: &str| {
         AgentMessage::Llm(Message::User(UserMessage {
+            details: None,
             content: UserContent::Text(text.into()),
             timestamp: 1,
         }))
@@ -1680,6 +1683,7 @@ async fn context_entry_ids_drop_for_replaced_messages() {
         };
         let next = vec![
             AgentMessage::Llm(Message::User(UserMessage {
+                details: None,
                 content: UserContent::Text("changed".into()),
                 timestamp: 1,
             })),
@@ -1724,6 +1728,7 @@ async fn context_entry_ids_drop_for_replaced_messages() {
 async fn lazy_context_entry_ids_match_eager_stamps_and_run_only_when_read() {
     let user = |text: &str, timestamp: i64| {
         AgentMessage::Llm(Message::User(UserMessage {
+            details: None,
             content: UserContent::Text(text.into()),
             timestamp,
         }))
@@ -1819,6 +1824,7 @@ async fn lazy_context_entry_ids_match_eager_stamps_and_run_only_when_read() {
 async fn lazy_context_entry_ids_ignore_in_place_edits_like_the_eager_stamp() {
     let user = |text: &str, timestamp: i64| {
         AgentMessage::Llm(Message::User(UserMessage {
+            details: None,
             content: UserContent::Text(text.into()),
             timestamp,
         }))
@@ -2951,6 +2957,7 @@ async fn message_end_chains_same_role_replacements() {
             Box::pin(async move {
                 Ok(EventResult::MessageEnd {
                     message: Some(AgentMessage::Llm(Message::User(UserMessage {
+                        details: None,
                         content: UserContent::Text(text.into()),
                         timestamp: 1,
                     }))),
@@ -2959,6 +2966,7 @@ async fn message_end_chains_same_role_replacements() {
         })
     };
     let original = AgentMessage::Llm(Message::User(UserMessage {
+        details: None,
         content: UserContent::Text("original".into()),
         timestamp: 1,
     }));
@@ -2973,6 +2981,7 @@ async fn message_end_chains_same_role_replacements() {
     assert_eq!(
         result,
         AgentMessage::Llm(Message::User(UserMessage {
+            details: None,
             content: UserContent::Text("two".into()),
             timestamp: 1
         }))
@@ -2981,6 +2990,7 @@ async fn message_end_chains_same_role_replacements() {
 #[tokio::test]
 async fn message_end_no_replacement_returns_none() {
     let original = AgentMessage::Llm(Message::User(UserMessage {
+        details: None,
         content: UserContent::Text("original".into()),
         timestamp: 1,
     }));
@@ -2995,6 +3005,7 @@ async fn message_end_no_replacement_returns_none() {
 #[tokio::test]
 async fn message_end_event_replacement_does_not_change_later_handler_input() {
     let original = AgentMessage::Llm(Message::User(UserMessage {
+        details: None,
         content: UserContent::Text("original".into()),
         timestamp: 1,
     }));

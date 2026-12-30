@@ -19,6 +19,7 @@ use maho_ai::types::{BoxFuture, ContentBlock, Message, UserContent, UserMessage}
 
 fn message(text: &str) -> AgentMessage {
     AgentMessage::Llm(Message::User(UserMessage {
+        details: None,
         content: UserContent::Blocks(vec![ContentBlock::text(text)]),
         timestamp: 1,
     }))

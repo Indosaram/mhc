@@ -479,6 +479,7 @@ mod execution_assistant_tests {
 
     fn user(text: &str) -> AgentMessage {
         AgentMessage::Llm(Message::User(UserMessage {
+            details: None,
             content: UserContent::Text(text.into()),
             timestamp: 1,
         }))

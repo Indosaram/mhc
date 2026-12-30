@@ -390,6 +390,7 @@ impl TextModel for RegistryModel {
             let context = maho_ai::types::Context {
                 system_prompt: Some(system),
                 messages: vec![maho_ai::types::Message::User(maho_ai::types::UserMessage {
+                    details: None,
                     content: maho_ai::types::UserContent::Text(user),
                     timestamp: chrono::Utc::now().timestamp_millis(),
                 })],

@@ -155,6 +155,7 @@ async fn capture_records() -> Vec<AssistantRecord> {
         active_tool_names: None,
         system_prompt: None,
         messages: vec![Message::User(UserMessage {
+            details: None,
             content: UserContent::Text("fixture".into()),
             timestamp: 1,
         })],

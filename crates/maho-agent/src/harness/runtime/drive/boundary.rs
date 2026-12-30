@@ -289,6 +289,7 @@ pub async fn finish_run_boundary(
                 && let Some((id, text)) = follow_up
             {
                 let message = maho_ai::types::UserMessage {
+                    details: None,
                     content: maho_ai::types::UserContent::Text(text),
                     timestamp: super::retry::now_ms(),
                 };

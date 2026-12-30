@@ -1289,6 +1289,7 @@ pub async fn generate_summary(
 /// senpi buildSummarizationContext.
 pub fn build_summarization_context(prompt_text: &str, source_context: Option<&Context>) -> Context {
     let instruction_message = Message::User(UserMessage {
+        details: None,
         content: UserContent::Blocks(vec![ContentBlock::Text(TextContent {
             text: prompt_text.to_owned(),
             ..Default::default()
