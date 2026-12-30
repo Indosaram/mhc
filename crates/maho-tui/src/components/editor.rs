@@ -81,6 +81,7 @@ pub struct TextChunk {
 #[derive(Debug, Clone)]
 struct WrappedLine {
     chunks: Vec<TextChunk>,
+    #[cfg_attr(not(test), allow(dead_code))]
     width: usize,
 }
 
@@ -90,6 +91,12 @@ struct CachedWrappedLine {
     width: usize,
     line_ref: String,
     content_width: usize,
+}
+
+enum PreparedWrap {
+    SingleLine,
+    Cached,
+    Owned(Vec<TextChunk>),
 }
 
 fn is_printable_ascii_text(text: &str) -> bool {
@@ -339,26 +346,51 @@ struct LayoutLine {
 }
 
 /// senpi `keywordRangesByLine`: split buffer-wide runs into per-logical-line ranges.
+///
+/// PERF-DIVERGENCE(senpi editor.ts): upstream runs an O(N*K) nested loop over every logical line
+/// and every keyword run; we perform a single O(N+K) two-pointer sweep over runs sorted by `start`
+/// (sorting only if the finder returned out-of-order runs) and cache the projected map by
+/// `(text_revision, keyword_finder)`. Output is identical for all sorted/non-overlapping runs.
 fn keyword_ranges_by_line(
     lines: &[String],
     runs: &[MentionRange],
 ) -> BTreeMap<usize, Vec<KeywordRange>> {
     let mut by_line: BTreeMap<usize, Vec<KeywordRange>> = BTreeMap::new();
-    let mut line_start = 0;
+    if runs.is_empty() || lines.is_empty() {
+        return by_line;
+    }
+
+    let sorted_owned: Vec<MentionRange>;
+    let runs: &[MentionRange] = if runs.windows(2).all(|w| w[0].start <= w[1].start) {
+        runs
+    } else {
+        let mut copy = runs.to_vec();
+        copy.sort_by_key(|run| (run.start, run.end));
+        sorted_owned = copy;
+        &sorted_owned
+    };
+
+    let mut line_start = 0usize;
+    let mut run_idx = 0usize;
     for (line, text) in lines.iter().enumerate() {
         let line_end = line_start + text.len();
-        for run in runs {
+        while run_idx < runs.len() && runs[run_idx].end <= line_start {
+            run_idx += 1;
+        }
+        let mut j = run_idx;
+        while j < runs.len() && runs[j].start < line_end {
+            let run = runs[j];
             let start = run.start.max(line_start);
             let end = run.end.min(line_end);
-            if start >= end {
-                continue;
+            if start < end {
+                by_line.entry(line).or_default().push(KeywordRange {
+                    start: start - line_start,
+                    end: end - line_start,
+                    run_start: run.start as isize - line_start as isize,
+                    run_length: run.end - run.start,
+                });
             }
-            by_line.entry(line).or_default().push(KeywordRange {
-                start: start - line_start,
-                end: end - line_start,
-                run_start: run.start as isize - line_start as isize,
-                run_length: run.end - run.start,
-            });
+            j += 1;
         }
         line_start = line_end + 1;
     }
@@ -597,10 +629,23 @@ pub struct Editor {
     snapped_from_cursor_col: Option<usize>,
     undo_stack: UndoStack<EditorSnapshot>,
     wrapped_line_cache: Vec<Option<CachedWrappedLine>>,
-    /// Buffer text the cached keyword runs were found in; `None` until the first render.
-    keyword_cache_text: Option<String>,
-    /// Buffer-wide keyword runs for `keyword_cache_text`, reused while the text is unchanged.
-    keyword_cache_runs: Vec<MentionRange>,
+    /// Monotonic revision bumped on every mutation to `self.state.lines` (or marker registries),
+    /// keying the keyword highlight cache and windowed visual-line index without re-joining text.
+    text_revision: u64,
+    /// Layout width for which `visual_line_counts` and `visual_line_prefix_sums` were built.
+    layout_cache_width: usize,
+    /// Cached visual line count per logical line at `layout_cache_width` (`0` = stale/uncomputed).
+    visual_line_counts: Vec<usize>,
+    /// Prefix sums of `visual_line_counts` (length `lines.len() + 1` when valid).
+    visual_line_prefix_sums: Vec<usize>,
+    /// Whether `visual_line_prefix_sums` is valid for `(self.state.lines, layout_cache_width)`.
+    visual_line_prefix_sums_valid: bool,
+    /// `text_revision` for which `keyword_cache_by_line` was computed; `None` until first render.
+    keyword_cache_revision: Option<u64>,
+    /// Identity of the `KeywordFinder` that produced `keyword_cache_by_line`.
+    keyword_cache_finder: Option<KeywordFinder>,
+    /// Pre-projected per-logical-line keyword ranges, reused across frames while revision matches.
+    keyword_cache_by_line: BTreeMap<usize, Vec<KeywordRange>>,
     pub on_submit: Option<SubmitCallback>,
     pub on_change: Option<ChangeCallback>,
     /// Fired whenever image markers are added, removed, pruned or renumbered, with the
@@ -662,8 +707,14 @@ impl Editor {
             snapped_from_cursor_col: None,
             undo_stack: UndoStack::new(),
             wrapped_line_cache: Vec::new(),
-            keyword_cache_text: None,
-            keyword_cache_runs: Vec::new(),
+            text_revision: 0,
+            layout_cache_width: 0,
+            visual_line_counts: Vec::new(),
+            visual_line_prefix_sums: Vec::new(),
+            visual_line_prefix_sums_valid: false,
+            keyword_cache_revision: None,
+            keyword_cache_finder: None,
+            keyword_cache_by_line: BTreeMap::new(),
             on_submit: None,
             on_change: None,
             on_image_markers_changed: None,
@@ -724,12 +775,34 @@ impl Editor {
         merged
     }
 
+    /// Record an in-place edit to a single logical line so revision-keyed caches and that line's
+    /// visual-height entry are invalidated without discarding the rest of the buffer's cache.
+    fn mark_line_mutated(&mut self, line_index: usize) {
+        self.text_revision = self.text_revision.wrapping_add(1);
+        if let Some(slot) = self.wrapped_line_cache.get_mut(line_index) {
+            *slot = None;
+        }
+        if let Some(count) = self.visual_line_counts.get_mut(line_index) {
+            *count = 0;
+        }
+        self.visual_line_prefix_sums_valid = false;
+    }
+
+    /// Record a multi-line, structural (insert/remove/splice), or whole-buffer mutation so
+    /// revision-keyed caches and visual-line prefix sums are recomputed on the next render.
+    fn mark_lines_mutated(&mut self) {
+        self.text_revision = self.text_revision.wrapping_add(1);
+        self.visual_line_counts.clear();
+        self.visual_line_prefix_sums_valid = false;
+    }
+
     fn remove_paste_marker(&mut self, id: u64) -> bool {
         let removal = self.paste_markers.remove(id, &self.get_text());
         if !removal.removed {
             return false;
         }
         self.state.lines = split_lines(&removal.text);
+        self.mark_lines_mutated();
         true
     }
 
@@ -745,6 +818,7 @@ impl Editor {
             return false;
         }
         self.state.lines = split_lines(&removal.text);
+        self.mark_lines_mutated();
         self.notify_image_markers_changed_order(&survivors);
         true
     }
@@ -840,13 +914,30 @@ impl Editor {
     }
 
     fn is_on_first_visual_line(&mut self) -> bool {
-        let visual_lines = self.build_visual_line_map(self.last_width);
-        self.find_current_visual_line(&visual_lines) == 0
+        // PERF-DIVERGENCE(senpi editor.ts): upstream builds the full N-line visual map just to
+        // test whether the cursor is on visual row 0; any logical line > 0 cannot be on row 0, so
+        // we inspect only logical line 0 in O(1).
+        if self.state.lines.is_empty() {
+            return true;
+        }
+        if self.state.cursor_line > 0 {
+            return false;
+        }
+        let vls = self.visual_lines_for_logical_line(0, self.last_width);
+        find_visual_line_at(&vls, 0, self.state.cursor_col) == 0
     }
 
     fn is_on_last_visual_line(&mut self) -> bool {
-        let visual_lines = self.build_visual_line_map(self.last_width);
-        self.find_current_visual_line(&visual_lines) == visual_lines.len().saturating_sub(1)
+        // PERF-DIVERGENCE(senpi editor.ts): upstream builds the full N-line visual map just to
+        // test whether the cursor is on the last visual row; any logical line before the final
+        // logical line cannot be on the last visual row, so we inspect only the final line in O(1).
+        let last_logical = self.state.lines.len().saturating_sub(1);
+        if self.state.cursor_line < last_logical {
+            return false;
+        }
+        let vls = self.visual_lines_for_logical_line(last_logical, self.last_width);
+        find_visual_line_at(&vls, last_logical, self.state.cursor_col)
+            == vls.len().saturating_sub(1)
     }
 
     fn navigate_history(&mut self, direction: i64) {
@@ -871,6 +962,7 @@ impl Editor {
             let draft = self.history_draft.take();
             if let Some(draft) = draft {
                 self.state = draft;
+                self.mark_lines_mutated();
                 self.preferred_visual_col = None;
                 self.snapped_from_cursor_col = None;
                 self.scroll_offset = 0;
@@ -906,6 +998,7 @@ impl Editor {
         } else {
             lines
         };
+        self.mark_lines_mutated();
         self.state.cursor_line = match cursor_placement {
             CursorPlacement::Start => 0,
             CursorPlacement::End => self.state.lines.len().saturating_sub(1),
@@ -935,6 +1028,16 @@ impl Editor {
             && cached.line_ref == line
             && cached.content_width == content_width
         {
+            if cached.width <= content_width && cached.chunks.is_empty() {
+                return WrappedLine {
+                    chunks: vec![TextChunk {
+                        text: line.clone(),
+                        start_index: 0,
+                        end_index: line.len(),
+                    }],
+                    width: cached.width,
+                };
+            }
             return WrappedLine {
                 chunks: cached.chunks.clone(),
                 width: cached.width,
@@ -982,6 +1085,414 @@ impl Editor {
         WrappedLine { chunks, width }
     }
 
+    /// Return the visual line count for logical line `line_index` at `content_width`, populating
+    /// `wrapped_line_cache` lazily without cloning non-wrapping ASCII lines or cached chunk vecs.
+    fn compute_logical_line_visual_count(
+        &mut self,
+        line_index: usize,
+        content_width: usize,
+    ) -> usize {
+        let Some(line) = self.state.lines.get(line_index) else {
+            return 1;
+        };
+        if line.is_empty() || (is_printable_ascii_text(line) && line.len() <= content_width) {
+            return 1;
+        }
+        if let Some(Some(cached)) = self.wrapped_line_cache.get(line_index)
+            && cached.content_width == content_width
+            && cached.line_ref == *line
+        {
+            return if cached.width <= content_width {
+                1
+            } else {
+                cached.chunks.len()
+            };
+        }
+
+        let width = if is_printable_ascii_text(line) {
+            line.len()
+        } else {
+            visible_width(line)
+        };
+        if width <= content_width {
+            if !contains_marker_prefix(line) {
+                let wrapped = CachedWrappedLine {
+                    chunks: Vec::new(),
+                    width,
+                    line_ref: line.clone(),
+                    content_width,
+                };
+                if self.wrapped_line_cache.len() <= line_index {
+                    self.wrapped_line_cache.resize(line_index + 1, None);
+                }
+                self.wrapped_line_cache[line_index] = Some(wrapped);
+            }
+            return 1;
+        }
+        if contains_marker_prefix(line) {
+            let line_owned = line.clone();
+            let segments = self.segment(&line_owned, SegmentMode::Grapheme);
+            let chunks = word_wrap_line(&line_owned, content_width, Some(&segments));
+            return chunks.len();
+        }
+        let chunks = word_wrap_line(line, content_width, None);
+        let count = chunks.len();
+        let wrapped = CachedWrappedLine {
+            chunks,
+            width,
+            line_ref: line.clone(),
+            content_width,
+        };
+        if self.wrapped_line_cache.len() <= line_index {
+            self.wrapped_line_cache.resize(line_index + 1, None);
+        }
+        self.wrapped_line_cache[line_index] = Some(wrapped);
+        count
+    }
+
+    /// Ensure `visual_line_counts` and `visual_line_prefix_sums` are valid for `content_width`.
+    ///
+    /// PERF-DIVERGENCE(senpi editor.ts): upstream runs `layoutText(layoutWidth)` across all N
+    /// logical lines on every frame, cloning every line and chunk vector before slicing the
+    /// visible viewport; we cache per-logical-line visual counts and prefix sums invalidated
+    /// lazily on edit or width change, then materialize only the visible window.
+    fn ensure_visual_line_index(&mut self, content_width: usize) {
+        if self.layout_cache_width != content_width {
+            self.wrapped_line_cache.clear();
+            self.visual_line_counts.clear();
+            self.visual_line_prefix_sums.clear();
+            self.layout_cache_width = content_width;
+            self.visual_line_prefix_sums_valid = false;
+        }
+
+        let num_lines = self.state.lines.len();
+        if self.visual_line_prefix_sums_valid
+            && self.visual_line_prefix_sums.len() == num_lines + 1
+            && self.visual_line_counts.len() == num_lines
+        {
+            return;
+        }
+
+        if self.wrapped_line_cache.len() > num_lines {
+            self.wrapped_line_cache.truncate(num_lines);
+        }
+        self.visual_line_counts.resize(num_lines, 0);
+        self.visual_line_prefix_sums.clear();
+        self.visual_line_prefix_sums.reserve(num_lines + 1);
+        let mut running = 0usize;
+        self.visual_line_prefix_sums.push(0);
+        for i in 0..num_lines {
+            let count = if self.visual_line_counts[i] != 0 {
+                self.visual_line_counts[i]
+            } else {
+                let c = self.compute_logical_line_visual_count(i, content_width);
+                self.visual_line_counts[i] = c;
+                c
+            };
+            running += count;
+            self.visual_line_prefix_sums.push(running);
+        }
+        self.visual_line_prefix_sums_valid = true;
+    }
+
+    /// Ensure `wrapped_line_cache[line_index]` holds the wrapped chunks for a non-marker line
+    /// that wraps at `content_width`. Returns `None` when the line does not wrap (`width <= content_width`),
+    /// or `Some(owned_chunks)` ONLY for marker lines (which are not cached in `wrapped_line_cache`);
+    /// for cached wrapped lines, callers borrow `&self.wrapped_line_cache[line_index]` directly.
+    fn prepare_wrapped_chunks(&mut self, line_index: usize, content_width: usize) -> PreparedWrap {
+        let Some(line) = self.state.lines.get(line_index) else {
+            return PreparedWrap::SingleLine;
+        };
+        if line.is_empty() || (is_printable_ascii_text(line) && line.len() <= content_width) {
+            return PreparedWrap::SingleLine;
+        }
+        if let Some(Some(cached)) = self.wrapped_line_cache.get(line_index)
+            && cached.content_width == content_width
+            && cached.line_ref == *line
+        {
+            return if cached.width <= content_width {
+                PreparedWrap::SingleLine
+            } else {
+                PreparedWrap::Cached
+            };
+        }
+        let width = if is_printable_ascii_text(line) {
+            line.len()
+        } else {
+            visible_width(line)
+        };
+        if width <= content_width {
+            if !contains_marker_prefix(line) {
+                let wrapped = CachedWrappedLine {
+                    chunks: Vec::new(),
+                    width,
+                    line_ref: line.clone(),
+                    content_width,
+                };
+                if self.wrapped_line_cache.len() <= line_index {
+                    self.wrapped_line_cache.resize(line_index + 1, None);
+                }
+                self.wrapped_line_cache[line_index] = Some(wrapped);
+            }
+            return PreparedWrap::SingleLine;
+        }
+        if contains_marker_prefix(line) {
+            let line_owned = line.clone();
+            let segments = self.segment(&line_owned, SegmentMode::Grapheme);
+            let chunks = word_wrap_line(&line_owned, content_width, Some(&segments));
+            return PreparedWrap::Owned(chunks);
+        }
+        let chunks = word_wrap_line(line, content_width, None);
+        let wrapped = CachedWrappedLine {
+            chunks,
+            width,
+            line_ref: line.clone(),
+            content_width,
+        };
+        if self.wrapped_line_cache.len() <= line_index {
+            self.wrapped_line_cache.resize(line_index + 1, None);
+        }
+        self.wrapped_line_cache[line_index] = Some(wrapped);
+        PreparedWrap::Cached
+    }
+
+    /// Compute the global visual row index of the cursor in O(1) using `visual_line_prefix_sums`
+    /// and only the cursor's logical line.
+    fn cursor_visual_line_index(&mut self, content_width: usize) -> usize {
+        let cursor_logical = self.state.cursor_line;
+        if cursor_logical >= self.state.lines.len() {
+            return 0;
+        }
+        let base = self.visual_line_prefix_sums[cursor_logical];
+        let cursor_pos = self.state.cursor_col;
+        match self.prepare_wrapped_chunks(cursor_logical, content_width) {
+            PreparedWrap::SingleLine => base,
+            PreparedWrap::Cached => {
+                let chunks = self.wrapped_line_cache[cursor_logical]
+                    .as_ref()
+                    .map(|c| c.chunks.as_slice())
+                    .unwrap_or(&[]);
+                for (chunk_index, chunk) in chunks.iter().enumerate() {
+                    let is_last_chunk = chunk_index == chunks.len().saturating_sub(1);
+                    let has_cursor = if is_last_chunk {
+                        cursor_pos >= chunk.start_index
+                    } else {
+                        cursor_pos >= chunk.start_index && cursor_pos < chunk.end_index
+                    };
+                    if has_cursor {
+                        return base + chunk_index;
+                    }
+                }
+                0
+            }
+            PreparedWrap::Owned(chunks) => {
+                for (chunk_index, chunk) in chunks.iter().enumerate() {
+                    let is_last_chunk = chunk_index == chunks.len().saturating_sub(1);
+                    let has_cursor = if is_last_chunk {
+                        cursor_pos >= chunk.start_index
+                    } else {
+                        cursor_pos >= chunk.start_index && cursor_pos < chunk.end_index
+                    };
+                    if has_cursor {
+                        return base + chunk_index;
+                    }
+                }
+                0
+            }
+        }
+    }
+
+    /// Materialize ONLY the visible `[window_start..window_end)` slice of `LayoutLine`s,
+    /// borrowing `&self.state.lines[i]` and `&cached.chunks` without touching off-screen lines.
+    fn layout_window(
+        &mut self,
+        content_width: usize,
+        window_start: usize,
+        window_end: usize,
+    ) -> Vec<LayoutLine> {
+        if window_start >= window_end {
+            return Vec::new();
+        }
+        let mut visible = Vec::with_capacity(window_end - window_start);
+        let num_lines = self.state.lines.len();
+        let start_logical = self
+            .visual_line_prefix_sums
+            .partition_point(|&s| s <= window_start)
+            .saturating_sub(1)
+            .min(num_lines);
+
+        for i in start_logical..num_lines {
+            let line_visual_start = self.visual_line_prefix_sums[i];
+            if line_visual_start >= window_end {
+                break;
+            }
+            let is_current_line = i == self.state.cursor_line;
+            let cursor_pos = self.state.cursor_col;
+
+            match self.prepare_wrapped_chunks(i, content_width) {
+                PreparedWrap::SingleLine => {
+                    if line_visual_start >= window_start {
+                        let text = self.state.lines[i].clone();
+                        if is_current_line {
+                            visible.push(LayoutLine {
+                                text,
+                                has_cursor: true,
+                                cursor_pos: Some(cursor_pos),
+                                logical_line: i,
+                                start_index: 0,
+                            });
+                        } else {
+                            visible.push(LayoutLine {
+                                text,
+                                has_cursor: false,
+                                cursor_pos: None,
+                                logical_line: i,
+                                start_index: 0,
+                            });
+                        }
+                    }
+                }
+                PreparedWrap::Cached => {
+                    let chunks = self.wrapped_line_cache[i]
+                        .as_ref()
+                        .map(|c| c.chunks.as_slice())
+                        .unwrap_or(&[]);
+                    Self::push_visible_chunks(
+                        &mut visible,
+                        i,
+                        line_visual_start,
+                        window_start,
+                        window_end,
+                        is_current_line,
+                        cursor_pos,
+                        chunks,
+                    );
+                }
+                PreparedWrap::Owned(chunks) => {
+                    Self::push_visible_chunks(
+                        &mut visible,
+                        i,
+                        line_visual_start,
+                        window_start,
+                        window_end,
+                        is_current_line,
+                        cursor_pos,
+                        &chunks,
+                    );
+                }
+            }
+        }
+        visible
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_visible_chunks(
+        visible: &mut Vec<LayoutLine>,
+        logical_line: usize,
+        line_visual_start: usize,
+        window_start: usize,
+        window_end: usize,
+        is_current_line: bool,
+        cursor_pos: usize,
+        chunks: &[TextChunk],
+    ) {
+        let last_chunk_idx = chunks.len().saturating_sub(1);
+        let first_needed = window_start.saturating_sub(line_visual_start);
+        let last_needed = (window_end.saturating_sub(line_visual_start)).min(chunks.len());
+        for (chunk_index, chunk) in chunks
+            .iter()
+            .enumerate()
+            .take(last_needed)
+            .skip(first_needed)
+        {
+            let is_last_chunk = chunk_index == last_chunk_idx;
+            let mut has_cursor_in_chunk = false;
+            let mut adjusted_cursor_pos = 0usize;
+
+            if is_current_line {
+                if is_last_chunk {
+                    has_cursor_in_chunk = cursor_pos >= chunk.start_index;
+                    adjusted_cursor_pos = cursor_pos.saturating_sub(chunk.start_index);
+                } else {
+                    has_cursor_in_chunk =
+                        cursor_pos >= chunk.start_index && cursor_pos < chunk.end_index;
+                    if has_cursor_in_chunk {
+                        adjusted_cursor_pos = cursor_pos - chunk.start_index;
+                        if adjusted_cursor_pos > chunk.text.len() {
+                            adjusted_cursor_pos = chunk.text.len();
+                        }
+                    }
+                }
+            }
+
+            if has_cursor_in_chunk {
+                visible.push(LayoutLine {
+                    text: chunk.text.clone(),
+                    has_cursor: true,
+                    cursor_pos: Some(adjusted_cursor_pos),
+                    logical_line,
+                    start_index: chunk.start_index,
+                });
+            } else {
+                visible.push(LayoutLine {
+                    text: chunk.text.clone(),
+                    has_cursor: false,
+                    cursor_pos: None,
+                    logical_line,
+                    start_index: chunk.start_index,
+                });
+            }
+        }
+    }
+
+    /// Return the `VisualLine` segments for a single logical line in O(1) without touching the
+    /// rest of the buffer.
+    fn visual_lines_for_logical_line(
+        &mut self,
+        line_index: usize,
+        width: usize,
+    ) -> Vec<VisualLine> {
+        let Some(line) = self.state.lines.get(line_index) else {
+            return Vec::new();
+        };
+        if line.is_empty() {
+            return vec![VisualLine {
+                logical_line: line_index,
+                start_col: 0,
+                length: 0,
+            }];
+        }
+        let line_len = line.len();
+        match self.prepare_wrapped_chunks(line_index, width) {
+            PreparedWrap::SingleLine => vec![VisualLine {
+                logical_line: line_index,
+                start_col: 0,
+                length: line_len,
+            }],
+            PreparedWrap::Cached => self.wrapped_line_cache[line_index]
+                .as_ref()
+                .map(|c| {
+                    c.chunks
+                        .iter()
+                        .map(|chunk| VisualLine {
+                            logical_line: line_index,
+                            start_col: chunk.start_index,
+                            length: chunk.end_index - chunk.start_index,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            PreparedWrap::Owned(chunks) => chunks
+                .iter()
+                .map(|chunk| VisualLine {
+                    logical_line: line_index,
+                    start_col: chunk.start_index,
+                    length: chunk.end_index - chunk.start_index,
+                })
+                .collect(),
+        }
+    }
+
     pub fn render_top_border(&self, width: usize, hidden_line_count: usize) -> String {
         let border = if hidden_line_count > 0 {
             create_scroll_border("↑", hidden_line_count, width)
@@ -1010,30 +1521,52 @@ impl Editor {
 
         self.last_width = layout_width;
 
-        let layout_lines = self.layout_text(layout_width);
-
         let terminal_rows = self.tui.terminal_rows();
         let max_visible_lines = ((terminal_rows as f64 * 0.3).floor() as usize).max(5);
 
-        let cursor_line_index = layout_lines
-            .iter()
-            .position(|line| line.has_cursor)
-            .unwrap_or(0);
+        let is_empty_buffer = self.state.lines.is_empty()
+            || (self.state.lines.len() == 1 && self.state.lines[0].is_empty());
 
-        if cursor_line_index < self.scroll_offset {
-            self.scroll_offset = cursor_line_index;
-        } else if cursor_line_index >= self.scroll_offset + max_visible_lines {
-            self.scroll_offset = cursor_line_index - max_visible_lines + 1;
-        }
-
-        let max_scroll_offset = layout_lines.len().saturating_sub(max_visible_lines);
-        self.scroll_offset = self.scroll_offset.min(max_scroll_offset);
-
-        let end = (self.scroll_offset + max_visible_lines).min(layout_lines.len());
-        let visible_lines: Vec<LayoutLine> = if self.scroll_offset <= end {
-            layout_lines[self.scroll_offset..end].to_vec()
+        let (total_visual_lines, visible_lines): (usize, Vec<LayoutLine>) = if is_empty_buffer {
+            self.wrapped_line_cache.truncate(self.state.lines.len());
+            let cursor_line_index = 0usize;
+            if cursor_line_index < self.scroll_offset {
+                self.scroll_offset = cursor_line_index;
+            } else if cursor_line_index >= self.scroll_offset + max_visible_lines {
+                self.scroll_offset = cursor_line_index - max_visible_lines + 1;
+            }
+            let max_scroll_offset = 1usize.saturating_sub(max_visible_lines);
+            self.scroll_offset = self.scroll_offset.min(max_scroll_offset);
+            let end = (self.scroll_offset + max_visible_lines).min(1);
+            let visible = if self.scroll_offset < end {
+                vec![LayoutLine {
+                    text: String::new(),
+                    has_cursor: true,
+                    cursor_pos: Some(0),
+                    logical_line: 0,
+                    start_index: 0,
+                }]
+            } else {
+                Vec::new()
+            };
+            (1, visible)
         } else {
-            Vec::new()
+            self.ensure_visual_line_index(layout_width);
+            let total_visual_lines = *self.visual_line_prefix_sums.last().unwrap_or(&0);
+            let cursor_line_index = self.cursor_visual_line_index(layout_width);
+
+            if cursor_line_index < self.scroll_offset {
+                self.scroll_offset = cursor_line_index;
+            } else if cursor_line_index >= self.scroll_offset + max_visible_lines {
+                self.scroll_offset = cursor_line_index - max_visible_lines + 1;
+            }
+
+            let max_scroll_offset = total_visual_lines.saturating_sub(max_visible_lines);
+            self.scroll_offset = self.scroll_offset.min(max_scroll_offset);
+
+            let end = (self.scroll_offset + max_visible_lines).min(total_visual_lines);
+            let visible = self.layout_window(layout_width, self.scroll_offset, end);
+            (total_visual_lines, visible)
         };
         self.rendered_visible_line_count = visible_lines.len();
 
@@ -1050,22 +1583,28 @@ impl Editor {
         let mention_style = self.theme.mention.clone();
 
         let keyword_highlight = self.theme.keyword_highlight.clone();
-        let keyword_runs: Vec<MentionRange> = match keyword_highlight.as_ref() {
-            Some(highlight) => {
+        // PERF-DIVERGENCE(senpi editor.ts): upstream joins `self.state.lines` every frame to
+        // compare against `keyword_cache_text` and re-projects `keywordRangesByLine` in O(N*K)
+        // even on cache hits. We key the pre-projected per-line keyword map by
+        // `(text_revision, keyword_finder)` so unchanged frames do O(1) cache lookup with zero
+        // allocations.
+        let has_keyword_highlight = if let Some(highlight) = keyword_highlight.as_ref() {
+            let cache_hit = self.keyword_cache_revision == Some(self.text_revision)
+                && self
+                    .keyword_cache_finder
+                    .as_ref()
+                    .is_some_and(|cached| Rc::ptr_eq(cached, &highlight.find));
+            if !cache_hit {
                 let joined = self.state.lines.join("\n");
-                // The border animation repaints the editor on every breath step with the same text;
-                // scanning the whole buffer again per frame is pure waste, so reuse the previous
-                // result until the text actually changes.
-                if self.keyword_cache_text.as_deref() != Some(joined.as_str()) {
-                    self.keyword_cache_runs = (highlight.find)(&joined);
-                    self.keyword_cache_text = Some(joined);
-                }
-                self.keyword_cache_runs.clone()
+                let runs = (highlight.find)(&joined);
+                self.keyword_cache_by_line = keyword_ranges_by_line(&self.state.lines, &runs);
+                self.keyword_cache_revision = Some(self.text_revision);
+                self.keyword_cache_finder = Some(highlight.find.clone());
             }
-            None => Vec::new(),
+            true
+        } else {
+            false
         };
-        let keyword_ranges_by_line: BTreeMap<usize, Vec<KeywordRange>> =
-            keyword_ranges_by_line(&self.state.lines, &keyword_runs);
 
         for layout_line in &visible_lines {
             let mut line_visible_width = visible_width(&layout_line.text);
@@ -1114,20 +1653,24 @@ impl Editor {
             let mention_style_ref: Rc<dyn Fn(&str) -> String> = mention_style
                 .clone()
                 .unwrap_or_else(|| Rc::new(|text: &str| text.to_string()));
-            let keyword_ranges: Vec<KeywordRange> = keyword_ranges_by_line
-                .get(&layout_line.logical_line)
-                .map(|ranges| {
-                    ranges
-                        .iter()
-                        .map(|range| KeywordRange {
-                            start: range.start.saturating_sub(layout_line.start_index),
-                            end: range.end.saturating_sub(layout_line.start_index),
-                            run_start: range.run_start - layout_line.start_index as isize,
-                            run_length: range.run_length,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let keyword_ranges: Vec<KeywordRange> = if has_keyword_highlight {
+                self.keyword_cache_by_line
+                    .get(&layout_line.logical_line)
+                    .map(|ranges| {
+                        ranges
+                            .iter()
+                            .map(|range| KeywordRange {
+                                start: range.start.saturating_sub(layout_line.start_index),
+                                end: range.end.saturating_sub(layout_line.start_index),
+                                run_start: range.run_start - layout_line.start_index as isize,
+                                run_length: range.run_length,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let rendered = render_editor_line(EditorLineRenderInput {
                 keywords: &keyword_ranges,
                 keyword_style: keyword_highlight
@@ -1158,9 +1701,8 @@ impl Editor {
             ));
         }
 
-        let lines_below = layout_lines
-            .len()
-            .saturating_sub(self.scroll_offset + visible_lines.len());
+        let lines_below =
+            total_visual_lines.saturating_sub(self.scroll_offset + visible_lines.len());
         result.push(self.render_bottom_border(width, lines_below));
 
         self.rendered_autocomplete_height = 0;
@@ -1279,6 +1821,7 @@ impl Editor {
         })
     }
 
+    #[cfg(test)]
     fn layout_text(&mut self, content_width: usize) -> Vec<LayoutLine> {
         let mut layout_lines: Vec<LayoutLine> = Vec::new();
 
@@ -1421,6 +1964,7 @@ impl Editor {
     pub fn set_paste_state(&mut self, state: &EditorPasteState) {
         let text = self.get_text();
         self.paste_markers.install(state, &text);
+        self.mark_lines_mutated();
     }
 
     /// Snapshot the image-marker registry (ids only, never image payloads).
@@ -1432,6 +1976,7 @@ impl Editor {
     pub fn set_image_marker_state(&mut self, state: &EditorImageState) {
         let text = self.get_text();
         self.image_markers.install(state, &text);
+        self.mark_lines_mutated();
     }
 
     /// Insert the next canonical `[Image #N]` marker at the cursor and return its id.
@@ -1489,6 +2034,7 @@ impl Editor {
             delta += format_image_marker(*new_id).len() as i64 - whole.as_str().len() as i64;
         }
         self.state.lines = split_lines(&canonicalization.text);
+        self.mark_lines_mutated();
         let new_col = (cursor_col as i64 + delta).max(0) as usize;
         self.set_cursor_col(new_col);
     }
@@ -1531,6 +2077,7 @@ impl Editor {
         if inserted_lines.len() == 1 {
             self.state.lines[self.state.cursor_line] =
                 format!("{before_cursor}{normalized}{after_cursor}");
+            self.mark_line_mutated(self.state.cursor_line);
             self.set_cursor_col(self.state.cursor_col + normalized.len());
         } else {
             let mut lines: Vec<String> = Vec::new();
@@ -1552,6 +2099,7 @@ impl Editor {
             );
 
             self.state.lines = lines;
+            self.mark_lines_mutated();
             self.state.cursor_line += inserted_lines.len() - 1;
             let last_len = inserted_lines.last().map(String::len).unwrap_or(0);
             self.set_cursor_col(last_len);
@@ -1582,6 +2130,7 @@ impl Editor {
         let after = line.get(cursor_col..).unwrap_or("").to_string();
 
         self.state.lines[self.state.cursor_line] = format!("{before}{character}{after}");
+        self.mark_line_mutated(self.state.cursor_line);
         self.set_cursor_col(self.state.cursor_col + character.len());
 
         self.notify_change();
@@ -1718,6 +2267,7 @@ impl Editor {
 
         self.state.lines[self.state.cursor_line] = before;
         self.state.lines.insert(self.state.cursor_line + 1, after);
+        self.mark_lines_mutated();
 
         self.state.cursor_line += 1;
         self.set_cursor_col(0);
@@ -1762,6 +2312,7 @@ impl Editor {
             .to_string();
 
         self.state = EditorState::default();
+        self.mark_lines_mutated();
         self.paste_markers.clear();
         self.image_markers.clear();
         self.exit_history_browsing();
@@ -1819,6 +2370,7 @@ impl Editor {
                     .unwrap_or("")
                     .to_string();
                 self.state.lines[self.state.cursor_line] = format!("{before}{after}");
+                self.mark_line_mutated(self.state.cursor_line);
                 self.set_cursor_col(self.state.cursor_col.saturating_sub(grapheme_length));
             }
         } else if self.state.cursor_line > 0 {
@@ -1839,6 +2391,7 @@ impl Editor {
 
             self.state.lines[self.state.cursor_line - 1] = format!("{previous_line}{current_line}");
             self.state.lines.remove(self.state.cursor_line);
+            self.mark_lines_mutated();
 
             self.state.cursor_line -= 1;
             self.set_cursor_col(previous_line.len());
@@ -1934,6 +2487,13 @@ impl Editor {
             .cloned()
             .unwrap_or_default();
         self.state.cursor_col = target_col.min(logical_line.len());
+
+        // PERF-DIVERGENCE(senpi editor.ts): printable ASCII lines without marker prefixes have
+        // exclusively 1-byte graphemes, so the multi-byte/atomic-marker snap loop cannot match.
+        if !contains_marker_prefix(&logical_line) && is_printable_ascii_text(&logical_line) {
+            self.snapped_from_cursor_col = None;
+            return;
+        }
 
         let segments = self.segment(&logical_line, SegmentMode::Grapheme);
         for segment in segments {
@@ -2042,6 +2602,7 @@ impl Editor {
                 .get(self.state.cursor_col.min(current_line.len())..)
                 .unwrap_or("")
                 .to_string();
+            self.mark_line_mutated(self.state.cursor_line);
             self.set_cursor_col(0);
         } else if self.state.cursor_line > 0 {
             self.push_undo_snapshot();
@@ -2058,6 +2619,7 @@ impl Editor {
                 .unwrap_or_default();
             self.state.lines[self.state.cursor_line - 1] = format!("{previous_line}{current_line}");
             self.state.lines.remove(self.state.cursor_line);
+            self.mark_lines_mutated();
             self.state.cursor_line -= 1;
             self.set_cursor_col(previous_line.len());
         }
@@ -2090,6 +2652,7 @@ impl Editor {
                 .get(..self.state.cursor_col)
                 .unwrap_or("")
                 .to_string();
+            self.mark_line_mutated(self.state.cursor_line);
         } else if self.state.cursor_line < self.state.lines.len().saturating_sub(1) {
             self.push_undo_snapshot();
 
@@ -2105,6 +2668,7 @@ impl Editor {
                 .unwrap_or_default();
             self.state.lines[self.state.cursor_line] = format!("{current_line}{next_line}");
             self.state.lines.remove(self.state.cursor_line + 1);
+            self.mark_lines_mutated();
         }
 
         self.notify_change();
@@ -2137,6 +2701,7 @@ impl Editor {
                 self.state.lines[self.state.cursor_line - 1] =
                     format!("{previous_line}{current_line}");
                 self.state.lines.remove(self.state.cursor_line);
+                self.mark_lines_mutated();
                 self.state.cursor_line -= 1;
                 self.set_cursor_col(previous_line.len());
             }
@@ -2163,6 +2728,7 @@ impl Editor {
                 current_line.get(..delete_from).unwrap_or(""),
                 current_line.get(cursor_col..).unwrap_or("")
             );
+            self.mark_line_mutated(self.state.cursor_line);
             self.set_cursor_col(delete_from);
         }
 
@@ -2195,6 +2761,7 @@ impl Editor {
                     .unwrap_or_default();
                 self.state.lines[self.state.cursor_line] = format!("{current_line}{next_line}");
                 self.state.lines.remove(self.state.cursor_line + 1);
+                self.mark_lines_mutated();
             }
         } else {
             self.push_undo_snapshot();
@@ -2219,6 +2786,7 @@ impl Editor {
                 current_line.get(..cursor_col).unwrap_or(""),
                 current_line.get(delete_to..).unwrap_or("")
             );
+            self.mark_line_mutated(self.state.cursor_line);
         }
 
         self.notify_change();
@@ -2267,6 +2835,7 @@ impl Editor {
                 .unwrap_or("")
                 .to_string();
             self.state.lines[self.state.cursor_line] = format!("{before}{after}");
+            self.mark_line_mutated(self.state.cursor_line);
         } else if self.state.cursor_line < self.state.lines.len().saturating_sub(1) {
             self.push_undo_snapshot();
 
@@ -2278,6 +2847,7 @@ impl Editor {
                 .unwrap_or_default();
             self.state.lines[self.state.cursor_line] = format!("{current_line}{next_line}");
             self.state.lines.remove(self.state.cursor_line + 1);
+            self.mark_lines_mutated();
         }
 
         self.notify_change();
@@ -2345,18 +2915,65 @@ impl Editor {
 
     fn move_cursor(&mut self, delta_line: i64, delta_col: i64) {
         self.last_action = None;
-        let visual_lines = self.build_visual_line_map(self.last_width);
-        let current_visual_line = self.find_current_visual_line(&visual_lines);
 
+        // PERF-DIVERGENCE(senpi editor.ts): upstream unconditionally calls
+        // `buildVisualLineMap(this.lastWidth)` over all N logical lines on every cursor key
+        // (including Left/Right where `delta_line == 0`). We skip visual-line construction when
+        // `delta_line == 0` (resolving only `cursor_line` in the end-of-buffer edge case) and for
+        // `delta_line != 0` build a small local window of only the 1–2 adjacent logical lines.
         if delta_line != 0 {
-            let target_visual_line = current_visual_line as i64 + delta_line;
+            let width = self.last_width;
+            let cursor_logical = self.state.cursor_line;
+            let cur_vls = self.visual_lines_for_logical_line(cursor_logical, width);
+            let local_cur_idx =
+                find_visual_line_at(&cur_vls, cursor_logical, self.state.cursor_col);
 
-            if target_visual_line >= 0 && (target_visual_line as usize) < visual_lines.len() {
-                self.move_to_visual_line(
-                    &visual_lines,
-                    current_visual_line,
-                    target_visual_line as usize,
-                );
+            if delta_line > 0 {
+                let steps = delta_line as usize;
+                let mut local_vls = cur_vls;
+                let local_target = local_cur_idx + steps;
+                let mut next_logical = cursor_logical + 1;
+                while local_vls.len() <= local_target && next_logical < self.state.lines.len() {
+                    let next_vls = self.visual_lines_for_logical_line(next_logical, width);
+                    local_vls.extend(next_vls);
+                    next_logical += 1;
+                }
+                // Append one extra logical line if available so `move_to_visual_line` can check
+                // `is_last_target_segment` and skip past multi-byte continuation wraps cleanly.
+                if next_logical < self.state.lines.len() {
+                    let extra_vls = self.visual_lines_for_logical_line(next_logical, width);
+                    local_vls.extend(extra_vls);
+                }
+                if local_target < local_vls.len() {
+                    self.move_to_visual_line(&local_vls, local_cur_idx, local_target);
+                }
+            } else {
+                let steps = (-delta_line) as usize;
+                if steps <= local_cur_idx {
+                    let local_target = local_cur_idx - steps;
+                    self.move_to_visual_line(&cur_vls, local_cur_idx, local_target);
+                } else {
+                    let needed = steps - local_cur_idx;
+                    let mut above_groups: Vec<Vec<VisualLine>> = Vec::new();
+                    let mut collected = 0usize;
+                    let mut prev_logical = cursor_logical;
+                    while collected < needed && prev_logical > 0 {
+                        prev_logical -= 1;
+                        let prev_vls = self.visual_lines_for_logical_line(prev_logical, width);
+                        collected += prev_vls.len();
+                        above_groups.push(prev_vls);
+                    }
+                    let mut local_vls = Vec::with_capacity(collected + cur_vls.len());
+                    for group in above_groups.into_iter().rev() {
+                        local_vls.extend(group);
+                    }
+                    local_vls.extend(cur_vls);
+                    let local_cur = collected + local_cur_idx;
+                    if steps <= local_cur {
+                        let local_target = local_cur - steps;
+                        self.move_to_visual_line(&local_vls, local_cur, local_target);
+                    }
+                }
             }
         }
 
@@ -2370,32 +2987,55 @@ impl Editor {
 
             if delta_col > 0 {
                 if self.state.cursor_col < current_line.len() {
-                    let after_cursor = current_line
-                        .get(self.state.cursor_col..)
-                        .unwrap_or("")
-                        .to_string();
-                    let segments = self.segment(&after_cursor, SegmentMode::Grapheme);
-                    let first = segments.first();
-                    self.set_cursor_col(
-                        self.state.cursor_col
-                            + first.map(|segment| segment.segment.len()).unwrap_or(1),
-                    );
+                    let step = if !contains_marker_prefix(&current_line)
+                        && is_printable_ascii_text(&current_line)
+                    {
+                        1
+                    } else {
+                        let after_cursor = current_line
+                            .get(self.state.cursor_col..)
+                            .unwrap_or("")
+                            .to_string();
+                        let segments = self.segment(&after_cursor, SegmentMode::Grapheme);
+                        segments
+                            .first()
+                            .map(|segment| segment.segment.len())
+                            .unwrap_or(1)
+                    };
+                    self.set_cursor_col(self.state.cursor_col + step);
                 } else if self.state.cursor_line < self.state.lines.len().saturating_sub(1) {
                     self.state.cursor_line += 1;
                     self.set_cursor_col(0);
-                } else if let Some(current_vl) = visual_lines.get(current_visual_line) {
-                    self.preferred_visual_col = Some(self.state.cursor_col - current_vl.start_col);
+                } else {
+                    let cur_vls =
+                        self.visual_lines_for_logical_line(self.state.cursor_line, self.last_width);
+                    let idx = find_visual_line_at(
+                        &cur_vls,
+                        self.state.cursor_line,
+                        self.state.cursor_col,
+                    );
+                    if let Some(current_vl) = cur_vls.get(idx) {
+                        self.preferred_visual_col =
+                            Some(self.state.cursor_col - current_vl.start_col);
+                    }
                 }
             } else if self.state.cursor_col > 0 {
-                let before_cursor = current_line
-                    .get(..self.state.cursor_col)
-                    .unwrap_or("")
-                    .to_string();
-                let segments = self.segment(&before_cursor, SegmentMode::Grapheme);
-                let last = segments.last();
-                self.set_cursor_col(
-                    self.state.cursor_col - last.map(|segment| segment.segment.len()).unwrap_or(1),
-                );
+                let step = if !contains_marker_prefix(&current_line)
+                    && is_printable_ascii_text(&current_line)
+                {
+                    1
+                } else {
+                    let before_cursor = current_line
+                        .get(..self.state.cursor_col)
+                        .unwrap_or("")
+                        .to_string();
+                    let segments = self.segment(&before_cursor, SegmentMode::Grapheme);
+                    segments
+                        .last()
+                        .map(|segment| segment.segment.len())
+                        .unwrap_or(1)
+                };
+                self.set_cursor_col(self.state.cursor_col - step);
             } else if self.state.cursor_line > 0 {
                 self.state.cursor_line -= 1;
                 let prev_line = self
@@ -2541,6 +3181,7 @@ impl Editor {
             let before = current_line.get(..cursor_col).unwrap_or("").to_string();
             let after = current_line.get(cursor_col..).unwrap_or("").to_string();
             self.state.lines[self.state.cursor_line] = format!("{before}{text}{after}");
+            self.mark_line_mutated(self.state.cursor_line);
             self.set_cursor_col(self.state.cursor_col + text.len());
         } else {
             let current_line = self
@@ -2571,6 +3212,7 @@ impl Editor {
                 last_line_index,
                 format!("{}{after}", lines[lines.len() - 1]),
             );
+            self.mark_lines_mutated();
 
             self.state.cursor_line = last_line_index;
             self.set_cursor_col(lines[lines.len() - 1].len());
@@ -2603,6 +3245,7 @@ impl Editor {
                 .unwrap_or("")
                 .to_string();
             self.state.lines[self.state.cursor_line] = format!("{before}{after}");
+            self.mark_line_mutated(self.state.cursor_line);
             self.set_cursor_col(self.state.cursor_col.saturating_sub(delete_len));
         } else {
             let start_line = self.state.cursor_line.saturating_sub(yank_lines.len() - 1);
@@ -2646,6 +3289,7 @@ impl Editor {
                 start_line..start_line + yank_lines.len(),
                 std::iter::once(format!("{before_yank}{after_cursor}")),
             );
+            self.mark_lines_mutated();
 
             self.state.cursor_line = start_line;
             self.set_cursor_col(start_col);
@@ -2675,6 +3319,7 @@ impl Editor {
         self.state = snapshot.state.clone();
         self.paste_markers.restore(&snapshot.paste_state);
         self.image_markers.restore(&snapshot.image_state);
+        self.mark_lines_mutated();
         if let Some(attachment_state) = &snapshot.attachment_state
             && let Some(callback) = self.restore_attachment_state.as_mut()
         {
@@ -2849,6 +3494,7 @@ impl Editor {
             &self.autocomplete_prefix,
         );
         self.state.lines = result.lines;
+        self.mark_lines_mutated();
         self.state.cursor_line = result.cursor_line;
         self.set_cursor_col(result.cursor_col);
         self.cancel_autocomplete();
@@ -3099,6 +3745,7 @@ impl Editor {
                 return;
             }
             self.state.lines = result.lines;
+            self.mark_lines_mutated();
             self.state.cursor_line = result.cursor_line;
             self.set_cursor_col(result.cursor_col);
             self.clear_autocomplete_ui();
@@ -3119,6 +3766,7 @@ impl Editor {
                 &suggestions.prefix,
             );
             self.state.lines = result.lines;
+            self.mark_lines_mutated();
             self.state.cursor_line = result.cursor_line;
             self.set_cursor_col(result.cursor_col);
             self.notify_change();
@@ -3342,6 +3990,7 @@ impl Editor {
                         &self.autocomplete_prefix,
                     );
                     self.state.lines = result.lines;
+                    self.mark_lines_mutated();
                     self.state.cursor_line = result.cursor_line;
                     self.set_cursor_col(result.cursor_col);
                     self.cancel_autocomplete();
@@ -3378,6 +4027,7 @@ impl Editor {
                     );
                     let typed_in_full = self.is_command_typed_in_full(&result.lines);
                     self.state.lines = result.lines;
+                    self.mark_lines_mutated();
                     self.state.cursor_line = result.cursor_line;
                     self.set_cursor_col(result.cursor_col);
 
@@ -3588,6 +4238,12 @@ impl Component for Editor {
 
     fn invalidate(&mut self) {
         self.wrapped_line_cache.clear();
+        self.visual_line_counts.clear();
+        self.visual_line_prefix_sums.clear();
+        self.visual_line_prefix_sums_valid = false;
+        self.keyword_cache_revision = None;
+        self.keyword_cache_finder = None;
+        self.keyword_cache_by_line.clear();
     }
 
     fn focusable_get(&self) -> Option<bool> {
@@ -3742,4 +4398,323 @@ pub fn word_segments_with_markers<'a>(
         });
     }
     out
+}
+
+#[cfg(test)]
+mod bench_tests {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    struct BenchHost {
+        rows: usize,
+    }
+
+    impl EditorTuiHost for BenchHost {
+        fn request_render(&self) {}
+        fn terminal_rows(&self) -> usize {
+            self.rows
+        }
+    }
+
+    fn make_bench_editor(with_keywords: bool) -> Editor {
+        let host = Rc::new(BenchHost { rows: 40 });
+        let identity: StyleFn = Rc::new(|s: &str| s.to_string());
+        let keyword_highlight = if with_keywords {
+            Some(EditorKeywordHighlight {
+                find: Rc::new(|text: &str| {
+                    let mut runs = Vec::new();
+                    let mut offset = 0usize;
+                    let needle = "ulw";
+                    while let Some(pos) = text[offset..].find(needle) {
+                        let start = offset + pos;
+                        let end = start + needle.len();
+                        runs.push(MentionRange { start, end });
+                        offset = end;
+                    }
+                    runs
+                }),
+                style: Rc::new(|ch: &str, _idx: usize, _len: usize| format!("\x1b[33m{ch}\x1b[0m")),
+            })
+        } else {
+            None
+        };
+        let theme = EditorTheme {
+            keyword_highlight,
+            border_color: identity.clone(),
+            mention: None,
+            select_list: SelectListTheme {
+                selected_prefix: identity.clone(),
+                selected_text: identity.clone(),
+                description: identity.clone(),
+                scroll_info: identity.clone(),
+                no_match: identity,
+                render_row: None,
+            },
+        };
+        Editor::new(host, theme, EditorOptions::default())
+    }
+
+    fn build_buffer(line_count: usize) -> String {
+        let mut lines = Vec::with_capacity(line_count);
+        for i in 0..line_count {
+            if i % 5 == 0 {
+                lines.push(format!(
+                    "line {i:05} ulw quick brown fox jumps over the lazy dog and wraps past eighty columns easily here"
+                ));
+            } else {
+                lines.push(format!(
+                    "line {i:05} regular content without wrapping for editor benchmark"
+                ));
+            }
+        }
+        lines.join("\n")
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_editor_windowed_layout_and_cursor() {
+        for &n in &[100usize, 1_000, 10_000] {
+            let text = build_buffer(n);
+
+            // 1. 60 frames render (no keywords)
+            let mut ed_plain = make_bench_editor(false);
+            ed_plain.set_text(&text);
+            let _ = ed_plain.render_editor(80); // warm up
+            let t0 = Instant::now();
+            for _ in 0..60 {
+                black_box(ed_plain.render_editor(80));
+            }
+            let render_plain_us = t0.elapsed().as_micros();
+
+            // 2. 60 frames render (with keywords)
+            let mut ed_kw = make_bench_editor(true);
+            ed_kw.set_text(&text);
+            let _ = ed_kw.render_editor(80); // warm up
+            let t1 = Instant::now();
+            for _ in 0..60 {
+                black_box(ed_kw.render_editor(80));
+            }
+            let render_kw_us = t1.elapsed().as_micros();
+
+            // 3. 60 Left/Right cursor keys (from middle of buffer)
+            let mut ed_lr = make_bench_editor(false);
+            ed_lr.set_text(&text);
+            ed_lr.state.cursor_line = n / 2;
+            ed_lr.state.cursor_col = 20;
+            let _ = ed_lr.render_editor(80);
+            let t2 = Instant::now();
+            for i in 0..60 {
+                if i % 2 == 0 {
+                    ed_lr.handle_editor_input("\x1b[C");
+                } else {
+                    ed_lr.handle_editor_input("\x1b[D");
+                }
+            }
+            let lr_us = t2.elapsed().as_micros();
+            black_box(ed_lr.get_cursor());
+
+            // 4. 60 Up/Down cursor keys (from middle of buffer)
+            let mut ed_ud = make_bench_editor(false);
+            ed_ud.set_text(&text);
+            ed_ud.state.cursor_line = n / 2;
+            ed_ud.state.cursor_col = 20;
+            let _ = ed_ud.render_editor(80);
+            let t3 = Instant::now();
+            for i in 0..60 {
+                if i < 30 {
+                    ed_ud.handle_editor_input("\x1b[B");
+                } else {
+                    ed_ud.handle_editor_input("\x1b[A");
+                }
+            }
+            let ud_us = t3.elapsed().as_micros();
+            black_box(ed_ud.get_cursor());
+
+            println!(
+                "N={n:>5} | 60x render(plain)={render_plain_us:>9} us | 60x render(kw)={render_kw_us:>9} us | 60x L/R={lr_us:>9} us | 60x U/D={ud_us:>9} us"
+            );
+        }
+    }
+
+    #[test]
+    fn parity_windowed_layout_matches_full_layout_10k_lines_with_and_without_keywords() {
+        let text = build_buffer(10_000);
+        for with_kw in [false, true] {
+            let mut ed = make_bench_editor(with_kw);
+            ed.set_text(&text);
+
+            // Check bottom (default after set_text), middle, and top scroll clamping
+            for &(cursor_line, cursor_col) in &[(9_999, 10), (5_000, 85), (0, 0), (5_000, 0)] {
+                ed.state.cursor_line = cursor_line;
+                ed.state.cursor_col = cursor_col;
+                let rendered = ed.render_editor(80);
+                // Top border + 12 visible rows (40 * 0.3 = 12) + bottom border = 14 rows
+                assert_eq!(rendered.len(), 14);
+
+                let full = ed.layout_text(ed.last_width);
+                let total = *ed.visual_line_prefix_sums.last().expect("prefix sums");
+                assert_eq!(total, full.len());
+
+                let expected_cursor = full.iter().position(|l| l.has_cursor).unwrap_or(0);
+                assert_eq!(ed.cursor_visual_line_index(ed.last_width), expected_cursor);
+
+                let end = (ed.scroll_offset + 12).min(full.len());
+                let windowed = ed.layout_window(ed.last_width, ed.scroll_offset, end);
+                assert_eq!(windowed, full[ed.scroll_offset..end]);
+            }
+        }
+    }
+
+    #[test]
+    fn parity_multibyte_utf8_cjk_emoji_wrapped_lines_and_scroll_clamping() {
+        let mut ed = make_bench_editor(true);
+        let text = [
+            "한국어 ulw 테스트 문장입니다. 아주 긴 한글 줄이 너비 24에서 여러 줄로 감깁니다.",
+            "🚀🔥🎉 ulw emoji storm 😀😁😂🤣😃😄😅😆😉😊😋😎😍😘🥰😗😙😚",
+            "",
+            "mixed ASCII + 日本語 + ulw + café naïve résumé über",
+            "short",
+        ]
+        .join("\n");
+        ed.set_text(&text);
+
+        for width in [16usize, 24, 40, 80] {
+            for line_idx in 0..ed.state.lines.len() {
+                let line_len = ed.state.lines[line_idx].len();
+                for col in [0usize, line_len] {
+                    ed.state.cursor_line = line_idx;
+                    ed.state.cursor_col = col;
+                    let _ = ed.render_editor(width);
+                    let full = ed.layout_text(ed.last_width);
+                    let end = (ed.scroll_offset + ed.rendered_visible_line_count).min(full.len());
+                    let windowed = ed.layout_window(ed.last_width, ed.scroll_offset, end);
+                    assert_eq!(windowed, full[ed.scroll_offset..end]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parity_cursor_movement_across_wrapped_and_empty_lines() {
+        let mut ed = make_bench_editor(false);
+        let text = [
+            "first line wraps past twenty columns easily right here",
+            "",
+            "third line also wraps past twenty columns easily too",
+            "short",
+            "",
+            "final line with unicode 🚀 and 한국어 wrapping here",
+        ]
+        .join("\n");
+        ed.set_text(&text);
+        let _ = ed.render_editor(22);
+
+        // Move to start and walk down/up/left/right, verifying visual line index matches full map
+        ed.state.cursor_line = 0;
+        ed.state.cursor_col = 0;
+        assert!(ed.is_on_first_visual_line());
+        assert!(!ed.is_on_last_visual_line());
+
+        // Move right 10 times, down 15 times (past bottom), left 5 times, up 20 times (past top)
+        for _ in 0..10 {
+            ed.handle_editor_input("\x1b[C");
+            let full_map = ed.build_visual_line_map(ed.last_width);
+            let cur_vl = ed.find_current_visual_line(&full_map);
+            assert_eq!(ed.is_on_first_visual_line(), cur_vl == 0);
+            assert_eq!(
+                ed.is_on_last_visual_line(),
+                cur_vl == full_map.len().saturating_sub(1)
+            );
+        }
+        for _ in 0..15 {
+            ed.handle_editor_input("\x1b[B");
+            let full_map = ed.build_visual_line_map(ed.last_width);
+            let cur_vl = ed.find_current_visual_line(&full_map);
+            assert_eq!(ed.is_on_first_visual_line(), cur_vl == 0);
+            assert_eq!(
+                ed.is_on_last_visual_line(),
+                cur_vl == full_map.len().saturating_sub(1)
+            );
+        }
+        assert!(ed.is_on_last_visual_line());
+
+        for _ in 0..5 {
+            ed.handle_editor_input("\x1b[D");
+        }
+        for _ in 0..20 {
+            ed.handle_editor_input("\x1b[A");
+            let full_map = ed.build_visual_line_map(ed.last_width);
+            let cur_vl = ed.find_current_visual_line(&full_map);
+            assert_eq!(ed.is_on_first_visual_line(), cur_vl == 0);
+            assert_eq!(
+                ed.is_on_last_visual_line(),
+                cur_vl == full_map.len().saturating_sub(1)
+            );
+        }
+        assert!(ed.is_on_first_visual_line());
+    }
+
+    #[test]
+    fn parity_mid_buffer_edit_paste_undo_invalidates_revision_and_caches() {
+        let mut ed = make_bench_editor(true);
+        let text = build_buffer(200);
+        ed.set_text(&text);
+        let rev0 = ed.text_revision;
+        let _ = ed.render_editor(80);
+        assert_eq!(ed.keyword_cache_revision, Some(rev0));
+
+        // 1. Mid-buffer single-line edit introducing a new keyword and wrapping
+        ed.state.cursor_line = 100;
+        ed.state.cursor_col = 0;
+        ed.insert_text_at_cursor(
+            "ulw extra long prefix that pushes this line past eighty columns easily ",
+        );
+        let rev1 = ed.text_revision;
+        assert!(rev1 > rev0);
+        let out1 = ed.render_editor(80);
+        assert_eq!(ed.keyword_cache_revision, Some(rev1));
+        assert!(out1.iter().any(|row| row.contains("\x1b[33mu\x1b[0m")));
+        let full1 = ed.layout_text(ed.last_width);
+        assert_eq!(
+            *ed.visual_line_prefix_sums.last().expect("sum"),
+            full1.len()
+        );
+
+        // 2. Multi-line paste in middle of buffer
+        ed.insert_text_at_cursor("pasted line 1 ulw\npasted line 2\npasted line 3");
+        let rev2 = ed.text_revision;
+        assert!(rev2 > rev1);
+        let _ = ed.render_editor(80);
+        assert_eq!(ed.keyword_cache_revision, Some(rev2));
+        let full2 = ed.layout_text(ed.last_width);
+        assert_eq!(
+            *ed.visual_line_prefix_sums.last().expect("sum"),
+            full2.len()
+        );
+
+        // 3. Undo restores previous state and invalidates caches cleanly
+        ed.handle_editor_input("\x1b[45;5u"); // undo paste
+        let rev3 = ed.text_revision;
+        assert!(rev3 > rev2);
+        let _ = ed.render_editor(80);
+        assert_eq!(ed.keyword_cache_revision, Some(rev3));
+        let full3 = ed.layout_text(ed.last_width);
+        assert_eq!(
+            *ed.visual_line_prefix_sums.last().expect("sum"),
+            full3.len()
+        );
+        assert_eq!(ed.state.lines.len(), 200);
+
+        // 4. Keyword ranges two-pointer sweep matches unsorted/multi-line runs too
+        let lines = vec!["abc ulw".to_string(), "".to_string(), "ulw xyz".to_string()];
+        let runs = vec![
+            MentionRange { start: 9, end: 12 },
+            MentionRange { start: 4, end: 7 },
+        ];
+        let map = keyword_ranges_by_line(&lines, &runs);
+        assert_eq!(map.get(&0).map(Vec::len), Some(1));
+        assert_eq!(map.get(&1), None);
+        assert_eq!(map.get(&2).map(Vec::len), Some(1));
+    }
 }
