@@ -55,6 +55,12 @@ impl SessionState {
         self.turn_started.notify_waiters();
     }
 
+    fn tracker(&self) -> std::sync::MutexGuard<'_, crate::cards::CompletionTracker> {
+        self.tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Waits `idle`; whether no turn began since the count was `generation`. A turn that begins
     /// meanwhile ends the wait.
     async fn stays_idle(&self, generation: u64, idle: Duration) -> bool {
@@ -630,11 +636,7 @@ impl Engine {
     /// `--permission-preset`, `--permission` and `--exclude-tools`, read live from the sender's
     /// runtime. Once that runtime is retired the last values read are kept rather than none.
     fn lane_permissions(&self) -> ChildPermissions {
-        let sender = self
-            .sender
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let sender = self.sender();
         let mut last = self
             .lane_permissions
             .lock()
@@ -1078,7 +1080,7 @@ impl Engine {
             }
         }
         if !preview {
-            self.notice_runs(ctx, sender, &state);
+            notice_runs(ctx, sender, &state);
             let dirty = snapshot.map(|snapshot| !snapshot.dirty_paths.is_empty());
             publish_status_with(ctx, &state.store, dirty);
         }
@@ -1120,11 +1122,7 @@ impl Engine {
         let conversation = conversation();
         let session = ctx.session_manager.session_id().to_owned();
         let state = Arc::clone(state);
-        let sender = self
-            .sender
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let sender = self.sender();
         Some(tokio::spawn(async move {
             let _guard = guard;
             let outcome = crate::facts_lane::extract(
@@ -1170,11 +1168,8 @@ impl Engine {
         let entries = entries();
         let cwd = self.cwd.clone();
         let permissions = self.lane_permissions();
-        let sender = self
-            .sender
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let sender = self.sender();
+        let ctx = ctx.clone();
         tokio::spawn(async move {
             if !state
                 .stays_idle(generation, Duration::from_secs(minutes * 60))
@@ -1193,11 +1188,8 @@ impl Engine {
             );
             match reserved {
                 Ok(Some(result)) => {
-                    state
-                        .tracker
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .launched(&result.run.run_id);
+                    state.tracker().launched(&result.run.run_id);
+                    watch_runs(&ctx, sender.clone(), &state);
                     if result.status == "active" {
                         if let Some(sender) = &sender {
                             let (kind, data) = launch_card(&state, &session, &result);
@@ -1231,7 +1223,7 @@ impl Engine {
             return;
         };
         if !self.lanes_run_for(ctx.session_manager.as_ref()) {
-            self.notice_runs(ctx, sender, &state);
+            notice_runs(ctx, sender, &state);
             publish_status(ctx, &state.store);
             return;
         }
@@ -1286,9 +1278,8 @@ impl Engine {
                 Err(error) => crate::engine::warn(&format!("memory reflection: {error}")),
             }
         }
-        // A run left active while every machine-wide slot was taken has no runner; start one
-        // again once a slot is free.
-        if crate::reflection_lane::take_slot_wait(&state.store, &state.config) {
+        // A run left active by a full machine or by a runner that died has none; start one again.
+        if crate::reflection_lane::needs_runner(&state.store, &state.config) {
             launch_detached(&LaneLaunch {
                 identity: state.store.identity.clone(),
                 cwd: self.cwd.clone(),
@@ -1301,7 +1292,8 @@ impl Engine {
             return;
         }
         self.idle_dream(ctx, &state, generation, || history.take().entries);
-        self.notice_runs(ctx, sender, &state);
+        notice_runs(ctx, sender, &state);
+        watch_runs(ctx, self.sender(), &state);
         publish_status(ctx, &state.store);
     }
 
@@ -1580,21 +1572,31 @@ impl Engine {
         let kind = if dream { "Dream" } else { "Reflection" };
         let result = reserved.map_err(|error| format!("Memory: {error}"))?;
         self.note_launch(Some(sender), session, &state, &result);
+        watch_runs(ctx, self.sender(), &state);
         let described = crate::run_scope::describe(&selection);
         let scope_text = if described.is_empty() {
             String::new()
         } else {
             format!(" ({})", described.join(", "))
         };
-        if result.status == "active" {
+        let active = result.status == "active";
+        let revived = !active && crate::reflection_lane::needs_runner(&state.store, &state.config);
+        if active || revived {
             launch_detached(&LaneLaunch {
                 identity: state.store.identity.clone(),
                 cwd: self.cwd.clone(),
                 facts_session: None,
                 permissions: self.lane_permissions(),
             });
+        }
+        if active {
             Ok(format!(
                 "{kind} run {} started{scope_text}.",
+                result.run.run_id
+            ))
+        } else if revived {
+            Ok(format!(
+                "{kind} run {} queued{scope_text}; the run ahead of it had stopped and was restarted.",
                 result.run.run_id
             ))
         } else {
@@ -1614,11 +1616,7 @@ impl Engine {
         state: &Arc<SessionState>,
         result: &ReservationResult,
     ) {
-        state
-            .tracker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .launched(&result.run.run_id);
+        state.tracker().launched(&result.run.run_id);
         if let Some(sender) = sender
             && result.status == "active"
         {
@@ -1627,46 +1625,11 @@ impl Engine {
         }
     }
 
-    /// Completion cards of runs this session started, and the health alert.
-    fn notice_runs(
-        &self,
-        ctx: &ExtensionContext,
-        sender: &maho_ext_api::ExtensionApi,
-        state: &Arc<SessionState>,
-    ) {
-        let (finished, alert) = {
-            let mut tracker = state
-                .tracker
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let finished = tracker.take_finished(&state.store);
-            let alert = if finished.iter().any(|record| record.outcome.is_failure()) {
-                tracker.health(&state.store)
-            } else {
-                None
-            };
-            (finished, alert)
-        };
-        for record in &finished {
-            append_card(
-                sender,
-                crate::cards::REFLECTION_COMPLETION,
-                crate::cards::completion_data(record),
-            );
-            crate::cards::mark_shown(&state.store, &record.run_id);
-            if record.outcome.is_failure() {
-                ctx.ui.notify(
-                    &format!(
-                        "Memory: reflection run {} ended with {}.",
-                        record.run_id, record.outcome
-                    ),
-                    NotificationType::Warning,
-                );
-            }
-        }
-        if let Some(alert) = alert {
-            append_card(sender, crate::cards::HEALTH, alert);
-        }
+    fn sender(&self) -> Option<Arc<maho_ext_api::ExtensionApi>> {
+        self.sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// After a successful `memory_apply_patch`: refresh the footer, and append the persona card
@@ -1764,6 +1727,107 @@ fn soul_card_data(store: &MemoryStore, config: &EngineConfig, details: &Value) -
         .map(|text| text.trim().to_owned())
         .unwrap_or_default();
     Some(serde_json::json!({"sha": sha, "subject": subject, "affectedPaths": affected}))
+}
+
+/// Completion cards of runs this session started, and the health alert; whether any run finished.
+fn notice_runs(
+    ctx: &ExtensionContext,
+    sender: &maho_ext_api::ExtensionApi,
+    state: &Arc<SessionState>,
+) -> bool {
+    let (finished, alert) = {
+        let mut tracker = state.tracker();
+        let finished = tracker.take_finished(&state.store);
+        let alert = if finished.iter().any(|record| record.outcome.is_failure()) {
+            tracker.health(&state.store)
+        } else {
+            None
+        };
+        (finished, alert)
+    };
+    for record in &finished {
+        append_card(
+            sender,
+            crate::cards::REFLECTION_COMPLETION,
+            crate::cards::completion_data(record),
+        );
+        crate::cards::mark_shown(&state.store, &record.run_id);
+        if record.outcome.is_failure() {
+            ctx.ui.notify(
+                &format!(
+                    "Memory: reflection run {} ended with {}.",
+                    record.run_id, record.outcome
+                ),
+                NotificationType::Warning,
+            );
+        }
+    }
+    if let Some(alert) = alert {
+        append_card(sender, crate::cards::HEALTH, alert);
+    }
+    !finished.is_empty()
+}
+
+/// Card the runs this session launched as soon as they finish, also while it sits idle
+/// (`memory-surface.md` §11.1). The watch ends with the last unfinished run.
+fn watch_runs(
+    ctx: &ExtensionContext,
+    sender: Option<Arc<maho_ext_api::ExtensionApi>>,
+    state: &Arc<SessionState>,
+) {
+    let Some(sender) = sender else { return };
+    if !state.tracker().start_watch() {
+        return;
+    }
+    let ctx = ctx.clone();
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        let (_watcher, changed) = match watch_completions(&state.store) {
+            Ok(watch) => watch,
+            Err(error) => {
+                crate::engine::warn(&format!("memory completion watch: {error}"));
+                state.tracker().stop_watch();
+                return;
+            }
+        };
+        loop {
+            // A replaced or reloaded session's calls panic; its successor sums the runs up.
+            if !context_live(&ctx) {
+                state.tracker().stop_watch();
+                return;
+            }
+            if notice_runs(&ctx, &sender, &state) {
+                publish_status(&ctx, &state.store);
+            }
+            if !state.tracker().keep_watching() {
+                return;
+            }
+            changed.notified().await;
+        }
+    });
+}
+
+/// Watch the completion records of `store`: the watcher, which reports while it lives, and its signal.
+/// A change that happens before anyone waits is kept, so a check after this call misses nothing.
+fn watch_completions(
+    store: &MemoryStore,
+) -> Result<(notify::RecommendedWatcher, Arc<tokio::sync::Notify>), String> {
+    use notify::Watcher;
+    let dir = store.paths.reflection.join("completions");
+    std::fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let changed = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&changed);
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        // Reading the records is an event too and must not wake the reader.
+        if !event.is_ok_and(|event| event.kind.is_access()) {
+            signal.notify_one();
+        }
+    })
+    .map_err(|error| error.to_string())?;
+    watcher
+        .watch(&dir, notify::RecursiveMode::NonRecursive)
+        .map_err(|error| error.to_string())?;
+    Ok((watcher, changed))
 }
 
 /// Publish the footer `memory` status for `store`; a failure keeps the previous value. Commands that
@@ -2155,6 +2219,21 @@ mod tests {
             serde_json::json!({"type": "message", "id": "u1", "message": {"role": "user", "content": "We decided to deploy on Fridays."}}),
             serde_json::json!({"type": "message", "id": "a1", "message": {"role": "assistant", "content": [{"type": "text", "text": "Noted."}]}}),
         ]
+    }
+
+    /// Given a watch on the completion records, when a run records its completion, then the watch
+    /// signals it, and reading the records does not signal again.
+    #[tokio::test]
+    async fn a_recorded_completion_wakes_the_watch_and_reading_it_does_not() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path(), "watched-1234");
+        let (_watcher, changed) = watch_completions(&store).expect("watch");
+        let record = store.paths.reflection.join("completions/run-1.json");
+        crate::engine::write_atomic(&record, b"{}").expect("record");
+        tokio::time::timeout(Duration::from_secs(30), changed.notified())
+            .await
+            .expect("the completion wakes the watch");
+        assert!(record.exists());
     }
 
     /// Given an idle timer that has begun to wait, when a turn begins, then the timer ends and lets

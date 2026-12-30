@@ -475,11 +475,29 @@ pub struct CompletionTracker {
     launched: BTreeSet<String>,
     noticed: BTreeSet<String>,
     alerted: BTreeSet<String>,
+    watching: bool,
 }
 
 impl CompletionTracker {
     pub fn launched(&mut self, run_id: &str) {
         self.launched.insert(run_id.to_owned());
+    }
+
+    /// Whether the caller must start the completion watch: a launched run is unfinished and no
+    /// watch runs yet.
+    pub fn start_watch(&mut self) -> bool {
+        !self.watching && self.keep_watching()
+    }
+
+    /// Whether a launched run is still unfinished; when none is, the watch is over.
+    pub fn keep_watching(&mut self) -> bool {
+        self.watching = !self.launched.is_subset(&self.noticed);
+        self.watching
+    }
+
+    /// The watch ended before every launched run finished.
+    pub fn stop_watch(&mut self) {
+        self.watching = false;
     }
 
     /// Records of launched runs that finished since the last call; each run is returned once.
@@ -738,7 +756,14 @@ mod tests {
                 "2026-12-01T10:00:00.000Z",
             ),
         );
+        assert!(tracker.start_watch());
+        assert!(!tracker.start_watch(), "one watch at a time");
+        assert!(tracker.keep_watching());
         let first = tracker.take_finished(&store);
+        assert!(!tracker.keep_watching());
+        assert!(!tracker.start_watch(), "nothing left to watch");
+        tracker.launched("reflection-run-5");
+        assert!(tracker.start_watch(), "a later run is watched again");
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].run_id, "reflection-run-4");
         assert!(

@@ -1880,6 +1880,41 @@ pub fn take_slot_wait(store: &MemoryStore, config: &EngineConfig) -> bool {
     free && std::fs::remove_file(&marker).is_ok()
 }
 
+/// Whether the active run has no runner, so the caller must start `run-lane`: it waits for a
+/// machine-wide slot that is free now ([`take_slot_wait`]), or the process that held it is gone (a
+/// crash, a reboot, a kill). Nothing else would start it, and every later request would only queue
+/// behind it.
+pub fn needs_runner(store: &MemoryStore, config: &EngineConfig) -> bool {
+    needs_runner_with(
+        store,
+        config,
+        &crate::stale_holder::SystemReflectionLockProbe,
+    )
+}
+
+fn needs_runner_with(
+    store: &MemoryStore,
+    config: &EngineConfig,
+    probe: &dyn crate::stale_holder::ReflectionLockProbe,
+) -> bool {
+    if slot_wait_path(store).exists() {
+        return take_slot_wait(store, config);
+    }
+    let Ok(state) = reservations(store, config).read_state() else {
+        return false;
+    };
+    let Some(active) = state.active else {
+        return false;
+    };
+    // A run promoted from pending names no launcher until its runner claims it. If that runner is
+    // in fact alive, the finalization lock keeps a second one from executing the run.
+    active.launcher_pid.is_none()
+        || matches!(
+            crate::stale_holder::classify_reflection_launcher(&store.paths.reflection, probe),
+            crate::stale_holder::LauncherVerdict::Gone { .. }
+        )
+}
+
 fn run_lane_in(
     store: &MemoryStore,
     config: &EngineConfig,
@@ -2754,6 +2789,41 @@ mod tests {
                 .map(|run| run.run_id),
             Some(run_id)
         );
+    }
+
+    /// A run whose holder died is due a new runner, so a request queued behind it is not stranded; a
+    /// run that is still held, or no run at all, is not.
+    #[test]
+    fn only_a_run_whose_holder_is_gone_needs_a_new_runner() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = EngineConfig::default();
+        assert!(!needs_runner_with(&store, &config, &Probe { alive: false }));
+        orphan(&store, &config);
+        assert!(!needs_runner_with(&store, &config, &Probe { alive: true }));
+        assert!(needs_runner_with(&store, &config, &Probe { alive: false }));
+        let queued = request_dream(
+            &store,
+            &config,
+            "s2",
+            &entries(),
+            None,
+            DreamOrigin::Manual,
+            &RunSelection::default(),
+        )
+        .expect("reserve")
+        .expect("a manual dream");
+        assert_eq!(queued.status, "pending");
+        assert!(needs_runner_with(&store, &config, &Probe { alive: false }));
+        // A run promoted from pending has no recorded launcher yet.
+        let mut state = reservations(&store, &config).read_state().expect("state");
+        state.active.as_mut().expect("active").launcher_pid = None;
+        crate::reflection_reservation::write_state(
+            &ReservationPaths::under(&store.paths.reflection),
+            &state,
+        )
+        .expect("write");
+        assert!(needs_runner_with(&store, &config, &Probe { alive: true }));
     }
 
     #[test]

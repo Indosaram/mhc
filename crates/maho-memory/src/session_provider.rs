@@ -7,15 +7,20 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::transcript_search::{
-    SearchDocument, SearchToolCall, TranscriptConversation, TranscriptProvider,
+    RankConversation, ScoredDocument, SearchDocument, SearchToolCall, TranscriptConversation,
+    TranscriptProvider,
 };
 
 const ARCHIVED_SUFFIX: &str = ".archived";
 const SESSION_SUFFIX: &str = ".jsonl";
+/// The most threads one search reads session files on.
+const MAX_READERS: usize = 8;
 
 /// Memory machinery rather than conversation: searching these would let recall match its own past injections.
 const EXCLUDED_CUSTOM_TYPES: &[&str] = &[
@@ -90,6 +95,49 @@ impl SessionProvider {
             return true;
         }
         false
+    }
+
+    /// The conversation of one session file; `None` when it holds no message.
+    fn conversation(
+        &self,
+        file_path: PathBuf,
+        directory_name: String,
+    ) -> Option<TranscriptConversation> {
+        let (header, documents) = read_session_file(&file_path);
+        let id = match &header {
+            Some(header) => header.id.clone(),
+            // A file with no readable header still has messages worth searching; its stem is the best id
+            // available, and dropping the conversation would hide them.
+            None => file_path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string(),
+        };
+
+        // A duplicated line must not become a duplicated hit.
+        let mut seen = HashSet::new();
+        let mut messages = Vec::new();
+        for mut document in documents {
+            if seen.insert(document.id.clone()) {
+                document.conversation_id.clone_from(&id);
+                messages.push(document);
+            }
+        }
+        if messages.is_empty() {
+            return None;
+        }
+
+        let hidden = self.is_hidden(&SenpiHiddenCandidate {
+            file_path,
+            directory_name,
+            header,
+        });
+        Some(TranscriptConversation {
+            id,
+            messages,
+            hidden: hidden.then_some(true),
+        })
     }
 }
 
@@ -334,45 +382,51 @@ fn is_session_file(path: &Path) -> bool {
 
 impl TranscriptProvider for SessionProvider {
     fn list_conversations(&self) -> Vec<TranscriptConversation> {
-        let mut conversations = Vec::new();
-        for (file_path, directory_name) in list_session_files(&self.options.sessions_dir) {
-            let (header, documents) = read_session_file(&file_path);
-            let id = match &header {
-                Some(header) => header.id.clone(),
-                // A file with no readable header still has messages worth searching; its stem is the best id
-                // available, and dropping the conversation would hide them.
-                None => file_path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string(),
-            };
+        list_session_files(&self.options.sessions_dir)
+            .into_iter()
+            .filter_map(|(file_path, directory_name)| self.conversation(file_path, directory_name))
+            .collect()
+    }
 
-            // A duplicated line must not become a duplicated hit.
-            let mut seen = HashSet::new();
-            let mut messages = Vec::new();
-            for mut document in documents {
-                if seen.insert(document.id.clone()) {
-                    document.conversation_id.clone_from(&id);
-                    messages.push(document);
-                }
+    /// Reads the files on several threads and drops each transcript once it is ranked: a sessions
+    /// directory grows to gigabytes.
+    fn rank_conversations(&self, rank: &RankConversation<'_>) -> Vec<ScoredDocument> {
+        let files = list_session_files(&self.options.sessions_dir);
+        let readers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .min(MAX_READERS)
+            .min(files.len());
+        let next = AtomicUsize::new(0);
+        let ranked = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..readers {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((file_path, directory_name)) = files.get(index) else {
+                            break;
+                        };
+                        let Some(conversation) =
+                            self.conversation(file_path.clone(), directory_name.clone())
+                        else {
+                            continue;
+                        };
+                        let kept = rank(conversation);
+                        if !kept.is_empty() {
+                            ranked
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push((index, kept));
+                        }
+                    }
+                });
             }
-            if messages.is_empty() {
-                continue;
-            }
-
-            let hidden = self.is_hidden(&SenpiHiddenCandidate {
-                file_path,
-                directory_name,
-                header,
-            });
-            conversations.push(TranscriptConversation {
-                id,
-                messages,
-                hidden: hidden.then_some(true),
-            });
-        }
-        conversations
+        });
+        let mut ranked = ranked
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ranked.sort_by_key(|(index, _)| *index);
+        ranked.into_iter().flat_map(|(_, kept)| kept).collect()
     }
 }
 
@@ -414,6 +468,41 @@ mod tests {
         assert_eq!(conversations[0].id, "s1");
         assert_eq!(conversations[0].messages.len(), 1);
         assert_eq!(conversations[0].messages[0].conversation_id, "s1");
+    }
+
+    /// Given more session files than readers, when they are ranked, then the kept messages come in
+    /// the order the conversations are listed in.
+    #[test]
+    fn ranking_on_several_threads_keeps_the_listing_order() {
+        let dir = tempfile::tempdir().expect("dir");
+        for index in 0..40 {
+            write(
+                dir.path(),
+                &format!("proj/s{index:02}.jsonl"),
+                &[&format!(
+                    r#"{{"type":"message","id":"m{index}","message":{{"role":"user","content":"zebra"}}}}"#
+                )],
+            );
+        }
+        let provider = provider(dir.path());
+        let listed: Vec<String> = provider
+            .list_conversations()
+            .into_iter()
+            .map(|conversation| conversation.id)
+            .collect();
+        let ranked: Vec<String> = provider
+            .rank_conversations(&|conversation| {
+                conversation
+                    .messages
+                    .into_iter()
+                    .map(|document| (document, 1.0))
+                    .collect()
+            })
+            .into_iter()
+            .map(|(document, _)| document.conversation_id)
+            .collect();
+        assert_eq!(listed.len(), 40);
+        assert_eq!(ranked, listed);
     }
 
     #[test]

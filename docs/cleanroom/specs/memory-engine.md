@@ -585,6 +585,11 @@ lets the lane remove the leftover worktree and branch and **re-run the run from 
 uncheckable launcher leaves everything untouched. The executing process then records itself as the
 run's launcher in `active.lock`, so its own crash is detectable the same way.
 
+A run whose runner died starts again without waiting for a person: every settle, and every
+`/reflect` or `/dream` that lands in pending, starts the lane when the active run has no launcher or
+one proven gone (`reflection_lane::needs_runner`). The notice of such a command says that the run
+ahead had stopped and was restarted.
+
 1. Writer lock held only for the git plumbing steps, not while the child runs.
 2. `git worktree add -b memory-run/<run-id> runtime/worktrees/<run-id> HEAD`.
 3. Payload: the run's conversations as plain text (user/assistant text) written to

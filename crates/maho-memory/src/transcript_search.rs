@@ -296,7 +296,22 @@ pub struct TranscriptConversation {
 /// Source of transcripts, implemented per harness.
 pub trait TranscriptProvider {
     fn list_conversations(&self) -> Vec<TranscriptConversation>;
+
+    /// What `rank` keeps of every conversation, in the order of [`Self::list_conversations`]. A
+    /// provider that reads from disk overrides this so it never holds every transcript at once.
+    fn rank_conversations(&self, rank: &RankConversation<'_>) -> Vec<ScoredDocument> {
+        self.list_conversations()
+            .into_iter()
+            .flat_map(rank)
+            .collect()
+    }
 }
+
+/// A matching message and its score.
+pub type ScoredDocument = (SearchDocument, f64);
+
+/// Picks and scores the matching messages of one conversation.
+pub type RankConversation<'a> = dyn Fn(TranscriptConversation) -> Vec<ScoredDocument> + Sync + 'a;
 
 /// Filters for a transcript search.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,15 +367,15 @@ pub fn search_transcripts(
         return Vec::new();
     }
 
-    let mut scored: Vec<(SearchDocument, f64)> = Vec::new();
-    for conversation in provider.list_conversations() {
+    let mut scored = provider.rank_conversations(&|conversation| {
+        let mut scored = Vec::new();
         if conversation.hidden == Some(true) && options.include_hidden != Some(true) {
-            continue;
+            return scored;
         }
         if let Some(target) = &options.conversation_id
             && &conversation.id != target
         {
-            continue;
+            return scored;
         }
         for document in conversation.messages {
             let Some(score) = match_score(&searchable_text(&document), &parsed) else {
@@ -375,7 +390,8 @@ pub fn search_transcripts(
             }
             scored.push((document, score));
         }
-    }
+        scored
+    });
 
     scored.sort_by(|(left, left_score), (right, right_score)| {
         match left_score.partial_cmp(right_score) {

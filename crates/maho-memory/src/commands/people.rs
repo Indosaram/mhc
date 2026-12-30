@@ -299,7 +299,14 @@ async fn ask(
     max_entries: usize,
     max_chars: usize,
 ) -> Reply {
-    let items = evidence(person, sessions_dir, max_entries, max_chars);
+    let (about, dir) = (person.clone(), sessions_dir.map(Path::to_path_buf));
+    let gathered =
+        crate::engine::off_worker(move || evidence(&about, dir.as_deref(), max_entries, max_chars))
+            .await;
+    let items = match gathered {
+        Ok(items) => items,
+        Err(error) => return Reply::error(error),
+    };
     if items.is_empty() {
         return Reply::info(ABSTENTION);
     }

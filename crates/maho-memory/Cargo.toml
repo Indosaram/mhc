@@ -31,6 +31,8 @@ sha1 = "=0.10.6"
 chrono = { workspace = true, features = ["clock", "std"] }
 unicode-normalization.workspace = true
 unicode-general-category.workspace = true
+# Wakes an idle session when a reflection or dream run records its completion.
+notify = "=8.2.0"
 
 # The free-space check of `/memory doctor` (`statvfs`).
 [target.'cfg(unix)'.dependencies]

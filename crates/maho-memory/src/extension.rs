@@ -1522,8 +1522,15 @@ fn register_memory_commands(
             Some("Search past session transcripts".to_owned()),
             Some("<query> [--include-hidden]".to_owned()),
             Arc::new(move |raw, ctx| {
-                let reply = commands::search::search(sessions_dir.as_deref(), raw);
+                let sessions_dir = sessions_dir.clone();
+                let raw = raw.to_owned();
                 Box::pin(async move {
+                    // Reading every transcript takes seconds; the runtime thread also draws the UI.
+                    let reply = crate::engine::off_worker(move || {
+                        commands::search::search(sessions_dir.as_deref(), &raw)
+                    })
+                    .await
+                    .unwrap_or_else(Reply::error);
                     show(ctx, &reply);
                     Ok(())
                 })
