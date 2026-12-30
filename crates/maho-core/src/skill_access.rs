@@ -475,7 +475,13 @@ mod tests {
         let user_root = tmp.path().join("user_root");
         let external = tmp.path().join("external");
         let allowed_file_dir = tmp.path().join("allowed_file_dir");
-        for dir in [&project, &selected, &user_root, &external, &allowed_file_dir] {
+        for dir in [
+            &project,
+            &selected,
+            &user_root,
+            &external,
+            &allowed_file_dir,
+        ] {
             std::fs::create_dir_all(dir).expect("mkdir");
         }
 
@@ -484,7 +490,13 @@ mod tests {
         let user_skill = user_root.join("SKILL.md");
         let ext_skill = external.join("SKILL.md");
         let single_file = allowed_file_dir.join("SKILL.md");
-        for file in [&proj_skill, &sel_skill, &user_skill, &ext_skill, &single_file] {
+        for file in [
+            &proj_skill,
+            &sel_skill,
+            &user_skill,
+            &ext_skill,
+            &single_file,
+        ] {
             std::fs::write(file, "content").expect("write");
         }
 
@@ -566,7 +578,12 @@ mod tests {
         let forbidden_file = forbidden.join("SKILL.md");
         let target_a_file = target_a.join("SKILL.md");
         let target_b_file = target_b.join("SKILL.md");
-        for file in [&allowed_file, &forbidden_file, &target_a_file, &target_b_file] {
+        for file in [
+            &allowed_file,
+            &forbidden_file,
+            &target_a_file,
+            &target_b_file,
+        ] {
             std::fs::write(file, "content").expect("write");
         }
 
