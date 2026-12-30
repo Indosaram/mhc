@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use super::share_entropy::redact_across_boundary;
 use super::share_redaction::{
-    ShareRedactionCategory, ShareRedactionContext, ShareRedactionTally, count, redact_share_text,
+    ShareRedactionCategory, ShareRedactionTally, ShareRedactor, count, redact_share_text,
 };
 use super::share_sensitive_key::is_sensitive_key_name;
 
@@ -89,15 +89,15 @@ fn drop_all_strings(value: &Value, tally: &mut ShareRedactionTally) -> Value {
 /// sensitive-named key is dropped whole, and image payloads are replaced by a text note.
 pub fn redact_share_value(
     value: &Value,
-    context: &ShareRedactionContext,
+    redactor: &ShareRedactor,
     tally: &mut ShareRedactionTally,
 ) -> Value {
     match value {
-        Value::String(text) => Value::String(redact_share_text(text, context, tally)),
+        Value::String(text) => Value::String(redact_share_text(text, redactor, tally)),
         Value::Array(items) => {
             let redacted = items
                 .iter()
-                .map(|item| redact_share_value(item, context, tally))
+                .map(|item| redact_share_value(item, redactor, tally))
                 .collect();
             Value::Array(join_adjacent_text(redacted, tally))
         }
@@ -117,7 +117,7 @@ pub fn redact_share_value(
                 let next = if is_sensitive_key_name(key) && !is_schema_node(child) {
                     drop_all_strings(child, tally)
                 } else {
-                    redact_share_value(child, context, tally)
+                    redact_share_value(child, redactor, tally)
                 };
                 out.insert(key.clone(), next);
             }

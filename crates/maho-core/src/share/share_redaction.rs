@@ -344,9 +344,49 @@ fn replace_outside_placeholders(
     out
 }
 
+/// The patterns that find one machine's identity. A share redacts thousands of strings, so they are
+/// compiled once per share.
+pub struct ShareRedactor {
+    home: Option<Regex>,
+    literals: Vec<(Regex, &'static str, ShareRedactionCategory)>,
+}
+
+impl ShareRedactor {
+    pub fn new(context: &ShareRedactionContext) -> Self {
+        let short_host = context.host_name.split('.').next().unwrap_or("");
+        let literals = [
+            (
+                context.host_name.as_str(),
+                "<host>",
+                ShareRedactionCategory::HostName,
+            ),
+            (short_host, "<host>", ShareRedactionCategory::HostName),
+            (
+                &context.user_name,
+                "<user>",
+                ShareRedactionCategory::UserName,
+            ),
+        ];
+        let extra = context
+            .extra_literals
+            .iter()
+            .map(|value| (value.as_str(), "<user>", ShareRedactionCategory::UserName));
+        Self {
+            home: home_pattern(&context.home_directory),
+            literals: literals
+                .into_iter()
+                .chain(extra)
+                .filter_map(|(value, placeholder, category)| {
+                    literal_pattern(value).map(|pattern| (pattern, placeholder, category))
+                })
+                .collect(),
+        }
+    }
+}
+
 pub fn redact_share_text(
     text: &str,
-    context: &ShareRedactionContext,
+    redactor: &ShareRedactor,
     tally: &mut ShareRedactionTally,
 ) -> String {
     if text.is_empty() {
@@ -358,8 +398,8 @@ pub fn redact_share_text(
     };
     let mut result = text.to_owned();
 
-    if let Some(home) = home_pattern(&context.home_directory) {
-        result = replace_all(&home, &result, |_| {
+    if let Some(home) = &redactor.home {
+        result = replace_all(home, &result, |_| {
             count(tally, ShareRedactionCategory::HomePath);
             "~".to_owned()
         });
@@ -450,33 +490,10 @@ pub fn redact_share_text(
         "<ip>".to_owned()
     });
 
-    let short_host = context.host_name.split('.').next().unwrap_or("").to_owned();
-    let mut literals: Vec<(&str, &str, ShareRedactionCategory)> = vec![
-        (
-            &context.host_name,
-            "<host>",
-            ShareRedactionCategory::HostName,
-        ),
-        (&short_host, "<host>", ShareRedactionCategory::HostName),
-        (
-            &context.user_name,
-            "<user>",
-            ShareRedactionCategory::UserName,
-        ),
-    ];
-    literals.extend(
-        context
-            .extra_literals
-            .iter()
-            .map(|value| (value.as_str(), "<user>", ShareRedactionCategory::UserName)),
-    );
-    for (value, placeholder, category) in literals {
-        let Some(pattern) = literal_pattern(value) else {
-            continue;
-        };
-        result = replace_outside_placeholders(&p.placeholder, &result, &pattern, &mut || {
-            count(tally, category);
-            placeholder.to_owned()
+    for (pattern, placeholder, category) in &redactor.literals {
+        result = replace_outside_placeholders(&p.placeholder, &result, pattern, &mut || {
+            count(tally, *category);
+            (*placeholder).to_owned()
         });
     }
     result
@@ -497,7 +514,10 @@ mod tests {
 
     fn redact(text: &str) -> (String, ShareRedactionTally) {
         let mut tally = ShareRedactionTally::new();
-        (redact_share_text(text, &context(), &mut tally), tally)
+        (
+            redact_share_text(text, &ShareRedactor::new(&context()), &mut tally),
+            tally,
+        )
     }
 
     #[test]
@@ -547,14 +567,18 @@ mod tests {
     fn redaction_is_idempotent_and_leaves_placeholders_alone() {
         let (once, _) = redact("token=abcdef1234567890 mail bob@example.com /home/alice/x 8.8.8.8");
         let mut tally = ShareRedactionTally::new();
-        let twice = redact_share_text(&once, &context(), &mut tally);
+        let twice = redact_share_text(&once, &ShareRedactor::new(&context()), &mut tally);
         assert_eq!(once, twice);
         assert!(tally.is_empty());
         let mut literal_context = context();
         literal_context.extra_literals = vec!["redacted".to_owned()];
         let mut tally = ShareRedactionTally::new();
         assert_eq!(
-            redact_share_text("<redacted>", &literal_context, &mut tally),
+            redact_share_text(
+                "<redacted>",
+                &ShareRedactor::new(&literal_context),
+                &mut tally
+            ),
             "<redacted>"
         );
     }

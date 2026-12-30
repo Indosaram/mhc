@@ -16,11 +16,13 @@ pub const REPOSITORY_HINT: &str = "<set|unset|status|push> [url]";
 pub const BACKUP_PREFIX: &str = "memory-backup-";
 
 /// The user message `/remember` sends: an instruction header, a blank line, the text verbatim.
-pub fn remember_message(text: &str) -> String {
+pub fn remember_message(repo: &Path, text: &str) -> String {
     format!(
         "Please save the note below to persistent memory; the person wants it kept for later \
-sessions. Make the change with the `memory_apply_patch` tool and, when done, reply with the path \
-of the memory file that holds it now.\n\n{text}"
+sessions. Make the change with the `memory_apply_patch` tool (without that tool, edit the memory \
+repository at {} and commit there) and, when done, reply with the path of the memory file that holds \
+it now.\n\n{text}",
+        repo.display()
     )
 }
 
@@ -34,7 +36,7 @@ pub async fn remember(scope: &CommandScope, host: &dyn CommandHost, raw: &str) -
         return denied("/remember");
     }
     host.wait_for_idle().await;
-    match host.send_user_message(remember_message(text)) {
+    match host.send_user_message(remember_message(&scope.store.paths.repo, text)) {
         Ok(()) => Reply::info(format!(
             "Asked the agent to save that to memory ({}).",
             scope.store.identity

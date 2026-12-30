@@ -763,8 +763,8 @@ pub fn factories_with_mcp_registry(
                     Rc::new(move || usize::from(dimensions().1))
                 }),
                 theme: Arc::new(|theme| {
-                    maho_interactive::theme::Theme::builtin(
-                        theme.name.as_deref().unwrap_or("dark"),
+                    maho_interactive::interactive_extension_ui::theme_from_extension(
+                        theme,
                         maho_interactive::theme::detect_color_mode(),
                     ).map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))
                 }),
@@ -778,8 +778,8 @@ pub fn factories_with_mcp_registry(
                         Rc::new(move || drop(widget_sender.send(maho_interactive::interactive_extension_ui::UiRequest::WidgetFrame)))
                     }),
                     theme: Arc::new(|theme| {
-                        maho_interactive::theme::Theme::builtin(
-                            theme.name.as_deref().unwrap_or("dark"),
+                        maho_interactive::interactive_extension_ui::theme_from_extension(
+                            theme,
                             maho_interactive::theme::detect_color_mode(),
                         ).map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))
                     }),

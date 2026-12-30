@@ -768,8 +768,8 @@ async fn show_picker(
     let factory: CustomComponentFactory = Arc::new(move |_host, theme, _keys, done| {
         let title = title.clone();
         let items = items.clone();
-        let theme = maho_interactive::theme::Theme::builtin(
-            theme.name.as_deref().unwrap_or("dark"),
+        let theme = maho_interactive::interactive_extension_ui::theme_from_extension(
+            theme,
             maho_interactive::theme::detect_color_mode(),
         )
         .map_err(|error| ExtensionFailure::new(error.to_string()));

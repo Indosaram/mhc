@@ -69,10 +69,16 @@ impl Fixture {
     }
 
     fn append(&mut self, kind: &str, goal: &str, n: u16) {
+        let entry = self.record(kind, goal, n);
+        self.mode
+            .handle_session_event(&AgentSessionEvent::EntryAppended { entry });
+    }
+
+    fn record(&self, kind: &str, goal: &str, n: u16) -> SessionEntry {
         let data = self.session.with_session_manager_mut(|manager| {
             manager.append_custom(kind, Some(json!({"goal": goal, "n": n})))
         });
-        let entry = SessionEntry {
+        SessionEntry {
             id: data["id"].as_str().expect("appended id").into(),
             parent_id: data["parentId"].as_str().map(str::to_owned),
             timestamp: data["timestamp"]
@@ -81,9 +87,7 @@ impl Fixture {
                 .into(),
             kind: "custom".into(),
             data,
-        };
-        self.mode
-            .handle_session_event(&AgentSessionEvent::EntryAppended { entry });
+        }
     }
 
     fn toggle(&mut self) -> Vec<(u16, bool)> {
@@ -108,6 +112,20 @@ async fn repeated_goal_updates_leave_one_visible_card_and_one_expansion_recipien
         serde_json::json!({"tag": "recipients", "argv": maho_support::args_lossy().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"visible":paint.matches("[card:").count(),"last":paint.matches("[card:512]").count(),"recipients":calls,"expanded":f.mode.tools_expanded}})
     );
     assert_eq!(calls, [(512, f.mode.tools_expanded)]);
+}
+
+/// `/new` rebuilds the transcript before it drains the events of the replacement session.
+#[tokio::test]
+async fn an_entry_the_rebuilt_history_already_shows_is_not_added_again() {
+    let mut f = Fixture::new().await;
+    let entry = f.record("note", "a", 1);
+    f.mode.rebuild_history();
+    f.mode
+        .handle_session_event(&AgentSessionEvent::EntryAppended { entry });
+    f.append("note", "b", 2);
+    let paint = f.mode.render(100).join("\n");
+    assert_eq!(paint.matches("[card:1]").count(), 1, "{paint}");
+    assert_eq!(paint.matches("[card:2]").count(), 1, "{paint}");
 }
 
 #[tokio::test]

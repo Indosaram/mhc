@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use super::share_redaction::{
-    ShareRedactionTally, current_share_redaction_context, redact_share_text,
+    ShareRedactionTally, ShareRedactor, current_share_redaction_context, redact_share_text,
 };
 
 /// The redacted text and how many values of each category were removed.
@@ -26,7 +26,7 @@ pub fn redact_for_upload(text: &str, extra_literals: &[String]) -> UploadRedacti
     if !extra.is_empty() {
         context.extra_literals = extra;
     }
-    let redacted = redact_share_text(text, &context, &mut tally);
+    let redacted = redact_share_text(text, &ShareRedactor::new(&context), &mut tally);
     let counts = tally
         .iter()
         .map(|(category, n)| (category.as_str().to_owned(), *n))

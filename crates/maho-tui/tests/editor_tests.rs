@@ -4425,15 +4425,27 @@ mod remaining_cases {
     }
 
     #[test]
-    fn applies_exact_typed_slash_argument_value_on_enter_even_when_first_item_is_highlighted() {
+    fn submits_exact_typed_slash_argument_on_enter_even_when_first_item_is_highlighted() {
         let mut editor = editor();
+        let submitted = Rc::new(RefCell::new(Vec::new()));
+        let sink = submitted.clone();
+        editor.on_submit = Some(Box::new(move |text: &str| {
+            sink.borrow_mut().push(text.to_string());
+        }));
         argument_provider(&mut editor, "argtest", &["one", "two", "three"], true);
         type_text(&mut editor, "/argtest two");
         assert_eq!(editor.get_text(), "/argtest two");
         editor.poll_autocomplete_at(elapsed());
         assert!(editor.is_showing_autocomplete());
+        editor.handle_editor_input("\t");
+        assert_eq!(editor.get_text(), "/argtest two", "Tab only completes");
+        type_text(&mut editor, " ");
+        editor.set_text("/argtest tw");
+        type_text(&mut editor, "o");
+        editor.poll_autocomplete_at(elapsed());
         editor.handle_editor_input("\r");
-        assert_eq!(editor.get_text(), "/argtest two");
+        assert_eq!(*submitted.borrow(), ["/argtest two"]);
+        assert_eq!(editor.get_text(), "");
     }
 
     #[test]
@@ -4483,7 +4495,7 @@ mod remaining_cases {
         assert_eq!(editor.get_text(), "/model gpt-4o-mini");
         editor.poll_autocomplete_at(elapsed());
         assert!(editor.is_showing_autocomplete());
-        editor.handle_editor_input("\r");
+        editor.handle_editor_input("\t");
         assert_eq!(editor.get_text(), "/model gpt-4o-mini");
     }
 

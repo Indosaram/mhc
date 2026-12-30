@@ -12,7 +12,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::share_projection::{new_output_omissions, omit_tool_outputs};
-use super::share_redaction::{ShareRedactionCategory, ShareRedactionContext, ShareRedactionTally};
+use super::share_redaction::{
+    ShareRedactionCategory, ShareRedactionContext, ShareRedactionTally, ShareRedactor,
+};
 use super::share_redaction_value::redact_share_value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,18 +100,19 @@ pub fn prepare_share(
     context: &ShareRedactionContext,
     include_outputs: bool,
 ) -> Result<PreparedShare, String> {
+    let redactor = ShareRedactor::new(context);
     let tally = RefCell::new(ShareRedactionTally::new());
     let omitted = RefCell::new(0usize);
     let html = render(&|value: Value| {
         if include_outputs {
-            return redact_share_value(&value, context, &mut tally.borrow_mut());
+            return redact_share_value(&value, &redactor, &mut tally.borrow_mut());
         }
         let mut omissions = new_output_omissions();
         let projected = omit_tool_outputs(&value, &mut omissions);
         let mut kept = omitted.borrow_mut();
         *kept = (*kept).max(omissions.count);
         drop(kept);
-        redact_share_value(&projected, context, &mut tally.borrow_mut())
+        redact_share_value(&projected, &redactor, &mut tally.borrow_mut())
     })?;
     let sha256 = hex::encode(Sha256::digest(html.as_bytes()));
     Ok(PreparedShare {

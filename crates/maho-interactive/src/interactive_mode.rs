@@ -128,19 +128,21 @@ impl maho_core::share::share_session::ShareHost for InteractiveShareHost {
         let tools = serde_json::Value::Array(self.session.get_all_tools().into_iter().filter(|tool| active.contains(&tool.name))
             .map(|tool| serde_json::json!({"name": tool.name, "description": tool.description, "parameters": tool.parameters})).collect());
         let system_prompt = self.session.system_prompt();
-        self.session.with_session_manager(|manager| {
-            maho_core::export_html::index::render_session_to_html(
-                manager,
-                Some(system_prompt),
-                Some(tools),
-                maho_core::export_html::index::RenderSessionOptions {
-                    theme_name: Some(&self.theme_name),
-                    sanitize: Some(sanitize),
-                    tool_renderer: None,
-                    colors: self.colors.clone(),
-                },
-            )
-        })
+        // The redaction runs after the session is released: the interface reads it on every frame.
+        let snapshot = self
+            .session
+            .with_session_manager(maho_core::export_html::index::SessionSnapshot::take)?;
+        maho_core::export_html::index::render_snapshot_to_html(
+            snapshot,
+            Some(system_prompt),
+            Some(tools),
+            maho_core::export_html::index::RenderSessionOptions {
+                theme_name: Some(&self.theme_name),
+                sanitize: Some(sanitize),
+                tool_renderer: None,
+                colors: self.colors.clone(),
+            },
+        )
     }
 
     fn context(&self) -> maho_core::share::share_redaction::ShareRedactionContext {
@@ -187,6 +189,23 @@ impl maho_core::share::share_session::ShareHost for InteractiveShareHost {
     fn viewer_base(&self) -> Option<String> {
         maho_core::config::get_share_viewer_base()
     }
+}
+
+/// Shows an extension's error in the transcript.
+fn extension_error_notice(
+    ui: std::sync::Arc<crate::interactive_extension_ui::InteractiveExtensionUi>,
+) -> maho_core::agent_session::ExtensionErrorListener {
+    std::sync::Arc::new(move |error| {
+        maho_ext_api::ExtensionUi::notify(
+            ui.as_ref(),
+            &crate::extension_error_format::format_extension_error_headline(
+                &error.extension_path,
+                Some(&error.event),
+                &error.error,
+            ),
+            maho_ext_api::NotificationType::Error,
+        );
+    })
 }
 
 const SHARE_UPLOAD: &str = "Upload";
@@ -5156,6 +5175,14 @@ impl InteractiveMode {
 
     /// senpi `addCustomEntryToChat`: render a custom session entry through its registered entry
     /// renderer, replacing the previous card in place when the renderer's `replaces` accepts the pair.
+    fn shows_custom_entry(&self, entry: &serde_json::Value) -> bool {
+        use crate::components::exploration_transcript_container::TranscriptChild;
+        entry["id"].is_string()
+            && self.chat.children().iter().rev().any(|child| {
+                matches!(child, TranscriptChild::Entry(card) if card.borrow().custom_entry["id"] == entry["id"])
+            })
+    }
+
     fn add_custom_entry_to_chat(&mut self, entry: &serde_json::Value) {
         use crate::components::custom_entry::{
             CustomEntryComponent, EntryCard, from_extension_entry_renderer,
@@ -5689,6 +5716,8 @@ impl InteractiveMode {
         let bindings = maho_core::agent_session::ExtensionBindings {
             ui_context: Some(self.extension_ui.clone()),
             mode: Some(maho_ext_api::ExtensionMode::Tui),
+            // senpi `showExtensionError`; without it a command that fails shows nothing at all.
+            on_error: Some(extension_error_notice(self.extension_ui.clone())),
             ..Default::default()
         };
         async move { session.bind_extensions(bindings).await }
@@ -8374,7 +8403,8 @@ impl InteractiveMode {
         );
     }
 
-    /// senpi `handleShareCommand`: `run_share` parked behind the paint; its dialogs come back through `share_requests`.
+    /// senpi `handleShareCommand`: `run_share` on a blocking thread, since `gh auth status` and the redaction of a
+    /// long session take seconds; its dialogs come back through `share_requests`.
     fn park_share(&mut self) {
         let (requests, receiver) = tokio::sync::mpsc::unbounded_channel();
         self.share_requests = Some(receiver);
@@ -8389,7 +8419,18 @@ impl InteractiveMode {
             requests,
         };
         self.park_action(
-            async move { maho_core::share::share_session::run_share(&host).await },
+            async move {
+                let runtime = tokio::runtime::Handle::current();
+                tokio::task::spawn_blocking(move || {
+                    runtime.block_on(maho_core::share::share_session::run_share(&host))
+                })
+                .await
+                .unwrap_or_else(|error| {
+                    maho_core::share::share_session::ShareOutcome::ExportFailed {
+                        message: error.to_string(),
+                    }
+                })
+            },
             |mode, outcome| mode.finish_share(outcome),
         );
     }
@@ -13376,7 +13417,8 @@ impl InteractiveMode {
             AgentSessionEvent::BashExecutionUpdate { delta, .. } => { if let Some((component, _)) = &self.pending_bash { component.borrow_mut().append_output(delta); } }
             AgentSessionEvent::AgentIdle | AgentSessionEvent::AgentSettled => { self.agent_idle = true; self.working_started_ms = None; self.keyword_turn_glow = false; self.frame_dirty = true; }
             AgentSessionEvent::SessionAbort => { self.agent_idle = true; self.working_started_ms = None; self.keyword_turn_glow = false; self.frame_dirty = true; self.clear_status_indicator(Some(StatusIndicatorKind::Retry)); }
-            AgentSessionEvent::EntryAppended { entry } if entry.kind == "custom" => self.add_custom_entry_to_chat(&entry.data),
+            // An entry appended while a session was being replaced is already in the rebuilt transcript.
+            AgentSessionEvent::EntryAppended { entry } if entry.kind == "custom" && !self.shows_custom_entry(&entry.data) => self.add_custom_entry_to_chat(&entry.data),
             _ => {}
         }
     }
@@ -17217,6 +17259,29 @@ impl crate::unknown_command_feedback::UnknownCommandFeedbackTarget for Interacti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failing `/help` once closed without a word because nothing listened for command errors.
+    #[test]
+    fn a_failed_extension_command_is_reported() {
+        let (ui, mut requests) =
+            crate::interactive_extension_ui::InteractiveExtensionUi::channel(Default::default());
+        extension_error_notice(ui)(&maho_ext_api::ExtensionError {
+            extension_path: "command:help".into(),
+            event: "command".into(),
+            error: "Theme not found: mine".into(),
+            stack: None,
+        });
+        let Ok(crate::interactive_extension_ui::UiRequest::Notify(text, kind)) =
+            requests.try_recv()
+        else {
+            panic!("expected a notice")
+        };
+        assert_eq!(
+            text,
+            "Extension \"command:help\" error: Theme not found: mine"
+        );
+        assert_eq!(kind, maho_ext_api::NotificationType::Error);
+    }
 
     #[test]
     fn path_arguments_start_at_the_home_folder() {

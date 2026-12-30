@@ -415,12 +415,39 @@ pub fn render_session_to_html(
     tools: Option<Value>,
     opts: RenderSessionOptions<'_>,
 ) -> Result<String, String> {
-    let file = session
-        .session_file()
-        .ok_or_else(|| "Cannot export in-memory session to HTML".to_owned())?;
-    if !Path::new(file).exists() {
-        return Err("Nothing to export yet - start a conversation first".to_owned());
+    render_snapshot_to_html(SessionSnapshot::take(session)?, system_prompt, tools, opts)
+}
+
+/// The session data an export renders, taken so the render needs no hold on the session.
+pub struct SessionSnapshot {
+    header: Value,
+    entries: Vec<Value>,
+    leaf_id: Option<String>,
+}
+
+impl SessionSnapshot {
+    pub fn take(session: &crate::session_manager::SessionManager) -> Result<Self, String> {
+        let file = session
+            .session_file()
+            .ok_or_else(|| "Cannot export in-memory session to HTML".to_owned())?;
+        if !Path::new(file).exists() {
+            return Err("Nothing to export yet - start a conversation first".to_owned());
+        }
+        Ok(Self {
+            header: session.header().unwrap_or(Value::Null),
+            entries: session.entries(),
+            leaf_id: session.leaf_id().map(Into::into),
+        })
     }
+}
+
+/// [`render_session_to_html`] over a taken snapshot.
+pub fn render_snapshot_to_html(
+    snapshot: SessionSnapshot,
+    system_prompt: Option<String>,
+    tools: Option<Value>,
+    opts: RenderSessionOptions<'_>,
+) -> Result<String, String> {
     let sanitizer = opts.sanitize;
     let sanitize = |value: Value| -> Value {
         match sanitizer {
@@ -428,7 +455,7 @@ pub fn render_session_to_html(
             None => value,
         }
     };
-    let entries = match sanitize(Value::Array(session.entries())) {
+    let entries = match sanitize(Value::Array(snapshot.entries)) {
         Value::Array(entries) => entries,
         _ => Vec::new(),
     };
@@ -440,7 +467,7 @@ pub fn render_session_to_html(
         None => None,
     };
     let data = sanitize(
-        json!({"header": session.header().unwrap_or(Value::Null), "entries": entries, "leafId": session.leaf_id(), "systemPrompt": system_prompt, "tools": tools, "renderedTools": rendered_tools}),
+        json!({"header": snapshot.header, "entries": entries, "leafId": snapshot.leaf_id, "systemPrompt": system_prompt, "tools": tools, "renderedTools": rendered_tools}),
     );
     let colors = opts
         .colors

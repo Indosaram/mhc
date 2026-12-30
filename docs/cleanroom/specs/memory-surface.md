@@ -212,7 +212,8 @@ when `memory.enabled` is not false. Commands marked "engine" need the git engine
   (`send_user_message`, it starts a turn) consisting of a new instruction header followed by a blank
   line and the person's text verbatim. Required facts of the header (write it fresh; do not model it
   on the earlier build's request text): the person asked for the text below to be kept; the tool
-  to use is `memory_apply_patch`; the reply names the file that now holds it.
+  to use is `memory_apply_patch`, or a commit in the repository named by path for a model that is not
+  offered it (GEMINI-AGY-TOOLS); the reply names the file that now holds it.
 - Confirmation notice: request sent, naming the identity.
 - Write-policy predicate (§0.4) checked before sending.
 

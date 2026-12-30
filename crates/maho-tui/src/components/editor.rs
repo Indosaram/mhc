@@ -430,6 +430,8 @@ struct AutocompleteRequestOptions {
     explicit_tab: bool,
     /// Apply the best match of the fresh suggestions instead of showing them.
     accept_selection: bool,
+    /// Submit when the accepted match is a command argument that is already typed in full.
+    submit_exact: bool,
 }
 
 /// One started request: senpi's `requestId`, `AbortController` and the snapshot
@@ -2895,6 +2897,7 @@ impl Editor {
             force,
             explicit_tab,
             accept_selection: false,
+            submit_exact: false,
         });
     }
 
@@ -3057,6 +3060,7 @@ impl Editor {
             force,
             explicit_tab,
             accept_selection,
+            submit_exact,
         } = request.options;
 
         if !self.is_autocomplete_request_current(request) {
@@ -3088,6 +3092,12 @@ impl Editor {
                 &item,
                 &suggestions.prefix,
             );
+            if submit_exact && !self.disable_submit && self.is_command_typed_in_full(&result.lines)
+            {
+                self.submit_value();
+                self.tui.request_render();
+                return;
+            }
             self.state.lines = result.lines;
             self.state.cursor_line = result.cursor_line;
             self.set_cursor_col(result.cursor_col);
@@ -3183,12 +3193,24 @@ impl Editor {
             })
     }
 
+    /// Whether accepting a completion leaves the slash command as typed, so Enter has nothing to
+    /// complete and submits it.
+    fn is_command_typed_in_full(&self, completed: &[String]) -> bool {
+        completed == self.state.lines
+            && self
+                .state
+                .lines
+                .get(self.state.cursor_line)
+                .is_some_and(|line| self.is_in_slash_command_context(line))
+    }
+
     /// senpi `acceptRefreshedAutocomplete`: re-query for the current token, then accept its best match.
-    fn accept_refreshed_autocomplete(&mut self) {
+    fn accept_refreshed_autocomplete(&mut self, submit_exact: bool) {
         self.request_autocomplete_with(AutocompleteRequestOptions {
             force: self.autocomplete_state == Some(AutocompleteState::Force),
             explicit_tab: true,
             accept_selection: true,
+            submit_exact,
         });
     }
 
@@ -3295,7 +3317,7 @@ impl Editor {
 
             if kb.matches(&data, "tui.input.tab") {
                 if self.is_autocomplete_list_stale() {
-                    self.accept_refreshed_autocomplete();
+                    self.accept_refreshed_autocomplete(false);
                     return;
                 }
                 let selected = self
@@ -3330,7 +3352,7 @@ impl Editor {
 
             if kb.matches(&data, "tui.select.confirm") {
                 if !self.autocomplete_prefix.starts_with('/') && self.is_autocomplete_list_stale() {
-                    self.accept_refreshed_autocomplete();
+                    self.accept_refreshed_autocomplete(true);
                     return;
                 }
                 let selected = self
@@ -3354,11 +3376,12 @@ impl Editor {
                         &item,
                         &self.autocomplete_prefix,
                     );
+                    let typed_in_full = self.is_command_typed_in_full(&result.lines);
                     self.state.lines = result.lines;
                     self.state.cursor_line = result.cursor_line;
                     self.set_cursor_col(result.cursor_col);
 
-                    if self.autocomplete_prefix.starts_with('/') {
+                    if typed_in_full || self.autocomplete_prefix.starts_with('/') {
                         self.cancel_autocomplete();
                     } else {
                         self.cancel_autocomplete();
