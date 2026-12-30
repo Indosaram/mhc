@@ -61,6 +61,7 @@ Software modifications follow a disciplined execution loop: inspect existing tes
 - **Teardown of Test Processes and Daemons**: Terminate all spawned background test processes, mock servers, ephemeral listeners, containers, and test drivers immediately upon completing scenario validation.
 - **Clean Language Server Diagnostics**: Verify that semantic language server diagnostics, compiler checks, and type analysis are completely clean across all modified and touched files before completing verification.
 - **Two-Tiered Verification Cadence**: Follow an efficient two-tiered verification economy: execute fast local checks (LSP diagnostics and targeted unit tests) after each edit step, while deferring expensive full-workspace compilation and comprehensive integration suites to a single merged pass before final delivery. External CI failures must be batched and resolved together.
+- **Evidence Reuse**: A passing result stays valid until something it covers changes. Cite it instead of running it again, results reported by delegated lanes included. After an edit, rerun only the checks that edit can affect; after a failure, gather every failure, fix them in one batch, and rerun what failed. The merged pass runs once, and only a later edit or failure justifies repeating any part of it.
 
 ---
 
@@ -125,7 +126,7 @@ User communication, turn handoffs, and completion criteria adhere to structured 
 When specific operational domains or specialized workflows are triggered, load the corresponding reference document:
 
 - **Quality Assurance Channels**: Protocols for HTTP endpoint testing, browser automation, desktop GUI, and visual captures: `references/qa-channels.md`
-- **Delegation and Multi-Agent Teams**: Subagent dispatch sizing, disjoint write boundaries, task boards, and adversarial falsification: `references/delegation-and-teams.md`
+- **Delegation and Multi-Agent Teams**: Subagent dispatch sizing, disjoint write boundaries, task boards, and falsification on request: `references/delegation-and-teams.md`
 - **Git Commit Protocol**: Commit authorization boundaries, conventional commit formatting, and message conventions: `references/commits.md`
 - **Independent Review Gate**: Dual-trigger activation criteria, read-only reviewer configuration, delta remediation cycles, and human escalation: `references/review-gate.md`
 - **Terminal Visual QA**: Pseudoterminal execution, truecolor rendering capture, CJK wide-glyph handling, and border alignment validation: `references/tui-visual-qa.md`

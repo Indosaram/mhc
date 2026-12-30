@@ -129,12 +129,12 @@ When any mass-mode keyword is matched:
 3. The mass-mode orchestration block is fully inline and self-contained; it never instructs the agent to read external skill files.
 
 ### 5.3 Phased Execution Structure
-The mass-mode block instructs the model to structure complex undertakings into distinct waves:
+The mass-mode block sizes the run to the request and structures it into distinct waves:
 - **Wave 1 — Disjoint Parallel Execution**: Independent subagent lanes are dispatched in parallel. Each lane operates on an isolated, non-overlapping write scope. Each lane must produce a compact claim summary (maximum 3,500 characters) containing concrete file and line references.
-- **Wave 2 — Adversarial Falsification**: Dedicated verification lanes run to audit Wave 1 findings. Reviewers actively attempt to disprove reported claims and check for unhandled edge cases.
+- **Adversarial Falsification (only when the user asked for an audit, a thorough review or an adversarial check)**: Dedicated verification lanes run to audit Wave 1 findings. Reviewers actively attempt to disprove reported claims and check for unhandled edge cases.
 - **Integration Phase**: The parent reconciles verified findings and resolves cross-cutting concerns.
 - **Fix Wave**: A focused, minimal edit pass addressing verified defects.
-- **Verification Wave**: A final end-to-end check confirming solution integrity.
+- **Final Check**: One end-to-end check of the integrated result. After a fix, only the checks that failed or that the fix touched run again.
 
 ---
 

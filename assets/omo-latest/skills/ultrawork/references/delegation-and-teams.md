@@ -39,8 +39,8 @@ Parent coordinators oversee active children with bounded monitoring:
 
 ---
 
-## 5. Compact Deliverables and Adversarial Falsification
+## 5. Compact Deliverables and Falsification on Request
 
 To prevent context window bloat and eliminate fabricated claims:
 - **Compact Claim Summaries**: Child tasks delivering findings, audit results, or implementation reports must return structured claim summaries of at most 3,500 characters. Summaries must cite concrete file paths, line references, and observed symptoms. Detailed run logs remain in local files.
-- **Adversarial Falsification Pass**: Before adopting findings or candidates delivered by exploration workers, the coordinator coordinates an adversarial falsification check. A verification lane actively attempts to disprove reported claims, verify whether supposed unused symbols are called dynamically, or confirm that reported defects reproduce against current code. Only findings surviving falsification are incorporated into final deliverables.
+- **Falsification on Request**: Run a separate lane that tries to disprove reported claims only when the user asked for an audit, a thorough review, or an adversarial check. In other work the coordinator reads the cited file and line behind each claim it relies on, and does not repeat checks a lane already passed on unchanged files.
