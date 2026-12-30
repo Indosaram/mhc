@@ -1320,7 +1320,7 @@ mod tests {
 
     #[test]
     fn ten_mb_log_stream_parity() {
-        let line = "2026-12-30T12:34:56.789Z INFO cargo::compiler compiling maho-tools v0.1.0 (/home/projects/mhc/crates/maho-tools/src/secret_output_redactor.rs) target=x86_64-unknown-linux-gnu\n";
+        let line = "2026-12-30T12:34:56.789Z INFO cargo::compiler compiling maho-tools v0.1.0 (/workspace/project/crates/maho-tools/src/secret_output_redactor.rs) target=x86_64-unknown-linux-gnu\n";
         let secret_line = "WARN leaked ghp_synthetic1234567890 and API_KEY=topsecret123 done\n";
         let redacted_secret_line = "WARN leaked <redacted> and API_KEY=<redacted> done\n";
 
