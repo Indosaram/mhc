@@ -300,9 +300,35 @@ fn tokenize(
     Some(runs)
 }
 const INCREMENTAL_HIGHLIGHT_SLOTS: usize = 4;
+const MAX_CACHED_HIGHLIGHT_BYTES: usize = 256 * 1024;
+const MAX_CACHED_HIGHLIGHT_LINES: usize = 4096;
+
+/// All foreground `ThemeColor` slots that `class_color` can emit. Keying the incremental
+/// highlight cache on the resolved ANSI sequences (in addition to grammar pointer & language)
+/// eliminates ABA pointer-reuse hazards when a `Theme` is dropped and a new theme (e.g. dark
+/// <-> light switch or `ColorMode` change) is allocated at the same heap address.
+const HIGHLIGHT_PALETTE_COLORS: [ThemeColor; 12] = [
+    ThemeColor::SyntaxKeyword,
+    ThemeColor::SyntaxType,
+    ThemeColor::SyntaxNumber,
+    ThemeColor::SyntaxString,
+    ThemeColor::SyntaxComment,
+    ThemeColor::Muted,
+    ThemeColor::SyntaxFunction,
+    ThemeColor::SyntaxPunctuation,
+    ThemeColor::SyntaxVariable,
+    ThemeColor::SyntaxOperator,
+    ThemeColor::ToolDiffAdded,
+    ThemeColor::ToolDiffRemoved,
+];
+
+fn highlight_palette_key(theme: &Theme) -> [String; 12] {
+    std::array::from_fn(|idx| theme.get_fg_ansi(HIGHLIGHT_PALETTE_COLORS[idx]))
+}
 
 struct IncrementalHighlightState {
-    theme_id: usize,
+    palette: [String; 12],
+    syntax_ptr: usize,
     language: String,
     all_loaded: bool,
     /// Complete lines (always empty or ending with `'\n'`) parsed into `parser`/`stack`.
@@ -433,13 +459,14 @@ fn highlight_code_incremental(
     theme: &Theme,
     code: &str,
     language: &str,
-    syntax: &syntect::parsing::SyntaxReference,
+    syntax: &'static syntect::parsing::SyntaxReference,
     all_loaded: bool,
     last_nl: usize,
 ) -> Option<Vec<String>> {
     let complete_prefix = &code[..=last_nl];
     let incomplete_tail = &code[last_nl + 1..];
-    let theme_id = theme.identity();
+    let palette = highlight_palette_key(theme);
+    let syntax_ptr = std::ptr::from_ref(syntax) as usize;
     let syntax_set = syntax_set();
 
     let mut state = {
@@ -447,16 +474,18 @@ fn highlight_code_incremental(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let hit_idx = cache.iter().position(|entry| {
-            entry.theme_id == theme_id
+            entry.syntax_ptr == syntax_ptr
                 && entry.all_loaded == all_loaded
                 && entry.language == language
+                && entry.palette == palette
                 && complete_prefix.len() >= entry.committed_code.len()
                 && complete_prefix.starts_with(&entry.committed_code)
         });
         match hit_idx {
             Some(idx) => cache.remove(idx),
             None => IncrementalHighlightState {
-                theme_id,
+                palette,
+                syntax_ptr,
                 language: language.to_owned(),
                 all_loaded,
                 committed_code: String::new(),
@@ -519,12 +548,16 @@ fn highlight_code_incremental(
     let tail_output = render_color_runs(theme, &tail_runs, language);
     result.extend(tail_output.split('\n').map(str::to_owned));
 
-    let mut cache = INCREMENTAL_HIGHLIGHT_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.insert(0, state);
-    if cache.len() > INCREMENTAL_HIGHLIGHT_SLOTS {
-        cache.truncate(INCREMENTAL_HIGHLIGHT_SLOTS);
+    if state.committed_code.len() <= MAX_CACHED_HIGHLIGHT_BYTES
+        && state.finalized_lines.len() <= MAX_CACHED_HIGHLIGHT_LINES
+    {
+        let mut cache = INCREMENTAL_HIGHLIGHT_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(0, state);
+        if cache.len() > INCREMENTAL_HIGHLIGHT_SLOTS {
+            cache.truncate(INCREMENTAL_HIGHLIGHT_SLOTS);
+        }
     }
     Some(result)
 }
@@ -763,6 +796,114 @@ mod tests {
                     assert_eq!(
                         actual, expected,
                         "incremental highlight mismatch for {lang} at chunk={chunk_size} pos={pos}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_highlight_theme_switch_and_aba_pointer_reuse_parity() {
+        let code = "fn compute(x: i32) -> i32 {\n    let msg = \"hello\";\n    /* block\n       comment */\n    x + msg.len() as i32\n}\n";
+
+        // Mid-stream dark -> light -> 256-color -> dark theme switches, dropping prior Theme
+        // instances to exercise allocator address reuse on Theme::identity().
+        let modes = [
+            ("dark", ColorMode::Truecolor),
+            ("light", ColorMode::Truecolor),
+            ("dark", ColorMode::Color256),
+            ("light", ColorMode::Color256),
+            ("dark", ColorMode::Truecolor),
+        ];
+
+        let mut pos = 0usize;
+        let mut step = 0usize;
+        while pos < code.len() {
+            let mut next = (pos + 9).min(code.len());
+            while next < code.len() && !code.is_char_boundary(next) {
+                next += 1;
+            }
+            pos = next;
+            let (name, mode) = modes[step % modes.len()];
+            step += 1;
+
+            let theme = Theme::builtin(name, mode).expect("builtin theme");
+            let prefix = &code[..pos];
+            let actual = highlight_code_with(&theme, prefix, Some("rust"), true);
+            let expected = oneshot_highlight(&theme, prefix, "rust");
+            assert_eq!(
+                actual, expected,
+                "theme-switch mismatch for ({name}, {mode:?}) at pos={pos}"
+            );
+            drop(theme);
+        }
+
+        // Identical leading lines under different languages and themes must never cross-contaminate.
+        let shared_prefix = "/* shared header */\nfoo = 1\nbar = \"two\"\n";
+        let dark = Theme::builtin("dark", ColorMode::Truecolor).expect("dark");
+        let light = Theme::builtin("light", ColorMode::Truecolor).expect("light");
+        for (lang, theme) in [
+            ("rust", &dark),
+            ("cpp", &dark),
+            ("javascript", &light),
+            ("typescript", &light),
+            ("python", &dark),
+            ("ruby", &light),
+        ] {
+            let actual = highlight_code_with(theme, shared_prefix, Some(lang), true);
+            let expected = oneshot_highlight(theme, shared_prefix, lang);
+            assert_eq!(
+                actual, expected,
+                "cross-language/theme collision for {lang}"
+            );
+        }
+    }
+
+    #[test]
+    fn incremental_highlight_multiline_constructs_across_languages() {
+        let theme = theme();
+        let samples: &[(&str, &str)] = &[
+            (
+                "python",
+                "def greet(name):\n    doc = \"\"\"line 1\n    \"quoted\" line 2\n    line 3\"\"\"\n    alt = '''single\n    triple'''\n    return f\"{doc} {alt} {name}\"\n",
+            ),
+            (
+                "javascript",
+                "const tpl = `first line\n  interpolated: ${1 + 2}\n  third line`;\n/* outer\n   comment */\nconst x = tpl.trim();\n",
+            ),
+            (
+                "rust",
+                "fn nested() {\n    /* outer /* inner\n       still inner */ still outer\n       done */\n    let raw = r##\"raw line 1\n\"# not closed yet\nraw line 3\"##;\n    let\n\n        bound = raw.len();\n    println!(\"{bound}\");\n}\n",
+            ),
+            (
+                "html",
+                "<div\n  class=\"card\"\n  data-info=\"multi\nline\">\n  <!-- multi-line\n       html comment -->\n  <script>\n    const a = 1;\n  </script>\n</div>\n",
+            ),
+            (
+                "xml",
+                "<root\n  xmlns=\"https://example.com\"\n  version=\"1.0\">\n  <!-- comment\n       line 2 -->\n  <item><![CDATA[line 1\nline 2]]></item>\n</root>\n",
+            ),
+            (
+                "yaml",
+                "name: maho\ndescription: |\n  literal block\n  line two\nfolded: >\n  folded line 1\n  folded line 2\ncount: 42\n",
+            ),
+        ];
+
+        for &(lang, code) in samples {
+            for chunk_size in [1usize, 5, 19] {
+                let mut pos = 0usize;
+                while pos < code.len() {
+                    let mut next = (pos + chunk_size).min(code.len());
+                    while next < code.len() && !code.is_char_boundary(next) {
+                        next += 1;
+                    }
+                    pos = next;
+                    let prefix = &code[..pos];
+                    let actual = highlight_code_with(&theme, prefix, Some(lang), true);
+                    let expected = oneshot_highlight(&theme, prefix, lang);
+                    assert_eq!(
+                        actual, expected,
+                        "multiline parity mismatch for {lang} chunk={chunk_size} pos={pos}"
                     );
                 }
             }

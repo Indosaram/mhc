@@ -296,14 +296,8 @@ fn streaming_parity_loose_list_continuation_and_indented_code() {
 fn streaming_parity_width_resizes_mid_stream() {
     with_capabilities(TerminalCapabilities::default(), || {
         let widths = [80usize, 40, 120, 30, 80];
-        let mut streaming = Markdown::new(
-            "",
-            1,
-            0,
-            test_theme(true),
-            None,
-            MarkdownOptions::default(),
-        );
+        let mut streaming =
+            Markdown::new("", 1, 0, test_theme(true), None, MarkdownOptions::default());
         streaming.set_streaming(true);
 
         for (step, end) in chunk_boundaries(COMPREHENSIVE_DOC, 37)
@@ -335,14 +329,8 @@ fn streaming_parity_width_resizes_mid_stream() {
 #[test]
 fn streaming_parity_truncated_interrupted_and_non_append_mutations() {
     with_capabilities(TerminalCapabilities::default(), || {
-        let mut streaming = Markdown::new(
-            "",
-            1,
-            1,
-            test_theme(true),
-            None,
-            MarkdownOptions::default(),
-        );
+        let mut streaming =
+            Markdown::new("", 1, 1, test_theme(true), None, MarkdownOptions::default());
         streaming.set_streaming(true);
 
         let sequence = [
@@ -388,5 +376,247 @@ fn streaming_parity_truncated_interrupted_and_non_append_mutations() {
             MarkdownOptions::default(),
         );
         assert_eq!(actual, oneshot.render(80));
+    });
+}
+
+#[test]
+fn streaming_parity_unclosed_block_math_spanning_blank_lines() {
+    with_capabilities(TerminalCapabilities::default(), || {
+        let doc = "Intro para.\n\n$$\nx = 1\n\ny = 2\n\nz = x + y\n$$\n\nMiddle.\n\n\\[\na^2 + b^2\n\n= c^2\n\\]\n\nOutro.\n";
+        assert_streaming_parity(
+            "block_math_blank_lines",
+            doc,
+            &[1, 5, 17, 64],
+            80,
+            1,
+            0,
+            None,
+            false,
+        );
+    });
+}
+
+#[test]
+fn streaming_parity_multiline_case_insensitive_and_duplicate_link_defs() {
+    with_capabilities(TerminalCapabilities::default(), || {
+        // Case-insensitive late definition after committed blocks + multi-line title spanning
+        // blank lines + duplicate definition followed by a single newline.
+        let doc = concat!(
+            "First [target][foo] and [second][bar] and [dup link][dup].\n\n",
+            "[dup]: https://example.com/first\n\n",
+            "Paragraph 1.\n\n",
+            "Paragraph 2.\n\n",
+            "[DUP]: https://example.com/second-ignored\n",
+            "Paragraph right after duplicate def with single newline.\n\n",
+            "[FOO]: https://example.com/upper-case\n",
+            "\"Title on next line\"\n\n",
+            "[bar]: https://example.com/multiline \"title line 1\n\n",
+            "title line 2\"\n\n",
+            "Closing paragraph.\n"
+        );
+        assert_streaming_parity(
+            "multiline_case_dup_defs",
+            doc,
+            &[1, 4, 13, 64],
+            80,
+            1,
+            0,
+            None,
+            false,
+        );
+    });
+}
+
+#[test]
+fn streaming_parity_setext_tables_lazy_blockquotes_and_list_transitions() {
+    with_capabilities(TerminalCapabilities::default(), || {
+        let doc = concat!(
+            "Block 0.\n\n",
+            "Setext line 1\nSetext line 2\n===\n\n",
+            "Subheading line\n---\n\n",
+            "| Col A | Col B | Col C |\n",
+            "| :--- | :---: | ---: |\n",
+            "| 1 | 2 | 3 |\n",
+            "| 4 | 5 | 6 |\n\n",
+            "> quote line 1\n",
+            "lazy continuation line 2\n",
+            "> > nested quote\n",
+            "lazy nested continuation\n\n",
+            "1. ordered tight 1\n\n",
+            "2. ordered becomes loose 2\n\n",
+            "    indented code 1\n\n",
+            "    indented code 2\n\n",
+            "Trailing spaces   \nNext line.\n"
+        );
+        assert_streaming_parity(
+            "setext_tables_quotes_lists",
+            doc,
+            &[1, 3, 11, 37],
+            76,
+            1,
+            1,
+            None,
+            true,
+        );
+    });
+}
+
+#[test]
+fn streaming_parity_large_stream_bounded_cache_and_reset() {
+    with_capabilities(TerminalCapabilities::default(), || {
+        let mut doc = String::with_capacity(120_000);
+        for i in 0..400 {
+            doc.push_str(&format!(
+                "## Section {i}\n\nParagraph {i} with **bold**, `code_{i}`, and [link](https://example.com/{i}).\n\n"
+            ));
+        }
+
+        let mut streaming =
+            Markdown::new("", 1, 0, test_theme(true), None, MarkdownOptions::default());
+        streaming.set_streaming(true);
+
+        // Stream in 2 KiB chunks across >100 KiB total.
+        for end in chunk_boundaries(&doc, 2048) {
+            streaming.set_text(&doc[..end]);
+            let _ = streaming.render(80);
+        }
+        let actual = streaming.render(80);
+        let mut oneshot = Markdown::new(
+            &doc,
+            1,
+            0,
+            test_theme(true),
+            None,
+            MarkdownOptions::default(),
+        );
+        assert_eq!(actual, oneshot.render(80));
+
+        // Reset via set_streaming(false) and re-stream a fresh small doc.
+        streaming.set_streaming(false);
+        streaming.set_streaming(true);
+        let small = "# Fresh\n\nAfter reset.\n";
+        streaming.set_text(small);
+        let actual_small = streaming.render(80);
+        let mut oneshot_small = Markdown::new(
+            small,
+            1,
+            0,
+            test_theme(true),
+            None,
+            MarkdownOptions::default(),
+        );
+        assert_eq!(actual_small, oneshot_small.render(80));
+    });
+}
+
+#[test]
+fn streaming_parity_randomized_chunk_fuzz_55_tricky_documents() {
+    with_capabilities(TerminalCapabilities::default(), || {
+        let docs: Vec<String> = vec![
+            "# H1\n\nPara\n===\n".into(),
+            "Para\n---\n\nNext\n".into(),
+            "A\nB\n---\n\nC\nD\n===\n".into(),
+            "| a | b |\n| - | - |\n| 1 | 2 |\n".into(),
+            "Intro\n| a | b |\n| --- | --- |\n| x | y |\n".into(),
+            "> line 1\nlazy 2\n> line 3\n".into(),
+            "> > deep\nlazy deep\n\n> shallow\n".into(),
+            "- a\n- b\n\n- c\n".into(),
+            "- a\n\n  nested para\n\n- b\n".into(),
+            "1. one\n\n2. two\n\n3. three\n".into(),
+            "1. one\n\n10. ten\n".into(),
+            "- [ ] todo\n- [x] done\n\n- [ ] loose\n".into(),
+            "    code 1\n    code 2\n\n    code 3\n".into(),
+            "Para\n    indented continuation\n\n    real code\n".into(),
+            "```rust\nlet x = 1;\n```\n".into(),
+            "```rust\nfn f() {\n    let\n\n    y = 2;\n}\n```\n".into(),
+            "~~~\ntilde 1\n~~\ntilde 2\n~~~\n".into(),
+            "````md\n```rust\nlet x = 1;\n```\n````\n".into(),
+            "$$\na + b\n\nc + d\n$$\n".into(),
+            "\\[\nx = 1\n\ny = 2\n\\]\n".into(),
+            "$$\nunclosed math\n\nwith `backtick` cancels\n\nnext\n".into(),
+            "[a][ref]\n\nP1\n\nP2\n\n[ref]: https://example.com\n".into(),
+            "[a][Ref]\n\nP1\n\nP2\n\n[REF]: https://example.com/case\n".into(),
+            "[a][m]\n\nP1\n\n[m]: https://example.com \"line 1\n\nline 2\"\n".into(),
+            "[d][x]\n\n[x]: https://one\n\nP1\n\n[X]: https://two\nP2\n".into(),
+            "[Note] not a def\n\nPara 2\n\nPara 3\n".into(),
+            "[link](https://example.com) inline\n\nPara 2\n\nPara 3\n".into(),
+            "<div>\nhello\n</div>\n\nPara\n".into(),
+            "<pre>\nline 1\n\nline 2\n</pre>\n\nAfter\n".into(),
+            "<!-- comment\n\nstill comment -->\n\nAfter\n".into(),
+            "---\n\n***\n\n___\n".into(),
+            "Para\r\n\r\nPara 2\r\n\tindented\r\n".into(),
+            "Line 1\rLine 2\r\rLine 3\r\n".into(),
+            "A  \nB\\\nC\n".into(),
+            "> ```rust\n> let q = 1;\n> ```\n\nAfter\n".into(),
+            "- item\n  ```py\n  x = \"\"\"a\n  b\"\"\"\n  ```\n\n- item 2\n".into(),
+            "> - quoted list 1\n> - quoted list 2\n>\n> lazy?\n".into(),
+            "### H3 ###\n\n#### H4 ####\n\nPara\n".into(),
+            "Para with **bold *italic* `code`** and ~~strike~~.\n\nNext.\n".into(),
+            "한글 문단\n\n| 열1 | 열2 |\n| --- | --- |\n| 값 🚀 | 값 ✨ |\n".into(),
+            "Para\n[notdef]: https://example.com\n\nAfter\n".into(),
+            "[a]: https://a.com\n[b]: https://b.com\n\nUse [a] and [b].\n".into(),
+            "\n\n# Leading newlines\n\nPara\n".into(),
+            "   \n\nPara after spaces\n\nNext\n".into(),
+            "1) paren list\n\n2) second\n".into(),
+            "* star\n  + plus\n    - minus\n\n* loose\n".into(),
+            "Para\n# Heading no blank\nPara 2\n".into(),
+            "Para\n> Quote no blank\nPara 2\n".into(),
+            "Para\n- list no blank\n- item 2\n".into(),
+            "Para\n```js\nconst a = `x\ny`;\n```\nPara 2\n".into(),
+            "| a | b |\n| - | - |\n# Heading ends table\nPara\n".into(),
+            "```diff\n-old\n+new\n```\n\nDone\n".into(),
+            "Inline $x^2 + y^2$ and \\(a + b\\) math.\n\n$$E = mc^2$$\n".into(),
+            "   $$\nindented block math\n\nline 2\n   $$\n\nAfter\n".into(),
+            "Multi\n\n\n\nBlank\n\n\nLines\n".into(),
+        ];
+        assert!(docs.len() >= 55);
+
+        // Deterministic xorshift64 PRNG for reproducible randomized chunk boundaries.
+        let mut rng: u64 = 0x5eed_cafe_10ab_cdef;
+        let mut next_chunk = || -> usize {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % 23) as usize + 1
+        };
+
+        for (doc_idx, doc) in docs.iter().enumerate() {
+            let mut streaming = Markdown::new(
+                "",
+                1,
+                0,
+                test_theme(doc_idx % 2 == 0),
+                None,
+                MarkdownOptions::default(),
+            );
+            streaming.set_streaming(true);
+
+            let mut pos = 0usize;
+            while pos < doc.len() {
+                let step = next_chunk();
+                let mut next = (pos + step).min(doc.len());
+                while next < doc.len() && !doc.is_char_boundary(next) {
+                    next += 1;
+                }
+                pos = next;
+                let prefix = &doc[..pos];
+                streaming.set_text(prefix);
+                let actual = streaming.render(72);
+
+                let mut oneshot = Markdown::new(
+                    prefix,
+                    1,
+                    0,
+                    test_theme(doc_idx % 2 == 0),
+                    None,
+                    MarkdownOptions::default(),
+                );
+                let expected = oneshot.render(72);
+                assert_eq!(
+                    actual, expected,
+                    "fuzz doc #{doc_idx} mismatch at pos={pos}\ndoc={doc:?}"
+                );
+            }
+        }
     });
 }

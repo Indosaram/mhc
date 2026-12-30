@@ -531,7 +531,7 @@ impl Lexer {
         }
 
         let mut tokens = Vec::new();
-        self.block_tokens_inner(&src, &mut tokens, None, false);
+        self.block_tokens_inner(&src, &mut tokens, None, false, false);
         self.finish_inline(&mut tokens);
         tokens
     }
@@ -539,10 +539,24 @@ impl Lexer {
     /// Lexes an already `\r\n`/`\r`-normalized slice and returns `(tokens, end_offsets)` where
     /// `end_offsets[i]` is the exact byte offset in `src` immediately after `tokens[i]` (including
     /// any single trailing `\n` folded into `tokens[i]` by `tokenizer_space`).
-    pub(crate) fn lex_normalized_with_offsets(&mut self, src: &str) -> (Vec<Token>, Vec<usize>) {
+    ///
+    /// `has_prior_tokens` must be `true` when `src` is a suffix after already-committed top-level
+    /// tokens so that a single `\n` following a skipped duplicate `Token::Def` at the start of
+    /// `src` does not emit a spurious `Token::Space`.
+    pub(crate) fn lex_normalized_with_offsets(
+        &mut self,
+        src: &str,
+        has_prior_tokens: bool,
+    ) -> (Vec<Token>, Vec<usize>) {
         let mut tokens = Vec::new();
         let mut end_offsets = Vec::new();
-        self.block_tokens_inner(src, &mut tokens, Some(&mut end_offsets), false);
+        self.block_tokens_inner(
+            src,
+            &mut tokens,
+            Some(&mut end_offsets),
+            false,
+            has_prior_tokens,
+        );
         self.finish_inline(&mut tokens);
         (tokens, end_offsets)
     }
@@ -583,7 +597,7 @@ impl Lexer {
         tokens: &mut Vec<Token>,
         last_paragraph_clipped_in: bool,
     ) {
-        self.block_tokens_inner(source, tokens, None, last_paragraph_clipped_in);
+        self.block_tokens_inner(source, tokens, None, last_paragraph_clipped_in, false);
     }
 
     fn block_tokens_inner(
@@ -592,6 +606,7 @@ impl Lexer {
         tokens: &mut Vec<Token>,
         mut end_offsets: Option<&mut Vec<usize>>,
         last_paragraph_clipped_in: bool,
+        has_prior_tokens: bool,
     ) {
         let base_len = source.len();
         let mut src: &str = source;
@@ -629,7 +644,7 @@ impl Lexer {
             if let Some(token) = self.tokenizer_space(src) {
                 let raw_len = utf16_len(token.raw());
                 src = advance(src, token.raw());
-                if raw_len == 1 && !tokens.is_empty() {
+                if raw_len == 1 && (!tokens.is_empty() || has_prior_tokens) {
                     if let Some(last) = tokens.last_mut() {
                         let mut raw = last.raw().to_string();
                         raw.push('\n');

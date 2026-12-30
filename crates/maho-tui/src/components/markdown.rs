@@ -208,14 +208,90 @@ struct OpenCodeBlockCache {
 }
 
 /// Append-only streaming prefix cache for `Markdown::render` when `self.streaming == true`.
+/// Stores only the uncommitted normalized tail (`tail_normalized`) so memory for intermediate
+/// normalized text stays bounded to the trailing uncommitted blocks even on multi-MB streams.
 struct StreamingPrefixCache {
     style_key: StreamingStyleKey,
     prev_raw_text: String,
-    normalized_text: String,
-    committed_norm_end: usize,
+    tail_normalized: String,
+    has_committed_prefix: bool,
     committed_content_lines: Vec<String>,
     committed_links: HashMap<String, Link>,
     open_code_cache: Option<OpenCodeBlockCache>,
+}
+
+const MAX_LATEX_BLOCK_LOOKAHEAD_CHARS: usize = 4096;
+
+/// Returns `true` if `token` is a `Paragraph` starting with an unclosed block-math opener
+/// (`$$` or `\[`) that could still be closed by a subsequent chunk into a single `LatexBlock`
+/// spanning blank lines (within `find_block_math`'s 4096-char lookahead window).
+fn may_start_unclosed_block_math(token: &Token, remaining_tail: &str) -> bool {
+    let Token::Paragraph { raw, .. } = token else {
+        return false;
+    };
+    let leading_spaces = raw.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    let rest = &raw[leading_spaces..];
+    let (opener, is_bracket) = if rest.starts_with("$$") {
+        ("$$", false)
+    } else if rest.starts_with("\\[") {
+        ("\\[", true)
+    } else {
+        return false;
+    };
+    let after_opener = remaining_tail
+        .get(leading_spaces + opener.len()..)
+        .unwrap_or("");
+    let mut char_count = 0usize;
+    let mut prev_backslash = false;
+    for ch in after_opener.chars() {
+        if ch == '`' {
+            return false;
+        }
+        if is_bracket && prev_backslash && ch == '[' {
+            return false;
+        }
+        prev_backslash = ch == '\\';
+        char_count += 1;
+        if char_count > MAX_LATEX_BLOCK_LOOKAHEAD_CHARS {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` if `token` is a `Paragraph` starting with `^ {0,3}[` that could still become a
+/// multi-line `Token::Def` spanning blank lines (either an unclosed `[label` or `[label]: ...`
+/// with an unclosed multi-line `"..."` / `(...)` title).
+fn may_start_unclosed_def(token: &Token) -> bool {
+    let Token::Paragraph { raw, .. } = token else {
+        return false;
+    };
+    let leading_spaces = raw.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    let rest = &raw[leading_spaces..];
+    let Some(after_open) = rest.strip_prefix('[') else {
+        return false;
+    };
+    let mut escaped = false;
+    for (idx, ch) in after_open.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == ']' {
+            return after_open[idx + 1..].starts_with(':');
+        }
+    }
+    true
 }
 
 /// Appends `delta` into `dest` with `\t` -> `"   "` and `\r\n`/`\r` -> `\n` normalization,
@@ -440,18 +516,18 @@ impl Markdown {
             {
                 let prev_ended_with_cr = cache.prev_raw_text.ends_with('\r');
                 let delta = &self.text[cache.prev_raw_text.len()..];
-                append_normalized(&mut cache.normalized_text, prev_ended_with_cr, delta);
+                append_normalized(&mut cache.tail_normalized, prev_ended_with_cr, delta);
                 cache.prev_raw_text.push_str(delta);
                 cache
             }
             _ => {
-                let mut normalized_text = String::with_capacity(self.text.len());
-                append_normalized(&mut normalized_text, false, &self.text);
+                let mut tail_normalized = String::with_capacity(self.text.len());
+                append_normalized(&mut tail_normalized, false, &self.text);
                 StreamingPrefixCache {
                     style_key,
                     prev_raw_text: self.text.clone(),
-                    normalized_text,
-                    committed_norm_end: 0,
+                    tail_normalized,
+                    has_committed_prefix: false,
                     committed_content_lines: Vec::new(),
                     committed_links: HashMap::new(),
                     open_code_cache: None,
@@ -459,20 +535,22 @@ impl Markdown {
             }
         };
 
-        let tail_src = &cache.normalized_text[cache.committed_norm_end..];
         let mut lexer = Lexer::with_links(cache.committed_links.clone());
-        let (mut tail_tokens, mut tail_ends) = lexer.lex_normalized_with_offsets(tail_src);
+        let (mut tail_tokens, mut tail_ends) =
+            lexer.lex_normalized_with_offsets(&cache.tail_normalized, cache.has_committed_prefix);
 
         // If a new link reference definition appeared in the tail while we already had a committed
         // prefix, earlier committed blocks may reference it; invalidate and re-lex from byte 0.
-        if cache.committed_norm_end > 0 && lexer.links.len() > cache.committed_links.len() {
-            cache.committed_norm_end = 0;
+        if cache.has_committed_prefix && lexer.links.len() > cache.committed_links.len() {
+            cache.has_committed_prefix = false;
             cache.committed_content_lines.clear();
             cache.committed_links.clear();
             cache.open_code_cache = None;
+            cache.tail_normalized.clear();
+            append_normalized(&mut cache.tail_normalized, false, &self.text);
             let mut full_lexer = Lexer::new();
             let (full_tokens, full_ends) =
-                full_lexer.lex_normalized_with_offsets(&cache.normalized_text);
+                full_lexer.lex_normalized_with_offsets(&cache.tail_normalized, false);
             tail_tokens = full_tokens;
             tail_ends = full_ends;
             lexer = full_lexer;
@@ -502,6 +580,21 @@ impl Markdown {
             {
                 commit_count -= 1;
             } else {
+                break;
+            }
+        }
+        // Guard against unclosed cross-blank-line constructs: block math (`$$`/`\[`) and
+        // multi-line link reference definitions (`[label` or `[label]: ... "title`).
+        for (idx, token) in tail_tokens.iter().enumerate().take(commit_count) {
+            let token_start = if idx == 0 {
+                0
+            } else {
+                tail_ends.get(idx - 1).copied().unwrap_or(0)
+            };
+            let remaining_tail = cache.tail_normalized.get(token_start..).unwrap_or("");
+            if may_start_unclosed_block_math(token, remaining_tail) || may_start_unclosed_def(token)
+            {
+                commit_count = idx;
                 break;
             }
         }
@@ -538,8 +631,11 @@ impl Markdown {
             }
         }
         if commit_count > 0 {
-            if let Some(&end_rel) = tail_ends.get(commit_count - 1) {
-                cache.committed_norm_end += end_rel;
+            if let Some(&end_rel) = tail_ends.get(commit_count - 1)
+                && end_rel <= cache.tail_normalized.len()
+            {
+                cache.tail_normalized.drain(..end_rel);
+                cache.has_committed_prefix = true;
             }
             collect_defs(&tail_tokens[..commit_count], &mut cache.committed_links);
         }
