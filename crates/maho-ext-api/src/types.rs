@@ -925,6 +925,10 @@ pub enum EventKind {
     McpServersChange,
 }
 impl EventKind {
+    pub const COUNT: usize = Self::ALL.len();
+    pub const fn index(self) -> usize {
+        self as usize
+    }
     pub const ALL: [Self; 53] = [
         Self::ProjectTrust,
         Self::ResourcesDiscover,
@@ -5450,13 +5454,26 @@ pub type ProviderLoginStartHookWeak = std::sync::Weak<
     dyn Fn(ExtensionRuntime, ProviderLoginStartEvent) -> ExtensionFuture<'static, ()> + Send + Sync,
 >;
 
+#[derive(Default)]
+struct RegistrationStale {
+    flag: std::sync::atomic::AtomicBool,
+    message: Mutex<Option<String>>,
+}
+
+#[derive(Default)]
+struct RuntimeSharedFlags {
+    person_answer_pending: std::sync::atomic::AtomicBool,
+    stale: std::sync::atomic::AtomicBool,
+    live_handlers_generation: std::sync::atomic::AtomicU64,
+}
+
 #[derive(Clone, Default)]
 pub struct ExtensionRuntime {
     state: Arc<Mutex<RuntimeState>>,
-    registration_stale: Arc<Mutex<Option<String>>>,
+    registration_stale: Arc<RegistrationStale>,
     registration_pending: Arc<Mutex<Option<RegistrationPending>>>,
     registration_classifiers: Arc<Mutex<Vec<u64>>>,
-    person_answer_pending: Arc<std::sync::atomic::AtomicBool>,
+    shared_flags: Arc<RuntimeSharedFlags>,
     subscriptions: Arc<Mutex<TrackedSubscriptions>>,
     mcp_registry: Arc<crate::mcp_server_registry::McpServerRegistry>,
     provider_login_start: Arc<Mutex<Option<ProviderLoginStartHookWeak>>>,
@@ -5487,10 +5504,10 @@ impl ExtensionRuntime {
     pub fn registration_scope(&self) -> Self {
         Self {
             state: self.state.clone(),
-            registration_stale: Arc::new(Mutex::new(None)),
+            registration_stale: Arc::default(),
             registration_pending: Arc::new(Mutex::new(Some(RegistrationPending::default()))),
             registration_classifiers: Arc::default(),
-            person_answer_pending: self.person_answer_pending.clone(),
+            shared_flags: self.shared_flags.clone(),
             subscriptions: self.subscriptions.clone(),
             mcp_registry: self.mcp_registry.clone(),
             provider_login_start: self.provider_login_start.clone(),
@@ -5556,18 +5573,22 @@ impl ExtensionRuntime {
     /// Marks that a question answer is being delivered: the `send_user_message` that follows
     /// synchronously is a person's input. The mark also lapses on the next scheduler turn.
     pub fn mark_person_answer_pending(&self) {
-        self.person_answer_pending
+        self.shared_flags
+            .person_answer_pending
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let pending = self.person_answer_pending.clone();
+        let flags = self.shared_flags.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             drop(handle.spawn(async move {
-                pending.store(false, std::sync::atomic::Ordering::SeqCst);
+                flags
+                    .person_answer_pending
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
             }));
         }
     }
     /// Classifies a message at admission and resets the token.
     pub fn take_input_origin(&self) -> InputOrigin {
         if self
+            .shared_flags
             .person_answer_pending
             .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
@@ -5697,9 +5718,13 @@ impl ExtensionRuntime {
     }
     pub fn invalidate_registration(&self, message: &str) {
         self.registration_stale
+            .message
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_or_insert_with(|| message.into());
+        self.registration_stale
+            .flag
+            .store(true, std::sync::atomic::Ordering::Release);
         self.registration_pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5731,9 +5756,25 @@ impl ExtensionRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let next_id = state.next_classifier_id;
         let tool_generation = state.tool_generation;
+        let had_live_handlers = !state.live_handlers.is_empty();
         *state = checkpoint.0;
         state.next_classifier_id = next_id;
         state.tool_generation = tool_generation + 1;
+        self.shared_flags
+            .stale
+            .store(state.stale.is_some(), std::sync::atomic::Ordering::Release);
+        if had_live_handlers
+            || !state.live_handlers.is_empty()
+            || self
+                .shared_flags
+                .live_handlers_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                != 0
+        {
+            self.shared_flags
+                .live_handlers_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
     pub fn bind_session_actions(&self, actions: Arc<dyn ExtensionSessionActions>) {
         self.state
@@ -5801,8 +5842,23 @@ impl ExtensionRuntime {
         }
     }
     pub fn assert_active(&self) -> Result<(), ExtensionFailure> {
+        // PERF-DIVERGENCE(senpi runner.ts): upstream checks an in-memory boolean without locking;
+        // this port mirrors staleness in atomic fast-path flags so active dispatches avoid locking
+        // `registration_stale` and `state` on every event while preserving exact error messages.
+        if !self
+            .registration_stale
+            .flag
+            .load(std::sync::atomic::Ordering::Acquire)
+            && !self
+                .shared_flags
+                .stale
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
         if let Some(message) = &*self
             .registration_stale
+            .message
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
@@ -5841,11 +5897,20 @@ impl ExtensionRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.stale.get_or_insert_with(|| message.into());
+        self.shared_flags
+            .stale
+            .store(true, std::sync::atomic::Ordering::Release);
         state.read_classifiers.clear();
         state.memory_reporters.clear();
         state.pending_providers.clear();
+        let had_live_handlers = !state.live_handlers.is_empty();
         state.live_handlers.clear();
         state.live_handler_options.clear();
+        if had_live_handlers {
+            self.shared_flags
+                .live_handlers_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         state.live_commands.clear();
         state.live_command_argument_completions.clear();
         state.live_shortcuts.clear();
@@ -5926,7 +5991,40 @@ impl ExtensionRuntime {
                 .provider_errors,
         )
     }
+    /// Monotonic counter incremented whenever `live_handlers` mutates; `0` while no live handlers
+    /// have been registered. Enables O(1) lock-free checks on hot event-dispatch paths.
+    // PERF-DIVERGENCE(senpi runner.ts): upstream reads extension handler maps directly without a
+    // shared runtime mutex; this port tracks live-handler mutations with an atomic generation so
+    // `ExtensionRunner` skips locking `runtime.state` when no live handlers were registered.
+    pub fn live_handlers_generation(&self) -> u64 {
+        self.shared_flags
+            .live_handlers_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    /// Bitmask of `EventKind::index()` values that currently have non-empty live handlers for any
+    /// extension path in `paths`, paired with the `live_handlers_generation` observed under the
+    /// same lock acquisition so caches cannot associate a mask with a mismatched generation.
+    pub fn live_handler_kind_mask(&self, paths: &[&str]) -> (u64, u64) {
+        if self.live_handlers_generation() == 0 {
+            return (0, 0);
+        }
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let generation = self.live_handlers_generation();
+        let mut mask = 0u64;
+        for ((path, kind), handlers) in &state.live_handlers {
+            if !handlers.is_empty() && paths.contains(&path.as_str()) {
+                mask |= 1u64 << kind.index();
+            }
+        }
+        (mask, generation)
+    }
     pub fn has_live_handlers(&self, path: &str, kind: EventKind) -> bool {
+        if self.live_handlers_generation() == 0 {
+            return false;
+        }
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5935,6 +6033,9 @@ impl ExtensionRuntime {
             .is_some_and(|handlers| !handlers.is_empty())
     }
     pub fn live_handlers(&self, path: &str, kind: EventKind) -> Option<Vec<ExtensionHandler>> {
+        if self.live_handlers_generation() == 0 {
+            return None;
+        }
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5947,6 +6048,9 @@ impl ExtensionRuntime {
         path: &str,
         kind: EventKind,
     ) -> Option<(Vec<ExtensionHandler>, Vec<ExtensionHandlerOptions>)> {
+        if self.live_handlers_generation() == 0 {
+            return None;
+        }
         let state = self
             .state
             .lock()
@@ -6446,6 +6550,10 @@ impl ExtensionApi {
                     .cloned()
                     .unwrap_or_default(),
             );
+            self.runtime
+                .shared_flags
+                .live_handlers_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
     pub fn register_provider(
