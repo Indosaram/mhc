@@ -3220,7 +3220,7 @@ dependencies = [
  "minisign",
  "minisign-verify",
  "nix 0.28.0",
- "notify",
+ "notify 8.2.0",
  "percent-encoding",
  "photon-rs",
  "portable-pty",
@@ -3457,7 +3457,7 @@ dependencies = [
  "maho-support",
  "maho-test-support",
  "nix 0.28.0",
- "notify",
+ "notify 8.2.0",
  "regex",
  "serde",
  "serde_json",
@@ -3631,7 +3631,8 @@ dependencies = [
  "maho-ext-api",
  "maho-ext-host",
  "maho-test-support",
- "notify",
+ "notify 8.2.0",
+ "notify 9.0.1",
  "regex",
  "serde_json",
  "sha2",
@@ -3973,7 +3974,7 @@ dependencies = [
  "maho-support",
  "maho-test-support",
  "maho-tui",
- "notify",
+ "notify 8.2.0",
  "rcgen",
  "regex",
  "reqwest 0.12.28",
@@ -4341,7 +4342,7 @@ dependencies = [
  "maho-ai",
  "maho-core",
  "maho-ext-api",
- "notify",
+ "notify 8.2.0",
  "regex",
  "serde_json",
  "tempfile",
@@ -4370,7 +4371,7 @@ dependencies = [
  "maho-tools",
  "maho-tui",
  "nix 0.28.0",
- "notify",
+ "notify 8.2.0",
  "regex",
  "serde",
  "serde_json",
@@ -4572,7 +4573,7 @@ dependencies = [
  "maho-ext-api",
  "maho-git",
  "maho-support",
- "notify",
+ "notify 8.2.0",
  "rusqlite",
  "serde",
  "serde_json",
@@ -4646,7 +4647,7 @@ dependencies = [
  "maho-test-support",
  "maho-tools",
  "maho-tui",
- "notify",
+ "notify 8.2.0",
  "regex",
  "rustix 1.1.6",
  "semver",
@@ -4744,7 +4745,7 @@ dependencies = [
  "maho-support",
  "maho-task",
  "nix 0.30.1",
- "notify",
+ "notify 8.2.0",
  "regex",
  "rusqlite",
  "serde",
@@ -4839,7 +4840,7 @@ dependencies = [
  "maho-tool-child",
  "maho-tools",
  "maho-tui",
- "notify",
+ "notify 8.2.0",
  "rusqlite",
  "rustix 1.1.6",
  "serde",
@@ -5187,7 +5188,7 @@ dependencies = [
  "maho-ext-api",
  "maho-process-env",
  "maho-support",
- "notify",
+ "notify 8.2.0",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -5330,7 +5331,7 @@ dependencies = [
  "maho-config",
  "maho-ext-api",
  "maho-task",
- "notify",
+ "notify 8.2.0",
  "serde",
  "serde_json",
  "tempfile",
@@ -5644,10 +5645,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "notify-types"
-version = "2.1.0"
+name = "notify"
+version = "9.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42b8cfee0e339a0337359f3c88165702ac6e600dc01c0cc9579a92d62b08477a"
+checksum = "e881f5cf1b314c98756a76a7e169f7108228ab74654c749b1c7bcf9127ce257f"
+dependencies = [
+ "bitflags 2.13.1",
+ "inotify",
+ "kqueue",
+ "libc",
+ "log",
+ "mio",
+ "notify-types",
+ "objc2-core-foundation",
+ "objc2-core-services",
+ "walkdir",
+ "windows-sys 0.101.0",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "notify-types"
+version = "2.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cbd044e85df3d939d8e32a1c35a3b737c7d0a4eeb7acd737bd207644e00f4e5f"
 dependencies = [
  "bitflags 2.13.1",
 ]
@@ -5913,6 +5934,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "583300ad934cba24ff5292aee751ecc070f7ca6b39a574cc21b7b5e588e06a0b"
 dependencies = [
  "dispatch2",
+ "libc",
  "objc2",
  "objc2-core-foundation",
  "objc2-security",
@@ -9025,6 +9047,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
 name = "windows-numerics"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9114,6 +9142,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -9571,6 +9608,12 @@ name = "xml-rs"
 version = "0.8.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yaml-rust"
