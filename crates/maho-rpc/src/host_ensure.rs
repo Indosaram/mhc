@@ -94,15 +94,64 @@ pub async fn ensure_prepared_host(
     {
         return Ok(EnsuredHost::Refused("host_stalled"));
     }
+    let mut attached_note = "it is kept";
+    if matches!(prepared.decision, HostDecision::Restart { .. }) {
+        match drain_idle_host(
+            &prepared.paths,
+            prepared.registration.as_ref(),
+            prepared.protocol.as_ref(),
+            socket,
+            stop_deadline,
+        )
+        .await?
+        {
+            IdleDrain::Exited => {
+                let (registration, protocol, decision) = discover_host(
+                    &prepared.paths,
+                    socket,
+                    &mut prepared.client,
+                    prepared.policy,
+                )
+                .await?;
+                prepared.registration = registration;
+                prepared.protocol = protocol;
+                prepared.decision = decision;
+            }
+            IdleDrain::StillStopping => return Ok(EnsuredHost::Refused("host_stopping")),
+            IdleDrain::Kept(note) => attached_note = note,
+        }
+    }
+    if prepared.client.platform == "win32"
+        && matches!(
+            prepared.decision,
+            HostDecision::Reuse { .. } | HostDecision::Restart { .. }
+        )
+        && let Some(host) = prepared
+            .protocol
+            .as_ref()
+            .filter(|host| crate::host_decision::newer(&prepared.client, host))
+    {
+        eprintln!(
+            "warning: the running mhc host is version {}, older than this mhc {}; {attached_note}. Run `mhc host stop` when its sessions are done.",
+            host.engine_version.as_deref().unwrap_or("unknown"),
+            prepared.client.identity.text,
+        );
+    }
     match prepared.decision {
-        HostDecision::Reuse { .. } | HostDecision::Handoff { .. } if start.owner => {
+        HostDecision::Reuse { .. }
+        | HostDecision::Handoff { .. }
+        | HostDecision::Restart { .. }
+            if start.owner =>
+        {
             let generation_dir = prepared_owner_dir(&prepared, socket)?;
             crate::host_lifecycle_activity::claim_host_owner(&generation_dir).await?;
         }
         _ => {}
     }
     match prepared.decision {
-        HostDecision::Reuse { .. } => return Ok(EnsuredHost::Reused { pid: attached_pid }),
+        HostDecision::Reuse { .. } | HostDecision::Restart { .. } => {
+            return Ok(EnsuredHost::Reused { pid: attached_pid });
+        }
         HostDecision::Refuse { reason, .. } => {
             return Ok(EnsuredHost::Refused(match reason {
                 RefuseReason::Protocol => "protocol",
@@ -204,6 +253,54 @@ pub async fn ensure_prepared_host(
     let started = start_host(&prepared, socket, launch, start).await?;
     prepared.lock.release().map_err(std::io::Error::other)?;
     Ok(EnsuredHost::Started(started))
+}
+enum IdleDrain {
+    Exited,
+    /// It was asked to leave and had not gone by the deadline; it takes no new client.
+    StillStopping,
+    /// Nothing was asked of it, and why.
+    Kept(&'static str),
+}
+/// Drains the answering generation when it reports no session at all. A drain ends no work, so a session opened
+/// after the count is finished, not lost.
+async fn drain_idle_host(
+    paths: &crate::host_daemon_paths::HostDaemonPaths,
+    registration: Option<&crate::host_daemon_registration::RegisteredHost>,
+    protocol: Option<&crate::host_protocol_info::HostProtocolInfo>,
+    socket: &str,
+    deadline: tokio::time::Instant,
+) -> std::io::Result<IdleDrain> {
+    use crate::host_stop_drain::{DrainHostOptions, DrainHostResult, drain_host};
+    const UNPROVEN: IdleDrain = IdleDrain::Kept("it could not be restarted safely");
+    let Some(owner) = crate::host_daemon_registration::proven_owner(registration, socket) else {
+        return Ok(UNPROVEN);
+    };
+    if protocol.and_then(|host| host.instance_id.as_deref()) != Some(owner.instance_id.as_str()) {
+        return Ok(UNPROVEN);
+    }
+    match crate::host_probe::probe_session_count(socket, 2000).await {
+        Some(0) => {}
+        Some(_) => return Ok(IdleDrain::Kept("it still has open sessions, so it is kept")),
+        None => return Ok(UNPROVEN),
+    }
+    let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let drained = drain_host(
+        paths,
+        DrainHostOptions {
+            socket: socket.to_owned(),
+            instance_id: Some(owner.instance_id.clone()),
+            wait_ms: Some(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)),
+            timeout_ms: Some(2000),
+        },
+    )
+    .await?;
+    Ok(match drained {
+        DrainHostResult::Drained {
+            exited: Some(true), ..
+        } => IdleDrain::Exited,
+        DrainHostResult::Drained { .. } => IdleDrain::StillStopping,
+        DrainHostResult::Refuse { .. } => UNPROVEN,
+    })
 }
 #[cfg(unix)]
 pub async fn stop_managed_host(

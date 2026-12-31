@@ -61,6 +61,11 @@ pub enum HostDecision {
         reason: HandoffReason,
         upgradeable: bool,
     },
+    /// Windows, where no socket can be handed over: drain the running host if it is idle, then start this build.
+    Restart {
+        reason: HandoffReason,
+        upgradeable: bool,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -194,7 +199,7 @@ fn profile_warning(
         HostDecisionWarning::ProfileNarrowerAttached
     })
 }
-fn newer(client: &HostDecisionClient, host: &HostProtocolInfo) -> bool {
+pub(crate) fn newer(client: &HostDecisionClient, host: &HostProtocolInfo) -> bool {
     let Some(ordinal) = host.engine_ordinal else {
         return false;
     };
@@ -288,7 +293,22 @@ pub fn decide_host_action(
         };
     }
     let warning = profile_warning(client, host);
+    let replaces = policy == HostDecisionPolicy::Upgrade
+        && newer(client, host)
+        && covers(client.launch_profile.as_ref(), host.launch_profile.as_ref());
+    let reason = if same_release(client, host) {
+        HandoffReason::Profile
+    } else {
+        HandoffReason::NewerEngine
+    };
     if client.platform == "win32" {
+        // Divergence WIN-HOST-RESTART: senpi only ever attaches here, so an updated install keeps an old host.
+        if replaces {
+            return HostDecision::Restart {
+                reason,
+                upgradeable: false,
+            };
+        }
         return HostDecision::Reuse {
             reason: ReuseReason::Win32AttachOnly,
             upgradeable: false,
@@ -302,16 +322,9 @@ pub fn decide_host_action(
             warning,
         };
     }
-    if policy == HostDecisionPolicy::Upgrade
-        && newer(client, host)
-        && covers(client.launch_profile.as_ref(), host.launch_profile.as_ref())
-    {
+    if replaces {
         return HostDecision::Handoff {
-            reason: if same_release(client, host) {
-                HandoffReason::Profile
-            } else {
-                HandoffReason::NewerEngine
-            },
+            reason,
             upgradeable: true,
         };
     }
@@ -604,17 +617,32 @@ mod tests {
         ));
     }
     #[test]
-    fn windows_attaches_only() {
+    fn windows_restarts_only_an_older_host_it_may_replace() {
         let mut c = client();
         c.platform = "win32".into();
-        assert!(matches!(
+        assert_eq!(
             decide_host_action(&c, Some(&host()), HostDecisionPolicy::Upgrade),
-            HostDecision::Reuse {
-                reason: ReuseReason::Win32AttachOnly,
+            HostDecision::Restart {
+                reason: HandoffReason::NewerEngine,
                 upgradeable: false,
-                ..
             }
-        ));
+        );
+        let attaches = |client: &HostDecisionClient, host: &HostProtocolInfo, policy| {
+            matches!(
+                decide_host_action(client, Some(host), policy),
+                HostDecision::Reuse {
+                    reason: ReuseReason::Win32AttachOnly,
+                    upgradeable: false,
+                    ..
+                }
+            )
+        };
+        assert!(attaches(&c, &host(), HostDecisionPolicy::Never));
+        let mut current = host();
+        current.engine_ordinal = Some([2026.0, 9.0, 17.0, 0.0, 0.0]);
+        assert!(attaches(&c, &current, HostDecisionPolicy::Upgrade));
+        c.launch_profile = Some(profile(&[]));
+        assert!(attaches(&c, &host(), HostDecisionPolicy::Upgrade));
     }
     #[test]
     fn absent_host_ordinal_never_wins_upgrade() {
