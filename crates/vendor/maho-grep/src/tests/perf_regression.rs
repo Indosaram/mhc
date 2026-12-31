@@ -36,7 +36,8 @@ fn avoids_per_file_searcher_walk_lock_and_101_barriers() {
     o.pattern = "RARE_NEEDLE_NOT_PRESENT".into();
 
     test_stats::reset();
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    // One thread: with more, work stealing decides how often a new worker state is built.
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
     let r = pool.install(|| c.search(&o));
     assert!(r.matches.is_empty());
     assert_eq!(r.files_searched, 1_500);
@@ -50,8 +51,8 @@ fn avoids_per_file_searcher_walk_lock_and_101_barriers() {
         "expected adaptive chunking (<= 6 barriers for 1500 files), got {barriers}"
     );
     assert!(
-        searcher_builds <= 128,
-        "expected reused Searcher per worker (<= 128 builds), got {searcher_builds}"
+        searcher_builds <= 16,
+        "expected reused Searcher per worker (<= 16 builds), got {searcher_builds}"
     );
     assert!(
         walk_locks <= 64,
