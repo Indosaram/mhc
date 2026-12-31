@@ -104,6 +104,21 @@ pub struct PoolEngine {
     inner: Arc<Inner>,
 }
 
+/// Weak handle to a [`PoolEngine`]; lets process-wide registries reattach an externally held
+/// engine without pinning idle ones after shutdown.
+#[derive(Clone)]
+pub(crate) struct WeakPoolEngine(Weak<Inner>);
+
+impl WeakPoolEngine {
+    pub(crate) fn upgrade(&self) -> Option<PoolEngine> {
+        self.0.upgrade().map(|inner| PoolEngine { inner })
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
@@ -1367,5 +1382,48 @@ impl PoolEngine {
     /// Session shutdown: stops dispatch and delivery without changing records.
     pub fn shutdown(&self) {
         lock(&self.inner.runtime).stopped = true;
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakPoolEngine {
+        WeakPoolEngine(Arc::downgrade(&self.inner))
+    }
+
+    pub(crate) fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.inner)
+    }
+
+    /// Whether `session` still has any open pool, undelivered aggregate, unreadable record, or
+    /// active in-process runtime state (watchers, in-flight/refused deliveries, or holds).
+    pub fn has_pending_work(&self, session: &str) -> bool {
+        {
+            let runtime = lock(&self.inner.runtime);
+            if !runtime.watching.is_empty()
+                || !runtime.in_flight.is_empty()
+                || runtime.refused.values().any(|owner| owner == session)
+                || runtime.holds.contains_key(session)
+            {
+                return true;
+            }
+        }
+        let _io = lock(&self.inner.io);
+        for (_, loaded) in self.inner.store.load_all() {
+            match loaded {
+                Err(_) => return true,
+                Ok(record) if record.parent_session == session => {
+                    let settled = record.status == PoolStatus::Cancelled
+                        || (record.status == PoolStatus::Closing
+                            && record.all_terminal()
+                            && record
+                                .aggregate
+                                .as_ref()
+                                .is_some_and(|a| a.generation == record.generation && a.delivered));
+                    if !settled {
+                        return true;
+                    }
+                }
+                Ok(_) => {}
+            }
+        }
+        false
     }
 }

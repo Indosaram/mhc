@@ -39,6 +39,7 @@ pub fn receives_in(mode: ExtensionMode) -> bool {
 struct Poller {
     session_id: String,
     stop: Arc<AtomicBool>,
+    waker: std::sync::mpsc::Sender<()>,
 }
 
 struct State {
@@ -194,6 +195,7 @@ impl State {
     fn stop(&self) {
         if let Some(poller) = lock(&self.poller).take() {
             poller.stop.store(true, Ordering::SeqCst);
+            let _ = poller.waker.send(());
             if let Some(store) = lock(&self.store).as_ref() {
                 store.unregister(&poller.session_id);
             }
@@ -248,14 +250,15 @@ impl State {
         }
         let mut first_prompt = boot.and_then(|(_, spec)| spec.message);
         let stop = Arc::new(AtomicBool::new(false));
-        *lock(&self.poller) = Some(Poller {
-            session_id: session_id.clone(),
-            stop: Arc::clone(&stop),
-        });
         let sender = Arc::clone(&self.sender);
         let hop = Arc::clone(&self.hop);
         let interval = self.settings.poll;
         let wake = InboxWake::watch(&store.inbox_dir(&session_id));
+        *lock(&self.poller) = Some(Poller {
+            session_id: session_id.clone(),
+            stop: Arc::clone(&stop),
+            waker: wake.waker(),
+        });
         let handle = tokio::runtime::Handle::try_current().ok();
         let host = SessionControl {
             ctx: ctx.clone(),
@@ -291,7 +294,9 @@ impl State {
                         hop.store(*last, Ordering::SeqCst);
                     }
                     control::apply_controls(&store, &session_id, &host);
-                    wake.wait(interval);
+                    if !stop.load(Ordering::SeqCst) {
+                        wake.wait(interval);
+                    }
                 }
             });
         if let Err(error) = spawned {

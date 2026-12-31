@@ -675,6 +675,42 @@ impl TaskManager {
         )
     }
 
+    /// Detaches a shutting-down session's callbacks, sources, and listeners from this manager.
+    /// Returns `true` when the manager has no live tasks or pending deliveries and can be evicted
+    /// from the global `MANAGERS` table.
+    pub(crate) fn unbind_session(
+        &self,
+        session_id: &str,
+        spend_listener_key: &str,
+        updated_listener_key: &str,
+    ) -> bool {
+        lock(&self.permissions).remove(session_id);
+        lock(&self.allowed_providers).remove(session_id);
+        lock(&self.available_models).remove(session_id);
+        {
+            let mut listeners = lock(&self.listeners);
+            listeners.remove(spend_listener_key);
+            listeners.remove(updated_listener_key);
+        }
+        *lock(&self.on_stalled) = None;
+        *lock(&self.steer) = None;
+        if let Some(batcher) = lock(&self.batcher).as_ref() {
+            batcher.clear_outlet();
+        }
+        let idle = lock(&self.live).is_empty()
+            && lock(&self.held_notices).is_empty()
+            && lock(&self.returning).is_empty()
+            && lock(&self.refused).is_empty()
+            && lock(&self.busy).is_empty();
+        if idle {
+            *lock(&self.on_settled) = None;
+            *lock(&self.on_settled_ack) = None;
+            *lock(&self.batcher) = None;
+            lock(&self.listeners).clear();
+        }
+        idle
+    }
+
     /// Holds the owning session at pause `sequence` (task-integration.md §6): queued runs do not
     /// start and settled results stay queued until [`TaskManager::release`]. Running children keep
     /// running.
@@ -3333,5 +3369,114 @@ mod tests {
             Some(&(TaskStatus::Interrupted, true, false)),
             "{seen:?}"
         );
+    }
+
+    #[test]
+    fn unbind_session_evicts_when_idle_and_drops_callbacks() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let manager = TaskManager::new(TaskManagerOptions {
+            state: StateDir::new(dir.path().join("state")),
+            settings: TaskSettings::default(),
+            runner: Arc::new(FakeRunner::default()),
+            isolation: None,
+            observers: Vec::new(),
+            hooks: HookChain::default(),
+            depth: 0,
+        });
+        let marker = Arc::new(1u8);
+        let weak = Arc::downgrade(&marker);
+        let m1 = Arc::clone(&marker);
+        manager.set_change_listener(
+            "updated:sess-1",
+            Some(Arc::new(move |_| {
+                let _keep = &m1;
+            })),
+        );
+        let m2 = Arc::clone(&marker);
+        manager.set_on_stalled(Arc::new(move |_, _| {
+            let _keep = &m2;
+            MessageDeliveryReceipt::delivered()
+        }));
+        drop(marker);
+        assert_eq!(weak.strong_count(), 2);
+        assert!(manager.unbind_session("sess-1", "spend", "updated:sess-1"));
+        assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn unbind_session_preserves_running_task_and_delivers_on_reopen() {
+        const LIMIT: Duration = Duration::from_secs(10);
+        struct GatedRunner {
+            started: tokio::sync::Semaphore,
+            release: tokio::sync::Semaphore,
+        }
+        impl TaskRunner for GatedRunner {
+            fn run<'a>(
+                &'a self,
+                _spec: &'a RunSpec,
+                _cancel: CancelToken,
+                on_start: Box<dyn FnOnce(Option<u32>) + Send + 'a>,
+            ) -> BoxFuture<'a, RunOutcome> {
+                Box::pin(async move {
+                    on_start(None);
+                    self.started.add_permits(1);
+                    let _ = self.release.acquire().await;
+                    RunOutcome {
+                        exit_code: Some(0),
+                        ..RunOutcome::default()
+                    }
+                })
+            }
+        }
+        let dir = tempfile::tempdir().expect("tmp");
+        let runner = Arc::new(GatedRunner {
+            started: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let manager = TaskManager::new(TaskManagerOptions {
+            state: StateDir::new(dir.path().join("state")),
+            settings: TaskSettings::default(),
+            runner: Arc::clone(&runner) as Arc<dyn TaskRunner>,
+            isolation: None,
+            observers: Vec::new(),
+            hooks: HookChain::default(),
+            depth: 0,
+        });
+        let old_marker = Arc::new(1u8);
+        let old_weak = Arc::downgrade(&old_marker);
+        let keep = Arc::clone(&old_marker);
+        manager.set_on_stalled(Arc::new(move |_, _| {
+            let _keep = &keep;
+            MessageDeliveryReceipt::delivered()
+        }));
+        drop(old_marker);
+
+        let mut req = request(dir.path(), "outlive", true);
+        req.owner_session = Some("sess-1".to_owned());
+        let id = manager.start(req).expect("start").id;
+        let _ = tokio::time::timeout(LIMIT, runner.started.acquire())
+            .await
+            .expect("started")
+            .expect("permit");
+
+        // Closing the session detaches old callbacks but keeps the manager alive while the task runs.
+        assert!(!manager.unbind_session("sess-1", "spend", "updated:sess-1"));
+        assert_eq!(old_weak.strong_count(), 0);
+
+        // Task finishes while session is closed; record persists undelivered.
+        runner.release.add_permits(1);
+        let finished = manager.wait(&id, Some(LIMIT)).await.expect("finished");
+        assert_eq!(finished.status, TaskStatus::Completed);
+        assert!(finished.delivered_at_ms.is_none());
+
+        // Reopen / resume recovers and delivers the undelivered result on the new callback.
+        let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&delivered);
+        manager.set_on_settled(Some(Arc::new(move |record, _| {
+            lock(&sink).push(record.id.clone());
+        })));
+        let recovered = manager.recover("sess-1");
+        assert_eq!(recovered, vec![id.clone()]);
+        assert_eq!(*lock(&delivered), vec![id]);
     }
 }

@@ -54,6 +54,17 @@ static CURRENT_ORIGINS: LazyLock<Mutex<HashMap<String, SessionOriginState>>> =
     LazyLock::new(Default::default);
 static CONTINUING_TURNS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
+pub fn clear_session_origin(session_key: &str) {
+    CURRENT_ORIGINS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(session_key);
+    CONTINUING_TURNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(session_key);
+}
+
 pub fn input_turn_mark(
     mode: Option<&str>,
     connection_origin: Option<ConnectionOrigin>,

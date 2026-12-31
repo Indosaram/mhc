@@ -156,6 +156,13 @@ pub fn bind_updates(root: &Path, emit: Emitter) {
     }
 }
 
+/// Drops the `omo.task.updated` sink for `root` when its owning session shuts down.
+pub fn unbind_updates(root: &Path) {
+    if let Some(sinks) = sinks().as_mut() {
+        sinks.remove(root);
+    }
+}
+
 /// Emits `omo.task.updated` for `session`'s tasks in `state` unless the payload equals the last
 /// one published for that directory. Returns whether an event was emitted.
 pub fn publish_updates(state: &StateDir, session: &str) -> bool {

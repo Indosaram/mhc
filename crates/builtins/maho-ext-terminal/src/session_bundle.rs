@@ -653,11 +653,11 @@ impl TerminalSessionBundle {
             routing.sink = None;
             routing.parked.clear();
         }
-        self.ended_routing
-            .lock()
-            .expect("terminal ended routing")
-            .parked
-            .clear();
+        {
+            let mut ended = self.ended_routing.lock().expect("terminal ended routing");
+            ended.sink = None;
+            ended.parked.clear();
+        }
         self.ages.dispose();
         {
             let mut ar = self.age_routing.lock().expect("terminal age routing");

@@ -52,6 +52,14 @@ pub fn apply_in_order(session: &str, ticket: u64, apply: impl FnOnce()) -> bool 
     true
 }
 
+/// Drops the last-published ticket for `session` when it shuts down.
+pub fn forget(session: &str) {
+    APPLIED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(session);
+}
+
 /// `just now`, `<n>m ago`, `<n>h ago` or `<n>d ago`, floored.
 pub fn format_age(secs: i64) -> String {
     let secs = secs.max(0);
