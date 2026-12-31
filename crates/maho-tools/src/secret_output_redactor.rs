@@ -16,11 +16,9 @@ const SECRET_PREFIXES: &str =
     "ghp_|gho_|ghr_|ghs_|ghu_|github_pat_|xoxa-|xoxb-|xoxp-|xoxo-|xoxr-|xoxs-|sk-ant-|sk-proj-|sk-";
 /// Never release an undecided prefix to bound memory: an oversized token is redacted whole.
 const MAX_TOKEN_CHARS: usize = 8192;
+/// Cap retained buffer capacity after clearing so oversized spikes do not stay resident.
+const RETAIN_CAPACITY_MAX: usize = 4096;
 
-static SECRET_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|_)(?:KEY|TOKEN|SECRET|AUTH|AUTHORIZATION)$|PASSWORD")
-        .expect("secret key regex")
-});
 static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
         r"(?:^|[^A-Za-z0-9])(?:{SECRET_PREFIXES})[A-Za-z0-9_./+~=-]+"
@@ -48,29 +46,58 @@ static PRIVATE_END: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----$").expect("pem end regex")
 });
 
-fn is_token_char(character: char) -> bool {
-    matches!(character, 'A'..='Z' | 'a'..='z' | '0'..='9' | '_' | '.' | '/' | '+' | '~' | '=' | '-')
+#[inline]
+const fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'+' | b'~' | b'=' | b'-')
 }
 
+#[inline]
+const fn is_token_byte_no_eq(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'+' | b'~' | b'-')
+}
+
+#[inline]
 fn is_identifier(token: &str) -> bool {
-    let mut chars = token.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    let bytes = token.as_bytes();
+    bytes
+        .first()
+        .is_some_and(|&first| first.is_ascii_alphabetic() || first == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn char_len(text: &str) -> usize {
-    text.chars().count()
+/// Exact ASCII equivalent of `(?i)(?:^|_)(?:KEY|TOKEN|SECRET|AUTH|AUTHORIZATION)$|PASSWORD`
+/// for tokens that have already passed `is_identifier`.
+#[inline]
+fn is_secret_key(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    let len = bytes.len();
+    const SUFFIXES: &[&[u8]] = &[b"KEY", b"TOKEN", b"SECRET", b"AUTH", b"AUTHORIZATION"];
+    for &suffix in SUFFIXES {
+        let slen = suffix.len();
+        if len >= slen
+            && bytes[len - slen..].eq_ignore_ascii_case(suffix)
+            && (len == slen || bytes[len - slen - 1] == b'_')
+        {
+            return true;
+        }
+    }
+    len >= 8
+        && bytes
+            .windows(8)
+            .any(|window| window.eq_ignore_ascii_case(b"PASSWORD"))
 }
 
 /// `^(?=.{8,}$)(?=.*[0-9_./+~=-])[A-Za-z0-9_./+~=-]+$`
+#[inline]
 fn is_bearer_value(token: &str) -> bool {
-    char_len(token) >= 8
-        && token.chars().all(is_token_char)
-        && token
-            .chars()
-            .any(|c| matches!(c, '0'..='9' | '_' | '.' | '/' | '+' | '~' | '=' | '-'))
+    let bytes = token.as_bytes();
+    bytes.len() >= 8
+        && bytes.iter().all(|&b| is_token_byte(b))
+        && bytes.iter().any(|&b| {
+            b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'/' | b'+' | b'~' | b'=' | b'-')
+        })
 }
 
 fn is_jwt(token: &str) -> bool {
@@ -90,6 +117,14 @@ fn is_jwt(token: &str) -> bool {
         serde_json::from_slice::<serde_json::Value>(&bytes),
         Ok(serde_json::Value::Object(map)) if map.get("alg").is_some_and(serde_json::Value::is_string)
     )
+}
+
+#[inline]
+fn clear_reusable(buf: &mut String) {
+    buf.clear();
+    if buf.capacity() > RETAIN_CAPACITY_MAX {
+        buf.shrink_to(RETAIN_CAPACITY_MAX);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,13 +149,24 @@ enum Pem {
     Body,
 }
 
+// PERF-DIVERGENCE(senpi core/tools/secret-output-redactor.ts): upstream reads O(1) JS `.length`
+// per char, reassigns token strings on every word boundary, and runs all three secret regexes per
+// token; this port maintains O(1) incremental char counters (`token_chars`, `raw_token_chars`,
+// `controls_chars`, `escape_chars`, `pem_tail_chars`), reuses buffers via `.clear()` with a
+// capacity cap, bulk-scans contiguous ASCII runs in ground state, and gates `PREFIX`/`CLOUD_KEY`/
+// `JWT` with a sound single-pass byte prefilter. Output and state transitions are byte-for-byte
+// identical.
 #[derive(Default)]
 pub struct SecretOutputRedactor {
     token: String,
+    token_chars: usize,
     raw_token: String,
+    raw_token_chars: usize,
     controls: String,
+    controls_chars: usize,
     escape: Option<Escape>,
     escape_text: String,
+    escape_chars: usize,
     oversized: bool,
     bearer: bool,
     value: Option<ValueState>,
@@ -128,6 +174,7 @@ pub struct SecretOutputRedactor {
     escaped: bool,
     pem: Option<Pem>,
     pem_tail: String,
+    pem_tail_chars: usize,
     finished: bool,
 }
 
@@ -136,174 +183,375 @@ impl SecretOutputRedactor {
         Self::default()
     }
 
+    #[inline]
     fn reset_token(&mut self) {
-        self.token.clear();
-        self.raw_token.clear();
-        self.controls.clear();
+        clear_reusable(&mut self.token);
+        self.token_chars = 0;
+        clear_reusable(&mut self.raw_token);
+        self.raw_token_chars = 0;
+        clear_reusable(&mut self.controls);
+        self.controls_chars = 0;
+    }
+
+    #[inline]
+    fn push_char_stateful(&mut self, character: char, output: &mut String) {
+        if let Some(escape) = self.escape {
+            if escape == Escape::Osc || escape == Escape::OscEnd {
+                if character == '\x07' || (escape == Escape::OscEnd && character == '\\') {
+                    self.escape = None;
+                } else {
+                    self.escape = Some(if character == '\x1b' {
+                        Escape::OscEnd
+                    } else {
+                        Escape::Osc
+                    });
+                }
+                return;
+            }
+            self.escape_text.push(character);
+            self.escape_chars += 1;
+            if escape == Escape::Start && character == ']' {
+                self.escape = Some(Escape::Osc);
+                self.escape_text.clear();
+                self.escape_chars = 0;
+                return;
+            }
+            if escape == Escape::Start && character == '[' {
+                self.escape = Some(Escape::Csi);
+                return;
+            }
+            if escape == Escape::Start && matches!(character, '(' | ')' | '*' | '+') {
+                self.escape = Some(Escape::Charset);
+                return;
+            }
+            if escape == Escape::Start
+                || escape == Escape::Charset
+                || ('@'..='~').contains(&character)
+                || self.escape_chars > 64
+            {
+                if self.pem.is_none() && self.value.is_none() {
+                    if self.oversized {
+                        output.push_str(&self.escape_text);
+                    } else {
+                        self.raw_token.push_str(&self.escape_text);
+                        self.raw_token_chars += self.escape_chars;
+                        self.controls.push_str(&self.escape_text);
+                        self.controls_chars += self.escape_chars;
+                    }
+                    if self.raw_token_chars > MAX_TOKEN_CHARS {
+                        self.reset_token();
+                        self.oversized = true;
+                        output.push_str(REDACTED);
+                    }
+                }
+                self.escape = None;
+                self.escape_text.clear();
+                self.escape_chars = 0;
+            }
+            return;
+        }
+        if character == '\x1b' {
+            self.escape = Some(Escape::Start);
+            self.escape_text.clear();
+            self.escape_text.push(character);
+            self.escape_chars = 1;
+            return;
+        }
+        if let Some(pem) = self.pem {
+            self.pem_tail.push(character);
+            self.pem_tail_chars += 1;
+            if pem == Pem::Header {
+                if character == '-' && self.pem_tail.ends_with("-----") {
+                    if PRIVATE_HEADER.is_match(&self.pem_tail) {
+                        output.push_str(REDACTED);
+                        self.pem = Some(Pem::Body);
+                    } else {
+                        output.push_str(&self.pem_tail);
+                        self.pem = None;
+                    }
+                    self.pem_tail.clear();
+                    self.pem_tail_chars = 0;
+                } else if self.pem_tail_chars > 128 || character == '\n' {
+                    output.push_str(&self.pem_tail);
+                    self.pem_tail.clear();
+                    self.pem_tail_chars = 0;
+                    self.pem = None;
+                }
+            } else {
+                if self.pem_tail_chars > 128
+                    && let Some(first) = self.pem_tail.chars().next()
+                {
+                    self.pem_tail.drain(..first.len_utf8());
+                    self.pem_tail_chars -= 1;
+                }
+                if character == '-'
+                    && self.pem_tail.ends_with("-----")
+                    && PRIVATE_END.is_match(&self.pem_tail)
+                {
+                    self.pem_tail.clear();
+                    self.pem_tail_chars = 0;
+                    self.pem = None;
+                }
+            }
+            return;
+        }
+        if let Some(mut value) = self.value {
+            if value == ValueState::Start {
+                if character == ' ' || character == '\t' {
+                    output.push(character);
+                    return;
+                }
+                if character == '"' || character == '\'' {
+                    self.quote = character;
+                    self.value = Some(ValueState::Quoted);
+                    output.push(character);
+                    output.push_str(REDACTED);
+                    return;
+                }
+                value = ValueState::Bare;
+                self.value = Some(ValueState::Bare);
+                output.push_str(REDACTED);
+            }
+            if value == ValueState::Quoted {
+                if character == '\n' || character == '\r' {
+                    self.value = None;
+                    self.escaped = false;
+                    output.push(character);
+                } else if self.escaped {
+                    self.escaped = false;
+                } else if character == '\\' {
+                    self.escaped = true;
+                } else if character == self.quote {
+                    output.push(character);
+                    self.value = None;
+                }
+                return;
+            }
+            if !(character.is_whitespace() || character == '\'' || character == '"') {
+                return;
+            }
+            self.value = None;
+        }
+        if character == '=' && !self.bearer && !self.oversized && is_identifier(&self.token) {
+            let secret = is_secret_key(&self.token);
+            self.flush_token_into(output);
+            output.push('=');
+            if secret {
+                self.value = Some(ValueState::Start);
+            }
+            return;
+        }
+        if character.is_ascii() && is_token_byte(character as u8) {
+            if self.oversized {
+                return;
+            }
+            self.token.push(character);
+            self.token_chars += 1;
+            self.raw_token.push(character);
+            self.raw_token_chars += 1;
+            if self.raw_token_chars > MAX_TOKEN_CHARS || self.token_chars > MAX_TOKEN_CHARS {
+                self.reset_token();
+                self.oversized = true;
+                output.push_str(REDACTED);
+            }
+            return;
+        }
+        if self.token == "-----BEGIN" && character == ' ' {
+            self.pem = Some(Pem::Header);
+            self.pem_tail.clear();
+            self.pem_tail.push_str(&self.token);
+            self.pem_tail.push(character);
+            self.pem_tail_chars = self.token_chars + 1;
+            self.reset_token();
+            return;
+        }
+        self.flush_token_into(output);
+        output.push(character);
+        if !character.is_whitespace() {
+            self.bearer = false;
+        }
     }
 
     pub fn push(&mut self, text: &str) -> String {
-        if self.finished {
+        if self.finished || text.is_empty() {
             return String::new();
         }
-        let mut output = String::new();
-        for character in text.chars() {
-            if let Some(escape) = self.escape {
-                if escape == Escape::Osc || escape == Escape::OscEnd {
-                    if character == '\x07' || (escape == Escape::OscEnd && character == '\\') {
-                        self.escape = None;
-                    } else {
-                        self.escape = Some(if character == '\x1b' {
-                            Escape::OscEnd
-                        } else {
-                            Escape::Osc
-                        });
-                    }
-                    continue;
-                }
-                self.escape_text.push(character);
-                if escape == Escape::Start && character == ']' {
-                    self.escape = Some(Escape::Osc);
-                    self.escape_text.clear();
-                    continue;
-                }
-                if escape == Escape::Start && character == '[' {
-                    self.escape = Some(Escape::Csi);
-                    continue;
-                }
-                if escape == Escape::Start && matches!(character, '(' | ')' | '*' | '+') {
-                    self.escape = Some(Escape::Charset);
-                    continue;
-                }
-                if escape == Escape::Start
-                    || escape == Escape::Charset
-                    || ('@'..='~').contains(&character)
-                    || char_len(&self.escape_text) > 64
-                {
-                    if self.pem.is_none() && self.value.is_none() {
-                        if self.oversized {
-                            output.push_str(&self.escape_text);
-                        } else {
-                            self.raw_token.push_str(&self.escape_text);
-                            self.controls.push_str(&self.escape_text);
-                        }
-                        if char_len(&self.raw_token) > MAX_TOKEN_CHARS {
-                            self.reset_token();
-                            self.oversized = true;
-                            output.push_str(REDACTED);
-                        }
-                    }
-                    self.escape = None;
-                    self.escape_text.clear();
+        let mut output = if text.len() >= 64 && !self.oversized && self.pem.is_none() {
+            String::with_capacity(text.len())
+        } else {
+            String::new()
+        };
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let mut i = 0;
+
+        while i < len {
+            // Non-ground states or non-ASCII bytes go through the exact char state machine.
+            if self.escape.is_some() || self.pem.is_some() || self.value.is_some() {
+                if let Some(character) = text[i..].chars().next() {
+                    self.push_char_stateful(character, &mut output);
+                    i += character.len_utf8();
+                } else {
+                    break;
                 }
                 continue;
             }
-            if character == '\x1b' {
+
+            let b = bytes[i];
+            if b >= 0x80 {
+                if let Some(character) = text[i..].chars().next() {
+                    self.flush_token_into(&mut output);
+                    output.push(character);
+                    if !character.is_whitespace() {
+                        self.bearer = false;
+                    }
+                    i += character.len_utf8();
+                } else {
+                    break;
+                }
+                continue;
+            }
+
+            if b == 0x1b {
                 self.escape = Some(Escape::Start);
-                self.escape_text = character.to_string();
+                self.escape_text.clear();
+                self.escape_text.push('\x1b');
+                self.escape_chars = 1;
+                i += 1;
                 continue;
             }
-            if let Some(pem) = self.pem {
-                self.pem_tail.push(character);
-                if pem == Pem::Header {
-                    if self.pem_tail.ends_with("-----") {
-                        if PRIVATE_HEADER.is_match(&self.pem_tail) {
-                            output.push_str(REDACTED);
-                            self.pem = Some(Pem::Body);
-                        } else {
-                            output.push_str(&self.pem_tail);
-                            self.pem = None;
-                        }
-                        self.pem_tail.clear();
-                    } else if char_len(&self.pem_tail) > 128 || character == '\n' {
-                        output.push_str(&self.pem_tail);
-                        self.pem_tail.clear();
-                        self.pem = None;
+
+            if self.oversized {
+                if is_token_byte(b) {
+                    let mut end = i + 1;
+                    while end < len && is_token_byte(bytes[end]) {
+                        end += 1;
+                    }
+                    i = end;
+                    continue;
+                }
+                // Oversized token ends at this non-token ASCII byte.
+                self.oversized = false;
+                self.bearer = false;
+                let ch = b as char;
+                output.push(ch);
+                i += 1;
+                continue;
+            }
+
+            if b == b'=' {
+                if !self.bearer && is_identifier(&self.token) {
+                    let secret = is_secret_key(&self.token);
+                    self.flush_token_into(&mut output);
+                    output.push('=');
+                    if secret {
+                        self.value = Some(ValueState::Start);
                     }
                 } else {
-                    let length = char_len(&self.pem_tail);
-                    if length > 128 {
-                        self.pem_tail = self.pem_tail.chars().skip(length - 128).collect();
-                    }
-                    if PRIVATE_END.is_match(&self.pem_tail) {
-                        self.pem_tail.clear();
-                        self.pem = None;
-                    }
-                }
-                continue;
-            }
-            if let Some(mut value) = self.value {
-                if value == ValueState::Start {
-                    if character == ' ' || character == '\t' {
-                        output.push(character);
-                        continue;
-                    }
-                    if character == '"' || character == '\'' {
-                        self.quote = character;
-                        self.value = Some(ValueState::Quoted);
-                        output.push(character);
+                    self.token.push('=');
+                    self.token_chars += 1;
+                    self.raw_token.push('=');
+                    self.raw_token_chars += 1;
+                    if self.raw_token_chars > MAX_TOKEN_CHARS || self.token_chars > MAX_TOKEN_CHARS
+                    {
+                        self.reset_token();
+                        self.oversized = true;
                         output.push_str(REDACTED);
-                        continue;
                     }
-                    value = ValueState::Bare;
-                    self.value = Some(ValueState::Bare);
-                    output.push_str(REDACTED);
                 }
-                if value == ValueState::Quoted {
-                    if character == '\n' || character == '\r' {
-                        self.value = None;
-                        self.escaped = false;
-                        output.push(character);
-                    } else if self.escaped {
-                        self.escaped = false;
-                    } else if character == '\\' {
-                        self.escaped = true;
-                    } else if character == self.quote {
-                        output.push(character);
-                        self.value = None;
-                    }
-                    continue;
-                }
-                if !(character.is_whitespace() || character == '\'' || character == '"') {
-                    continue;
-                }
-                self.value = None;
-            }
-            if character == '=' && !self.bearer && !self.oversized && is_identifier(&self.token) {
-                let secret = SECRET_KEY.is_match(&self.token);
-                output.push_str(&self.flush_token());
-                output.push('=');
-                if secret {
-                    self.value = Some(ValueState::Start);
-                }
+                i += 1;
                 continue;
             }
-            if is_token_char(character) {
-                if self.oversized {
-                    continue;
+
+            if is_token_byte_no_eq(b) {
+                let mut end = i + 1;
+                while end < len && is_token_byte_no_eq(bytes[end]) {
+                    end += 1;
                 }
-                self.token.push(character);
-                self.raw_token.push(character);
-                if char_len(&self.raw_token) > MAX_TOKEN_CHARS
-                    || char_len(&self.token) > MAX_TOKEN_CHARS
+                let run_len = end - i;
+                let slice = &text[i..end];
+
+                // Zero-copy fast path for a complete ordinary token bounded by a plain ASCII
+                // delimiter in this chunk when no prior token prefix or controls are buffered.
+                if self.token.is_empty()
+                    && self.raw_token.is_empty()
+                    && self.controls.is_empty()
+                    && run_len <= MAX_TOKEN_CHARS
+                    && end < len
                 {
+                    let delim = bytes[end];
+                    if delim < 0x80
+                        && delim != 0x1b
+                        && delim != b'='
+                        && !(delim == b' ' && slice == "-----BEGIN")
+                    {
+                        let secret = self.is_secret(slice);
+                        self.bearer = !secret && slice.eq_ignore_ascii_case("Bearer");
+                        if secret {
+                            output.push_str(REDACTED);
+                        } else {
+                            output.push_str(slice);
+                        }
+                        let delim_char = delim as char;
+                        output.push(delim_char);
+                        if !delim_char.is_whitespace() {
+                            self.bearer = false;
+                        }
+                        i = end + 1;
+                        continue;
+                    }
+                }
+
+                let max_current = self.raw_token_chars.max(self.token_chars);
+                let remaining = MAX_TOKEN_CHARS.saturating_sub(max_current);
+                if run_len > remaining {
                     self.reset_token();
                     self.oversized = true;
                     output.push_str(REDACTED);
+                } else {
+                    self.token.push_str(slice);
+                    self.token_chars += run_len;
+                    self.raw_token.push_str(slice);
+                    self.raw_token_chars += run_len;
                 }
+                i = end;
                 continue;
             }
-            if self.token == "-----BEGIN" && character == ' ' {
+
+            // Plain ASCII non-token byte (not `\x1b`, not `=`).
+            if b == b' ' && self.token == "-----BEGIN" {
                 self.pem = Some(Pem::Header);
-                self.pem_tail = format!("{}{character}", self.token);
+                self.pem_tail.clear();
+                self.pem_tail.push_str(&self.token);
+                self.pem_tail.push(' ');
+                self.pem_tail_chars = self.token_chars + 1;
                 self.reset_token();
+                i += 1;
                 continue;
             }
-            output.push_str(&self.flush_token());
-            output.push(character);
-            if !character.is_whitespace() {
+
+            if !self.token.is_empty() || !self.raw_token.is_empty() {
+                self.flush_token_into(&mut output);
+            }
+
+            // Bulk-copy contiguous plain ASCII delimiter runs.
+            let mut end = i + 1;
+            while end < len {
+                let nb = bytes[end];
+                if nb >= 0x80 || nb == 0x1b || is_token_byte(nb) {
+                    break;
+                }
+                end += 1;
+            }
+            output.push_str(&text[i..end]);
+            if self.bearer
+                && bytes[i..end]
+                    .iter()
+                    .any(|&db| !(db as char).is_whitespace())
+            {
                 self.bearer = false;
             }
+            i = end;
         }
         output
     }
@@ -319,12 +567,14 @@ impl SecretOutputRedactor {
         if !self.token.is_empty() && "-----BEGIN".starts_with(&self.token) {
             return String::new();
         }
-        if self.started_prefix().is_some() || self.is_secret(&self.token) {
+        if self.started_prefix_end().is_some() || self.is_secret(&self.token) {
             return String::new();
         }
         // Keep the logical token after publishing ordinary text: a following '=' still
         // needs its key, and a following credential prefix still needs its boundary.
-        self.controls.clear();
+        clear_reusable(&mut self.controls);
+        self.controls_chars = 0;
+        self.raw_token_chars = 0;
         std::mem::take(&mut self.raw_token)
     }
 
@@ -333,60 +583,133 @@ impl SecretOutputRedactor {
             return String::new();
         }
         self.finished = true;
-        let tail = if self.pem == Some(Pem::Header) {
+        let mut output = if self.pem == Some(Pem::Header) {
+            self.pem_tail_chars = 0;
             std::mem::take(&mut self.pem_tail)
         } else {
             self.pem_tail.clear();
+            self.pem_tail_chars = 0;
             String::new()
         };
-        tail + &self.flush_token()
+        self.flush_token_into(&mut output);
+        output
     }
 
     fn is_secret(&self, token: &str) -> bool {
-        (self.bearer && is_bearer_value(token))
-            || PREFIX.is_match(token)
-            || CLOUD_KEY.is_match(token)
-            || is_jwt(token)
-    }
-
-    fn started_prefix(&self) -> Option<String> {
-        if self.bearer && !self.token.is_empty() {
-            return Some(String::new());
+        if self.bearer && is_bearer_value(token) {
+            return true;
         }
-        STARTED_PREFIX
-            .find(&self.token)
-            .map(|found| self.token[..found.end()].to_owned())
+        let bytes = token.as_bytes();
+        let len = bytes.len();
+        if len < 4 {
+            return false;
+        }
+
+        // Sound single-pass byte prefilter gating PREFIX, CLOUD_KEY, and JWT regexes.
+        let mut may_prefix = false;
+        let mut may_cloud = false;
+        let mut dot_count: u8 = 0;
+        let mut jwt_ok = len >= 17 && bytes[0] != b'.';
+
+        for (idx, &b) in bytes.iter().enumerate() {
+            match b {
+                b'-' if !may_prefix && idx + 1 < len => {
+                    let is_sk = idx >= 2
+                        && bytes[idx - 2] == b's'
+                        && bytes[idx - 1] == b'k'
+                        && (idx == 2 || !bytes[idx - 3].is_ascii_alphanumeric());
+                    let is_xox = idx >= 4
+                        && bytes[idx - 4] == b'x'
+                        && bytes[idx - 3] == b'o'
+                        && bytes[idx - 2] == b'x'
+                        && matches!(bytes[idx - 1], b'a' | b'b' | b'p' | b'o' | b'r' | b's')
+                        && (idx == 4 || !bytes[idx - 5].is_ascii_alphanumeric());
+                    if is_sk || is_xox {
+                        may_prefix = true;
+                    }
+                }
+                b'_' if !may_prefix && idx + 1 < len => {
+                    let is_gh = idx >= 3
+                        && bytes[idx - 3] == b'g'
+                        && bytes[idx - 2] == b'h'
+                        && matches!(bytes[idx - 1], b'p' | b'o' | b'r' | b's' | b'u')
+                        && (idx == 3 || !bytes[idx - 4].is_ascii_alphanumeric());
+                    let is_github_pat = idx >= 10
+                        && &bytes[idx - 10..idx] == b"github_pat"
+                        && (idx == 10 || !bytes[idx - 11].is_ascii_alphanumeric());
+                    if is_gh || is_github_pat {
+                        may_prefix = true;
+                    }
+                }
+                b'A' if !may_cloud
+                    && len >= 20
+                    && (idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric())
+                    && ((idx + 20 <= len && &bytes[idx..idx + 4] == b"AKIA")
+                        || (idx + 39 <= len && &bytes[idx..idx + 4] == b"AIza")) =>
+                {
+                    may_cloud = true;
+                }
+                b'.' => {
+                    dot_count = dot_count.saturating_add(1);
+                    if dot_count > 3 {
+                        jwt_ok = false;
+                    }
+                }
+                b'/' | b'+' | b'~' | b'=' => {
+                    jwt_ok = false;
+                }
+                _ => {}
+            }
+        }
+
+        (may_prefix && PREFIX.is_match(token))
+            || (may_cloud && CLOUD_KEY.is_match(token))
+            || (jwt_ok && dot_count >= 2 && is_jwt(token))
     }
 
-    fn flush_token(&mut self) -> String {
+    fn started_prefix_end(&self) -> Option<usize> {
+        if self.bearer && !self.token.is_empty() {
+            return Some(0);
+        }
+        STARTED_PREFIX.find(&self.token).map(|found| found.end())
+    }
+
+    fn flush_token_into(&mut self, output: &mut String) {
         if self.oversized {
             self.oversized = false;
             self.bearer = false;
-            return String::new();
+            return;
         }
-        let prefix = if self.finished {
-            self.started_prefix()
+        if self.token.is_empty() {
+            output.push_str(&self.raw_token);
+            self.reset_token();
+            return;
+        }
+        let prefix_end = if self.finished {
+            self.started_prefix_end()
         } else {
             None
         };
-        let token = std::mem::take(&mut self.token);
-        let raw_token = std::mem::take(&mut self.raw_token);
-        let controls = std::mem::take(&mut self.controls);
-        if token.is_empty() {
-            return raw_token;
-        }
-        let secret = prefix.as_deref() != Some(token.as_str()) && self.is_secret(&token);
-        self.bearer = !secret && token.eq_ignore_ascii_case("Bearer");
+        let secret = prefix_end != Some(self.token.len()) && self.is_secret(&self.token);
+        self.bearer = !secret && self.token.eq_ignore_ascii_case("Bearer");
         if secret {
-            return controls + REDACTED;
+            output.push_str(&self.controls);
+            output.push_str(REDACTED);
+        } else if let Some(prefix_end) = prefix_end {
+            let published = self
+                .token_chars
+                .saturating_sub(self.raw_token_chars.saturating_sub(self.controls_chars));
+            // `self.token` contains only ASCII bytes, so char offsets equal byte offsets.
+            let prefix = &self.token[..prefix_end];
+            output.push_str(&self.controls);
+            if published < prefix.len() {
+                output.push_str(&prefix[published..]);
+            }
+            output.push_str(REDACTED);
+        } else {
+            output.push_str(&self.raw_token);
         }
-        if let Some(prefix) = prefix {
-            let published =
-                char_len(&token).saturating_sub(char_len(&raw_token) - char_len(&controls));
-            let rest: String = prefix.chars().skip(published).collect();
-            return controls + &rest + REDACTED;
-        }
-        raw_token
+        self.reset_token();
     }
 }
 
@@ -434,6 +757,11 @@ impl RedactedStream {
 impl RedactedStream {
     /// `redactor.push(decoder.decode(data, { stream: true }))`.
     pub fn push_bytes(&mut self, data: &[u8]) -> String {
+        if self.pending.is_empty()
+            && let Ok(text) = std::str::from_utf8(data)
+        {
+            return self.redactor.push(text);
+        }
         let text = self.decode(data);
         self.redactor.push(&text)
     }
@@ -753,5 +1081,268 @@ mod tests {
         let first = stream.push_bytes(&bytes[..4]);
         let second = stream.push_bytes(&bytes[4..]);
         assert_eq!(first + &second + &stream.finish_stream(), "caf\u{e9}");
+    }
+
+    fn run_chunked_bytes(input: &[u8], chunk_size: usize) -> String {
+        let mut stream = RedactedStream::default();
+        let mut out = String::new();
+        for chunk in input.chunks(chunk_size) {
+            out.push_str(&stream.push_bytes(chunk));
+        }
+        out.push_str(&stream.finish_stream());
+        out
+    }
+
+    #[test]
+    fn byte_for_byte_parity_across_1b_7b_4kb_chunk_splits() {
+        let b64url =
+            |text: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text.as_bytes());
+        let jwt = format!(
+            "{}.{}.sig_tail.",
+            b64url(r#"{"alg":"RS256","typ":"JWT"}"#),
+            b64url(r#"{"sub":"u1"}"#)
+        );
+        let pem_body_long = format!(
+            "{}\u{65e5}\u{672c}\u{8a9e}{}",
+            "A".repeat(140),
+            "B".repeat(140)
+        );
+        let corpus = format!(
+            concat!(
+                "plain \u{65e5}\u{672c}\u{8a9e} \u{1f680} line\n",
+                "gh\x1b[31mp_synthetic123456\x1b[0m\n",
+                "\x1b]0;ghp_osc_secret_999\x07after_osc\n",
+                "ghr_abc123 ghu_xyz789 github_pat_111222333\n",
+                "xoxa-1 xoxb-2 xoxp-3 xoxo-4 xoxr-5 xoxs-6\n",
+                "sk-123 sk-ant-456 sk-proj-789\n",
+                "AKIA0123456789ABCDEF AIza{}\n",
+                "{}\n",
+                "Bearer   tok_99999999\n",
+                "Bearer abc=def==\n",
+                "API_KEY=bare_secret_123 DB_PASSWORD=\"quoted \\\"inner\\\" secret\" 'ok'\n",
+                "AUTH= 'single quoted secret' done\n",
+                "-----BEGIN EC PRIVATE KEY-----\n{}\n-----END EC PRIVATE KEY-----\n",
+                "-----BEGIN PUBLIC KEY-----\nnot-secret\n-----END PUBLIC KEY-----\n",
+                "GIT_AUTHOR_NAME=Jane Doe COUNT=42\n",
+            ),
+            "Z".repeat(35),
+            jwt,
+            pem_body_long,
+        );
+
+        let mut whole_redactor = SecretOutputRedactor::new();
+        let expected = whole_redactor.push(&corpus) + &whole_redactor.finish();
+
+        // Verify all secret classes were actually redacted while safe text stayed intact.
+        assert!(!expected.contains("synthetic123456"));
+        assert!(!expected.contains("osc_secret_999"));
+        assert!(!expected.contains("ghr_abc123"));
+        assert!(!expected.contains("ghu_xyz789"));
+        assert!(!expected.contains("github_pat_111222333"));
+        assert!(!expected.contains("xoxb-2"));
+        assert!(!expected.contains("sk-proj-789"));
+        assert!(!expected.contains("AKIA0123456789ABCDEF"));
+        assert!(!expected.contains("AIzaZZZZ"));
+        assert!(!expected.contains("sig_tail"));
+        assert!(!expected.contains("tok_99999999"));
+        assert!(!expected.contains("bare_secret_123"));
+        assert!(!expected.contains("inner"));
+        assert!(!expected.contains("single quoted secret"));
+        assert!(!expected.contains(&pem_body_long));
+        assert!(
+            expected.contains("-----BEGIN PUBLIC KEY-----\nnot-secret\n-----END PUBLIC KEY-----")
+        );
+        assert!(expected.contains("GIT_AUTHOR_NAME=Jane Doe COUNT=42"));
+        assert!(expected.contains("plain \u{65e5}\u{672c}\u{8a9e} \u{1f680} line"));
+
+        for chunk_size in [1, 7, 4096] {
+            let actual = run_chunked_bytes(corpus.as_bytes(), chunk_size);
+            assert_eq!(actual, expected, "chunk_size={chunk_size}");
+        }
+    }
+
+    #[test]
+    fn unbroken_tokens_8000_to_16000_and_exact_max_token_boundary() {
+        // 8,000B unbroken token (with base64 `=` padding): must pass through verbatim.
+        let tok_8000 = format!("{}===", "A".repeat(7997));
+        let input_8000 = format!("{tok_8000}\n");
+        let mut r = SecretOutputRedactor::new();
+        assert_eq!(r.push(&input_8000) + &r.finish(), input_8000);
+        assert_eq!(run_chunked_bytes(input_8000.as_bytes(), 7), input_8000);
+        assert_eq!(run_chunked_bytes(input_8000.as_bytes(), 4096), input_8000);
+
+        // Exact MAX_TOKEN_CHARS (8192): still ordinary, not oversized.
+        let tok_exact = "x".repeat(MAX_TOKEN_CHARS);
+        let input_exact = format!("{tok_exact}\n");
+        let mut r_exact = SecretOutputRedactor::new();
+        assert_eq!(r_exact.push(&input_exact) + &r_exact.finish(), input_exact);
+        assert_eq!(run_chunked_bytes(input_exact.as_bytes(), 4096), input_exact);
+
+        // MAX_TOKEN_CHARS + 1 (8193) and 16,000B: must redact whole token, preserving trailing text.
+        for len in [MAX_TOKEN_CHARS + 1, 16_000] {
+            let input = format!("{}\nafter\n", "y".repeat(len));
+            let want = "<redacted>\nafter\n";
+            let mut r_over = SecretOutputRedactor::new();
+            assert_eq!(r_over.push(&input) + &r_over.finish(), want, "len={len}");
+            assert_eq!(
+                run_chunked_bytes(input.as_bytes(), 4096),
+                want,
+                "chunked 4KB len={len}"
+            );
+            assert_eq!(
+                run_chunked_bytes(input.as_bytes(), 7),
+                want,
+                "chunked 7B len={len}"
+            );
+        }
+
+        // Buffer reuse cap: after flushing an 8000B buffered token, capacity is bounded.
+        let mut r_cap = SecretOutputRedactor::new();
+        let _ = r_cap.push(&"z".repeat(8000));
+        let _ = r_cap.push(" ");
+        assert!(r_cap.token.capacity() <= RETAIN_CAPACITY_MAX);
+        assert!(r_cap.raw_token.capacity() <= RETAIN_CAPACITY_MAX);
+    }
+
+    #[test]
+    fn flush_idle_boundaries_and_partial_prefixes() {
+        // Partial PEM opener is withheld during flush_idle so the following key is still redacted.
+        let mut r = SecretOutputRedactor::new();
+        assert_eq!(r.push("-----BE") + &r.flush_idle(), "");
+        assert_eq!(
+            r.push("GIN RSA PRIVATE KEY-----\nsecretbody\n-----END RSA PRIVATE KEY-----\nok")
+                + &r.finish(),
+            "<redacted>\nok"
+        );
+
+        // Ordinary prefix published at idle followed by `_ghp_` before EOF.
+        let mut r2 = SecretOutputRedactor::new();
+        assert_eq!(r2.push("foo") + &r2.flush_idle(), "foo");
+        assert_eq!(r2.push("_ghp_") + &r2.flush_idle(), "");
+        assert_eq!(r2.finish(), "_ghp_<redacted>");
+
+        // Oversized token produces nothing on flush_idle.
+        let mut r3 = SecretOutputRedactor::new();
+        assert_eq!(r3.push(&"a".repeat(MAX_TOKEN_CHARS + 5)), "<redacted>");
+        assert_eq!(r3.flush_idle(), "");
+        assert_eq!(r3.push("more\n") + &r3.finish(), "\n");
+    }
+
+    #[test]
+    fn prefilter_and_secret_key_have_zero_false_negatives() {
+        let b64url =
+            |text: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text.as_bytes());
+        let jwt_std = format!(
+            "{}.{}.sig",
+            b64url(r#"{"alg":"HS256"}"#),
+            b64url(r#"{"a":1}"#)
+        );
+        let jwt_min = format!("{}.x.", b64url(r#"{"alg":""}"#));
+        let jwt_ws = format!("{}.{}.", b64url("  {\"alg\":\"none\"}"), b64url("{}"));
+        let samples = vec![
+            "ghp_1".to_owned(),
+            "gho_a".to_owned(),
+            "ghr_b".to_owned(),
+            "ghs_c".to_owned(),
+            "ghu_d".to_owned(),
+            "github_pat_x".to_owned(),
+            "foo_ghp_1".to_owned(),
+            "aghp_1".to_owned(),
+            "xoxa-1".to_owned(),
+            "xoxb-1".to_owned(),
+            "xoxp-1".to_owned(),
+            "xoxo-1".to_owned(),
+            "xoxr-1".to_owned(),
+            "xoxs-1".to_owned(),
+            "foo-xoxb-1".to_owned(),
+            "axoxb-1".to_owned(),
+            "sk-1".to_owned(),
+            "sk-ant-1".to_owned(),
+            "sk-proj-1".to_owned(),
+            "foo-sk-1".to_owned(),
+            "ask-1".to_owned(),
+            "sk-".to_owned(),
+            "ghp_".to_owned(),
+            format!("AKIA{}", "A1".repeat(8)),
+            format!("foo_AKIA{}", "A1".repeat(8)),
+            format!("aAKIA{}", "A1".repeat(8)),
+            format!("AIza{}", "b".repeat(35)),
+            format!("foo-AIza{}", "b".repeat(35)),
+            format!("aAIza{}", "b".repeat(35)),
+            jwt_std,
+            jwt_min,
+            jwt_ws,
+            "v1.2.3".to_owned(),
+            "a.b.c.d.e".to_owned(),
+            "normal_token_12345".to_owned(),
+            "x86_64-unknown-linux-gnu".to_owned(),
+        ];
+
+        let redactor = SecretOutputRedactor::new();
+        for tok in &samples {
+            let reference = PREFIX.is_match(tok) || CLOUD_KEY.is_match(tok) || is_jwt(tok);
+            assert_eq!(
+                redactor.is_secret(tok),
+                reference,
+                "prefilter mismatch on token={tok:?}"
+            );
+        }
+
+        let secret_key_re =
+            Regex::new(r"(?i)(?:^|_)(?:KEY|TOKEN|SECRET|AUTH|AUTHORIZATION)$|PASSWORD")
+                .expect("secret key regex");
+        for key in [
+            "KEY",
+            "API_KEY",
+            "api_key",
+            "MYKEY",
+            "TOKEN",
+            "ACCESS_TOKEN",
+            "SECRET",
+            "CLIENT_SECRET",
+            "AUTH",
+            "HTTP_AUTHORIZATION",
+            "GIT_AUTHOR_NAME",
+            "PASSWORD",
+            "db_password_file",
+            "MYPASSWORD1",
+            "target",
+            "opt_level",
+            "COUNT",
+        ] {
+            assert_eq!(
+                is_secret_key(key),
+                secret_key_re.is_match(key),
+                "is_secret_key mismatch on key={key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ten_mb_log_stream_parity() {
+        let line = "2026-12-30T12:34:56.789Z INFO cargo::compiler compiling maho-tools v0.1.0 (/workspace/project/crates/maho-tools/src/secret_output_redactor.rs) target=x86_64-unknown-linux-gnu\n";
+        let secret_line = "WARN leaked ghp_synthetic1234567890 and API_KEY=topsecret123 done\n";
+        let redacted_secret_line = "WARN leaked <redacted> and API_KEY=<redacted> done\n";
+
+        let mut input = String::with_capacity(10 * 1024 * 1024 + 4096);
+        let mut expected = String::with_capacity(10 * 1024 * 1024 + 4096);
+        let mut count = 0usize;
+        while input.len() < 10 * 1024 * 1024 {
+            if count.is_multiple_of(500) {
+                input.push_str(secret_line);
+                expected.push_str(redacted_secret_line);
+            } else {
+                input.push_str(line);
+                expected.push_str(line);
+            }
+            count += 1;
+        }
+
+        let mut whole = SecretOutputRedactor::new();
+        let whole_out = whole.push(&input) + &whole.finish();
+        assert_eq!(whole_out, expected);
+
+        let chunked_out = run_chunked_bytes(input.as_bytes(), 4096);
+        assert_eq!(chunked_out, expected);
     }
 }
