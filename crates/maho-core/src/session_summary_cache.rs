@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::session_summary::{SessionSummary, read_session_summary};
 use crate::session_summary_index::SessionSummaryIndex;
@@ -15,7 +15,7 @@ pub const SESSION_SUMMARY_CACHE_MAX_TEXT_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq)]
 pub struct CachedSessionSummary {
     pub summary: Arc<SessionSummary>,
-    pub mtime: DateTime<Utc>,
+    pub mtime: Timestamp,
 }
 
 fn cache() -> &'static Mutex<SessionSummaryLru> {
@@ -38,11 +38,12 @@ fn stamps_match(left: FileStamp, right: FileStamp) -> bool {
     left.size == right.size && left.mtime_ms == right.mtime_ms
 }
 
-fn mtime_of(metadata: &std::fs::Metadata) -> DateTime<Utc> {
+fn mtime_of(metadata: &std::fs::Metadata) -> Timestamp {
     metadata
         .modified()
-        .map(DateTime::<Utc>::from)
-        .unwrap_or_else(|_| Utc::now())
+        .ok()
+        .and_then(|modified| Timestamp::try_from(modified).ok())
+        .unwrap_or_else(Timestamp::now)
 }
 
 /// Exact summary of one session file, reusing the cached summary when the file's size and mtime are

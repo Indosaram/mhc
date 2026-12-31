@@ -467,7 +467,7 @@ impl TextModel for RegistryModel {
                 messages: vec![maho_ai::types::Message::User(maho_ai::types::UserMessage {
                     details: None,
                     content: maho_ai::types::UserContent::Text(user),
-                    timestamp: chrono::Utc::now().timestamp_millis(),
+                    timestamp: jiff::Timestamp::now().as_millisecond(),
                 })],
                 tools: Some(Vec::new()),
                 active_tool_names: None,
@@ -928,7 +928,7 @@ impl Engine {
 
     /// The data of a new binding entry: a recall-only session's carries the denial marker.
     fn binding_entry_data(&self, store: &MemoryStore) -> Value {
-        let mut data = binding_data(store, chrono::Utc::now().timestamp_millis());
+        let mut data = binding_data(store, jiff::Timestamp::now().as_millisecond());
         if self.role.memory_denied() {
             write_guard::mark_binding(&mut data);
         }
@@ -1079,7 +1079,7 @@ impl Engine {
                     .flatten()
             })
         };
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         // PERF-DIVERGENCE(memory engine §4.1, §6): every turn reads the committed files twice
         // (projection, then recall) with `ls-tree` and `cat-file --batch`; this port reads them once
         // per `HEAD` commit and shares them between the two.
@@ -1573,8 +1573,12 @@ impl Engine {
         }
         crate::engine::blocking_in_place(|| {
             let (store, config) = self.doctor_target(cwd, session);
-            crate::memory_doctor::run_checks(&store, &config, chrono::Utc::now().timestamp_millis())
-                .summary_line()
+            crate::memory_doctor::run_checks(
+                &store,
+                &config,
+                jiff::Timestamp::now().as_millisecond(),
+            )
+            .summary_line()
         })
     }
 
@@ -1933,7 +1937,7 @@ fn publish_status_with(ctx: &ExtensionContext, store: &MemoryStore, dirty: Optio
     let store = store.clone();
     let session = ctx.session_manager.session_id().to_owned();
     let publish = move || {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         match crate::footer_status::status_value(&store, &session, now, dirty) {
             Ok(value) => {
                 crate::footer_status::apply_in_order(&session, ticket, || {

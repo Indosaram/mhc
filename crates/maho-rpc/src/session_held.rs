@@ -153,7 +153,7 @@ impl<P: ProcessProbes> SessionHolderProbes for HostGenerationProbes<'_, P> {
 pub fn native_probes()
 -> maho_core::schedule::Result<maho_core::schedule::native_probes::NativeProbes> {
     maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
-        chrono::Utc::now().timestamp_millis().max(0) as u64
+        jiff::Timestamp::now().as_millisecond().max(0) as u64
     }))
 }
 /// No process family beyond this one (a single-session process, or a check with no registry in reach).

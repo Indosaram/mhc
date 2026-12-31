@@ -505,7 +505,7 @@ enum LedgerClaim {
 fn live_record(text: &str, key: &str) -> Option<Value> {
     let record: Value = serde_json::from_str(text).ok()?;
     let at = record.get("at_ms")?.as_i64()?;
-    (chrono::Utc::now().timestamp_millis() - at <= IDEMPOTENCY_WINDOW_MS
+    (jiff::Timestamp::now().as_millisecond() - at <= IDEMPOTENCY_WINDOW_MS
         && record.get("key")?.as_str()? == key)
         .then_some(record)
 }
@@ -568,7 +568,7 @@ fn ledger_claim(env: &ThreadEnv, tool: &str, key: &str) -> Outcome<LedgerClaim> 
         }
         let pending = json!({
             "key": key,
-            "at_ms": chrono::Utc::now().timestamp_millis(),
+            "at_ms": jiff::Timestamp::now().as_millisecond(),
             "pending": true,
         });
         rewrite(&mut file, pending.to_string().as_bytes())?;
@@ -585,7 +585,7 @@ fn ledger_finish(path: &Path, key: &str, outcome: &ToolOutcome) {
     } else {
         json!({
             "key": key,
-            "at_ms": chrono::Utc::now().timestamp_millis(),
+            "at_ms": jiff::Timestamp::now().as_millisecond(),
             "text": outcome.text,
             "details": outcome.details,
         })

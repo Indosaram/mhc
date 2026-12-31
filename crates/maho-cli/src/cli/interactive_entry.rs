@@ -101,6 +101,7 @@ impl InputWait {
     }
 
     fn on(fd: std::os::fd::RawFd) -> Option<Self> {
+        #[allow(deprecated)]
         let stdin =
             tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE).ok()?;
         let resize =

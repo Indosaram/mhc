@@ -142,15 +142,21 @@ impl FallbackLogger {
         }
     }
     pub fn warn(&mut self, event: &str, data: Option<&Map<String, Value>>) {
-        let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let ts = jiff::Timestamp::now()
+            .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
         self.log(&ts, "warn", event, data);
     }
     pub fn info(&mut self, event: &str, data: Option<&Map<String, Value>>) {
-        let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let ts = jiff::Timestamp::now()
+            .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
         self.log(&ts, "info", event, data);
     }
     pub fn debug(&mut self, event: &str, data: Option<&Map<String, Value>>) {
-        let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let ts = jiff::Timestamp::now()
+            .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
         self.log(&ts, "debug", event, data);
     }
     fn write(

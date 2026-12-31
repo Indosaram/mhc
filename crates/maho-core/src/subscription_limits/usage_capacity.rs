@@ -1,6 +1,6 @@
 //! Port of senpi `packages/coding-agent/src/core/subscription-limits/usage-capacity.ts`.
 
-use chrono::DateTime;
+use jiff::Timestamp;
 
 use super::limit_store::AccountLimits;
 
@@ -11,10 +11,10 @@ pub fn usage_shows_capacity(limits: &AccountLimits, since: i64, now: i64) -> boo
     if limits.error.is_some() || limits.windows.is_empty() {
         return false;
     }
-    let Ok(reported_at) = DateTime::parse_from_rfc3339(&limits.reported_at) else {
+    let Ok(reported_at) = limits.reported_at.parse::<Timestamp>() else {
         return false;
     };
-    if reported_at.timestamp_millis() <= since {
+    if reported_at.as_millisecond() <= since {
         return false;
     }
     limits.windows.iter().all(|window| {
@@ -24,8 +24,8 @@ pub fn usage_shows_capacity(limits: &AccountLimits, since: i64, now: i64) -> boo
         window
             .resets_at
             .as_deref()
-            .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
-            .is_some_and(|dt| dt.timestamp_millis() <= now)
+            .and_then(|ts| ts.parse::<Timestamp>().ok())
+            .is_some_and(|dt| dt.as_millisecond() <= now)
     })
 }
 

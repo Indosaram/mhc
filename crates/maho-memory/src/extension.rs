@@ -314,7 +314,9 @@ pub fn recall_block(results: &[RecallResult]) -> String {
 
 /// The `recall` tool's listing, with ids.
 pub fn recall_listing(results: &[RecallResult]) -> String {
-    let now = chrono::Utc::now().format("%Y-%m-%d %H:%M").to_string();
+    let now = jiff::Timestamp::now()
+        .strftime("%Y-%m-%d %H:%M")
+        .to_string();
     recall_listing_at(results, &now)
 }
 
@@ -1215,7 +1217,7 @@ impl MemoryExtension {
                                 &agreements_role,
                                 Some(&session),
                                 raw,
-                                &chrono::Utc::now().format("%Y-%m-%d").to_string(),
+                                &jiff::Timestamp::now().strftime("%Y-%m-%d").to_string(),
                             );
                             publish_status(ctx, &store);
                             reply

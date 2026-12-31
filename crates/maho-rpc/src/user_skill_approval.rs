@@ -151,7 +151,7 @@ pub async fn append_user_skill_audit(
             tokio::fs::set_permissions(&audit_dir, std::fs::Permissions::from_mode(0o700)).await;
     }
     let mut line = json!({
-        "at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "at": format!("{:.3}", jiff::Timestamp::now()),
         "originDeviceId": entry.origin.device_id,
         "path": entry.path,
         "sha256Before": entry.before,

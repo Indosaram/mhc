@@ -59,8 +59,8 @@ fn number(property: &Property, key: &str) -> Option<f64> {
 }
 
 fn valid_date(date: &str) -> bool {
-    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
-        .is_ok_and(|parsed| parsed.format("%Y-%m-%d").to_string() == date)
+    date.parse::<jiff::civil::Date>()
+        .is_ok_and(|parsed| parsed.strftime("%Y-%m-%d").to_string() == date)
 }
 
 static EMAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {

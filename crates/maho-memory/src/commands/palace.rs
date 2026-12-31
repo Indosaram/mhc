@@ -191,12 +191,12 @@ fn restrict(path: &Path, mode: u32) -> Result<(), String> {
 
 /// Write the page to `<identity>/viewers/palace-<stamp>.html`.
 pub fn write(scope: &CommandScope) -> Result<PathBuf, String> {
-    let now = chrono::Utc::now();
-    let html = render(scope, &now.format("%Y-%m-%dT%H:%M:%SZ").to_string())?;
+    let now = jiff::Timestamp::now();
+    let html = render(scope, &now.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())?;
     let viewers = &scope.store.paths.viewers;
     std::fs::create_dir_all(viewers).map_err(|error| format!("{}: {error}", viewers.display()))?;
     restrict(viewers, 0o700)?;
-    let path = viewers.join(format!("palace-{}.html", now.format("%Y%m%d-%H%M%S")));
+    let path = viewers.join(format!("palace-{}.html", now.strftime("%Y%m%d-%H%M%S")));
     std::fs::write(&path, html).map_err(|error| format!("{}: {error}", path.display()))?;
     restrict(&path, 0o600)?;
     Ok(path)

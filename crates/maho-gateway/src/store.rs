@@ -155,7 +155,7 @@ impl Delivery {
 
 /// The current time, RFC 3339 UTC with milliseconds (sorts lexicographically).
 pub fn now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    format!("{:.3}", jiff::Timestamp::now())
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {

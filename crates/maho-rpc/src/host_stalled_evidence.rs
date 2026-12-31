@@ -93,8 +93,8 @@ fn read_json_object(path: &Path) -> Option<Map<String, Value>> {
     crate::host_daemon_state::parse_json(std::fs::read_to_string(path).ok().as_deref())
 }
 fn age_of(at: Option<&Value>, now: i64) -> Option<i64> {
-    let parsed = chrono::DateTime::parse_from_rfc3339(at?.as_str()?).ok()?;
-    Some(now - parsed.timestamp_millis())
+    let parsed = at?.as_str()?.parse::<jiff::Timestamp>().ok()?;
+    Some(now - parsed.as_millisecond())
 }
 /// senpi `writeJsonAtomic`: by rename, so a reader sees the previous content or the new one, never a torn file.
 fn write_json_atomic(path: &Path, content: &Value) -> std::io::Result<()> {
@@ -316,9 +316,12 @@ pub fn active_stop_progress(
 ) -> Option<i64> {
     let raw = read_json_object(&generation.stop_progress_file)?;
     let age = age_of(raw.get("at"), now)?;
-    let until_at = chrono::DateTime::parse_from_rfc3339(raw.get("untilAt")?.as_str()?)
+    let until_at = raw
+        .get("untilAt")?
+        .as_str()?
+        .parse::<jiff::Timestamp>()
         .ok()?
-        .timestamp_millis();
+        .as_millisecond();
     (age <= fresh_ms && until_at > now).then_some(until_at)
 }
 
@@ -334,7 +337,7 @@ mod tests {
         .unwrap();
     }
     fn fresh() -> String {
-        chrono::Utc::now().to_rfc3339()
+        maho_support::format_rfc3339_utc(jiff::Timestamp::now())
     }
     #[test]
     fn heartbeat_stops_only_past_the_refusal_window_and_no_file_is_no_evidence() {
@@ -419,9 +422,8 @@ mod tests {
         ));
     }
     fn iso(ms: i64) -> String {
-        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
-            .unwrap()
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        let ts = jiff::Timestamp::from_millisecond(ms).unwrap();
+        format!("{ts:.3}")
     }
     #[test]
     fn child_stalled_stop_max_reads_its_env_override() {

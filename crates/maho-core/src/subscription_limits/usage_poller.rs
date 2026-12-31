@@ -367,7 +367,7 @@ pub fn start_subscription_usage_polling(options: UsagePollingOptions) -> UsagePo
         cache_path: options.agent_dir.join("subscription-usage.json"),
         list_accounts: options.list_accounts,
         fetch: fetch_usage_json(),
-        now: Arc::new(|| chrono::Utc::now().timestamp_millis()),
+        now: Arc::new(|| jiff::Timestamp::now().as_millisecond()),
     }));
     let (stop, signal) = tokio::sync::watch::channel(false);
     let report = options.report;

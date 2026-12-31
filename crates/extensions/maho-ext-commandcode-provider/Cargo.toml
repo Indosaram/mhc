@@ -15,7 +15,7 @@ serde_json = { workspace = true }
 reqwest = { workspace = true, features = ["rustls-tls", "json", "stream"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros", "sync", "io-util"] }
 uuid = { workspace = true, features = ["v4"] }
-chrono = { workspace = true }
+jiff = { workspace = true }
 url = { workspace = true }
 regex = { workspace = true }
 futures = { workspace = true }

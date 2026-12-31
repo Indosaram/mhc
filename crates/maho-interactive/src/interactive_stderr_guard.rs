@@ -43,7 +43,7 @@ pub fn append_hidden_interactive_stderr(
 }
 
 fn timestamp() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    format!("{:.3}", jiff::Timestamp::now())
 }
 
 /// What libraries and children write to fd 1 and fd 2 themselves, which no Rust writer sees. Unix

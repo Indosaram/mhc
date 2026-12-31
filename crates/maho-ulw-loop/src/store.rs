@@ -557,7 +557,7 @@ pub fn acquire_lock(paths: &SessionPaths, wait: Duration) -> UlwResult<StateLock
         "pid": std::process::id(),
         "createdAt": crate::model::now_rfc3339(),
         "token": token,
-        "leaseUntil": chrono::Utc::now().timestamp_millis() + LOCK_LEASE_MS,
+        "leaseUntil": jiff::Timestamp::now().as_millisecond() + LOCK_LEASE_MS,
     });
     let record_path = paths.lock_record();
     let lock = StateLock {

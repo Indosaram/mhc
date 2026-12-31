@@ -240,7 +240,7 @@ impl LifecycleSessionBinding {
                 if record["state"] != "consumed" && transcript.is_none() { continue; }
                 let transcript_id = transcript.and_then(|entry| entry["id"].as_str()).or_else(|| record["transcriptEntryId"].as_str());
                 if record["state"] != "consumed" { let mut consumed = record.clone(); consumed["state"] = json!("consumed"); consumed["transcriptEntryId"] = json!(transcript_id); manager.append_custom("work-custody", Some(consumed)); }
-                if !entries.iter().any(|entry| entry["customType"] == "interrupted-run" && entry.pointer("/data/ticketId").and_then(Value::as_str) == Some(ticket)) { manager.append_custom("interrupted-run", Some(json!({"ticketId":ticket,"runId":record["runId"],"status":"INTERRUPTED","reason":"host_restart","at":chrono::Utc::now().to_rfc3339()}))); }
+                if !entries.iter().any(|entry| entry["customType"] == "interrupted-run" && entry.pointer("/data/ticketId").and_then(Value::as_str) == Some(ticket)) { manager.append_custom("interrupted-run", Some(json!({"ticketId":ticket,"runId":record["runId"],"status":"INTERRUPTED","reason":"host_restart","at":maho_support::format_rfc3339_utc(jiff::Timestamp::now())}))); }
                 if let Some(transcript_id) = transcript_id { let latest = manager.entries(); record_interrupted_tools(manager, &latest, transcript_id); }
             }
         });
@@ -338,7 +338,7 @@ pub fn record_interrupted_tools(
         }
     }
     for (id, name) in pending {
-        manager.append_message(json!({"role":"toolResult","toolCallId":id,"toolName":name,"content":[{"type":"text","text":"INTERRUPTED: the consuming run ended before this tool result was recorded. Side effects may be partial. The tool was not re-run."}],"details":{"interrupted":{"reason":"host_restart"}},"isError":true,"timestamp":chrono::Utc::now().timestamp_millis()}));
+        manager.append_message(json!({"role":"toolResult","toolCallId":id,"toolName":name,"content":[{"type":"text","text":"INTERRUPTED: the consuming run ended before this tool result was recorded. Side effects may be partial. The tool was not re-run."}],"details":{"interrupted":{"reason":"host_restart"}},"isError":true,"timestamp":jiff::Timestamp::now().as_millisecond()}));
     }
 }
 

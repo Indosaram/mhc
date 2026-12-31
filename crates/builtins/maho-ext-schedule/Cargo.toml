@@ -6,7 +6,7 @@ publish.workspace = true
 license = "MIT"
 
 [dependencies]
-chrono = { workspace = true, features = ["clock", "std"] }
+jiff = { workspace = true }
 maho-agent = { path = "../../maho-agent" }
 maho-ai = { path = "../../maho-ai" }
 maho-core = { path = "../../maho-core" }

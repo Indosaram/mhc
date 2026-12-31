@@ -7,7 +7,7 @@ license = "MIT"
 autotests = false
 
 [dependencies]
-chrono = { workspace = true, features = ["clock"] }
+jiff = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 maho-ai = { path = "../maho-ai" }
 maho-agent = { path = "../maho-agent" }
@@ -132,7 +132,7 @@ maho-ext-cursor-cli-oauth = { path = "../builtins/maho-ext-cursor-cli-oauth" }
 async-trait = "=0.1.92"
 anyhow = "=1.0.104"
 futures.workspace = true
-rustls = "=0.23.45"
+rustls = "=0.23.46"
 crossterm = "=0.29.0"
 serde_json.workspace = true
 serde = { workspace = true, features = ["derive"] }

@@ -11,7 +11,7 @@ const MAX_CHILD_REPORTS: usize = 32;
 fn valid_since(value: &Value) -> Option<&str> {
     value
         .as_str()
-        .filter(|since| chrono::DateTime::parse_from_rfc3339(since).is_ok())
+        .filter(|since| since.parse::<jiff::Timestamp>().is_ok())
 }
 
 /// A wait source with its counts and named items.

@@ -185,7 +185,7 @@ fn create_session_connection(
         config_hash: config_hash.into(),
         connection: connection.clone(),
         logger,
-        created_at_ms: chrono::Utc::now().timestamp_millis() as f64,
+        created_at_ms: jiff::Timestamp::now().as_millisecond() as f64,
         counters: McpServerCounters::default(),
         agent_dir: Some(agent_dir.into()),
         cached_catalog: None,

@@ -257,11 +257,11 @@ pub fn date_in_range(
     let Some(created_at) = created_at else {
         return true;
     };
-    let Some(message_time) = chrono::DateTime::parse_from_rfc3339(created_at).ok() else {
+    let Some(message_time) = created_at.parse::<jiff::Timestamp>().ok() else {
         return true;
     };
     let bound = |value: Option<&str>| match value {
-        Some(date) => chrono::DateTime::parse_from_rfc3339(date).ok(),
+        Some(date) => date.parse::<jiff::Timestamp>().ok(),
         None => None,
     };
     let (start, end) = (bound(start_date), bound(end_date));

@@ -224,8 +224,9 @@ fn rewrite(content: &str, expected: &Map<String, Value>) -> Result<String, Strin
 }
 
 pub fn unique_backup_path(path: &Path) -> PathBuf {
-    let stamp = chrono::Utc::now()
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    let stamp = jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
         .replace([':', '.'], "-");
     unique_backup_path_at(path, &stamp)
 }

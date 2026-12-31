@@ -4,7 +4,7 @@
 //! key set, so a field the model invented is an error rather than something silently stored: a typo in
 //! `scope` or an extra `confidence` key would otherwise be written into memory as if it were reviewed.
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 
 use serde::{Deserialize, Serialize};
 
@@ -221,9 +221,7 @@ fn valid_date(value: &str) -> Option<String> {
     {
         return None;
     }
-    NaiveDate::parse_from_str(value, "%Y-%m-%d")
-        .ok()
-        .map(|_| value.to_owned())
+    value.parse::<Date>().ok().map(|_| value.to_owned())
 }
 
 fn non_empty_str(value: Option<&serde_json::Value>) -> Option<String> {

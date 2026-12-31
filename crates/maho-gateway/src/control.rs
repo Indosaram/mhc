@@ -71,7 +71,7 @@ pub struct ControlReply {
 impl ControlRecord {
     /// A record with a fresh id that sorts after every earlier one.
     pub fn new(from: &str, action: ControlAction) -> Self {
-        let millis = chrono::Utc::now().timestamp_millis();
+        let millis = jiff::Timestamp::now().as_millisecond();
         Self {
             version: crate::store::VERSION,
             id: format!("{millis:015}-{}", uuid::Uuid::new_v4().simple()),

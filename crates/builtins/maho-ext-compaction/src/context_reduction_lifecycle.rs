@@ -333,7 +333,7 @@ fn context_handler(
                 append_only_transcript: policy.append_only_transcript,
                 emergency_prune_latch: latch,
                 reminder: None,
-                now: chrono::Utc::now().timestamp_millis(),
+                now: jiff::Timestamp::now().as_millisecond(),
             })
             .map_err(|error| ExtensionFailure::new(error.to_string()))?;
             (

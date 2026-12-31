@@ -193,7 +193,7 @@ impl CompactionLogger {
             return;
         }
         let line = format_line(
-            &chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            &format!("{:.3}", jiff::Timestamp::now()),
             level,
             event,
             data,

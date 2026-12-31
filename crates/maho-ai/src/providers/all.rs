@@ -96,9 +96,10 @@ pub fn get_builtin_providers() -> Vec<&'static str> {
 pub fn get_builtin_model_data_generated_at() -> Option<i64> {
     let manifest: Value = serde_json::from_str(MODEL_DATA_MANIFEST_JSON).ok()?;
     let generated_at = manifest.get("generatedAt")?.as_str()?;
-    chrono::DateTime::parse_from_rfc3339(generated_at)
+    generated_at
+        .parse::<jiff::Timestamp>()
         .ok()
-        .map(|timestamp| timestamp.timestamp_millis())
+        .map(|timestamp| timestamp.as_millisecond())
 }
 
 pub fn get_builtin_models(provider: &str) -> Vec<Model> {

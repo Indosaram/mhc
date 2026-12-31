@@ -3,14 +3,12 @@
 
 use crate::panel::{HostFuture, UsageReader};
 use crate::sections::UsageWindow;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use maho_core::subscription_limits::limit_store::{AccountLimits, subscription_limits};
 use std::sync::Arc;
 
-fn parse(at: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(at)
-        .ok()
-        .map(|at| at.with_timezone(&Utc))
+fn parse(at: &str) -> Option<Timestamp> {
+    at.parse::<Timestamp>().ok()
 }
 
 /// A short human duration: `<1m`, `45m`, `3h 12m`, `2d 4h`.
@@ -42,7 +40,7 @@ fn short_name(account: &AccountLimits) -> &str {
 pub fn usage_windows(
     accounts: &[AccountLimits],
     provider: Option<&str>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Option<Vec<UsageWindow>> {
     let mut shown: Vec<&AccountLimits> = accounts
         .iter()
@@ -55,8 +53,8 @@ pub fn usage_windows(
     let prefixed = shown.len() > 1;
     let mut rows = Vec::new();
     for account in shown {
-        let updated_ago = parse(&account.reported_at)
-            .map(|at| human_duration(now.signed_duration_since(at).num_seconds()));
+        let updated_ago =
+            parse(&account.reported_at).map(|at| human_duration(now.duration_since(at).as_secs()));
         let label = |window_label: &str| {
             if prefixed {
                 format!("{} {window_label}", short_name(account))
@@ -80,7 +78,7 @@ pub fn usage_windows(
                 .as_deref()
                 .and_then(parse)
                 .filter(|at| *at > now)
-                .map(|at| human_duration(at.signed_duration_since(now).num_seconds()));
+                .map(|at| human_duration(at.duration_since(now).as_secs()));
             rows.push(UsageWindow {
                 label: label(&window.label).trim().to_owned(),
                 percent: window.used_percent,
@@ -99,7 +97,7 @@ pub fn subscription_usage_reader() -> UsageReader {
         let windows = usage_windows(
             &subscription_limits().snapshot(),
             provider.as_deref(),
-            Utc::now(),
+            Timestamp::now(),
         );
         Box::pin(async move { windows }) as HostFuture<Option<Vec<UsageWindow>>>
     })
@@ -131,7 +129,7 @@ mod tests {
         }
     }
 
-    fn now() -> DateTime<Utc> {
+    fn now() -> Timestamp {
         parse("2026-12-10T12:00:00Z").unwrap()
     }
 

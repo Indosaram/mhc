@@ -168,7 +168,7 @@ pub fn latest_todo_state(entries: &[Value]) -> (Vec<Value>, Option<Value>) {
 
 pub fn create_todo_snapshot(context: &ExtensionContext) -> Value {
     let (phases, ask) = latest_todo_state(&crate::speculative::branch_values(context));
-    let mut snapshot = json!({"schema":TODO_SNAPSHOT_SCHEMA,"todos":phases,"capturedAt":chrono::Utc::now().timestamp_millis()});
+    let mut snapshot = json!({"schema":TODO_SNAPSHOT_SCHEMA,"todos":phases,"capturedAt":jiff::Timestamp::now().as_millisecond()});
     if let Some(ask) = ask {
         snapshot["ask"] = ask;
     }
@@ -187,7 +187,7 @@ pub fn capture_legacy_todo_snapshot(
     api: &ExtensionApi,
     todos: &Value,
 ) -> Result<(), ExtensionFailure> {
-    api.append_entry(TODO_SNAPSHOT_CUSTOM_TYPE, Some(json!({"schema":TODO_SNAPSHOT_SCHEMA,"todos":todos,"capturedAt":chrono::Utc::now().timestamp_millis()})))
+    api.append_entry(TODO_SNAPSHOT_CUSTOM_TYPE, Some(json!({"schema":TODO_SNAPSHOT_SCHEMA,"todos":todos,"capturedAt":jiff::Timestamp::now().as_millisecond()})))
 }
 pub fn restore_legacy_todos_if_missing(
     snapshot: &[Value],

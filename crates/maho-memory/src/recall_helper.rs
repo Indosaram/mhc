@@ -1302,7 +1302,7 @@ pub struct RegistryHelperModel {
 
 fn provider_messages(conversation: &[HelperMessage]) -> Vec<maho_ai::types::Message> {
     use maho_ai::types::{ContentBlock, Message, ToolResultMessage, UserContent, UserMessage};
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     conversation
         .iter()
         .filter_map(|message| match message {

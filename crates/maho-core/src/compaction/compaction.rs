@@ -1470,7 +1470,7 @@ pub fn build_summarization_context(prompt_text: &str, source_context: Option<&Co
             text: prompt_text.to_owned(),
             ..Default::default()
         })]),
-        timestamp: chrono::Utc::now().timestamp_millis(),
+        timestamp: jiff::Timestamp::now().as_millisecond(),
     });
     match source_context {
         Some(source_context) => {

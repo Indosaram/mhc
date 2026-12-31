@@ -147,28 +147,36 @@ pub fn normalized_weights(vec: f64, fts: f64, importance: f64) -> (f64, f64, f64
     (v / total, f / total, i / total)
 }
 
-fn parse_time(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    if let Ok(time) = chrono::DateTime::parse_from_rfc3339(value) {
-        return Some(time.with_timezone(&chrono::Utc));
+fn parse_time(value: &str) -> Option<jiff::Timestamp> {
+    if let Ok(time) = value.parse::<jiff::Timestamp>() {
+        return Some(time);
     }
-    if let Ok(time) = chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f") {
-        return Some(time.and_utc());
+    if let Ok(tm) = jiff::fmt::strtime::parse("%Y-%m-%dT%H:%M:%S%.f", value)
+        && let Ok(dt) = tm.to_datetime()
+    {
+        return jiff::tz::TimeZone::UTC.to_timestamp(dt).ok();
     }
-    if let Ok(time) = chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S") {
-        return Some(time.and_utc());
+    if let Ok(tm) = jiff::fmt::strtime::parse("%Y-%m-%d %H:%M:%S", value)
+        && let Ok(dt) = tm.to_datetime()
+    {
+        return jiff::tz::TimeZone::UTC.to_timestamp(dt).ok();
     }
-    chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+    jiff::fmt::strtime::parse("%Y-%m-%d", value)
         .ok()
-        .and_then(|date| date.and_hms_opt(0, 0, 0))
-        .map(|time| time.and_utc())
+        .and_then(|tm| tm.to_date().ok())
+        .and_then(|date| {
+            jiff::tz::TimeZone::UTC
+                .to_timestamp(date.at(0, 0, 0, 0))
+                .ok()
+        })
 }
 
 /// `exp(-hours since timestamp / halflife)`, 0 for a missing or unreadable timestamp.
-fn decay(timestamp: Option<&str>, now: chrono::DateTime<chrono::Utc>, halflife_hours: f64) -> f64 {
+fn decay(timestamp: Option<&str>, now: jiff::Timestamp, halflife_hours: f64) -> f64 {
     let Some(time) = timestamp.and_then(parse_time) else {
         return 0.0;
     };
-    let hours = ((now - time).num_milliseconds() as f64 / 3_600_000.0).max(0.0);
+    let hours = (now.duration_since(time).as_millis() as f64 / 3_600_000.0).max(0.0);
     (-hours / halflife_hours.max(0.001)).exp()
 }
 
@@ -471,12 +479,12 @@ impl Store {
         let mut query_time = options.query_time.as_deref().and_then(parse_time);
         let current_sensitive = query_asks_current(query);
         if current_sensitive {
-            query_time.get_or_insert_with(chrono::Utc::now);
+            query_time.get_or_insert_with(jiff::Timestamp::now);
             if options.temporal_weight.is_none() {
                 temporal_weight = 0.45;
             }
         }
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let (_, fts_weight, importance_weight) = normalized_weights(
             options.vec_weight,
             options.fts_weight,

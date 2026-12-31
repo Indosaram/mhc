@@ -59,15 +59,17 @@ fn header<'a>(headers: Option<&'a HeaderMap>, name: &str) -> Option<&'a str> {
 /// `Date.parse` for the HTTP-date and ISO-8601 forms providers send.
 pub(crate) fn date_parse_ms(raw: &str) -> Option<i64> {
     let raw = raw.trim();
-    chrono::DateTime::parse_from_rfc2822(raw)
-        .or_else(|_| chrono::DateTime::parse_from_rfc3339(raw))
-        .map(|date| date.timestamp_millis())
+    if let Ok(zoned) = jiff::fmt::rfc2822::parse(raw) {
+        return Some(zoned.timestamp().as_millisecond());
+    }
+    if let Ok(ts) = raw.parse::<jiff::Timestamp>() {
+        return Some(ts.as_millisecond());
+    }
+    jiff::fmt::strtime::parse("%Y-%m-%dT%H:%M:%S%.f", raw)
         .ok()
-        .or_else(|| {
-            chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f")
-                .ok()
-                .map(|d| d.and_utc().timestamp_millis())
-        })
+        .and_then(|tm| tm.to_datetime().ok())
+        .and_then(|dt| jiff::tz::TimeZone::UTC.to_timestamp(dt).ok())
+        .map(|ts| ts.as_millisecond())
 }
 
 fn is_rate_limited(status: Option<u16>, body_text: &str) -> bool {

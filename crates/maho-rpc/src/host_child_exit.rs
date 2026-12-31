@@ -1,5 +1,5 @@
 use crate::host_crash_record::record_host_crash;
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::Timestamp;
 use serde_json::json;
 use std::path::Path;
 #[derive(Debug, PartialEq, Eq)]
@@ -32,10 +32,11 @@ pub fn note_child_exit(
     if classify_child_exit(code, signal).exit_code == 0 {
         return;
     }
-    let Some(at) = DateTime::<Utc>::from_timestamp_millis(now) else {
+    let Ok(at) = Timestamp::from_millisecond(now) else {
         return;
     };
-    let mut record = json!({"at":at.to_rfc3339_opts(SecondsFormat::Millis,true),"uptimeMs":now.saturating_sub(child_started_at).max(0)});
+    let mut record =
+        json!({"at":format!("{at:.3}"),"uptimeMs":now.saturating_sub(child_started_at).max(0)});
     if let Some(signal) = signal {
         record["signal"] = json!(signal);
     } else if let Some(code) = code {

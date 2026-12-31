@@ -1,12 +1,12 @@
-use chrono::FixedOffset;
+use jiff::tz::TimeZone;
 use maho_ext_api::{AccountLimits, LimitWindow};
 use maho_ext_builtin_loose::account_list_view::{
     AccountBlock, AccountBlockReason, AccountListEntry, describe_block_status_in_tz,
     format_when_in_tz, render_account_list_in_tz,
 };
 
-fn utc() -> FixedOffset {
-    FixedOffset::east_opt(0).expect("UTC offset")
+fn utc() -> TimeZone {
+    TimeZone::UTC
 }
 
 #[test]

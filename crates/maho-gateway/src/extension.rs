@@ -325,7 +325,7 @@ impl State {
             running: true,
         };
         self.turn_started_ms.store(
-            u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default(),
+            u64::try_from(jiff::Timestamp::now().as_millisecond()).unwrap_or_default(),
             Ordering::SeqCst,
         );
         *lock(&self.turn) = Some(turn.clone());

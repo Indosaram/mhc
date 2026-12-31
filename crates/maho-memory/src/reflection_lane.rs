@@ -362,7 +362,7 @@ fn dream_too_recent(store: &MemoryStore, config: &EngineConfig) -> bool {
     else {
         return false;
     };
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     now - last
         < i64::try_from(hours)
             .unwrap_or(i64::MAX)
@@ -837,7 +837,7 @@ pub fn on_settled(
     sessions_dir: Option<&Path>,
 ) -> Result<Option<ReservationResult>, String> {
     let snapshot = journal(store, session, entries);
-    if crate::cursor::backing_off(&snapshot.state, chrono::Utc::now().timestamp_millis()) {
+    if crate::cursor::backing_off(&snapshot.state, jiff::Timestamp::now().as_millisecond()) {
         return Ok(None);
     }
     let reservation = {

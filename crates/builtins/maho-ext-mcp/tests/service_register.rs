@@ -27,7 +27,7 @@ fn seed_cache(
             modern: false,
             credential_identity: None,
             config_hash: hash,
-            fetched_at: chrono::Utc::now().timestamp_millis() as f64,
+            fetched_at: jiff::Timestamp::now().as_millisecond() as f64,
             tools: vec![serde_json::json!({"name":"tool_1","inputSchema":{"type":"object"}})],
             resources: vec![],
             prompts: vec![],

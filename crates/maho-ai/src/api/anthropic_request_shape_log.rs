@@ -94,8 +94,9 @@ pub fn log_anthropic_request_shape(
     let Some(path) = get_provider_env_value(REQUEST_SHAPE_LOG_ENV, env) else {
         return;
     };
-    let ts = chrono::DateTime::from_timestamp_millis(crate::utils::diagnostics::now_ms())
-        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    let ts = jiff::Timestamp::from_millisecond(crate::utils::diagnostics::now_ms())
+        .ok()
+        .map(|time| format!("{time:.3}"))
         .unwrap_or_default();
     let record = json!({
         "ts": ts,

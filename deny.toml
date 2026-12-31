@@ -1,7 +1,5 @@
-# cargo-deny: licenses and advisories only (sources/bans deferred). Pinned to the workspace
-# Rust 1.96: cargo-deny 0.19's CVSS 4.0 parser cannot read the 2024-2026 advisory-db, so
-# `advisories` is not in `check` below. Run `cargo audit` for vulnerability auditing.
-#   cargo deny --workspace --all-features check licenses
+# cargo-deny configuration for mhc (advisories, bans, licenses, sources).
+#   cargo deny --workspace --all-features check
 [graph]
 all-features = true
 

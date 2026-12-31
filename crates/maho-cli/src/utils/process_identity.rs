@@ -11,7 +11,12 @@
 
 use std::fmt;
 
-use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
+use jiff::{
+    Timestamp,
+    civil::{Date, DateTime as CivilDateTime},
+    fmt::strtime,
+    tz::{AmbiguousOffset, TimeZone},
+};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -27,18 +32,31 @@ static JAPANESE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("japanese lstart pattern")
 });
 
-fn local_ms(naive: NaiveDateTime) -> Option<f64> {
-    Local
-        .from_local_datetime(&naive)
-        .earliest()
-        .map(|time| time.timestamp_millis() as f64)
+fn local_ms(naive: CivilDateTime) -> Option<f64> {
+    let amb = TimeZone::system().to_ambiguous_timestamp(naive);
+    let ts = match amb.offset() {
+        AmbiguousOffset::Unambiguous { .. } => amb.compatible().ok()?,
+        AmbiguousOffset::Fold { .. } => amb.earlier().ok()?,
+        AmbiguousOffset::Gap { .. } => return None,
+    };
+    Some(ts.as_millisecond() as f64)
 }
 
 fn calendar_ms(parts: [u32; 6]) -> Option<f64> {
     let [year, month, day, hour, minute, second] = parts;
     // A recognized but invalid calendar must not roll over into a neighbouring date.
-    let naive = NaiveDate::from_ymd_opt(i32::try_from(year).ok()?, month, day)?
-        .and_hms_opt(hour, minute, second)?;
+    let date = Date::new(
+        i16::try_from(year).ok()?,
+        i8::try_from(month).ok()?,
+        i8::try_from(day).ok()?,
+    )
+    .ok()?;
+    let naive = date.at(
+        i8::try_from(hour).ok()?,
+        i8::try_from(minute).ok()?,
+        i8::try_from(second).ok()?,
+        0,
+    );
     local_ms(naive)
 }
 
@@ -64,8 +82,8 @@ pub fn process_start_time_ms(identity: &str) -> Option<f64> {
     if let Some(captures) = JAPANESE.captures(local) {
         return calendar_ms(captured(&captures, [6, 1, 2, 3, 4, 5])?);
     }
-    if let Ok(time) = chrono::DateTime::parse_from_rfc3339(local) {
-        return Some(time.timestamp_millis() as f64);
+    if let Ok(time) = local.parse::<Timestamp>() {
+        return Some(time.as_millisecond() as f64);
     }
     // The C-locale `lstart` form: `Mon Jul  2 10:00:00 2026`. Like `Date.parse`, the weekday is
     // not checked against the date.
@@ -73,8 +91,11 @@ pub fn process_start_time_ms(identity: &str) -> Option<f64> {
     if words.len() == 5 {
         words.remove(0);
     }
-    NaiveDateTime::parse_from_str(&words.join(" "), "%b %d %H:%M:%S %Y")
+    let joined = words.join(" ");
+    strtime::parse("%b %d %H:%M:%S %Y", &joined)
+        .or_else(|_| strtime::parse("%b %e %H:%M:%S %Y", &joined))
         .ok()
+        .and_then(|tm| tm.to_datetime().ok())
         .and_then(local_ms)
 }
 

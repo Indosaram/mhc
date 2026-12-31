@@ -10,7 +10,7 @@ autotests = false
 dirs = "=6.0.0"
 icu_collator = "=2.3.1"
 serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = "=1.0.149"
+serde_json = "=1.0.157"
 thiserror = "=2.0.20"
 uuid = { version = "=1.20.0", features = ["v4"] }
 maho-core = { path = "../../maho-core" }
@@ -23,14 +23,13 @@ maho-agent = { path = "../../maho-agent" }
 maho-ai = { path = "../../maho-ai" }
 regex = "=1.12.3"
 sha2 = "=0.10.9"
-chrono = { version = "=0.4.45", default-features = false, features = ["alloc"] }
 jiff = "=0.2.23"
-tokio = { version = "=1.52.3", features = ["rt", "macros", "time"] }
+tokio = { version = "=1.53.3", features = ["rt", "macros", "time"] }
 
 [dev-dependencies]
 tempfile = "=3.27.0"
 maho-test-support = { path = "../../maho-test-support", features = ["sdk"] }
-tokio = { version = "=1.52.3", features = ["test-util", "sync"] }
+tokio = { version = "=1.53.3", features = ["test-util", "sync"] }
 
 [lints]
 workspace = true

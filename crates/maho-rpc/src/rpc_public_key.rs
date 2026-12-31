@@ -155,7 +155,7 @@ impl RpcPublicEndpoint {
             "pid": std::process::id(),
             "process_start": crate::host_reservations::read_process_start_time(std::process::id()),
             "endpoint": self.endpoint,
-            "created_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "created_at": format!("{:.3}", jiff::Timestamp::now()),
         });
         file.write_all(record.to_string().as_bytes())
             .and_then(|()| file.sync_all())

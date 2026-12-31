@@ -77,8 +77,8 @@ pub fn single_account_unavailable_guidance(
     }
     let until = soonest_unblock_at
         .filter(|at| at.is_finite())
-        .and_then(|at| chrono::DateTime::from_timestamp_millis(at as i64))
-        .map(|date| date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        .and_then(|at| jiff::Timestamp::from_millisecond(at as i64).ok())
+        .map(|date| format!("{date:.3}"));
     if block_reason == Some("auth_error") {
         let mut lines = vec![
             format!(

@@ -244,7 +244,7 @@ pub fn parse_record(value: &Value) -> Option<MoveRecord> {
         "accepted" => Some(MoveRecord::Status(MoveStatus::Accepted)),
         "ready" => {
             let expires_at = value.get("expiresAt")?.as_str()?;
-            chrono::DateTime::parse_from_rfc3339(expires_at).ok()?;
+            expires_at.parse::<jiff::Timestamp>().ok()?;
             Some(MoveRecord::Ready {
                 expires_at: expires_at.to_owned(),
             })
@@ -336,11 +336,10 @@ impl MoveLedger {
                 ));
             }
             let Some(record) = record else {
-                let expires =
-                    chrono::DateTime::from_timestamp_millis((self.clock.now)() + READY_TTL_MS)
-                        .unwrap_or_default();
+                let expires = jiff::Timestamp::from_millisecond((self.clock.now)() + READY_TTL_MS)
+                    .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
                 let ready = MoveRecord::Ready {
-                    expires_at: expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    expires_at: expires.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
                 };
                 let initial = Landing {
                     cwd: cwd.clone(),
@@ -791,8 +790,9 @@ impl MoveLedger {
         let Some(MoveRecord::Ready { expires_at }) = &record else {
             return Ok(record);
         };
-        let expires_ms = chrono::DateTime::parse_from_rfc3339(expires_at)
-            .map_or(i64::MIN, |at| at.timestamp_millis());
+        let expires_ms = expires_at
+            .parse::<jiff::Timestamp>()
+            .map_or(i64::MIN, |at| at.as_millisecond());
         if (self.clock.now)() < expires_ms {
             return Ok(record);
         }

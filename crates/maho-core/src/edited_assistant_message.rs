@@ -105,7 +105,7 @@ pub fn build_edited_assistant_message(
         text_signature: None,
     })];
     edited.stop_reason = StopReason::Stop;
-    edited.timestamp = chrono::Utc::now().timestamp_millis();
+    edited.timestamp = jiff::Timestamp::now().as_millisecond();
     Ok(edited)
 }
 

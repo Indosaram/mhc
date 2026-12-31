@@ -118,7 +118,7 @@ fn seed_cache(
             modern: false,
             credential_identity: None,
             config_hash: hash,
-            fetched_at: chrono::Utc::now().timestamp_millis() as f64,
+            fetched_at: jiff::Timestamp::now().as_millisecond() as f64,
             tools: vec![serde_json::json!({"name":"tool_1","inputSchema":{"type":"object"}})],
             resources: vec![],
             prompts: vec![],
@@ -379,7 +379,7 @@ async fn startup_oauth_token_rotation_resyncs_so_connection_stays_current() {
                                     .write(McpStoredAuth {
                                         access_token: Some("refreshed-access-token".into()),
                                         expires_at: Some(
-                                            (chrono::Utc::now().timestamp_millis() + 600_000)
+                                            (jiff::Timestamp::now().as_millisecond() + 600_000)
                                                 as f64,
                                         ),
                                         ..Default::default()
@@ -445,7 +445,7 @@ async fn startup_oauth_token_rotation_resyncs_so_connection_stays_current() {
     McpTokenStore::new(root.path(), "oauth_srv", &server_url)
         .write(McpStoredAuth {
             access_token: Some("initial-access-token".into()),
-            expires_at: Some((chrono::Utc::now().timestamp_millis() + 600_000) as f64),
+            expires_at: Some((jiff::Timestamp::now().as_millisecond() + 600_000) as f64),
             ..Default::default()
         })
         .unwrap();

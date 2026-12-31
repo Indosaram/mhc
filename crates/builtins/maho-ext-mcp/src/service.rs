@@ -1208,7 +1208,7 @@ impl McpService {
             // catalog-cache-adoption.ts: the keyed identity's entry, or one an earlier unkeyed build wrote for the
             // same config and credential (migrated under the keyed identities). A server without a credential
             // identity reads the plain keyed entry.
-            let now = chrono::Utc::now().timestamp_millis() as f64;
+            let now = jiff::Timestamp::now().as_millisecond() as f64;
             let credential_identity = server.config.as_ref().and_then(|declared| {
                 crate::auth::catalog_identity::mcp_credential_identity(
                     declared,
@@ -2058,7 +2058,7 @@ impl McpService {
                 Some(server),
                 connection,
                 entry.as_deref(),
-                chrono::Utc::now().timestamp_millis() as f64,
+                jiff::Timestamp::now().as_millisecond() as f64,
             ));
         }
         snapshots

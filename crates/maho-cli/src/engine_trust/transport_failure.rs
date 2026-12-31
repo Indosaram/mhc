@@ -94,7 +94,7 @@ fn append_diagnostics_record(
     let log_path = parent.join("diagnostics.jsonl");
     let line = serde_json::json!({
         "v": 1,
-        "at": chrono::Utc::now().to_rfc3339(),
+        "at": maho_support::format_rfc3339_utc(jiff::Timestamp::now()),
         "pid": std::process::id(),
         "generation": sha256,
         "codes": ["trust-tls-failed-under-fallback", reason.as_str()],

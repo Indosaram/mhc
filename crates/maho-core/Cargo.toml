@@ -20,7 +20,6 @@ maho-ultrawork = { path = "../maho-ultrawork" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 thiserror = { workspace = true }
-chrono = { workspace = true, features = ["clock", "std", "alloc"] }
 sha2 = { workspace = true }
 hex = { workspace = true }
 filetime = { workspace = true }

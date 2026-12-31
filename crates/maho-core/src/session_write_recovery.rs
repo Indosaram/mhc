@@ -162,7 +162,7 @@ pub fn backup_torn_bytes(
     let backup_path = format!(
         "{}.torn-{}-{}",
         path.display(),
-        chrono::Utc::now().timestamp_millis(),
+        jiff::Timestamp::now().as_millisecond(),
         &id[..8]
     );
     crate::session_file_replace::replace_file_atomically(Path::new(&backup_path), &[bytes], None)?;

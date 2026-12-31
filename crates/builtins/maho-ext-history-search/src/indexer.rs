@@ -136,8 +136,8 @@ fn parse_file(path: &Path, text: &str) -> Vec<HistoryEntry> {
         let Some(timestamp) = parsed
             .get("timestamp")
             .and_then(Value::as_str)
-            .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
-            .map(|time| time.timestamp_millis())
+            .and_then(|text| text.parse::<jiff::Timestamp>().ok())
+            .map(|time| time.as_millisecond())
         else {
             continue;
         };

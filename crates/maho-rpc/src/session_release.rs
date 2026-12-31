@@ -606,7 +606,7 @@ async fn claim_and_release(
     entry.insert("host_instance".into(), json!(port.host_instance()));
     entry.insert(
         "released_at".into(),
-        json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+        json!(format!("{:.3}", jiff::Timestamp::now())),
     );
     // On disk or not at all: a failed write leaves no entry a later append could chain onto.
     if let Err(cause) = ready

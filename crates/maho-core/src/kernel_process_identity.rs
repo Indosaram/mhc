@@ -101,10 +101,14 @@ pub fn parse_darwin_ps_identity(stdout: &str) -> Option<KernelProcessIdentity> {
     let stat = tokens[1];
     // lstart format under LC_ALL=C: "Mon Nov 23 12:34:56 2026"
     let date_str = tokens[2..].join(" ");
-    let parsed = chrono::NaiveDateTime::parse_from_str(&date_str, "%a %b %e %H:%M:%S %Y")
-        .or_else(|_| chrono::NaiveDateTime::parse_from_str(&date_str, "%a %b %d %H:%M:%S %Y"))
+    let parsed = jiff::civil::DateTime::strptime("%a %b %e %H:%M:%S %Y", &date_str)
+        .or_else(|_| jiff::civil::DateTime::strptime("%a %b %d %H:%M:%S %Y", &date_str))
         .ok()?;
-    let ms = parsed.and_utc().timestamp_millis();
+    let ms = parsed
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .ok()?
+        .timestamp()
+        .as_millisecond();
     let started_at_ms = u64::try_from(ms).ok()?;
     Some(KernelProcessIdentity {
         ppid,

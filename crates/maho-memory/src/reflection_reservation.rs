@@ -204,8 +204,8 @@ impl ReservationStore {
             paths,
             config,
             now_iso: Box::new(|| {
-                chrono::Utc::now()
-                    .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                jiff::Timestamp::now()
+                    .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
                     .to_string()
             }),
             create_run_id: Box::new(crate::random_ids::random_uuid),

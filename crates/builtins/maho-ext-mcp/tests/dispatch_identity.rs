@@ -634,7 +634,7 @@ async fn binding_registered_tools_serve_only_calls_from_the_bound_session() {
             modern: false,
             credential_identity: None,
             config_hash: hash,
-            fetched_at: chrono::Utc::now().timestamp_millis() as f64,
+            fetched_at: jiff::Timestamp::now().as_millisecond() as f64,
             tools: vec![json!({"name":"tool_1","inputSchema":{"type":"object"}})],
             resources: vec![],
             prompts: vec![],

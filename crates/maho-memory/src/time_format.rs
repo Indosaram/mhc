@@ -6,19 +6,19 @@
 //! a slightly different shape in one module would silently place an entry on the wrong side of a
 //! deadline while every other module agreed.
 
-use chrono::SecondsFormat;
-
 /// Milliseconds since the epoch, or `None` when the text is not RFC 3339.
 pub fn parse_millis(value: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(value)
+    value
+        .parse::<jiff::Timestamp>()
         .ok()
-        .map(|time| time.timestamp_millis())
+        .map(|time| time.as_millisecond())
 }
 
 /// `2026-11-11T10:00:00.000Z` from milliseconds since the epoch.
 pub fn format_millis(millis: i64) -> Option<String> {
-    chrono::DateTime::from_timestamp_millis(millis)
-        .map(|time| time.to_rfc3339_opts(SecondsFormat::Millis, true))
+    jiff::Timestamp::from_millisecond(millis)
+        .ok()
+        .map(|time| format!("{time:.3}"))
 }
 
 /// As [`format_millis`], for callers that render into text unconditionally.

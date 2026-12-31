@@ -308,7 +308,7 @@ pub fn backup_at(store: &MemoryStore, stamp: &str) -> Result<PathBuf, String> {
 pub fn backup(store: &MemoryStore) -> Result<PathBuf, String> {
     backup_at(
         store,
-        &chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string(),
+        &jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S").to_string(),
     )
 }
 

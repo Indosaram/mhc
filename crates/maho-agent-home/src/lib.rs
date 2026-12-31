@@ -233,7 +233,9 @@ impl AgentHome {
     ) -> std::io::Result<SetupState> {
         let state = SetupState {
             version,
-            completed_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            completed_at: jiff::Timestamp::now()
+                .strftime("%Y-%m-%dT%H:%M:%SZ")
+                .to_string(),
             provider: provider.map(str::to_owned),
             model: model.map(str::to_owned),
         };
