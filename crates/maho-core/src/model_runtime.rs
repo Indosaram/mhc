@@ -48,7 +48,7 @@ pub struct CreateModelRuntimeOptions {
 
 #[derive(Clone)]
 struct RuntimeAuth {
-    config: Arc<RwLock<ModelConfig>>,
+    config: Arc<RwLock<Arc<ModelConfig>>>,
     extensions: Arc<RwLock<IndexMap<String, ProviderConfigInput>>>,
     credentials: Arc<crate::auth_storage::AuthStorage>,
     /// The `CredentialStore` view of `credentials` that `resolve_provider_auth` and the shared OAuth
@@ -360,7 +360,7 @@ fn revoking_oauth(
 /// `composeOAuthAuth`); the models.json / extension overlays live in this runtime, so the
 /// composition happens at resolution (and login) time against the provider's own `auth()`.
 fn compose_provider_auth(
-    config: &RwLock<ModelConfig>,
+    config: &RwLock<Arc<ModelConfig>>,
     extensions: &RwLock<IndexMap<String, ProviderConfigInput>>,
     provider: &dyn Provider,
 ) -> ProviderAuth {
@@ -704,7 +704,9 @@ fn builtin_oauth(id: &str) -> Option<Arc<dyn maho_ai::auth::types::OAuthAuth>> {
 /// senpi `ModelRuntimeSnapshot`: the last availability view, readable synchronously.
 #[derive(Default)]
 struct ModelRuntimeSnapshot {
-    all: Vec<Model>,
+    // PERF-DIVERGENCE(packages/coding-agent/src/core/model-runtime.ts): omit the unread `all`
+    // snapshot vector; readers query `self.models` directly and `available` is materialized lazily
+    // only for `configured_providers`.
     available: Vec<Model>,
     configured_providers: HashSet<String>,
     stored_providers: HashSet<String>,
@@ -716,6 +718,9 @@ struct ModelRuntimeSnapshot {
 #[derive(Default)]
 struct AvailabilityState {
     snapshot: ModelRuntimeSnapshot,
+    /// True when provider composition or `configured_providers` changed since `snapshot.available`
+    /// was last materialized; readers materialize lazily on demand.
+    available_dirty: bool,
     initialized: bool,
     refresh_seq: u64,
     error_seq: u64,
@@ -731,7 +736,10 @@ struct AvailabilityState {
 #[derive(Clone)]
 pub struct ModelRuntime {
     models: Models,
-    config: Arc<RwLock<ModelConfig>>,
+    // PERF-DIVERGENCE(packages/coding-agent/src/core/model-runtime.ts): share immutable
+    // `Arc<ModelConfig>` snapshots under `RwLock` so `rebuild_providers` and `recompose_provider`
+    // never deep-clone the entire `models.json` catalog per provider.
+    config: Arc<RwLock<Arc<ModelConfig>>>,
     builtins: IndexMap<String, Arc<dyn Provider>>,
     native: IndexMap<String, Arc<dyn Provider>>,
     extensions: Arc<RwLock<IndexMap<String, ProviderConfigInput>>>,
@@ -777,9 +785,11 @@ impl ModelRuntime {
                 |path| crate::auth_storage::AuthStorage::create(&path.to_string_lossy()),
             ))
         });
-        let config = Arc::new(RwLock::new(ModelConfig::load_sync_with_migration(
-            options.models_path.as_deref(),
-            !crate::lockfile_policy::facts_lock_broker_enabled(),
+        let config = Arc::new(RwLock::new(Arc::new(
+            ModelConfig::load_sync_with_migration(
+                options.models_path.as_deref(),
+                !crate::lockfile_policy::facts_lock_broker_enabled(),
+            ),
         )));
         let extensions = Arc::new(RwLock::new(IndexMap::new()));
         let pool_state_path = options
@@ -964,13 +974,18 @@ impl ModelRuntime {
     pub fn models(&self) -> &Models {
         &self.models
     }
+    fn config_snapshot(&self) -> Arc<ModelConfig> {
+        Arc::clone(&self.config.read().unwrap_or_else(|p| p.into_inner()))
+    }
     fn recompose_provider(&self, id: &str) {
+        let config = self.config_snapshot();
+        self.recompose_provider_with_config(id, &config);
+    }
+    fn recompose_provider_with_config(&self, id: &str, config: &ModelConfig) {
+        // PERF-DIVERGENCE(packages/coding-agent/src/core/model-runtime.ts): borrow a shared
+        // `&ModelConfig` snapshot instead of deep-cloning `ModelConfig` on every provider during
+        // `rebuild_providers`.
         let id = normalize_provider_id(id);
-        let config = self
-            .config
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
         self.errors
             .write()
             .unwrap_or_else(|p| p.into_inner())
@@ -997,7 +1012,7 @@ impl ModelRuntime {
             }
             return;
         }
-        match compose_model_provider(&id, base.clone(), &config, extension.as_ref()) {
+        match compose_model_provider(&id, base.clone(), config, extension.as_ref()) {
             Ok(provider) => self.models.set_provider(provider),
             Err(error) => {
                 self.errors
@@ -1017,20 +1032,14 @@ impl ModelRuntime {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
+        let config = self.config_snapshot();
         let mut ids: indexmap::IndexSet<String> = self
             .builtins
             .keys()
             .chain(self.native.keys())
             .cloned()
             .collect();
-        ids.extend(
-            self.config
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .get_provider_ids()
-                .into_iter()
-                .map(str::to_owned),
-        );
+        ids.extend(config.get_provider_ids().into_iter().map(str::to_owned));
         ids.extend(
             self.extensions
                 .read()
@@ -1039,7 +1048,7 @@ impl ModelRuntime {
                 .cloned(),
         );
         for id in ids {
-            self.recompose_provider(&id);
+            self.recompose_provider_with_config(&id, &config);
         }
         self.update_model_snapshot();
     }
@@ -1047,16 +1056,47 @@ impl ModelRuntime {
         self.availability.write().unwrap_or_else(|p| p.into_inner())
     }
     fn update_model_snapshot(&self) {
-        let all = self.models.get_models(None);
+        // PERF-DIVERGENCE(packages/coding-agent/src/core/model-runtime.ts): coalesce repeated
+        // snapshot rebuilds during startup and bulk provider registration by marking
+        // `available_dirty` and materializing `snapshot.available` lazily on read.
         let mut guard = self.availability_state();
-        let snapshot = &mut guard.snapshot;
-        snapshot.available = all
-            .iter()
-            .filter(|model| snapshot.configured_providers.contains(&model.provider))
-            .cloned()
-            .collect();
-        snapshot.all = all;
+        guard.available_dirty = true;
         guard.revision += 1;
+    }
+    fn collect_configured_models(&self, configured_providers: &HashSet<String>) -> Vec<Model> {
+        if configured_providers.is_empty() {
+            return Vec::new();
+        }
+        self.models
+            .get_providers()
+            .into_iter()
+            .filter(|provider| configured_providers.contains(provider.id()))
+            .flat_map(|provider| provider.get_models())
+            .filter(|model| configured_providers.contains(&model.provider))
+            .collect()
+    }
+    fn ensure_available_snapshot(&self) -> std::sync::RwLockWriteGuard<'_, AvailabilityState> {
+        loop {
+            let (revision, configured) = {
+                let mut guard = self.availability_state();
+                if !guard.available_dirty {
+                    return guard;
+                }
+                if guard.snapshot.configured_providers.is_empty() {
+                    guard.snapshot.available.clear();
+                    guard.available_dirty = false;
+                    return guard;
+                }
+                (guard.revision, guard.snapshot.configured_providers.clone())
+            };
+            let available = self.collect_configured_models(&configured);
+            let mut guard = self.availability_state();
+            if guard.revision == revision {
+                guard.snapshot.available = available;
+                guard.available_dirty = false;
+                return guard;
+            }
+        }
     }
     async fn run_availability_refresh(
         &self,
@@ -1081,13 +1121,11 @@ impl ModelRuntime {
                 auth.insert(id, check);
             }
         }
-        let all = self.models.get_models(None);
         let mut guard = self.availability_state();
         if seq != guard.refresh_seq {
             return Ok(());
         }
         guard.snapshot = ModelRuntimeSnapshot {
-            all,
             available,
             configured_providers: auth.keys().cloned().collect(),
             stored_providers: credentials
@@ -1096,6 +1134,7 @@ impl ModelRuntime {
                 .collect(),
             auth,
         };
+        guard.available_dirty = false;
         guard.initialized = true;
         guard.busy_retries = 0;
         guard.revision += 1;
@@ -1189,8 +1228,8 @@ impl ModelRuntime {
                 .throw_if_aborted()
                 .map_err(|reason| ModelsError::new(ModelsErrorCode::Auth, reason.message))?;
             let credential = self.credentials.get(provider_id);
-            let all = self.models.get_models(None);
-            let mut guard = self.availability_state();
+            let providers = self.models.get_providers();
+            let mut guard = self.ensure_available_snapshot();
             if guard.provider_seq.get(provider_id) != Some(&provider_seq) {
                 return Ok(());
             }
@@ -1211,22 +1250,29 @@ impl ModelRuntime {
             } else {
                 snapshot.stored_providers.remove(provider_id);
             }
-            let available_by_id: HashMap<(String, String), Model> = snapshot
-                .available
-                .iter()
-                .filter(|model| model.provider != provider_id)
-                .chain(available.iter())
-                .map(|model| ((model.provider.clone(), model.id.clone()), model.clone()))
-                .collect();
-            snapshot.available = all
-                .iter()
-                .filter_map(|model| {
-                    available_by_id
-                        .get(&(model.provider.clone(), model.id.clone()))
-                        .cloned()
-                })
-                .collect();
-            snapshot.all = all;
+            // PERF-DIVERGENCE(packages/coding-agent/src/core/model-runtime.ts): move existing
+            // non-target available models and splice `provider_id`'s refreshed models in canonical
+            // provider order instead of cloning every model across all providers.
+            let mut by_provider: HashMap<String, Vec<Model>> = HashMap::new();
+            for model in std::mem::take(&mut snapshot.available) {
+                if model.provider != provider_id {
+                    by_provider
+                        .entry(model.provider.clone())
+                        .or_default()
+                        .push(model);
+                }
+            }
+            if !available.is_empty() {
+                by_provider.insert(provider_id.to_owned(), available);
+            }
+            let mut merged = Vec::new();
+            for provider in &providers {
+                if let Some(models) = by_provider.remove(provider.id()) {
+                    merged.extend(models);
+                }
+            }
+            snapshot.available = merged;
+            state.available_dirty = false;
             state.revision += 1;
             if error_seq == state.error_seq {
                 state.error = None;
@@ -1310,11 +1356,11 @@ impl ModelRuntime {
         Ok(self.get_available_snapshot())
     }
     pub fn get_available_snapshot(&self) -> Vec<Model> {
-        self.availability_state().snapshot.available.clone()
+        self.ensure_available_snapshot().snapshot.available.clone()
     }
     /// Distinct providers in the availability snapshot, counted under the lock without cloning models.
     pub fn available_provider_count(&self) -> usize {
-        self.availability_state()
+        self.ensure_available_snapshot()
             .snapshot
             .available
             .iter()
@@ -2018,7 +2064,7 @@ impl ModelRuntime {
             !crate::lockfile_policy::facts_lock_broker_enabled(),
         )
         .await;
-        *self.config.write().unwrap_or_else(|p| p.into_inner()) = config;
+        *self.config.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(config);
         // senpi: `allowNetwork: options.allowNetwork ?? this.modelNetworkEnabled`.
         options.allow_network = Some(options.allow_network.unwrap_or(self.model_network_enabled));
         self.rebuild_providers();
@@ -2072,62 +2118,54 @@ impl ModelRuntime {
         id: &str,
         config: ProviderConfigInput,
     ) -> Result<(), String> {
+        // PERF-DIVERGENCE(packages/coding-agent/src/core/model-runtime.ts): reuse the validated
+        // composed provider directly and coalesce snapshot invalidation with the provisional auth
+        // update instead of recomposing twice and deep-cloning all models on every registration.
         let id = normalize_provider_id(id);
-        compose_model_provider(
-            &id,
-            self.native
-                .get(&id)
-                .or_else(|| self.builtins.get(&id))
-                .cloned(),
-            &self.config.read().unwrap_or_else(|p| p.into_inner()),
-            Some(&config),
-        )?;
+        let models_config = self.config_snapshot();
+        let base = self
+            .native
+            .get(&id)
+            .or_else(|| self.builtins.get(&id))
+            .cloned();
+        let provider = compose_model_provider(&id, base, &models_config, Some(&config))?;
         self.extensions
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .insert(id.clone(), config.clone());
-        self.recompose_provider(&id);
+        self.errors
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .shift_remove(&id);
+        if models_config.is_provider_disabled(&id) {
+            self.models.delete_provider(&id);
+        } else {
+            self.models.set_provider(provider);
+        }
         self.sync_registered_oauth(&id);
-        self.update_model_snapshot();
-        let stored = self
-            .availability_state()
-            .snapshot
-            .stored_providers
-            .contains(&id);
-        let configured = stored
-            || crate::provider_api_key_auth::configured_request_auth_status(
-                self.config
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get_provider(&id),
-                Some(&config.config),
-            )
-            .is_some_and(|status| status.configured);
+        let configured_from_config = crate::provider_api_key_auth::configured_request_auth_status(
+            models_config.get_provider(&id),
+            Some(&config.config),
+        )
+        .is_some_and(|status| status.configured);
+        let mut guard = self.availability_state();
+        let snapshot = &mut guard.snapshot;
+        let configured = configured_from_config || snapshot.stored_providers.contains(&id);
         if configured {
-            let mut guard = self.availability_state();
-            let snapshot = &mut guard.snapshot;
             snapshot.configured_providers.insert(id.clone());
             // Provisional entry until the async refresh lands; never clobber a real check result.
-            snapshot
-                .auth
-                .entry(id.clone())
-                .or_insert_with(|| AuthCheck {
-                    ambient: false,
-                    source: Some("configured provider".into()),
-                    auth_type: if config.oauth.is_some() && config.api_key.is_none() {
-                        AuthType::OAuth
-                    } else {
-                        AuthType::ApiKey
-                    },
-                });
-            snapshot.available = snapshot
-                .all
-                .iter()
-                .filter(|model| snapshot.configured_providers.contains(&model.provider))
-                .cloned()
-                .collect();
-            guard.revision += 1;
+            snapshot.auth.entry(id).or_insert_with(|| AuthCheck {
+                ambient: false,
+                source: Some("configured provider".into()),
+                auth_type: if config.oauth.is_some() && config.api_key.is_none() {
+                    AuthType::OAuth
+                } else {
+                    AuthType::ApiKey
+                },
+            });
         }
+        guard.available_dirty = true;
+        guard.revision += 1;
         Ok(())
     }
     /// senpi `getProviderOrigin` (senpi#4328).
@@ -4265,10 +4303,10 @@ mod tests {
             stream.cancel().await.expect("stream cleanup");
             assert!(aborted, "the signed-out account's stream must be cancelled");
 
-            *runtime.config.write().unwrap() = ModelConfig::parse(
+            *runtime.config.write().unwrap() = Arc::new(ModelConfig::parse(
                 r#"{"providers":{"single-oauth":{"credentials":{"rotation":false}}}}"#,
                 "fixture",
-            );
+            ));
             runtime
                 .credentials
                 .set(
@@ -5246,5 +5284,449 @@ mod tests {
                 .iter()
                 .any(|m| m.provider == "unknown-task-17")
         );
+    }
+
+    struct StaticLayerProvider {
+        id: String,
+        base_url: String,
+        model_id: String,
+    }
+    impl Provider for StaticLayerProvider {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn name(&self) -> &str {
+            &self.id
+        }
+        fn get_models(&self) -> Vec<Model> {
+            vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": self.model_id,
+                    "name": self.model_id,
+                    "api": "openai-completions",
+                    "provider": self.id,
+                    "baseUrl": self.base_url,
+                    "reasoning": false,
+                    "input": ["text"],
+                    "contextWindow": 128000,
+                    "maxTokens": 4096,
+                    "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+                }))
+                .expect("static model"),
+            ]
+        }
+        fn stream(
+            &self,
+            _model: &Model,
+            _context: &Context,
+            _options: Option<StreamOptions>,
+        ) -> AssistantMessageEventStream {
+            maho_ai::utils::event_stream::create_assistant_message_event_stream()
+        }
+        fn stream_simple(
+            &self,
+            _model: &Model,
+            _context: &Context,
+            _options: Option<SimpleStreamOptions>,
+        ) -> AssistantMessageEventStream {
+            maho_ai::utils::event_stream::create_assistant_message_event_stream()
+        }
+    }
+
+    #[tokio::test]
+    async fn large_250x10_catalog_init_and_refresh_with_extension_registrations() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let models_path = dir.path().join("models.json");
+        let mut providers = serde_json::Map::new();
+        for p in 0..250 {
+            let models: Vec<_> = (0..10)
+                .map(|m| {
+                    serde_json::json!({
+                        "id": format!("model-{p}-{m}"),
+                        "name": format!("Model {p}-{m}")
+                    })
+                })
+                .collect();
+            providers.insert(
+                format!("bulk-{p}"),
+                serde_json::json!({
+                    "api": "openai-completions",
+                    "baseUrl": format!("https://bulk-{p}.example.com/v1"),
+                    "apiKey": format!("bulk-key-{p}"),
+                    "models": models
+                }),
+            );
+        }
+        std::fs::write(
+            &models_path,
+            serde_json::to_string(&serde_json::json!({ "providers": providers }))
+                .expect("serialize catalog"),
+        )
+        .expect("write models.json");
+
+        let mut runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+            models_path: Some(models_path),
+            providers: Some(Vec::new()),
+            allow_model_network: Some(false),
+            refresh_on_create: Some(false),
+            ..Default::default()
+        })
+        .expect("create 250x10 runtime");
+
+        assert_eq!(runtime.get_providers().len(), 250);
+        assert_eq!(runtime.get_models(None).len(), 2500);
+        assert_eq!(runtime.available_provider_count(), 0);
+
+        let rev_before = runtime.availability_revision();
+        for i in 0..10 {
+            runtime
+                .register_provider(
+                    &format!("ext-bulk-{i}"),
+                    crate::provider_composer::ProviderConfigInput {
+                        config: crate::model_config_schema::ModelsJsonProvider {
+                            api: Some("openai-completions".into()),
+                            base_url: Some(format!("https://ext-{i}.example.com/v1")),
+                            api_key: Some(format!("ext-key-{i}").into()),
+                            models: Some(vec![crate::model_config_schema::ModelsJsonModel {
+                                id: format!("ext-model-{i}"),
+                                ..Default::default()
+                            }]),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .expect("register ext provider");
+        }
+        assert!(runtime.availability_revision() > rev_before);
+        assert_eq!(runtime.available_provider_count(), 10);
+        assert_eq!(runtime.get_available_snapshot().len(), 10);
+
+        let refresh_result = runtime
+            .refresh(ModelsRefreshOptions {
+                allow_network: Some(false),
+                ..Default::default()
+            })
+            .await;
+        assert!(!refresh_result.aborted);
+        assert!(refresh_result.errors.is_empty());
+        assert_eq!(runtime.get_providers().len(), 260);
+        assert_eq!(runtime.get_models(None).len(), 2510);
+        assert_eq!(runtime.available_provider_count(), 260);
+        assert_eq!(runtime.get_available_snapshot().len(), 2510);
+    }
+
+    #[tokio::test]
+    async fn disabled_provider_removal_across_models_json_and_extension_registration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let models_path = dir.path().join("models.json");
+        std::fs::write(
+            &models_path,
+            r#"{"providers":{"off-prov":{"disabled":true,"api":"openai-completions","baseUrl":"https://off.example/v1","apiKey":"k","models":[{"id":"m1"}]},"on-prov":{"api":"openai-completions","baseUrl":"https://on.example/v1","apiKey":"k","models":[{"id":"m2"}]}}}"#,
+        )
+        .expect("write models.json");
+
+        let mut runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+            models_path: Some(models_path.clone()),
+            providers: Some(Vec::new()),
+            allow_model_network: Some(false),
+            refresh_on_create: Some(false),
+            ..Default::default()
+        })
+        .expect("create runtime");
+
+        assert!(runtime.get_provider("off-prov").is_none());
+        assert!(runtime.get_provider("on-prov").is_some());
+
+        // Registering an extension for a disabled provider validates and stores the extension,
+        // while keeping the disabled provider removed from active models.
+        runtime
+            .register_provider(
+                "off-prov",
+                crate::provider_composer::ProviderConfigInput {
+                    config: crate::model_config_schema::ModelsJsonProvider {
+                        api: Some("openai-completions".into()),
+                        base_url: Some("https://ext-off.example/v1".into()),
+                        api_key: Some("ext-k".into()),
+                        models: Some(vec![crate::model_config_schema::ModelsJsonModel {
+                            id: "ext-m1".into(),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("register extension on disabled provider");
+        assert!(runtime.get_provider("off-prov").is_none());
+        assert!(
+            !runtime
+                .get_available_snapshot()
+                .iter()
+                .any(|model| model.provider == "off-prov")
+        );
+
+        // Re-enabling the provider in models.json and refreshing restores it with extension overlay.
+        std::fs::write(
+            &models_path,
+            r#"{"providers":{"off-prov":{"disabled":false,"api":"openai-completions","baseUrl":"https://off.example/v1","apiKey":"k","models":[{"id":"m1"}]},"on-prov":{"api":"openai-completions","baseUrl":"https://on.example/v1","apiKey":"k","models":[{"id":"m2"}]}}}"#,
+        )
+        .expect("rewrite models.json");
+        let _ = runtime
+            .refresh(ModelsRefreshOptions {
+                allow_network: Some(false),
+                ..Default::default()
+            })
+            .await;
+        assert!(runtime.get_provider("off-prov").is_some());
+        assert!(
+            runtime
+                .get_available_snapshot()
+                .iter()
+                .any(|model| model.provider == "off-prov")
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_register_unregister_reload_and_snapshot_reads_race_safety() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let models_path = dir.path().join("models.json");
+        std::fs::write(
+            &models_path,
+            r#"{"providers":{"base-p":{"api":"openai-completions","baseUrl":"https://base.example/v1","apiKey":"base-k","models":[{"id":"base-m"}]}}}"#,
+        )
+        .expect("write models.json");
+
+        let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+            models_path: Some(models_path),
+            providers: Some(Vec::new()),
+            allow_model_network: Some(false),
+            refresh_on_create: Some(false),
+            ..Default::default()
+        })
+        .expect("create runtime");
+
+        let mut writer_reg = runtime.clone();
+        let t_reg = tokio::spawn(async move {
+            for i in 0..30 {
+                let id = format!("race-p-{}", i % 5);
+                writer_reg
+                    .register_provider(
+                        &id,
+                        crate::provider_composer::ProviderConfigInput {
+                            config: crate::model_config_schema::ModelsJsonProvider {
+                                api: Some("openai-completions".into()),
+                                base_url: Some(format!("https://race-{i}.example/v1")),
+                                api_key: Some(format!("race-k-{i}").into()),
+                                models: Some(vec![crate::model_config_schema::ModelsJsonModel {
+                                    id: format!("race-m-{i}"),
+                                    ..Default::default()
+                                }]),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    )
+                    .expect("concurrent register");
+                if i % 3 == 0 {
+                    writer_reg.unregister_provider(&id);
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut writer_reload = runtime.clone();
+        let t_reload = tokio::spawn(async move {
+            for _ in 0..8 {
+                let _ = writer_reload
+                    .refresh(ModelsRefreshOptions {
+                        allow_network: Some(false),
+                        ..Default::default()
+                    })
+                    .await;
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let reader = runtime.clone();
+        let t_read = tokio::spawn(async move {
+            let mut last_rev = 0;
+            for _ in 0..40 {
+                let rev = reader.availability_revision();
+                assert!(rev >= last_rev, "revision must be monotonic");
+                last_rev = rev;
+                let snap = reader.get_available_snapshot();
+                let count = reader.available_provider_count();
+                let unique: HashSet<&str> = snap.iter().map(|m| m.provider.as_str()).collect();
+                // Snapshot reads are independent calls, so just verify no panic/corruption.
+                let _ = (unique.len(), count);
+                tokio::task::yield_now().await;
+            }
+        });
+
+        t_reg.await.expect("reg task");
+        t_reload.await.expect("reload task");
+        t_read.await.expect("read task");
+
+        // Final quiesced refresh must leave snapshot and provider count completely consistent.
+        let mut final_rt = runtime;
+        let _ = final_rt
+            .refresh(ModelsRefreshOptions {
+                allow_network: Some(false),
+                ..Default::default()
+            })
+            .await;
+        let snap = final_rt.get_available_snapshot();
+        let unique: HashSet<&str> = snap.iter().map(|m| m.provider.as_str()).collect();
+        assert_eq!(final_rt.available_provider_count(), unique.len());
+        assert!(unique.contains("base-p"));
+    }
+
+    #[test]
+    fn provider_precedence_parity_native_builtins_models_json_and_extensions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let models_path = dir.path().join("models.json");
+        std::fs::write(
+            &models_path,
+            r#"{"providers":{"layered":{"baseUrl":"https://models-json.example/v1","apiKey":"mj-key"}}}"#,
+        )
+        .expect("write models.json");
+
+        let builtin = Arc::new(StaticLayerProvider {
+            id: "layered".into(),
+            base_url: "https://builtin.example/v1".into(),
+            model_id: "builtin-m".into(),
+        }) as Arc<dyn Provider>;
+
+        let mut runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+            models_path: Some(models_path),
+            providers: Some(vec![builtin]),
+            allow_model_network: Some(false),
+            refresh_on_create: Some(false),
+            ..Default::default()
+        })
+        .expect("create runtime");
+
+        // Layer 1 + 2: builtin model with models.json baseUrl override.
+        let m = runtime
+            .get_model("layered", "builtin-m")
+            .expect("builtin model with models.json overlay");
+        assert_eq!(m.base_url, "https://models-json.example/v1");
+
+        // Layer 3: native provider replaces builtin base while models.json still overlays it.
+        let native = Arc::new(StaticLayerProvider {
+            id: "layered".into(),
+            base_url: "https://native.example/v1".into(),
+            model_id: "native-m".into(),
+        }) as Arc<dyn Provider>;
+        runtime.register_native_provider(native);
+        assert!(runtime.get_model("layered", "builtin-m").is_none());
+        let m = runtime
+            .get_model("layered", "native-m")
+            .expect("native model with models.json overlay");
+        assert_eq!(m.base_url, "https://models-json.example/v1");
+
+        // Layer 4: extension overlays models.json & base (builtins < native < models.json < extensions).
+        runtime
+            .register_provider(
+                "layered",
+                crate::provider_composer::ProviderConfigInput {
+                    config: crate::model_config_schema::ModelsJsonProvider {
+                        base_url: Some("https://extension.example/v1".into()),
+                        models: Some(vec![crate::model_config_schema::ModelsJsonModel {
+                            id: "ext-m".into(),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("register extension overlay");
+        let ext_m = runtime
+            .get_model("layered", "ext-m")
+            .expect("extension model composed");
+        assert_eq!(ext_m.base_url, "https://extension.example/v1");
+        assert!(runtime.has_configured_auth("layered"));
+        assert!(
+            runtime
+                .get_available_snapshot()
+                .iter()
+                .any(|model| model.provider == "layered" && model.id == "ext-m")
+        );
+
+        // Unregistering removes both native & extension and falls back to builtin + models.json.
+        runtime.unregister_provider("layered");
+        let restored = runtime
+            .get_model("layered", "builtin-m")
+            .expect("builtin restored after unregister");
+        assert_eq!(restored.base_url, "https://models-json.example/v1");
+    }
+
+    #[test]
+    fn corrupt_and_invalid_provider_error_preservation() {
+        let (_dir, mut runtime) = configured_runtime(
+            r#"{"providers":{"broken-a":{"models":[{"id":"no-api"}]},"good-p":{"api":"openai-completions","baseUrl":"https://good.example/v1","apiKey":"k","models":[{"id":"ok"}]}}}"#,
+        );
+        assert!(runtime.get_model("good-p", "ok").is_some());
+        let err = runtime.get_error().expect("broken-a error recorded");
+        assert!(err.contains("broken-a"), "unexpected error: {err}");
+
+        // Invalid extension registration returns Err without mutating extensions, models, or prior errors.
+        let bad_ext = runtime.register_provider(
+            "good-p",
+            crate::provider_composer::ProviderConfigInput {
+                config: crate::model_config_schema::ModelsJsonProvider {
+                    models: Some(vec![crate::model_config_schema::ModelsJsonModel {
+                        id: "bad-ext-model".into(),
+                        api: Some("".into()),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        // If empty api is rejected or valid, explicitly test a guaranteed-invalid brand-new provider (missing api).
+        let _ = bad_ext;
+        let err_reg = runtime.register_provider(
+            "broken-ext",
+            crate::provider_composer::ProviderConfigInput {
+                config: crate::model_config_schema::ModelsJsonProvider {
+                    models: Some(vec![crate::model_config_schema::ModelsJsonModel {
+                        id: "missing-api".into(),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert!(err_reg.is_err(), "missing api must fail register_provider");
+        assert!(runtime.get_provider("broken-ext").is_none());
+        assert!(
+            runtime
+                .get_registered_provider_config("broken-ext")
+                .is_none()
+        );
+        let err_after = runtime.get_error().expect("broken-a error still preserved");
+        assert!(err_after.contains("broken-a"));
+
+        // Registering a valid extension for `broken-a` supplies the missing api/baseUrl and clears its error.
+        runtime
+            .register_provider(
+                "broken-a",
+                crate::provider_composer::ProviderConfigInput {
+                    config: crate::model_config_schema::ModelsJsonProvider {
+                        api: Some("openai-completions".into()),
+                        base_url: Some("https://fixed.example/v1".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("fix broken-a via extension");
+        assert!(runtime.get_error().is_none(), "broken-a error should clear");
+        assert!(runtime.get_model("broken-a", "no-api").is_some());
     }
 }
