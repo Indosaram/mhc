@@ -12963,10 +12963,14 @@ impl AgentSession {
         if !self.auto_compaction_enabled() {
             return Ok(live);
         }
-        let mut entries = self.with_session_manager(|manager| manager.current_branch());
-        let messages = self
-            .with_session_manager(|manager| manager.current_context())
-            .messages;
+        let (mut entries, messages, store) = self.with_session_manager(|manager| {
+            let store = manager.resident_store().clone();
+            let messages = match manager.current_context_messages_unmaterialized() {
+                Some(messages) => messages,
+                None => manager.current_context().messages,
+            };
+            (manager.current_branch_unmaterialized(), messages, store)
+        });
         // senpi `_switchTokenScale` (#3447): on a downswitch the repair decision, the slice and the
         // guard charge one measure. `live` is provider-reported once the provider has reported, so
         // the per-message estimate is charged at reported tokens per estimated token, never below
@@ -12975,7 +12979,8 @@ impl AgentSession {
         // estimate let a transcript the estimate undercounts skip the reduction and then fail
         // the guard. A rung that is not a downswitch carries no fit charge (`live` is 0): the same
         // formula charges its plain estimate, which still decides the repair.
-        let parts = crate::compaction::resume_slice::context_token_parts(&messages);
+        let parts =
+            crate::compaction::resume_slice::context_token_parts_resident(&messages, &store);
         let token_scale = if parts.other_tokens == 0 {
             1.0
         } else {
@@ -12985,8 +12990,11 @@ impl AgentSession {
             );
             ((charged - parts.summary_tokens as f64) / parts.other_tokens as f64).max(1.0)
         };
-        let measured =
-            crate::compaction::resume_slice::charge_context_tokens(&messages, token_scale);
+        let measured = crate::compaction::resume_slice::charge_context_tokens_resident(
+            &messages,
+            token_scale,
+            &store,
+        );
         // Every exit hands the guard the measure the decision charged, so the guard cannot admit
         // what the decision refused or refuse what it admitted. A rung that carries no fit charge
         // is still handed its 0 (senpi `charged`).
@@ -13006,19 +13014,19 @@ impl AgentSession {
                 .unwrap_or(index + 1)
         });
         let mut summary = "[Resume recovery checkpoint]\nThe restored conversation was larger than this model's context window, so older context was reduced without any provider request.\nThe complete transcript is still recorded in the session file. Continue from the retained messages and treat omitted details as unknown.".to_owned();
-        if let Some(carried) = previous
-            .and_then(|index| entries[index]["summary"].as_str())
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-        {
-            let note = "\n[Earlier checkpoint truncated]";
-            let carried = if carried.encode_utf16().count() <= 8_000 {
-                carried.to_owned()
-            } else {
-                let prefix: Vec<_> = carried.encode_utf16().take(8_000 - note.len()).collect();
-                format!("{}{note}", String::from_utf16_lossy(&prefix))
-            };
-            summary.push_str(&format!("\n\nEarlier checkpoint:\n{carried}"));
+        if let Some(carried_raw) = previous.and_then(|index| entries[index]["summary"].as_str()) {
+            let carried_hydrated = store.materialize_string(carried_raw, None);
+            let carried = carried_hydrated.trim();
+            if !carried.is_empty() {
+                let note = "\n[Earlier checkpoint truncated]";
+                let carried = if carried.encode_utf16().count() <= 8_000 {
+                    carried.to_owned()
+                } else {
+                    let prefix: Vec<_> = carried.encode_utf16().take(8_000 - note.len()).collect();
+                    format!("{}{note}", String::from_utf16_lossy(&prefix))
+                };
+                summary.push_str(&format!("\n\nEarlier checkpoint:\n{carried}"));
+            }
         }
         // `(cut, first kept entry id, tokens left)` when the slice that keeps `branch[cut..]` fits
         // the target's window.
@@ -13038,36 +13046,37 @@ impl AgentSession {
                 preview["firstUserMessage"] = brief;
             }
             branch.push(preview);
-            let after = crate::compaction::resume_slice::charge_context_tokens(
+            let after = crate::compaction::resume_slice::charge_context_tokens_resident(
                 &crate::session_manager::build_session_context(
                     branch,
                     Some("__senpi_resume_slice_preview__"),
                 )
                 .messages,
                 token_scale,
+                &store,
             );
             branch.pop();
             (after.saturating_add(overhead) <= model.context_window).then_some((cut, id, after))
         };
         let keep_budget = model.context_window.saturating_sub(overhead);
-        let Some((cut, id, after)) = crate::compaction::resume_slice::plan_resume_slice_with(
-            &mut entries,
-            start,
-            keep_budget as f64,
-            token_scale,
-            fit,
-        ) else {
+        let Some((cut, id, after)) =
+            crate::compaction::resume_slice::plan_resume_slice_resident_with(
+                &mut entries,
+                start,
+                keep_budget as f64,
+                token_scale,
+                &store,
+                fit,
+            )
+        else {
             return Ok(for_guard(measured));
         };
         let id = id.as_str();
         // The restored context this slice replaces names the reply language (omo#11527).
-        let reply_language = crate::compaction_reply_language::compaction_reply_language_fields(
-            &crate::session_manager::build_session_context(
-                &entries,
-                entries.last().and_then(|entry| entry["id"].as_str()),
-            )
-            .messages,
-        );
+        let reply_language =
+            crate::compaction_reply_language::compaction_reply_language_fields_resident(
+                &messages, &store,
+            );
         self.with_session_manager_mut(|manager| manager.append_compaction_with_reply_language(&summary, id, measured as i64,
             Some(serde_json::json!({"schema":"senpi.compaction.resume-slice.v1","origin":"resume-admission"})), None, None, reply_language));
         let context = self.with_session_manager(|manager| manager.current_context());
@@ -13751,6 +13760,155 @@ impl AgentSession {
             ));
         }
         let after = self.reduce_for_switch_target(&model, live)?;
+        if after == live {
+            self.state().pending_model_switch = Some(PendingModelSwitch {
+                model,
+                budget,
+                persist_default: false,
+                notice: "Resume compaction required before the first provider request".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Legacy `main` (`26a63f665`) full-hydration resume reduction kept in tests as the oracle.
+    #[cfg(test)]
+    fn reduce_for_switch_target_base(&self, model: &Model, live: u64) -> Result<u64, String> {
+        if !self.auto_compaction_enabled() {
+            return Ok(live);
+        }
+        let mut entries = self.with_session_manager(|manager| manager.current_branch());
+        let messages = self
+            .with_session_manager(|manager| manager.current_context())
+            .messages;
+        let parts = crate::compaction::resume_slice::context_token_parts(&messages);
+        let token_scale = if parts.other_tokens == 0 {
+            1.0
+        } else {
+            let charged = crate::compaction::resolve_threshold_context_tokens(
+                live as f64,
+                (parts.summary_tokens + parts.other_tokens) as f64,
+            );
+            ((charged - parts.summary_tokens as f64) / parts.other_tokens as f64).max(1.0)
+        };
+        let measured =
+            crate::compaction::resume_slice::charge_context_tokens(&messages, token_scale);
+        let for_guard = |figure: u64| if live == 0 { 0 } else { figure };
+        let (budget, repairable) = self.model_budget(model, measured, false)?;
+        if budget.shortfall_tokens == 0 || !repairable {
+            return Ok(for_guard(measured));
+        }
+        let overhead = budget.required_tokens.saturating_sub(measured);
+        let previous = entries
+            .iter()
+            .rposition(|entry| entry["type"] == "compaction");
+        let start = previous.map_or(0, |index| {
+            entries
+                .iter()
+                .position(|entry| entry["id"] == entries[index]["firstKeptEntryId"])
+                .unwrap_or(index + 1)
+        });
+        let mut summary = "[Resume recovery checkpoint]\nThe restored conversation was larger than this model's context window, so older context was reduced without any provider request.\nThe complete transcript is still recorded in the session file. Continue from the retained messages and treat omitted details as unknown.".to_owned();
+        if let Some(carried) = previous
+            .and_then(|index| entries[index]["summary"].as_str())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            let note = "\n[Earlier checkpoint truncated]";
+            let carried = if carried.encode_utf16().count() <= 8_000 {
+                carried.to_owned()
+            } else {
+                let prefix: Vec<_> = carried.encode_utf16().take(8_000 - note.len()).collect();
+                format!("{}{note}", String::from_utf16_lossy(&prefix))
+            };
+            summary.push_str(&format!("\n\nEarlier checkpoint:\n{carried}"));
+        }
+        let fit = |branch: &mut Vec<Value>, cut: usize| -> Option<(usize, String, u64)> {
+            let id = branch
+                .get(cut)
+                .and_then(|entry| entry["id"].as_str())
+                .map(str::to_owned)?;
+            let parent_id = branch.last().map(|entry| entry["id"].clone());
+            let mut preview = serde_json::json!({"type":"compaction","id":"__senpi_resume_slice_preview__",
+                "parentId":parent_id,"timestamp":"1970-01-01T00:00:00.000Z",
+                "summary":summary,"firstKeptEntryId":id,"tokensBefore":measured,"fromHook":false});
+            if let Some(brief) = crate::session_brief::pinned_brief_field(branch, &id) {
+                preview["firstUserMessage"] = brief;
+            }
+            branch.push(preview);
+            let after = crate::compaction::resume_slice::charge_context_tokens(
+                &crate::session_manager::build_session_context(
+                    branch,
+                    Some("__senpi_resume_slice_preview__"),
+                )
+                .messages,
+                token_scale,
+            );
+            branch.pop();
+            (after.saturating_add(overhead) <= model.context_window).then_some((cut, id, after))
+        };
+        let keep_budget = model.context_window.saturating_sub(overhead);
+        let Some((cut, id, after)) = crate::compaction::resume_slice::plan_resume_slice_with(
+            &mut entries,
+            start,
+            keep_budget as f64,
+            token_scale,
+            fit,
+        ) else {
+            return Ok(for_guard(measured));
+        };
+        let id = id.as_str();
+        let reply_language =
+            crate::compaction_reply_language::compaction_reply_language_fields_base(
+                &crate::session_manager::build_session_context(
+                    &entries,
+                    entries.last().and_then(|entry| entry["id"].as_str()),
+                )
+                .messages,
+            );
+        self.with_session_manager_mut(|manager| manager.append_compaction_with_reply_language(&summary, id, measured as i64,
+            Some(serde_json::json!({"schema":"senpi.compaction.resume-slice.v1","origin":"resume-admission"})), None, None, reply_language));
+        let context = self.with_session_manager(|manager| manager.current_context());
+        self.agent.set_messages(
+            context
+                .messages
+                .into_iter()
+                .map(session_message_from_value)
+                .collect::<Result<_, _>>()
+                .map_err(|error| error.to_string())?,
+        );
+        self.state().message_revision += 1;
+        self.emit(AgentSessionEvent::ResumeContextReduced { tokens_before: measured, tokens_after: after,
+            dropped_entries: cut.saturating_sub(start), notice: format!("Restored context of {measured} tokens exceeded this model's window, so older context was reduced to {after} tokens before the first prompt. The full transcript is preserved in the session file.") });
+        Ok(for_guard(after))
+    }
+
+    /// Legacy `main` (`26a63f665`) model admission oracle kept in tests.
+    #[cfg(test)]
+    pub(crate) fn admit_sdk_model_base(&self, resumed_tokens: Option<u64>) -> Result<(), String> {
+        let model = self.model();
+        if model.context_window == 0 {
+            return Ok(());
+        }
+        let resumed = resumed_tokens.is_some();
+        let live = resumed_tokens.unwrap_or(0);
+        let (budget, reducible) = self.model_budget(&model, live, !resumed)?;
+        let admission = if resumed { "resume" } else { "start" };
+        if budget.required_tokens <= budget.context_window {
+            return Ok(());
+        }
+        if !resumed || !reducible {
+            return Err(format!(
+                "Model \"{}/{}\" cannot {}: context window {} tokens is {} tokens short of the {}-token requirement.",
+                model.provider,
+                model.id,
+                admission,
+                budget.context_window,
+                budget.shortfall_tokens,
+                budget.required_tokens,
+            ));
+        }
+        let after = self.reduce_for_switch_target_base(&model, live)?;
         if after == live {
             self.state().pending_model_switch = Some(PendingModelSwitch {
                 model,

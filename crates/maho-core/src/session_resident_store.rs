@@ -265,6 +265,34 @@ impl ResidentLruMap {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResidentStringMeta {
+    pub utf16_len: usize,
+    pub weighted_chars: usize,
+    pub may_have_reply_language_directive_or_note: bool,
+}
+
+impl ResidentStringMeta {
+    fn of(text: &str) -> Self {
+        let utf16_len = if text.is_ascii() {
+            text.len()
+        } else {
+            text.encode_utf16().count()
+        };
+        let weighted_chars = crate::compaction::compaction::weighted_chars(text);
+        let trimmed = text.trim();
+        let may_have_reply_language_directive_or_note = text.contains("Reply language: ")
+            || text.contains('<')
+            || text.contains("```")
+            || (!trimmed.contains('\n') && trimmed.len() <= 480);
+        Self {
+            utf16_len,
+            weighted_chars,
+            may_have_reply_language_directive_or_note,
+        }
+    }
+}
+
 struct ResidentStoreInner {
     // PERF-DIVERGENCE(senpi session-resident-store.ts): upstream keeps plain strings; the port
     // shares each text behind an Arc so a spill can write it outside the store lock while it stays
@@ -273,6 +301,9 @@ struct ResidentStoreInner {
     bytes: usize,
     evicted_count: usize,
     evicted_bytes: usize,
+    /// Lightweight per-hash metadata captured when a string is externalized so token estimates and
+    /// reply-language scans do not have to re-read spilled `.blob` files from disk.
+    meta: HashMap<String, ResidentStringMeta>,
     /// Ids whose blob file this store wrote, or found already written, in `spilled_dir`. Reset
     /// with the directory: by `clear`, `release_blobs`, a different resolved directory, or a
     /// directory that no longer exists when a spill or absorb starts.
@@ -335,6 +366,7 @@ impl ResidentStringStore {
                 bytes: 0,
                 evicted_count: 0,
                 evicted_bytes: 0,
+                meta: HashMap::new(),
                 spilled: HashSet::new(),
                 spilled_dir: None,
                 epoch: 0,
@@ -371,6 +403,7 @@ impl ResidentStringStore {
         inner.bytes = 0;
         inner.evicted_count = 0;
         inner.evicted_bytes = 0;
+        inner.meta.clear();
         forget_spilled(&mut inner);
     }
 
@@ -496,13 +529,17 @@ impl ResidentStringStore {
         if Arc::ptr_eq(&self.inner, &other.inner) {
             return;
         }
-        let drained: Vec<(String, Arc<String>)> = {
+        let (drained, drained_meta) = {
             let mut source = other.inner.lock().expect("resident store lock");
             source.bytes = 0;
-            source.strings.drain_oldest_first()
+            (
+                source.strings.drain_oldest_first(),
+                std::mem::take(&mut source.meta),
+            )
         };
         let dir = self.resolved_blobs_dir();
         let mut inner = self.inner.lock().expect("resident store lock");
+        inner.meta.extend(drained_meta);
         if let Some(dir) = dir.as_deref() {
             validate_spilled(&mut inner, dir);
         }
@@ -522,6 +559,11 @@ impl ResidentStringStore {
             inner.strings.insert_back(id, text);
         }
         self.enforce_budget(&mut inner);
+    }
+
+    pub(crate) fn string_meta(&self, id: &str) -> Option<ResidentStringMeta> {
+        let inner = self.inner.lock().expect("resident store lock");
+        inner.meta.get(id).copied()
     }
 
     pub fn stats(&self) -> ResidentStoreStats {
@@ -616,6 +658,10 @@ impl ResidentStringStore {
         if inner.strings.touch(&id) {
             return;
         }
+        inner
+            .meta
+            .entry(id.clone())
+            .or_insert_with(|| ResidentStringMeta::of(&owned));
         inner.bytes += owned.len();
         inner.strings.insert_back(id, Arc::new(owned));
         self.enforce_budget(&mut inner);
@@ -634,6 +680,10 @@ impl ResidentStringStore {
         if inner.strings.touch(&id) {
             return token;
         }
+        inner
+            .meta
+            .entry(id.clone())
+            .or_insert_with(|| ResidentStringMeta::of(text));
         inner.strings.insert_back(id, Arc::new(text.to_owned()));
         inner.bytes += text.len();
         self.enforce_budget(&mut inner);
@@ -940,6 +990,13 @@ fn unpack_in_place(value: &mut Value) {
 fn packed_json(text: &str) -> Option<&str> {
     text.strip_prefix(RESIDENT_STRING_PREFIX)?
         .strip_prefix(PACKED_JSON_MARK)
+}
+
+pub(crate) fn unpack_value_if_packed(value: &Value) -> Cow<'_, Value> {
+    match value.as_str().and_then(unpack_json) {
+        Some(unpacked) => Cow::Owned(unpacked),
+        None => Cow::Borrowed(value),
+    }
 }
 
 fn unpack_json(text: &str) -> Option<Value> {

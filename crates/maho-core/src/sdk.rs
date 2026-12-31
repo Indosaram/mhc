@@ -225,6 +225,16 @@ pub fn built_in_tools_options(
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static USE_BASE_RESUME_ORACLE: bool;
+}
+
+#[cfg(test)]
+fn use_base_resume_oracle() -> bool {
+    USE_BASE_RESUME_ORACLE.try_with(|&v| v).unwrap_or(false)
+}
+
 pub async fn create_agent_session(
     mut options: CreateAgentSessionOptions,
 ) -> Result<CreateAgentSessionResult, String> {
@@ -278,14 +288,23 @@ pub async fn create_agent_session(
         .unwrap_or_else(|| SessionManager::create(&cwd, None, None));
     crate::session_cwd::assert_session_cwd_exists(&manager, &cwd)
         .map_err(|error| error.to_string())?;
-    let context = manager.current_context();
+    #[cfg(test)]
+    let base_context = use_base_resume_oracle().then(|| manager.current_context());
+    #[cfg(test)]
+    let has_context_messages = base_context.as_ref().map_or_else(
+        || manager.has_context_messages_for_switch(),
+        |c| !c.messages.is_empty(),
+    );
+    #[cfg(not(test))]
+    let has_context_messages = manager.has_context_messages_for_switch();
+    let context_settings = manager.current_context_settings();
     let mut model_fallback_message: Option<String> = None;
     let mut model = options.model.take();
     // senpi sdk.ts:350 (#4410): a resumed session keeps its saved model even if signed out;
     // the first prompt asks for login.
     if model.is_none()
-        && !context.messages.is_empty()
-        && let Some((provider, id)) = context.model.as_ref()
+        && has_context_messages
+        && let Some((provider, id)) = context_settings.model.as_ref()
     {
         model = registry.find(provider, id);
         if model.is_none() {
@@ -303,7 +322,7 @@ pub async fn create_agent_session(
                 cli_provider: None,
                 cli_model: None,
                 scoped_models: &[],
-                is_continuing: !context.messages.is_empty(),
+                is_continuing: has_context_messages,
                 default_provider: default_provider.as_deref(),
                 default_model_id: default_model_id.as_deref(),
                 model_thinking_levels: None,
@@ -367,7 +386,7 @@ pub async fn create_agent_session(
         })
         .or_else(|| {
             has_thinking_entry
-                .then(|| ModelThinkingLevel::parse(&context.thinking_level))
+                .then(|| ModelThinkingLevel::parse(&context_settings.thinking_level))
                 .flatten()
         })
         .or(configured_thinking)
@@ -403,7 +422,7 @@ pub async fn create_agent_session(
         })
         .or_else(|| {
             has_thinking_entry
-                .then(|| context.thinking_selection.clone())
+                .then(|| context_settings.thinking_selection.clone())
                 .flatten()
                 .and_then(|value| serde_json::from_value(value).ok())
         });
@@ -524,12 +543,10 @@ pub async fn create_agent_session(
         .collect();
     let runtime_for_stream = runtime.clone();
     let runtime_for_auth = runtime.clone();
-    if context.messages.is_empty()
-        && let Some(model) = &model
-    {
+    if !has_context_messages && let Some(model) = &model {
         manager.append_model_change(&model.provider, &model.id, None, None);
     }
-    if context.messages.is_empty() || !has_thinking_entry {
+    if !has_context_messages || !has_thinking_entry {
         manager.append_thinking_level_change_with_context(
             thinking_level.as_str(),
             thinking_selection.as_ref().map(|selection| {
@@ -539,22 +556,65 @@ pub async fn create_agent_session(
             model.as_ref(),
         );
     }
-    // PERF-DIVERGENCE(senpi sdk.ts): the resume admission used to rebuild the context to estimate it; it gets
-    // this sum instead. On a resumed session the only write since `current_context` is the
-    // thinking_level_change above, which adds no context message.
-    let resumed_tokens = (!context.messages.is_empty()).then(|| {
+    // PERF-DIVERGENCE(senpi sdk.ts): estimate resumed context tokens from resident string metadata
+    // instead of hydrating the entire context up front; when the resumed context exceeds the
+    // model's window, defer agent message hydration until after `admit_sdk_model` slices it.
+    #[cfg(test)]
+    let resumed_tokens = if let Some(context) = base_context.as_ref() {
+        (!context.messages.is_empty()).then(|| {
+            context
+                .messages
+                .iter()
+                .map(crate::compaction::compaction::estimate_tokens)
+                .sum::<u64>()
+        })
+    } else {
+        has_context_messages.then(|| manager.estimate_current_context_tokens())
+    };
+    #[cfg(not(test))]
+    let resumed_tokens = has_context_messages.then(|| manager.estimate_current_context_tokens());
+    #[cfg(test)]
+    let defer_messages = base_context.is_none()
+        && has_context_messages
+        && model.as_ref().is_some_and(|model| {
+            model.context_window > 0 && resumed_tokens.unwrap_or(0) > model.context_window
+        });
+    #[cfg(not(test))]
+    let defer_messages = has_context_messages
+        && model.as_ref().is_some_and(|model| {
+            model.context_window > 0 && resumed_tokens.unwrap_or(0) > model.context_window
+        });
+    #[cfg(test)]
+    let messages = if let Some(context) = base_context {
         context
             .messages
-            .iter()
-            .map(crate::compaction::compaction::estimate_tokens)
-            .sum::<u64>()
-    });
-    let messages = context
-        .messages
-        .into_iter()
-        .map(crate::agent_session::session_message_from_value)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())?;
+            .into_iter()
+            .map(crate::agent_session::session_message_from_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?
+    } else if !has_context_messages || defer_messages {
+        Vec::new()
+    } else {
+        manager
+            .current_context()
+            .messages
+            .into_iter()
+            .map(crate::agent_session::session_message_from_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?
+    };
+    #[cfg(not(test))]
+    let messages = if !has_context_messages || defer_messages {
+        Vec::new()
+    } else {
+        manager
+            .current_context()
+            .messages
+            .into_iter()
+            .map(crate::agent_session::session_message_from_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?
+    };
     let provider_retry_settings = settings.get_provider_retry_settings();
     // senpi sdk.ts: one internal channel per session, handed to both the Agent and the AgentSession at construction
     // and never exported.
@@ -735,9 +795,27 @@ pub async fn create_agent_session(
         }
     }
     session.set_system_prompt_sources(options.system_prompt, options.append_system_prompt);
-    if let Err(error) = session.admit_sdk_model(resumed_tokens) {
+    #[cfg(test)]
+    let admit_result = if use_base_resume_oracle() {
+        session.admit_sdk_model_base(resumed_tokens)
+    } else {
+        session.admit_sdk_model(resumed_tokens)
+    };
+    #[cfg(not(test))]
+    let admit_result = session.admit_sdk_model(resumed_tokens);
+    if let Err(error) = admit_result {
         session.dispose().await;
         return Err(error);
+    }
+    if defer_messages && session.messages().is_empty() {
+        let context = session.with_session_manager(|manager| manager.current_context());
+        let hydrated = context
+            .messages
+            .into_iter()
+            .map(crate::agent_session::session_message_from_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        session.agent().set_messages(hydrated);
     }
     if options.loaded_extensions.is_some() || !options.extension_factories.is_empty() {
         let mut construction = PendingSessionConstruction {
@@ -1714,6 +1792,634 @@ mod tests {
         assert_eq!(
             maho_ai::utils::text::content_text(blocks, ""),
             crate::messages::BLOCKED_IMAGE_PLACEHOLDER
+        );
+    }
+
+    fn make_faux_model(context_window: u64) -> Model {
+        serde_json::from_value(serde_json::json!({
+            "id": "faux-small",
+            "name": "faux-small",
+            "api": "faux",
+            "provider": "faux",
+            "baseUrl": "",
+            "reasoning": false,
+            "input": [],
+            "contextWindow": context_window,
+            "maxTokens": 1024,
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+        }))
+        .expect("faux model")
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct ResumeOutcomeSummary {
+        admitted: Result<(), String>,
+        compacted: bool,
+        first_kept_entry_id: Option<String>,
+        tokens_before: Option<i64>,
+        reply_language: Option<crate::user_language::ReplyLanguage>,
+        message_count: usize,
+    }
+
+    async fn assert_resume_matches_base_oracle(
+        source_file: &str,
+        cwd: &str,
+        agent_dir: &str,
+        model: &Model,
+        auto_compact: bool,
+        label: &str,
+    ) -> ResumeOutcomeSummary {
+        let run_dir = tempfile::tempdir().expect("run dir");
+        let base_dir = run_dir.path().join("base");
+        let fast_dir = run_dir.path().join("fast");
+        std::fs::create_dir_all(&base_dir).expect("base dir");
+        std::fs::create_dir_all(&fast_dir).expect("fast dir");
+        let base_file = base_dir.join("session.jsonl");
+        let fast_file = fast_dir.join("session.jsonl");
+        std::fs::copy(source_file, &base_file).expect("copy base");
+        std::fs::copy(source_file, &fast_file).expect("copy fast");
+
+        let make_settings = || {
+            let mut settings = SettingsManager::create(cwd, agent_dir, cwd, false);
+            if !auto_compact {
+                settings.apply_overrides(&serde_json::Map::from_iter([(
+                    "compaction".to_owned(),
+                    serde_json::json!({"enabled": false}),
+                )]));
+            }
+            settings
+        };
+
+        let base_mgr = SessionManager::open(
+            &base_file.to_string_lossy(),
+            Some(&base_dir.to_string_lossy()),
+            None,
+            None,
+        )
+        .expect("open base");
+        let base_res = USE_BASE_RESUME_ORACLE
+            .scope(
+                true,
+                create_agent_session(CreateAgentSessionOptions {
+                    cwd: Some(cwd.to_owned()),
+                    agent_dir: Some(agent_dir.to_owned()),
+                    model: Some(model.clone()),
+                    settings_manager: Some(make_settings()),
+                    session_manager: Some(base_mgr),
+                    tools: Some(Vec::new()),
+                    minimal_resources: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+
+        let fast_mgr = SessionManager::open(
+            &fast_file.to_string_lossy(),
+            Some(&fast_dir.to_string_lossy()),
+            None,
+            None,
+        )
+        .expect("open fast");
+        fast_mgr.resident_store().spill_resident();
+        let fast_res = create_agent_session(CreateAgentSessionOptions {
+            cwd: Some(cwd.to_owned()),
+            agent_dir: Some(agent_dir.to_owned()),
+            model: Some(model.clone()),
+            settings_manager: Some(make_settings()),
+            session_manager: Some(fast_mgr),
+            tools: Some(Vec::new()),
+            minimal_resources: true,
+            ..Default::default()
+        })
+        .await;
+
+        match (base_res, fast_res) {
+            (Err(base_err), Err(fast_err)) => {
+                assert_eq!(fast_err, base_err, "{label}: refusal text mismatch");
+                ResumeOutcomeSummary {
+                    admitted: Err(base_err),
+                    compacted: false,
+                    first_kept_entry_id: None,
+                    tokens_before: None,
+                    reply_language: None,
+                    message_count: 0,
+                }
+            }
+            (Ok(base_created), Ok(fast_created)) => {
+                // 1. Messages sent after resume match exactly (ignoring wall-clock timestamp on
+                // newly created resume-admission compaction summary messages).
+                let normalize_typed = |msgs: Vec<maho_agent::AgentMessage>| {
+                    msgs.into_iter()
+                        .map(|mut msg| {
+                            if let maho_agent::AgentMessage::Custom(
+                                maho_agent::CustomAgentMessage::CompactionSummary(ref mut cs),
+                            ) = msg
+                            {
+                                cs.timestamp = 0;
+                            }
+                            msg
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let base_msgs = normalize_typed(base_created.session.messages());
+                let fast_msgs = normalize_typed(fast_created.session.messages());
+                assert_eq!(fast_msgs, base_msgs, "{label}: resumed messages mismatch");
+
+                // 2. Compaction entry (cut point, tokensBefore, summary, language fields) matches.
+                let last_compaction = |created: &CreateAgentSessionResult| {
+                    created.session.with_session_manager(|m| {
+                        m.current_branch()
+                            .into_iter()
+                            .rev()
+                            .find(|e| e["type"] == "compaction")
+                    })
+                };
+                let base_comp = last_compaction(&base_created);
+                let fast_comp = last_compaction(&fast_created);
+                let comp_tuple = |entry: &Option<serde_json::Value>| {
+                    entry.as_ref().map(|e| {
+                        (
+                            e["firstKeptEntryId"].as_str().map(str::to_owned),
+                            e["tokensBefore"].as_i64(),
+                            e["summary"].as_str().map(str::to_owned),
+                            e["userLanguage"].as_str().map(str::to_owned),
+                            e["userLanguageRequested"].as_bool(),
+                        )
+                    })
+                };
+                assert_eq!(
+                    comp_tuple(&fast_comp),
+                    comp_tuple(&base_comp),
+                    "{label}: compaction cut point or metadata mismatch"
+                );
+
+                // 3. Reply language matches.
+                let normalize_json = |msgs: Vec<serde_json::Value>| {
+                    msgs.into_iter()
+                        .map(|mut m| {
+                            if m["role"] == "compactionSummary"
+                                && let Some(obj) = m.as_object_mut()
+                            {
+                                obj.insert("timestamp".to_owned(), serde_json::json!(0));
+                            }
+                            m
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let base_ctx_msgs = normalize_json(
+                    base_created
+                        .session
+                        .with_session_manager(|m| m.current_context().messages),
+                );
+                let fast_ctx_msgs = normalize_json(
+                    fast_created
+                        .session
+                        .with_session_manager(|m| m.current_context().messages),
+                );
+                assert_eq!(
+                    fast_ctx_msgs, base_ctx_msgs,
+                    "{label}: current_context messages mismatch"
+                );
+                let base_lang = crate::user_language::reply_language_of_forward(&base_ctx_msgs);
+                let fast_lang = crate::user_language::reply_language_of_forward(&fast_ctx_msgs);
+                assert_eq!(fast_lang, base_lang, "{label}: reply language mismatch");
+
+                // 4. Footer statistics match.
+                let base_stats = base_created.session.get_session_stats();
+                let fast_stats = fast_created.session.get_session_stats();
+                assert_eq!(
+                    fast_stats.user_messages, base_stats.user_messages,
+                    "{label}: user_messages mismatch"
+                );
+                assert_eq!(
+                    fast_stats.assistant_messages, base_stats.assistant_messages,
+                    "{label}: assistant_messages mismatch"
+                );
+                assert_eq!(
+                    fast_stats.tool_results, base_stats.tool_results,
+                    "{label}: tool_results mismatch"
+                );
+                assert_eq!(
+                    fast_stats.total_messages, base_stats.total_messages,
+                    "{label}: total_messages mismatch"
+                );
+                assert_eq!(
+                    fast_stats.tool_calls, base_stats.tool_calls,
+                    "{label}: tool_calls mismatch"
+                );
+                assert_eq!(
+                    fast_stats.tokens, base_stats.tokens,
+                    "{label}: footer tokens mismatch"
+                );
+                assert!(
+                    (fast_stats.cost - base_stats.cost).abs() < 1e-9,
+                    "{label}: footer cost mismatch ({} vs {})",
+                    fast_stats.cost,
+                    base_stats.cost
+                );
+
+                let summary = ResumeOutcomeSummary {
+                    admitted: Ok(()),
+                    compacted: base_comp
+                        .as_ref()
+                        .and_then(|e| e["details"]["origin"].as_str())
+                        == Some("resume-admission"),
+                    first_kept_entry_id: base_comp
+                        .as_ref()
+                        .and_then(|e| e["firstKeptEntryId"].as_str())
+                        .map(str::to_owned),
+                    tokens_before: base_comp.as_ref().and_then(|e| e["tokensBefore"].as_i64()),
+                    reply_language: base_lang,
+                    message_count: base_msgs.len(),
+                };
+                base_created.session.dispose().await;
+                fast_created.session.dispose().await;
+                summary
+            }
+            (Ok(base_created), Err(fast_err)) => {
+                base_created.session.dispose().await;
+                panic!("{label}: base admitted session, but fast path refused with: {fast_err}");
+            }
+            (Err(base_err), Ok(fast_created)) => {
+                fast_created.session.dispose().await;
+                panic!("{label}: base refused with ({base_err}), but fast path admitted");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn resumed_session_messages_compaction_language_and_footer_stats_match_base() {
+        let dir = tempfile::tempdir().expect("directory");
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let agent_dir = dir.path().join("agent").to_string_lossy().into_owned();
+        let mut writer = SessionManager::create(&cwd, Some(&cwd), None);
+        let payload = "oversize resumed session payload for differential check ".repeat(45);
+        writer.append_message(serde_json::json!({
+            "role": "user",
+            "content": "Please reply in Korean",
+            "timestamp": 1,
+        }));
+        writer.append_message(serde_json::json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": format!("ack: {payload}")}],
+            "api": "faux",
+            "provider": "faux",
+            "model": "faux-small",
+            "stopReason": "stop",
+            "usage": {"input": 100, "output": 50, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 150, "cost": {"input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.01}},
+            "timestamp": 2,
+        }));
+        for i in 1..=20 {
+            writer.append_message(serde_json::json!({
+                "role": "user",
+                "content": format!("turn-{i}: {payload}"),
+                "timestamp": i * 2 + 1,
+            }));
+            writer.append_message(serde_json::json!({
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": format!("reply-{i}: {payload}")},
+                    {"type": "toolCall", "id": format!("tc_{i}"), "name": "read", "arguments": {"path": "a.rs"}}
+                ],
+                "api": "faux",
+                "provider": "faux",
+                "model": "faux-small",
+                "stopReason": "toolUse",
+                "usage": {"input": 200, "output": 80, "cacheRead": 10, "cacheWrite": 5, "totalTokens": 295, "cost": {"input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.02}},
+                "timestamp": i * 2 + 2,
+            }));
+            writer.append_message(serde_json::json!({
+                "role": "toolResult",
+                "toolCallId": format!("tc_{i}"),
+                "toolName": "read",
+                "content": [{"type": "text", "text": format!("out-{i}: {payload}")}],
+                "isError": false,
+                "timestamp": i * 2 + 3,
+            }));
+        }
+        let file = writer.session_file().expect("session file").to_owned();
+
+        // 1. Refusal case: window 12_000 is below the model's reducible overhead floor on main too.
+        let refused_12k = assert_resume_matches_base_oracle(
+            &file,
+            &cwd,
+            &agent_dir,
+            &make_faux_model(12_000),
+            true,
+            "window=12000",
+        )
+        .await;
+        assert!(
+            refused_12k.admitted.is_err(),
+            "12k window must refuse on both main and fast path"
+        );
+
+        // 2. Reduction & resume case: window 50_000 triggers resume-slice compaction and preserves Korean.
+        let reduced_50k = assert_resume_matches_base_oracle(
+            &file,
+            &cwd,
+            &agent_dir,
+            &make_faux_model(50_000),
+            true,
+            "window=50000",
+        )
+        .await;
+        assert!(reduced_50k.admitted.is_ok());
+        assert!(
+            reduced_50k.compacted,
+            "50k window must trigger resume-slice compaction"
+        );
+        assert_eq!(
+            reduced_50k.reply_language,
+            Some(crate::user_language::ReplyLanguage {
+                language: "Korean",
+                requested: true,
+            })
+        );
+
+        // 3. Near-limit window (66_000) and non-compacting window (100_000).
+        let near_66k = assert_resume_matches_base_oracle(
+            &file,
+            &cwd,
+            &agent_dir,
+            &make_faux_model(66_000),
+            true,
+            "window=66000",
+        )
+        .await;
+        assert!(near_66k.admitted.is_ok());
+
+        let roomy_100k = assert_resume_matches_base_oracle(
+            &file,
+            &cwd,
+            &agent_dir,
+            &make_faux_model(100_000),
+            true,
+            "window=100000",
+        )
+        .await;
+        assert!(roomy_100k.admitted.is_ok());
+        assert!(!roomy_100k.compacted);
+        assert_eq!(roomy_100k.message_count, 62);
+
+        // 4. Auto-compaction disabled on oversize file: refusal/admission still matches main.
+        assert_resume_matches_base_oracle(
+            &file,
+            &cwd,
+            &agent_dir,
+            &make_faux_model(50_000),
+            false,
+            "window=50000/no_auto_compact",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn differential_seeded_random_resumes_match_main_full_computation() {
+        struct Rng(u64);
+        impl Rng {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+            fn gen_range(&mut self, upper: usize) -> usize {
+                (self.next_u64() as usize) % upper
+            }
+            fn gen_bool(&mut self, num: usize, den: usize) -> bool {
+                self.gen_range(den) < num
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("directory");
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let agent_dir = dir.path().join("agent").to_string_lossy().into_owned();
+        let big = "seeded random session payload for full resume differential check ".repeat(85);
+        let big_ko = "시드 기반 무작위 세션 재개 검증을 위한 긴 한국어 본문입니다. ".repeat(65);
+        let img_data = "QUFBQUFBQUFBQUFB".repeat(120);
+
+        let mut saw_refusal = false;
+        let mut saw_compaction = false;
+        let mut saw_direct_admit = false;
+
+        for seed in 1_u64..=6 {
+            let mut rng = Rng(seed.wrapping_mul(0x517c_c1b7_2722_0a95));
+            let sess_dir = dir.path().join(format!("seed_{seed}"));
+            std::fs::create_dir_all(&sess_dir).expect("sess dir");
+            let sess_dir_str = sess_dir.to_string_lossy().into_owned();
+            let mut writer = SessionManager::create(&cwd, Some(&sess_dir_str), None);
+            let mut known_ids: Vec<String> = Vec::new();
+
+            // Start with a language-setting turn on some seeds.
+            if seed % 2 == 1 {
+                let entry = writer.append_message(serde_json::json!({
+                    "role": "user",
+                    "content": if seed % 3 == 1 { "Please reply in Japanese" } else { "Please reply in Korean" },
+                    "timestamp": 1,
+                }));
+                if let Some(id) = entry["id"].as_str() {
+                    known_ids.push(id.to_owned());
+                }
+            }
+
+            for step in 1..=32 {
+                let kind = if step > 12 {
+                    // Keep the second half growing so active context exceeds 50k window limits.
+                    rng.gen_range(8)
+                } else {
+                    rng.gen_range(10)
+                };
+                match kind {
+                    0..=2 => {
+                        let content = match rng.gen_range(5) {
+                            0 => serde_json::json!(format!("u-{step}: {big}")),
+                            1 => serde_json::json!(format!("u-{step}: {big_ko}")),
+                            2 => serde_json::json!([
+                                {"type": "text", "text": format!("img-u-{step}: {big}")},
+                                {"type": "image", "mimeType": "image/png", "data": img_data}
+                            ]),
+                            3 => serde_json::json!(
+                                "Reply language: Korean (the language of the user's messages)."
+                            ),
+                            _ => serde_json::json!(format!(
+                                "```txt\nPlease reply in French\n```\nu-{step}: {big}"
+                            )),
+                        };
+                        let entry = writer.append_message(serde_json::json!({
+                            "role": "user",
+                            "content": content,
+                            "timestamp": step as i64 * 10,
+                        }));
+                        if let Some(id) = entry["id"].as_str() {
+                            known_ids.push(id.to_owned());
+                        }
+                    }
+                    3..=5 => {
+                        let call_id = format!("tc_{seed}_{step}");
+                        let has_call = rng.gen_bool(1, 2);
+                        let mut blocks = vec![serde_json::json!({
+                            "type": "text",
+                            "text": format!("a-{step}: {big}"),
+                        })];
+                        if has_call {
+                            blocks.push(serde_json::json!({
+                                "type": "toolCall",
+                                "id": call_id,
+                                "name": "read",
+                                "arguments": {"path": format!("f{step}.rs")},
+                            }));
+                        }
+                        let entry = writer.append_message(serde_json::json!({
+                            "role": "assistant",
+                            "content": blocks,
+                            "api": "faux",
+                            "provider": "faux",
+                            "model": "faux-small",
+                            "stopReason": if rng.gen_bool(1, 6) { "error" } else if has_call { "toolUse" } else { "stop" },
+                            "usage": {"input": 120 + step, "output": 45, "cacheRead": 5, "cacheWrite": 2, "totalTokens": 172 + step, "cost": {"input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.004}},
+                            "timestamp": step as i64 * 10 + 1,
+                        }));
+                        if let Some(id) = entry["id"].as_str() {
+                            known_ids.push(id.to_owned());
+                        }
+                        if has_call {
+                            let tr = writer.append_message(serde_json::json!({
+                                "role": "toolResult",
+                                "toolCallId": format!("tc_{seed}_{step}"),
+                                "toolName": "read",
+                                "content": [{"type": "text", "text": format!("tr-{step}: {big}")}],
+                                "isError": false,
+                                "timestamp": step as i64 * 10 + 2,
+                            }));
+                            if let Some(id) = tr["id"].as_str() {
+                                known_ids.push(id.to_owned());
+                            }
+                        }
+                    }
+                    6 => {
+                        writer.append_custom(
+                            "custom-ledger",
+                            Some(serde_json::json!({"step": step})),
+                        );
+                        writer.append_custom_message(
+                            "custom-note",
+                            serde_json::json!(format!("note-{step}: {big}")),
+                            true,
+                            None,
+                        );
+                    }
+                    7 => {
+                        writer.append_session_info(Some(&format!("renamed-{seed}-{step}")));
+                    }
+                    8 => {
+                        // Branch from an earlier node and optionally add a branch summary.
+                        if known_ids.len() >= 4 {
+                            let idx = rng.gen_range(known_ids.len() - 1);
+                            let target = known_ids[idx].clone();
+                            let _ = writer.set_leaf(Some(&target));
+                            if rng.gen_bool(1, 2) {
+                                writer.append_branch_summary(
+                                    &target,
+                                    &format!("branch-{step}: {big}"),
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        // Prior compaction entry on the path.
+                        let branch = writer.current_branch();
+                        if branch.len() >= 5
+                            && let Some(kept_id) =
+                                branch[branch.len() - 2]["id"].as_str().map(str::to_owned)
+                        {
+                            let lang = crate::compaction_reply_language::compaction_reply_language_fields_base(
+                                &writer.current_context().messages,
+                            );
+                            writer.append_compaction_with_reply_language(
+                                &format!("prior-compaction-{step}: {big}"),
+                                &kept_id,
+                                8_000,
+                                None,
+                                None,
+                                None,
+                                lang,
+                            );
+                        }
+                    }
+                }
+            }
+
+            let file = writer.session_file().expect("file").to_owned();
+            let mut candidate_files = vec![(format!("seed={seed}/main"), file.clone())];
+
+            // Fork from an interior node when available.
+            let branch = writer.current_branch();
+            if let Some(fork_id) = branch
+                .get(branch.len() / 2)
+                .and_then(|e| e["id"].as_str())
+                .map(str::to_owned)
+                && let Ok(Some(fork_file)) = writer.create_branched_session(&fork_id)
+            {
+                candidate_files.push((format!("seed={seed}/fork"), fork_file));
+            }
+
+            // Torn trailing JSON line copy on seed 1.
+            if seed == 1 {
+                let torn_path = sess_dir.join("torn.jsonl");
+                let mut raw = std::fs::read_to_string(&file).expect("read file");
+                raw.push_str("{\"type\":\"message\",\"id\":\"torn_leaf\",\"message\":{\"role\":\"user\",\"content\":\"trunc");
+                std::fs::write(&torn_path, raw).expect("write torn");
+                candidate_files.push((
+                    "seed=1/torn".to_owned(),
+                    torn_path.to_string_lossy().into_owned(),
+                ));
+            }
+
+            for (case_label, case_file) in &candidate_files {
+                let probe = SessionManager::open(case_file, Some(&sess_dir_str), None, None)
+                    .expect("probe open");
+                let live_tokens: u64 = probe
+                    .current_context()
+                    .messages
+                    .iter()
+                    .map(crate::compaction::compaction::estimate_tokens)
+                    .sum();
+                let reduce_window = (live_tokens + 15_000).max(50_000);
+                let direct_window = live_tokens + 40_000;
+                for window in [12_000_u64, 48_000, reduce_window, direct_window] {
+                    let outcome = assert_resume_matches_base_oracle(
+                        case_file,
+                        &cwd,
+                        &agent_dir,
+                        &make_faux_model(window),
+                        true,
+                        &format!("{case_label}/w={window}"),
+                    )
+                    .await;
+                    if outcome.admitted.is_err() {
+                        saw_refusal = true;
+                    } else if outcome.compacted {
+                        saw_compaction = true;
+                    } else {
+                        saw_direct_admit = true;
+                    }
+                }
+            }
+        }
+
+        assert!(saw_refusal, "differential test must cover refusal cases");
+        assert!(
+            saw_compaction,
+            "differential test must cover resume-slice compaction cases"
+        );
+        assert!(
+            saw_direct_admit,
+            "differential test must cover direct admission cases"
         );
     }
 
