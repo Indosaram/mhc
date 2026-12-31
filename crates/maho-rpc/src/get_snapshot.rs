@@ -1,7 +1,9 @@
 //! `get_snapshot` (senpi `get-snapshot.ts`): the session state and the newest history entries captured at once,
 //! with a marker id the connection enqueues as `snapshot_marker` right after the capture, so a client knows which
 //! live records followed the snapshot. Capture and mark happen before any response-writing await.
-use crate::get_entries_page::{DEFAULT_ENTRY_PAGE_BYTES, current_response_byte_budget};
+use crate::get_entries_page::{
+    DEFAULT_ENTRY_PAGE_BYTES, EntrySliceSource, current_response_byte_budget, json_serialized_len,
+};
 use serde_json::{Value, json};
 
 /// The snapshot record type the connection enqueues after the capture (senpi `RpcSnapshotMarker`).
@@ -32,31 +34,38 @@ pub fn snapshot_bounds(
 }
 
 /// The `RpcSnapshot` data for `state` and the session's entries in append order; returns it with its marker id.
-pub fn build_snapshot(
+// PERF-DIVERGENCE(senpi get-snapshot.ts): accepts `EntrySliceSource` and uses stack-only
+// `json_serialized_len` so `get_snapshot` materializes only the newest `tail` entries (within
+// `max_bytes`) instead of cloning and rehydrating the entire session history.
+pub fn build_snapshot<S: EntrySliceSource + ?Sized>(
     state: Value,
-    history: &[Value],
+    history: &S,
     tail: usize,
     max_bytes: usize,
 ) -> (Value, String) {
     let limit = max_bytes.min(current_response_byte_budget());
-    let mut entries = Vec::new();
+    let total = history.len();
+    let mut entries = Vec::with_capacity(tail.min(total).min(256));
     let mut bytes = 2;
-    for entry in history.iter().rev() {
-        if entries.len() >= tail {
-            break;
-        }
-        let projected =
-            maho_core::retry_fallback::usage_limit::describe_usage_limit_entry(entry.clone());
-        let size = serde_json::to_vec(&projected).map_or(0, |bytes| bytes.len())
-            + usize::from(!entries.is_empty());
-        if bytes + size > limit {
-            break;
-        }
-        entries.push(projected);
-        bytes += size;
+    if tail > 0 && total > 0 {
+        let min_start = total.saturating_sub(tail);
+        history.for_each_in_range_rev(min_start, total, &mut |entry| {
+            if entries.len() >= tail {
+                return std::ops::ControlFlow::Break(());
+            }
+            let projected =
+                maho_core::retry_fallback::usage_limit::describe_usage_limit_entry(entry);
+            let size = json_serialized_len(&projected) + usize::from(!entries.is_empty());
+            if bytes + size > limit {
+                return std::ops::ControlFlow::Break(());
+            }
+            entries.push(projected);
+            bytes += size;
+            std::ops::ControlFlow::Continue(())
+        });
     }
     entries.reverse();
-    let history_truncated = entries.len() < history.len();
+    let history_truncated = entries.len() < total;
     let next_before = if history_truncated {
         entries
             .first()

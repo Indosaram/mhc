@@ -90,8 +90,166 @@ pub fn entry_page_bounds(request: &EntryPageRequest) -> Result<EntryPageBounds, 
     })
 }
 
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Computes the exact compact JSON byte length of `value` without allocating a `Vec<u8>`.
+// PERF-DIVERGENCE(senpi get-entries-page.ts): upstream measures `Buffer.byteLength(JSON.stringify(entry))`,
+// which allocates a serialized string per entry; `CountingWriter` counts exact `serde_json` output bytes
+// on the stack with zero heap allocation.
+pub(crate) fn json_serialized_len(value: &Value) -> usize {
+    let mut writer = CountingWriter(0);
+    serde_json::to_writer(&mut writer, value).map_or(0, |()| writer.0)
+}
+
 fn serialized_size(value: &Value) -> usize {
-    serde_json::to_vec(value).map_or(0, |bytes| bytes.len()) + 1
+    json_serialized_len(value) + 1
+}
+
+/// Read-only source of session entries in append order.
+///
+/// Implemented for `SessionManager` (materializing only the requested window and resolving
+/// `since`/`before` IDs in O(1)) and for `[Value]` / `Vec<Value>` so slice-based callers and
+/// tests work unchanged.
+// PERF-DIVERGENCE(senpi get-entries-page.ts): upstream slices an already-resident JS array of
+// shared entry references; in Rust, calling `SessionManager::entries()` deep-clones and
+// rehydrates the entire history on every paged read, so `EntrySliceSource` pushes range slicing
+// and ID resolution down to `SessionManager`.
+pub trait EntrySliceSource {
+    fn len(&self) -> usize;
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn position_by_id(&self, id: &str) -> Option<usize>;
+
+    fn for_each_in_range(
+        &self,
+        start: usize,
+        end: usize,
+        visit: &mut dyn FnMut(Value) -> std::ops::ControlFlow<()>,
+    );
+
+    fn for_each_in_range_rev(
+        &self,
+        start: usize,
+        end: usize,
+        visit: &mut dyn FnMut(Value) -> std::ops::ControlFlow<()>,
+    );
+}
+
+impl EntrySliceSource for [Value] {
+    fn len(&self) -> usize {
+        <[Value]>::len(self)
+    }
+
+    fn position_by_id(&self, id: &str) -> Option<usize> {
+        self.iter()
+            .position(|entry| entry["id"].as_str() == Some(id))
+    }
+
+    fn for_each_in_range(
+        &self,
+        start: usize,
+        end: usize,
+        visit: &mut dyn FnMut(Value) -> std::ops::ControlFlow<()>,
+    ) {
+        let clamped_end = end.min(self.len());
+        if start >= clamped_end {
+            return;
+        }
+        for entry in &self[start..clamped_end] {
+            if visit(entry.clone()).is_break() {
+                return;
+            }
+        }
+    }
+
+    fn for_each_in_range_rev(
+        &self,
+        start: usize,
+        end: usize,
+        visit: &mut dyn FnMut(Value) -> std::ops::ControlFlow<()>,
+    ) {
+        let clamped_end = end.min(self.len());
+        if start >= clamped_end {
+            return;
+        }
+        for entry in self[start..clamped_end].iter().rev() {
+            if visit(entry.clone()).is_break() {
+                return;
+            }
+        }
+    }
+}
+
+impl EntrySliceSource for Vec<Value> {
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+
+    fn position_by_id(&self, id: &str) -> Option<usize> {
+        self.as_slice().position_by_id(id)
+    }
+
+    fn for_each_in_range(
+        &self,
+        start: usize,
+        end: usize,
+        visit: &mut dyn FnMut(Value) -> std::ops::ControlFlow<()>,
+    ) {
+        self.as_slice().for_each_in_range(start, end, visit);
+    }
+
+    fn for_each_in_range_rev(
+        &self,
+        start: usize,
+        end: usize,
+        visit: &mut dyn FnMut(Value) -> std::ops::ControlFlow<()>,
+    ) {
+        self.as_slice().for_each_in_range_rev(start, end, visit);
+    }
+}
+
+impl EntrySliceSource for maho_core::session_manager::SessionManager {
+    fn len(&self) -> usize {
+        self.entry_count()
+    }
+
+    fn position_by_id(&self, id: &str) -> Option<usize> {
+        self.entry_index(id)
+    }
+
+    fn for_each_in_range(
+        &self,
+        start: usize,
+        end: usize,
+        visit: &mut dyn FnMut(Value) -> std::ops::ControlFlow<()>,
+    ) {
+        self.for_each_entry_in_range(start, end, visit);
+    }
+
+    fn for_each_in_range_rev(
+        &self,
+        start: usize,
+        end: usize,
+        visit: &mut dyn FnMut(Value) -> std::ops::ControlFlow<()>,
+    ) {
+        self.for_each_entry_in_range_rev(start, end, visit);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -103,6 +261,63 @@ pub struct EntryPage {
     pub first_entry_bytes: usize,
 }
 
+/// Takes entries in `[start..end)` in order until the count or the serialized byte size would pass
+/// the bounds. The first entry is always taken, so a page always moves the cursor forward. Only
+/// entries visited for the page are materialized and projected.
+pub fn page_entries_range<S: EntrySliceSource + ?Sized>(
+    source: &S,
+    start: usize,
+    end: usize,
+    project: impl Fn(Value) -> Value,
+    limit: Option<usize>,
+    max_bytes: usize,
+) -> EntryPage {
+    let end = end.min(source.len());
+    if start >= end {
+        return EntryPage {
+            entries: Vec::new(),
+            has_more: false,
+            next_since: None,
+            first_entry_bytes: 0,
+        };
+    }
+    let max_end = match limit {
+        Some(limit) => start.saturating_add(limit).min(end),
+        None => end,
+    };
+    let mut page = Vec::new();
+    let mut bytes = 0;
+    let mut first_entry_bytes = 0;
+    let mut last_id = None;
+    source.for_each_in_range(start, max_end, &mut |entry| {
+        if limit.is_some_and(|limit| page.len() >= limit) {
+            return std::ops::ControlFlow::Break(());
+        }
+        let entry_id = entry["id"].as_str().map(str::to_owned);
+        let projected = project(entry);
+        let size = serialized_size(&projected);
+        if !page.is_empty() && bytes + size > max_bytes {
+            return std::ops::ControlFlow::Break(());
+        }
+        if page.is_empty() {
+            first_entry_bytes = size;
+        }
+        last_id = entry_id;
+        page.push(projected);
+        bytes += size;
+        std::ops::ControlFlow::Continue(())
+    });
+    let taken = page.len();
+    let has_more = start + taken < end;
+    let next_since = (has_more && taken > 0).then_some(last_id).flatten();
+    EntryPage {
+        entries: page,
+        has_more,
+        next_since,
+        first_entry_bytes,
+    }
+}
+
 /// Takes entries in order until the count or the serialized byte size would pass the bounds. The first entry is
 /// always taken, so a page always moves the cursor forward. Only the page is projected.
 pub fn page_entries(
@@ -111,35 +326,7 @@ pub fn page_entries(
     limit: Option<usize>,
     max_bytes: usize,
 ) -> EntryPage {
-    let mut page = Vec::new();
-    let mut bytes = 0;
-    let mut first_entry_bytes = 0;
-    for entry in entries {
-        if limit.is_some_and(|limit| page.len() >= limit) {
-            break;
-        }
-        let projected = project(entry.clone());
-        let size = serialized_size(&projected);
-        if !page.is_empty() && bytes + size > max_bytes {
-            break;
-        }
-        if page.is_empty() {
-            first_entry_bytes = size;
-        }
-        page.push(projected);
-        bytes += size;
-    }
-    let taken = page.len();
-    let has_more = taken < entries.len();
-    let next_since = (has_more && taken > 0)
-        .then(|| entries[taken - 1]["id"].as_str().map(str::to_owned))
-        .flatten();
-    EntryPage {
-        entries: page,
-        has_more,
-        next_since,
-        first_entry_bytes,
-    }
+    page_entries_range(entries, 0, entries.len(), project, limit, max_bytes)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -153,6 +340,64 @@ pub struct TailEntryPage {
     pub first_entry_bytes: usize,
 }
 
+/// The newest entries in `[start..end)` first, until the count or the byte size would pass the
+/// bounds, answered in append order. The newest entry is always taken, so a backward walk always
+/// moves. Only entries visited for the page are materialized and projected.
+pub fn page_entries_from_end_range<S: EntrySliceSource + ?Sized>(
+    source: &S,
+    start: usize,
+    end: usize,
+    project: impl Fn(Value) -> Value,
+    tail: Option<usize>,
+    max_bytes: usize,
+) -> TailEntryPage {
+    let end = end.min(source.len());
+    if start >= end {
+        return TailEntryPage {
+            entries: Vec::new(),
+            has_more: false,
+            next_before: None,
+            first_entry_bytes: 0,
+        };
+    }
+    let min_start = match tail {
+        Some(tail) => end.saturating_sub(tail).max(start),
+        None => start,
+    };
+    let mut page = Vec::new();
+    let mut bytes = 0;
+    let mut first_entry_bytes = 0;
+    let mut oldest_id = None;
+    source.for_each_in_range_rev(min_start, end, &mut |entry| {
+        if tail.is_some_and(|tail| page.len() >= tail) {
+            return std::ops::ControlFlow::Break(());
+        }
+        let entry_id = entry["id"].as_str().map(str::to_owned);
+        let projected = project(entry);
+        let size = serialized_size(&projected);
+        if !page.is_empty() && bytes + size > max_bytes {
+            return std::ops::ControlFlow::Break(());
+        }
+        if page.is_empty() {
+            first_entry_bytes = size;
+        }
+        oldest_id = entry_id;
+        page.push(projected);
+        bytes += size;
+        std::ops::ControlFlow::Continue(())
+    });
+    let taken = page.len();
+    page.reverse();
+    let has_more = start + taken < end;
+    let next_before = (has_more && taken > 0).then_some(oldest_id).flatten();
+    TailEntryPage {
+        entries: page,
+        has_more,
+        next_before,
+        first_entry_bytes,
+    }
+}
+
 /// The newest entries first, until the count or the byte size would pass the bounds, answered in append order.
 /// The newest entry is always taken, so a backward walk always moves.
 pub fn page_entries_from_end(
@@ -161,41 +406,7 @@ pub fn page_entries_from_end(
     tail: Option<usize>,
     max_bytes: usize,
 ) -> TailEntryPage {
-    let mut page = Vec::new();
-    let mut bytes = 0;
-    let mut first_entry_bytes = 0;
-    let mut index = entries.len();
-    while index > 0 {
-        if tail.is_some_and(|tail| page.len() >= tail) {
-            break;
-        }
-        let projected = project(entries[index - 1].clone());
-        let size = serialized_size(&projected);
-        if !page.is_empty() && bytes + size > max_bytes {
-            break;
-        }
-        if page.is_empty() {
-            first_entry_bytes = size;
-        }
-        page.push(projected);
-        bytes += size;
-        index -= 1;
-    }
-    page.reverse();
-    let has_more = index > 0;
-    let next_before = has_more
-        .then(|| {
-            entries
-                .get(index)
-                .and_then(|oldest| oldest["id"].as_str().map(str::to_owned))
-        })
-        .flatten();
-    TailEntryPage {
-        entries: page,
-        has_more,
-        next_before,
-        first_entry_bytes,
-    }
+    page_entries_from_end_range(entries, 0, entries.len(), project, tail, max_bytes)
 }
 
 #[cfg(test)]
@@ -261,5 +472,18 @@ mod tests {
         assert_eq!(page.entries.len(), 1);
         assert_eq!(page.next_since.as_deref(), Some("e0"));
         assert_eq!(page.first_entry_bytes, serialized_size(&json!({"id":"e0"})));
+    }
+    #[test]
+    fn counting_writer_matches_serde_json_to_vec() {
+        let samples = vec![
+            json!({}),
+            json!({"id": "e0", "type": "message", "text": "hello \"world\"\n\t\\🚀"}),
+            json!({"nested": [1, 2.5, true, false, null, {"k": "x".repeat(4096)}]}),
+        ];
+        for sample in samples {
+            let expected = serde_json::to_vec(&sample).expect("serialize sample").len();
+            assert_eq!(json_serialized_len(&sample), expected);
+            assert_eq!(serialized_size(&sample), expected + 1);
+        }
     }
 }
