@@ -6,7 +6,7 @@ use std::fmt;
 use serde_json::Value;
 
 use crate::protocol::{TOOL_CHILD_LIMITS, ToolChildMessage};
-use crate::protocol_guard::is_tool_child_message;
+use crate::protocol_guard::{is_tool_child_message, is_valid_tool_child_message};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolChildCodecErrorCode {
@@ -62,33 +62,29 @@ fn too_large(bytes: usize) -> ToolChildCodecError {
 }
 
 pub fn encode_frame(message: &ToolChildMessage) -> Result<Vec<u8>, ToolChildCodecError> {
-    // Optional fields that are `None` are skipped by serde (stringify's default drop for `undefined`); a required
-    // json field is a `Value`, so it can never be `undefined` and NaN/Infinity are already `null`. The round-trip
-    // with the decoder's own predicate refuses anything else unsendable HERE - a typed per-message error, never a
-    // channel-killing frame (senpi#3569 delta review).
+    // PERF-DIVERGENCE(senpi tool-child codec.ts): upstream serializes to JSON, reparses the entire
+    // body back into a dynamic Value for `is_tool_child_message`, and allocates a second buffer to
+    // prepend the 4-byte length header. We serialize once directly after a 4-byte header slot,
+    // validate the typed invariants directly on `&ToolChildMessage`, and patch the length header in
+    // place. Wire bytes and error codes/precedence are identical.
     let invalid = || {
         ToolChildCodecError::new(
             ToolChildCodecErrorCode::ToolChildEncodeInvalid,
             "the message serializes to a frame the peer's guard rejects",
         )
     };
-    let json = serde_json::to_vec(message).map_err(|_| invalid())?;
-    let body_bytes = json.len();
+    let mut frame = Vec::with_capacity(128);
+    frame.extend_from_slice(&[0u8; FRAME_HEADER_BYTES]);
+    serde_json::to_writer(&mut frame, message).map_err(|_| invalid())?;
+    let body_bytes = frame.len() - FRAME_HEADER_BYTES;
     if body_bytes > TOOL_CHILD_LIMITS.frame_bytes {
         return Err(too_large(body_bytes));
     }
-    let reparsed: Value = serde_json::from_slice(&json).map_err(|_| invalid())?;
-    if !is_tool_child_message(&reparsed) {
+    if !is_valid_tool_child_message(message) {
         return Err(invalid());
     }
-    Ok(frame_from_body(&json))
-}
-
-fn frame_from_body(json: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(FRAME_HEADER_BYTES + json.len());
-    frame.extend_from_slice(&(json.len() as u32).to_be_bytes());
-    frame.extend_from_slice(json);
-    frame
+    frame[..FRAME_HEADER_BYTES].copy_from_slice(&(body_bytes as u32).to_be_bytes());
+    Ok(frame)
 }
 
 fn parse_body(body: &[u8]) -> Result<ToolChildMessage, ToolChildCodecError> {
@@ -138,29 +134,53 @@ impl FrameDecoder {
     }
 
     fn drain(&mut self, messages: &mut Vec<ToolChildMessage>) -> Result<(), ToolChildCodecError> {
+        // PERF-DIVERGENCE(senpi tool-child codec.ts): upstream slices/drains the front of the
+        // receive buffer on every frame (and this port previously drained header and body via
+        // `Vec::drain(..)` + `.collect::<Vec<u8>>()` per frame, causing O(N^2) memmoves on bursts).
+        // We advance a `read_pos` cursor across `self.buffer`, pass borrowed body slices directly
+        // to `parse_body`, and compact `self.buffer` at most once after the loop. Decoded messages,
+        // `buffered_bytes()`, and sticky failure semantics are identical.
+        let mut read_pos = 0usize;
+        let mut result = Ok(());
         loop {
             let body_bytes = match self.body_bytes {
                 Some(bytes) => bytes,
                 None => {
-                    let Some(header) = self.buffer.first_chunk::<FRAME_HEADER_BYTES>() else {
-                        return Ok(());
+                    let Some(header) = self.buffer[read_pos..].first_chunk::<FRAME_HEADER_BYTES>()
+                    else {
+                        break;
                     };
                     let length = u32::from_be_bytes(*header) as usize;
                     if length > TOOL_CHILD_LIMITS.frame_bytes {
-                        return Err(too_large(length));
+                        result = Err(too_large(length));
+                        break;
                     }
-                    self.buffer.drain(..FRAME_HEADER_BYTES);
+                    read_pos += FRAME_HEADER_BYTES;
                     self.body_bytes = Some(length);
                     length
                 }
             };
-            if self.buffer.len() < body_bytes {
-                return Ok(());
+            if self.buffer.len() - read_pos < body_bytes {
+                break;
             }
-            let body: Vec<u8> = self.buffer.drain(..body_bytes).collect();
+            let body_end = read_pos + body_bytes;
+            let parsed = parse_body(&self.buffer[read_pos..body_end]);
+            read_pos = body_end;
             self.body_bytes = None;
-            messages.push(parse_body(&body)?);
+            match parsed {
+                Ok(message) => messages.push(message),
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            }
         }
+        if read_pos == self.buffer.len() {
+            self.buffer.clear();
+        } else if read_pos > 0 {
+            self.buffer.drain(..read_pos);
+        }
+        result
     }
 
     pub fn end(&mut self) -> Result<(), ToolChildCodecError> {
@@ -651,5 +671,451 @@ mod tests {
                 value: Value::Null
             })]
         );
+    }
+
+    #[test]
+    fn decodes_10000_x_1kb_burst_frames_in_one_push() {
+        let count = 10_000usize;
+        let payload = "x".repeat(1024 - 64);
+        let mut expected = Vec::with_capacity(count);
+        let mut stream = Vec::with_capacity(count * 1024);
+        for i in 0..count {
+            let msg: ToolChildMessage = ChildToServer::Result {
+                job_id: format!("j-{i:05}"),
+                value: Value::String(payload.clone()),
+            }
+            .into();
+            let frame = encode_frame(&msg).expect("1kb burst frame encodes");
+            stream.extend_from_slice(&frame);
+            expected.push(msg);
+        }
+        let mut decoder = FrameDecoder::new();
+        let decoded = decoder.push(&stream).expect("10k burst decodes");
+        assert_eq!(decoded.len(), count);
+        assert_eq!(decoded, expected);
+        assert_eq!(decoder.buffered_bytes(), 0);
+        decoder.end().expect("clean EOF after burst");
+    }
+
+    #[test]
+    fn decodes_1b_3b_7b_trickle_splits_across_header_and_body_boundaries() {
+        let messages = samples();
+        let stream = concat(
+            &messages
+                .iter()
+                .map(|m| encode_frame(m).expect("sample encodes"))
+                .collect::<Vec<_>>(),
+        );
+        for chunk_size in [1usize, 3, 7] {
+            let mut decoder = FrameDecoder::new();
+            let mut decoded = Vec::new();
+            for chunk in stream.chunks(chunk_size) {
+                decoded.extend(decoder.push(chunk).expect("trickle chunk decodes"));
+            }
+            assert_eq!(decoder.buffered_bytes(), 0, "chunk_size={chunk_size}");
+            decoder.end().expect("clean EOF after trickle");
+            assert_eq!(decoded, messages, "chunk_size={chunk_size}");
+        }
+    }
+
+    #[test]
+    fn oversized_16mib_plus_1_mid_burst_rejects_and_sticks() {
+        let valid_a: ToolChildMessage = ChildToServer::Heartbeat { seq: 1 }.into();
+        let valid_b: ToolChildMessage = ChildToServer::Heartbeat { seq: 2 }.into();
+        let frame_a = encode_frame(&valid_a).expect("valid_a encodes");
+        let frame_b = encode_frame(&valid_b).expect("valid_b encodes");
+        let oversized_header = ((TOOL_CHILD_LIMITS.frame_bytes + 1) as u32).to_be_bytes();
+
+        let mut decoder = FrameDecoder::new();
+        let first = decoder.push(&frame_a).expect("prior valid push succeeds");
+        assert_eq!(first, vec![valid_a]);
+        assert_eq!(decoder.buffered_bytes(), 0);
+
+        let mut burst = Vec::new();
+        burst.extend_from_slice(&frame_b);
+        burst.extend_from_slice(&oversized_header);
+        burst.extend_from_slice(&frame_b);
+
+        assert_eq!(
+            codec_error(decoder.push(&burst)),
+            Some(ToolChildCodecErrorCode::ToolChildFrameTooLarge)
+        );
+        assert_eq!(decoder.buffered_bytes(), 0);
+        // Sticky error on subsequent push and end.
+        assert_eq!(
+            codec_error(decoder.push(&frame_b)),
+            Some(ToolChildCodecErrorCode::ToolChildFrameTooLarge)
+        );
+        assert_eq!(
+            codec_error(decoder.end()),
+            Some(ToolChildCodecErrorCode::ToolChildFrameTooLarge)
+        );
+    }
+
+    #[test]
+    fn truncated_stream_eof_reports_exact_progress_and_sticks() {
+        let frame = encode_frame(&ChildToServer::Heartbeat { seq: 42 }.into()).expect("encodes");
+        let body_len = frame.len() - FRAME_HEADER_BYTES;
+
+        // Complete frame + partial header (2 bytes) in one burst.
+        let mut partial_header_after_valid = FrameDecoder::new();
+        let mut combined = frame.clone();
+        combined.extend_from_slice(&frame[..2]);
+        let decoded = partial_header_after_valid
+            .push(&combined)
+            .expect("valid frame decodes with trailing partial header");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(partial_header_after_valid.buffered_bytes(), 2);
+        let err = partial_header_after_valid
+            .end()
+            .expect_err("truncated header fails on end");
+        assert_eq!(err.code, ToolChildCodecErrorCode::ToolChildTruncated);
+        assert!(err.message.contains("2 of 4 bytes"), "{}", err.message);
+        assert_eq!(
+            codec_error(partial_header_after_valid.push(&frame)),
+            Some(ToolChildCodecErrorCode::ToolChildTruncated)
+        );
+
+        // Header-only (4 bytes, 0 body bytes).
+        let mut header_only = FrameDecoder::new();
+        assert!(
+            header_only
+                .push(&frame[..FRAME_HEADER_BYTES])
+                .expect("header only ok until EOF")
+                .is_empty()
+        );
+        assert_eq!(header_only.buffered_bytes(), 0);
+        let err = header_only.end().expect_err("header only fails on end");
+        assert_eq!(err.code, ToolChildCodecErrorCode::ToolChildTruncated);
+        assert!(
+            err.message.contains(&format!("0 of {body_len} bytes")),
+            "{}",
+            err.message
+        );
+        assert_eq!(
+            codec_error(header_only.end()),
+            Some(ToolChildCodecErrorCode::ToolChildTruncated)
+        );
+    }
+
+    #[test]
+    fn malformed_json_mid_burst_triggers_sticky_failure() {
+        let valid_1: ToolChildMessage = ChildToServer::Heartbeat { seq: 10 }.into();
+        let valid_2: ToolChildMessage = ChildToServer::Heartbeat { seq: 11 }.into();
+        let valid_3: ToolChildMessage = ChildToServer::Heartbeat { seq: 12 }.into();
+        let frame_1 = encode_frame(&valid_1).expect("f1");
+        let frame_2 = encode_frame(&valid_2).expect("f2");
+        let frame_3 = encode_frame(&valid_3).expect("f3");
+
+        let mut decoder = FrameDecoder::new();
+        assert_eq!(decoder.push(&frame_1).expect("f1 ok"), vec![valid_1]);
+
+        let mut bad_burst = Vec::new();
+        bad_burst.extend_from_slice(&frame_2);
+        bad_burst.extend_from_slice(&frame_with_body("{not valid json"));
+        bad_burst.extend_from_slice(&frame_3);
+
+        assert_eq!(
+            codec_error(decoder.push(&bad_burst)),
+            Some(ToolChildCodecErrorCode::ToolChildMalformed)
+        );
+        assert_eq!(decoder.buffered_bytes(), 0);
+        assert_eq!(
+            codec_error(decoder.push(&frame_3)),
+            Some(ToolChildCodecErrorCode::ToolChildMalformed)
+        );
+        assert_eq!(
+            codec_error(decoder.end()),
+            Some(ToolChildCodecErrorCode::ToolChildMalformed)
+        );
+
+        // Zero-length body mid-burst is also malformed and sticky.
+        let mut zero_len_decoder = FrameDecoder::new();
+        let mut zero_burst = frame_2.clone();
+        zero_burst.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(
+            codec_error(zero_len_decoder.push(&zero_burst)),
+            Some(ToolChildCodecErrorCode::ToolChildMalformed)
+        );
+        assert_eq!(
+            codec_error(zero_len_decoder.end()),
+            Some(ToolChildCodecErrorCode::ToolChildMalformed)
+        );
+    }
+
+    #[test]
+    fn encode_frame_validation_matches_is_tool_child_message_parity() {
+        const MAX_SAFE: u64 = 9_007_199_254_740_991;
+        const OVER_SAFE: u64 = MAX_SAFE + 1;
+
+        let bad_refs = vec![
+            PayloadRef {
+                ref_id: "".into(),
+                ..a_ref()
+            },
+            PayloadRef {
+                ref_id: "a".repeat(65),
+                ..a_ref()
+            },
+            PayloadRef {
+                ref_id: "../escape".into(),
+                ..a_ref()
+            },
+            PayloadRef {
+                sha256: "A".repeat(64),
+                ..a_ref()
+            },
+            PayloadRef {
+                sha256: "a".repeat(63),
+                ..a_ref()
+            },
+            PayloadRef {
+                generation: OVER_SAFE,
+                ..a_ref()
+            },
+            PayloadRef {
+                bytes: OVER_SAFE,
+                ..a_ref()
+            },
+        ];
+
+        let boundary_good_ref = PayloadRef {
+            ref_id: "a".repeat(64),
+            generation: MAX_SAFE,
+            bytes: MAX_SAFE,
+            sha256: "0123456789abcdef".repeat(4),
+        };
+
+        let mut cases: Vec<ToolChildMessage> = samples();
+        cases.push(
+            ChildToServer::ResultRef {
+                job_id: "j".into(),
+                r#ref: boundary_good_ref.clone(),
+            }
+            .into(),
+        );
+        cases.push(
+            ChildToServer::Batch {
+                job_id: "j".into(),
+                done: true,
+                entries: vec![crate::protocol::ParsedEntryMeta {
+                    id: "e".into(),
+                    parent_id: None,
+                    line_offset: MAX_SAFE,
+                    line_bytes: MAX_SAFE,
+                    line_delta: -(MAX_SAFE as i64),
+                    entry: None,
+                }],
+            }
+            .into(),
+        );
+
+        for bad_ref in &bad_refs {
+            cases.push(
+                ServerToChild::Job {
+                    job_id: "j".into(),
+                    kind: "read".into(),
+                    parent_job_id: None,
+                    args: None,
+                    args_ref: Some(bad_ref.clone()),
+                }
+                .into(),
+            );
+            cases.push(
+                ServerToChild::HostReply {
+                    call_id: "c".into(),
+                    value: None,
+                    value_ref: Some(bad_ref.clone()),
+                    error: None,
+                }
+                .into(),
+            );
+            cases.push(
+                ChildToServer::ResultRef {
+                    job_id: "j".into(),
+                    r#ref: bad_ref.clone(),
+                }
+                .into(),
+            );
+            cases.push(
+                ChildToServer::HostCall {
+                    call_id: "c".into(),
+                    job_id: "j".into(),
+                    kind: HostCallKind::Tool,
+                    name: Some("read".into()),
+                    args: None,
+                    args_ref: Some(bad_ref.clone()),
+                }
+                .into(),
+            );
+            cases.push(
+                ChildToServer::Update {
+                    job_id: "j".into(),
+                    seq: 1,
+                    value: None,
+                    value_ref: Some(bad_ref.clone()),
+                }
+                .into(),
+            );
+        }
+
+        // Invalid Batch ParsedEntryMeta safe-integer bounds.
+        for (line_offset, line_bytes, line_delta) in [
+            (OVER_SAFE, 1, 0),
+            (1, OVER_SAFE, 0),
+            (1, 1, OVER_SAFE as i64),
+            (1, 1, -(OVER_SAFE as i64)),
+        ] {
+            cases.push(
+                ChildToServer::Batch {
+                    job_id: "j".into(),
+                    done: false,
+                    entries: vec![crate::protocol::ParsedEntryMeta {
+                        id: "e".into(),
+                        parent_id: None,
+                        line_offset,
+                        line_bytes,
+                        line_delta,
+                        entry: None,
+                    }],
+                }
+                .into(),
+            );
+        }
+
+        // Invalid TraceDetail reserved keys and non-primitive values.
+        for reserved in crate::protocol::TRACE_RESERVED_KEYS {
+            let mut map = serde_json::Map::new();
+            map.insert(reserved.to_owned(), Value::String("x".into()));
+            cases.push(
+                ChildToServer::Trace {
+                    at_ms: 1,
+                    event: "e".into(),
+                    detail: Some(map),
+                }
+                .into(),
+            );
+        }
+        for bad_val in [Value::Null, json!([1]), json!({"nested": true})] {
+            let mut map = serde_json::Map::new();
+            map.insert("ok".to_owned(), bad_val);
+            cases.push(
+                ChildToServer::Trace {
+                    at_ms: 1,
+                    event: "e".into(),
+                    detail: Some(map),
+                }
+                .into(),
+            );
+        }
+
+        for msg in &cases {
+            let value = serde_json::to_value(msg).expect("serializes to Value");
+            let guard_ok = is_tool_child_message(&value);
+            let encoded = encode_frame(msg);
+            assert_eq!(
+                encoded.is_ok(),
+                guard_ok,
+                "parity mismatch for message: {value}"
+            );
+            if !guard_ok {
+                assert_eq!(
+                    codec_error(encoded),
+                    Some(ToolChildCodecErrorCode::ToolChildEncodeInvalid)
+                );
+            }
+        }
+
+        // Oversized + invalid preserves ToolChildFrameTooLarge precedence.
+        let mut bad_detail = serde_json::Map::new();
+        bad_detail.insert("result".to_owned(), Value::String("nope".into()));
+        let oversized_invalid: ToolChildMessage = ChildToServer::Trace {
+            at_ms: 1,
+            event: "e".repeat(TOOL_CHILD_LIMITS.frame_bytes),
+            detail: Some(bad_detail),
+        }
+        .into();
+        assert_eq!(
+            codec_error(encode_frame(&oversized_invalid)),
+            Some(ToolChildCodecErrorCode::ToolChildFrameTooLarge)
+        );
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn bench_codec_throughput() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let make_1kb_frame = |idx: usize| -> Vec<u8> {
+            let payload_len = 1024 - 64;
+            let msg: ToolChildMessage = ChildToServer::Result {
+                job_id: format!("j-{idx:05}"),
+                value: Value::String("x".repeat(payload_len)),
+            }
+            .into();
+            encode_frame(&msg).expect("1kb frame encodes")
+        };
+
+        let make_burst = |count: usize| -> Vec<u8> {
+            let mut stream = Vec::with_capacity(count * 1024);
+            for i in 0..count {
+                stream.extend_from_slice(&make_1kb_frame(i));
+            }
+            stream
+        };
+
+        let run_decode = |label: &str, count: usize, iters: usize| {
+            let stream = make_burst(count);
+            // Warmup
+            {
+                let mut dec = FrameDecoder::new();
+                let msgs = dec.push(black_box(&stream)).expect("decode warmup");
+                assert_eq!(msgs.len(), count);
+                black_box(msgs);
+            }
+            let start = Instant::now();
+            for _ in 0..iters {
+                let mut dec = FrameDecoder::new();
+                let msgs = dec.push(black_box(&stream)).expect("decode bench");
+                assert_eq!(msgs.len(), count);
+                black_box(msgs);
+            }
+            let avg_us = start.elapsed().as_secs_f64() * 1_000_000.0 / (iters as f64);
+            println!(
+                "BENCH {label}: stream_bytes={} frames={count} iters={iters} avg={avg_us:.2}us ({:.3}ms)",
+                stream.len(),
+                avg_us / 1000.0
+            );
+        };
+
+        let run_encode = |label: &str, payload_bytes: usize, iters: usize| {
+            let msg: ToolChildMessage = ChildToServer::Result {
+                job_id: "j-bench".into(),
+                value: Value::String("a".repeat(payload_bytes)),
+            }
+            .into();
+            // Warmup
+            let warm = encode_frame(black_box(&msg)).expect("encode warmup");
+            let frame_len = warm.len();
+            black_box(warm);
+
+            let start = Instant::now();
+            for _ in 0..iters {
+                let out = encode_frame(black_box(&msg)).expect("encode bench");
+                black_box(out);
+            }
+            let avg_us = start.elapsed().as_secs_f64() * 1_000_000.0 / (iters as f64);
+            println!(
+                "BENCH {label}: frame_bytes={frame_len} iters={iters} avg={avg_us:.2}us ({:.3}ms)",
+                avg_us / 1000.0
+            );
+        };
+
+        run_decode("decode_100kb_burst", 100, 50);
+        run_decode("decode_1mb_burst", 1_000, 10);
+        run_decode("decode_10mb_burst", 10_000, 3);
+        run_encode("encode_10kb", 10 * 1024, 500);
+        run_encode("encode_10mb", 10 * 1024 * 1024, 10);
     }
 }

@@ -4,8 +4,9 @@
 use serde_json::{Map, Value};
 
 use crate::protocol::{
-    HOST_CALL_KINDS, LAUNCH_APIS, LAUNCH_CONTAINMENTS, LAUNCH_LIFETIMES, LAUNCH_ORIGINS,
-    REF_NACK_REASONS, TRACE_RESERVED_KEYS,
+    ChildToServer, HOST_CALL_KINDS, LAUNCH_APIS, LAUNCH_CONTAINMENTS, LAUNCH_LIFETIMES,
+    LAUNCH_ORIGINS, ParsedEntryMeta, PayloadRef, REF_NACK_REASONS, RefControl, ServerToChild,
+    TRACE_RESERVED_KEYS, ToolChildMessage, TraceDetail,
 };
 
 #[derive(Clone, Copy)]
@@ -234,7 +235,8 @@ pub fn tool_child_message_types() -> Vec<&'static str> {
     SHAPES.iter().map(|(name, _)| *name).collect()
 }
 
-const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+const MAX_SAFE_INTEGER_U64: u64 = 9_007_199_254_740_991;
+const MAX_SAFE_INTEGER: f64 = MAX_SAFE_INTEGER_U64 as f64;
 
 /// `Number.isSafeInteger`, over a JSON number (an integral float such as `3.0` counts, as it does in JS).
 fn safe_integer(value: &Value) -> Option<i64> {
@@ -307,14 +309,80 @@ fn is_entry_meta(value: &Value) -> bool {
             .is_some_and(|delta| safe_integer(delta).is_some())
 }
 
-fn is_trace_detail(value: &Value) -> bool {
-    let Some(record) = as_record(value) else {
-        return false;
-    };
+fn is_trace_detail_map(record: &TraceDetail) -> bool {
     record.iter().all(|(key, item)| {
         !TRACE_RESERVED_KEYS.contains(&key.as_str())
             && (item.is_string() || item.is_number() || item.is_boolean())
     })
+}
+
+fn is_trace_detail(value: &Value) -> bool {
+    as_record(value).is_some_and(is_trace_detail_map)
+}
+
+fn is_payload_ref_typed(payload_ref: &PayloadRef) -> bool {
+    is_ref_id_str(&payload_ref.ref_id)
+        && payload_ref.generation <= MAX_SAFE_INTEGER_U64
+        && payload_ref.bytes <= MAX_SAFE_INTEGER_U64
+        && is_sha256(&payload_ref.sha256)
+}
+
+fn is_entry_meta_typed(entry: &ParsedEntryMeta) -> bool {
+    entry.line_offset <= MAX_SAFE_INTEGER_U64
+        && entry.line_bytes <= MAX_SAFE_INTEGER_U64
+        && entry.line_delta.unsigned_abs() <= MAX_SAFE_INTEGER_U64
+}
+
+// PERF-DIVERGENCE(senpi tool-child codec.ts / protocol-guard.ts): upstream reparses the serialized
+// JSON into a dynamic Value and runs `is_tool_child_message` on every `encode_frame`; because
+// `ToolChildMessage` is already strongly typed with fixed serde tags and camelCase fields, checking
+// the remaining value-level invariants (PayloadRef, ParsedEntryMeta safe-integer bounds,
+// TraceDetail) directly on `&ToolChildMessage` enforces the exact same predicate with zero reparse.
+pub fn is_valid_tool_child_message(message: &ToolChildMessage) -> bool {
+    match message {
+        ToolChildMessage::Server(server) => match server {
+            ServerToChild::Job { args_ref, .. } => {
+                args_ref.as_ref().is_none_or(is_payload_ref_typed)
+            }
+            ServerToChild::HostReply { value_ref, .. } => {
+                value_ref.as_ref().is_none_or(is_payload_ref_typed)
+            }
+            ServerToChild::HelloAck { .. }
+            | ServerToChild::Cancel { .. }
+            | ServerToChild::HostCallRefused { .. }
+            | ServerToChild::LaunchAck { .. }
+            | ServerToChild::WakeAck { .. }
+            | ServerToChild::SlotQuery { .. }
+            | ServerToChild::Ping { .. }
+            | ServerToChild::UpdateAck { .. }
+            | ServerToChild::Shutdown => true,
+        },
+        ToolChildMessage::Child(child) => match child {
+            ChildToServer::ResultRef { r#ref, .. } => is_payload_ref_typed(r#ref),
+            ChildToServer::HostCall { args_ref, .. } => {
+                args_ref.as_ref().is_none_or(is_payload_ref_typed)
+            }
+            ChildToServer::Batch { entries, .. } => entries.iter().all(is_entry_meta_typed),
+            ChildToServer::Update { value_ref, .. } => {
+                value_ref.as_ref().is_none_or(is_payload_ref_typed)
+            }
+            ChildToServer::Trace { detail, .. } => detail.as_ref().is_none_or(is_trace_detail_map),
+            ChildToServer::Hello { .. }
+            | ChildToServer::Heartbeat { .. }
+            | ChildToServer::Pong { .. }
+            | ChildToServer::CancelAck { .. }
+            | ChildToServer::Result { .. }
+            | ChildToServer::JobError { .. }
+            | ChildToServer::JobRefused { .. }
+            | ChildToServer::Launch { .. }
+            | ChildToServer::LaunchProof { .. }
+            | ChildToServer::LaunchDone { .. }
+            | ChildToServer::CommandStarted { .. }
+            | ChildToServer::SlotState { .. }
+            | ChildToServer::Wake { .. } => true,
+        },
+        ToolChildMessage::Ref(RefControl::RefAck { .. } | RefControl::RefNack { .. }) => true,
+    }
 }
 
 fn matches(kind: FieldKind, value: &Value) -> bool {
