@@ -351,7 +351,11 @@ fn repair_managed_sentinel_slots(provider_id: &str, credential: &Value) -> Optio
 // has no Windows ACL handling; mhc creates auth.json with a protected owner-only DACL on Windows,
 // and only a drive without file permissions keeps the file open to others, with a warning.
 pub fn write_auth_file(path: &str, content: &str) -> Result<(), String> {
-    replace_auth_file(Path::new(path), content.as_bytes()).map_err(|error| error.to_string())
+    let result =
+        replace_auth_file(Path::new(path), content.as_bytes()).map_err(|error| error.to_string());
+    let normalized = normalize_path(path, &crate::paths::PathInputOptions::default());
+    invalidate_stored_credential_cache(&normalized);
+    result
 }
 
 #[cfg(not(windows))]
@@ -405,14 +409,29 @@ fn set_mode(path: &str, mode: u32) -> Result<(), String> {
 /// The document at `path`, or `None` when there is no file. Every other failure is an error: a store
 /// taken for a missing one would be replaced by the next write, with every credential in it.
 fn read_auth_file(path: &str) -> Result<Option<String>, AuthStoreLoadError> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    read_auth_file_with_stamp(path).map(|opt| opt.map(|(text, _)| text))
+}
+
+/// Reads `path` through a single open file descriptor and captures its `fstat`-backed [`FileStamp`]
+/// so any cache entry populated from the bytes matches the exact inode that was read.
+fn read_auth_file_with_stamp(
+    path: &str,
+) -> Result<Option<(String, Option<FileStamp>)>, AuthStoreLoadError> {
+    use std::io::Read;
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(AuthStoreLoadError::unreadable(error)),
     };
-    decode_text(&bytes)
-        .map(Some)
-        .map_err(AuthStoreLoadError::unreadable)
+    let stamp = file
+        .metadata()
+        .ok()
+        .and_then(|meta| FileStamp::from_metadata(&meta));
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(AuthStoreLoadError::unreadable)?;
+    let text = decode_text(&bytes).map_err(AuthStoreLoadError::unreadable)?;
+    Ok(Some((text, stamp)))
 }
 
 pub struct FileAuthStorageBackend {
@@ -475,10 +494,12 @@ impl FileAuthStorageBackend {
         let current = read_auth_file(&self.auth_path).map_err(|error| error.message())?;
         let (result, next) = action(current.as_deref())?;
         guard.assert_held()?;
-        if let Some(next) = next
-            && !guard.broker_write(&next)?
-        {
-            write_auth_file(&self.auth_path, &next)?;
+        if let Some(next) = next {
+            if !guard.broker_write(&next)? {
+                write_auth_file(&self.auth_path, &next)?;
+            } else {
+                invalidate_stored_credential_cache(&self.auth_path);
+            }
         }
         stored()?;
         Ok(result)
@@ -501,6 +522,8 @@ impl FileAuthStorageBackend {
             tokio::task::spawn_blocking(move || {
                 if !guard.broker_write(&next)? {
                     write_auth_file(&path, &next)?;
+                } else {
+                    invalidate_stored_credential_cache(&path);
                 }
                 Ok::<(), String>(())
             })
@@ -557,15 +580,232 @@ impl InMemoryAuthStorageBackend {
     }
 }
 
+const AUTH_FILE_CACHE_MAX_ENTRIES: usize = 32;
+
+/// Stat-based identity of an `auth.json` file used to validate cached parses across processes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_secs: i64,
+    #[cfg(unix)]
+    ctime_nanos: u32,
+    #[cfg(not(unix))]
+    created_secs: Option<i64>,
+    #[cfg(not(unix))]
+    created_nanos: u32,
+}
+
+#[cfg(not(unix))]
+fn system_time_parts(time: std::time::SystemTime) -> (i64, u32) {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => (
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+            duration.subsec_nanos(),
+        ),
+        Err(error) => {
+            let duration = error.duration();
+            let secs = i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
+            (-secs, duration.subsec_nanos())
+        }
+    }
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                len: meta.len(),
+                mtime_secs: meta.mtime(),
+                mtime_nanos: u32::try_from(meta.mtime_nsec()).unwrap_or(0),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime_secs: meta.ctime(),
+                ctime_nanos: u32::try_from(meta.ctime_nsec()).unwrap_or(0),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let modified = meta.modified().ok()?;
+            let (mtime_secs, mtime_nanos) = system_time_parts(modified);
+            let (created_secs, created_nanos) = match meta.created().ok().map(system_time_parts) {
+                Some((secs, nanos)) => (Some(secs), nanos),
+                None => (None, 0),
+            };
+            Some(Self {
+                len: meta.len(),
+                mtime_secs,
+                mtime_nanos,
+                created_secs,
+                created_nanos,
+            })
+        }
+    }
+
+    /// Coarse 1-second filesystems (zero sub-second timestamps) cannot distinguish a same-second,
+    /// same-size in-place edit via `stat` alone; bypass the cache during that second so external
+    /// in-place writes are still visible immediately.
+    fn is_coarse_same_second(&self) -> bool {
+        #[cfg(unix)]
+        let coarse = self.mtime_nanos == 0 && self.ctime_nanos == 0;
+        #[cfg(not(unix))]
+        let coarse = self.mtime_nanos == 0;
+        if !coarse {
+            return false;
+        }
+        let now_secs = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+            Err(_) => return true,
+        };
+        now_secs.saturating_sub(self.mtime_secs) <= 1
+    }
+}
+
+struct CachedAuthDocument {
+    stamp: FileStamp,
+    data: Arc<AuthStorageData>,
+    last_used: std::sync::atomic::AtomicU64,
+}
+
+static AUTH_FILE_CACHE: std::sync::LazyLock<
+    std::sync::RwLock<HashMap<String, CachedAuthDocument>>,
+> = std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
+
+static AUTH_FILE_CACHE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(test)]
+static AUTH_FILE_PARSE_COUNTS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, usize>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn next_cache_tick() -> u64 {
+    AUTH_FILE_CACHE_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn invalidate_stored_credential_cache(normalized_path: &str) {
+    let present = AUTH_FILE_CACHE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(normalized_path);
+    if !present {
+        return;
+    }
+    AUTH_FILE_CACHE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(normalized_path);
+}
+
+fn update_stored_credential_cache(
+    normalized_path: &str,
+    stamp: FileStamp,
+    data: Arc<AuthStorageData>,
+) {
+    if stamp.is_coarse_same_second() {
+        invalidate_stored_credential_cache(normalized_path);
+        return;
+    }
+    let mut cache = AUTH_FILE_CACHE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !cache.contains_key(normalized_path)
+        && cache.len() >= AUTH_FILE_CACHE_MAX_ENTRIES
+        && let Some(oldest_key) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used.load(std::sync::atomic::Ordering::Relaxed))
+            .map(|(key, _)| key.clone())
+    {
+        cache.remove(&oldest_key);
+    }
+    cache.insert(
+        normalized_path.to_owned(),
+        CachedAuthDocument {
+            stamp,
+            data,
+            last_used: std::sync::atomic::AtomicU64::new(next_cache_tick()),
+        },
+    );
+}
+
+/// One-off synchronous read of a stored credential against an already-normalized `auth.json` path,
+/// without resolving configured key values.
+// PERF-DIVERGENCE(senpi packages/coding-agent/src/core/auth-storage.ts): upstream opens, reads,
+// and JSON-parses `auth.json` on every provider lookup; this port validates a bounded process-wide
+// parsed cache against `std::fs::metadata` (size, mtime, and dev/ino/ctime on Unix), evicting on
+// missing or corrupt files and invalidating on local writes so external rotations remain visible.
+pub(crate) fn read_stored_credential_normalized(
+    provider_id: &str,
+    normalized_path: &str,
+) -> Option<Value> {
+    let meta = match std::fs::metadata(normalized_path) {
+        Ok(meta) => meta,
+        Err(_) => {
+            invalidate_stored_credential_cache(normalized_path);
+            return None;
+        }
+    };
+    if let Some(stamp) = FileStamp::from_metadata(&meta)
+        && !stamp.is_coarse_same_second()
+    {
+        let hit = {
+            let cache = AUTH_FILE_CACHE
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache
+                .get(normalized_path)
+                .filter(|entry| entry.stamp == stamp)
+                .map(|entry| {
+                    entry
+                        .last_used
+                        .store(next_cache_tick(), std::sync::atomic::Ordering::Relaxed);
+                    Arc::clone(&entry.data)
+                })
+        };
+        if let Some(data) = hit {
+            return read_by_provider_id(&data, provider_id);
+        }
+    }
+
+    let (content, fd_stamp) = match read_auth_file_with_stamp(normalized_path) {
+        Ok(Some(loaded)) => loaded,
+        Ok(None) | Err(_) => {
+            invalidate_stored_credential_cache(normalized_path);
+            return None;
+        }
+    };
+    #[cfg(test)]
+    {
+        let mut counts = AUTH_FILE_PARSE_COUNTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *counts.entry(normalized_path.to_owned()).or_insert(0) += 1;
+    }
+    let data = match crate::auth_store_load_error::parse_auth_document(&content) {
+        Ok(data) => Arc::new(data),
+        Err(_) => {
+            invalidate_stored_credential_cache(normalized_path);
+            return None;
+        }
+    };
+    if let Some(stamp) = fd_stamp {
+        update_stored_credential_cache(normalized_path, stamp, Arc::clone(&data));
+    } else {
+        invalidate_stored_credential_cache(normalized_path);
+    }
+    read_by_provider_id(&data, provider_id)
+}
+
 /// One-off synchronous read of a stored credential, without resolving configured key values.
 pub fn read_stored_credential(provider_id: &str, auth_path: &str) -> Option<Value> {
-    let content = read_auth_file(&normalize_path(
-        auth_path,
-        &crate::paths::PathInputOptions::default(),
-    ))
-    .ok()??;
-    let data = crate::auth_store_load_error::parse_auth_document(&content).ok()?;
-    read_by_provider_id(&data, provider_id)
+    let normalized = normalize_path(auth_path, &crate::paths::PathInputOptions::default());
+    read_stored_credential_normalized(provider_id, &normalized)
 }
 
 /// Reads a record keyed by provider id, preferring the canonical key over legacy spellings.
@@ -1150,14 +1390,19 @@ impl AuthStorage {
                         }
                     };
                     backend.ensure_file_exists()?;
-                    let loaded = read_auth_file(&backend.auth_path).and_then(|current| {
-                        let current = current.unwrap_or_else(|| "{}".to_owned());
-                        crate::auth_store_load_error::parse_auth_document(&current)
-                            .map(|doc| (current, doc))
-                    });
-                    let (current, doc) = match loaded {
+                    let loaded =
+                        read_auth_file_with_stamp(&backend.auth_path).and_then(|current| {
+                            let (current, stamp) = match current {
+                                Some((text, stamp)) => (text, stamp),
+                                None => ("{}".to_owned(), None),
+                            };
+                            crate::auth_store_load_error::parse_auth_document(&current)
+                                .map(|doc| (current, stamp, doc))
+                        });
+                    let (current, file_stamp, doc) = match loaded {
                         Ok(loaded) => loaded,
                         Err(load_err) => {
+                            invalidate_stored_credential_cache(&backend.auth_path);
                             let msg = load_err.message();
                             parse_load_error = Some(load_err);
                             return Err(msg);
@@ -1181,7 +1426,18 @@ impl AuthStorage {
                         let next = serialize_auth_data(&data);
                         if !guard.broker_write(&next)? {
                             write_auth_file(&backend.auth_path, &next)?;
+                        } else {
+                            invalidate_stored_credential_cache(&backend.auth_path);
                         }
+                    } else if let Some(stamp) = file_stamp {
+                        // PERF-DIVERGENCE(senpi packages/coding-agent/src/core/auth-storage.ts):
+                        // seed the stat-validated read cache from the initial locked load so the
+                        // startup availability refresh does not re-open and re-parse auth.json.
+                        update_stored_credential_cache(
+                            &backend.auth_path,
+                            stamp,
+                            Arc::new(data.clone()),
+                        );
                     }
                     Ok((data, repaired, migrated))
                 };
@@ -2803,5 +3059,269 @@ mod tests {
             .with_lock(|_| Ok(((), None)))
             .expect("open");
         assert_eq!(dacl_summary(Path::new(&path)), (1, true));
+    }
+
+    fn parse_count_for(path: &str) -> usize {
+        let normalized = normalize_path(path, &crate::paths::PathInputOptions::default());
+        AUTH_FILE_PARSE_COUNTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&normalized)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn stat_validated_cache_avoids_reparsing_300_entry_auth_json() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json").to_string_lossy().into_owned();
+        let mut data = AuthStorageData::new();
+        for idx in 0..300 {
+            data.insert(
+                format!("provider-{idx:03}"),
+                api_key(&format!("secret-key-{idx:03}")),
+            );
+        }
+        write_auth_file(&path, &serialize_auth_data(&data)).expect("write 300-entry auth.json");
+
+        let before = parse_count_for(&path);
+        for round in 0..3 {
+            for idx in 0..300 {
+                let provider = format!("provider-{idx:03}");
+                let expected = format!("secret-key-{idx:03}");
+                let cred = read_stored_credential(&provider, &path).expect("credential");
+                assert_eq!(
+                    credential_key(&cred),
+                    Some(expected.as_str()),
+                    "round {round} provider {provider}"
+                );
+            }
+        }
+        let after = parse_count_for(&path);
+        assert_eq!(
+            after - before,
+            1,
+            "900 repeated lookups across 300 providers must parse auth.json exactly once"
+        );
+    }
+
+    #[test]
+    fn stat_validated_cache_sees_external_atomic_rename_immediately() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json");
+        let path_str = path.to_string_lossy().into_owned();
+        let tmp_next = tmp.path().join("auth.json.next");
+
+        std::fs::write(
+            &path,
+            r#"{"anthropic":{"type":"api_key","key":"token-01"}}"#,
+        )
+        .expect("seed");
+        assert_eq!(
+            credential_key(&read_stored_credential("anthropic", &path_str).expect("v1")),
+            Some("token-01")
+        );
+
+        // External process rotates with exact same byte length via atomic rename.
+        std::fs::write(
+            &tmp_next,
+            r#"{"anthropic":{"type":"api_key","key":"token-02"}}"#,
+        )
+        .expect("write staged");
+        std::fs::rename(&tmp_next, &path).expect("atomic rename");
+
+        assert_eq!(
+            credential_key(&read_stored_credential("anthropic", &path_str).expect("v2")),
+            Some("token-02")
+        );
+    }
+
+    #[test]
+    fn stat_validated_cache_sees_external_in_place_write_immediately() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json");
+        let path_str = path.to_string_lossy().into_owned();
+
+        std::fs::write(&path, r#"{"openai":{"type":"api_key","key":"old-key-1"}}"#).expect("seed");
+        assert_eq!(
+            credential_key(&read_stored_credential("openai", &path_str).expect("v1")),
+            Some("old-key-1")
+        );
+
+        // Different-length in-place overwrite.
+        std::fs::write(
+            &path,
+            r#"{"openai":{"type":"api_key","key":"rotated-longer-key"}}"#,
+        )
+        .expect("in-place write different length");
+        assert_eq!(
+            credential_key(&read_stored_credential("openai", &path_str).expect("v2")),
+            Some("rotated-longer-key")
+        );
+
+        // Same-length in-place overwrite.
+        std::fs::write(
+            &path,
+            r#"{"openai":{"type":"api_key","key":"rotated-second-key"}}"#,
+        )
+        .expect("in-place write same length");
+        assert_eq!(
+            credential_key(&read_stored_credential("openai", &path_str).expect("v3")),
+            Some("rotated-second-key")
+        );
+    }
+
+    #[test]
+    fn stat_validated_cache_evicts_on_file_deletion_without_stale_leak() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json");
+        let path_str = path.to_string_lossy().into_owned();
+
+        std::fs::write(&path, r#"{"anthropic":{"type":"api_key","key":"live"}}"#).expect("seed");
+        assert_eq!(
+            credential_key(&read_stored_credential("anthropic", &path_str).expect("live")),
+            Some("live")
+        );
+
+        std::fs::remove_file(&path).expect("delete auth.json");
+        assert!(
+            read_stored_credential("anthropic", &path_str).is_none(),
+            "deleted auth.json must not serve stale cached credentials"
+        );
+    }
+
+    #[test]
+    fn stat_validated_cache_evicts_on_corrupt_json_without_stale_fallback() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json");
+        let path_str = path.to_string_lossy().into_owned();
+
+        std::fs::write(&path, r#"{"anthropic":{"type":"api_key","key":"valid"}}"#).expect("seed");
+        assert_eq!(
+            credential_key(&read_stored_credential("anthropic", &path_str).expect("valid")),
+            Some("valid")
+        );
+
+        std::fs::write(&path, "{not valid json").expect("corrupt auth.json");
+        assert!(
+            read_stored_credential("anthropic", &path_str).is_none(),
+            "corrupt auth.json must evict cache and never return stale credentials"
+        );
+    }
+
+    #[test]
+    fn stat_validated_cache_preserves_legacy_provider_id_alias_lookup() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json").to_string_lossy().into_owned();
+
+        // Store under legacy key `openai-codex` and read via canonical `chatgpt-subscription`.
+        write_auth_file(
+            &path,
+            r#"{"openai-codex":{"type":"api_key","key":"legacy-codex-key"}}"#,
+        )
+        .expect("write legacy");
+        let before = parse_count_for(&path);
+        let via_canonical =
+            read_stored_credential("chatgpt-subscription", &path).expect("canonical lookup");
+        let via_legacy = read_stored_credential("openai-codex", &path).expect("legacy lookup");
+        assert_eq!(credential_key(&via_canonical), Some("legacy-codex-key"));
+        assert_eq!(credential_key(&via_legacy), Some("legacy-codex-key"));
+        assert_eq!(parse_count_for(&path) - before, 1);
+    }
+
+    #[test]
+    fn stat_validated_cache_is_invalidated_by_auth_storage_mutations() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json").to_string_lossy().into_owned();
+        let storage = AuthStorage::create(&path);
+        storage
+            .set("anthropic", Some(api_key("v1")))
+            .expect("set v1");
+        assert_eq!(
+            credential_key(&read_stored_credential("anthropic", &path).expect("v1")),
+            Some("v1")
+        );
+        storage
+            .set("anthropic", Some(api_key("v2")))
+            .expect("set v2");
+        assert_eq!(
+            credential_key(&read_stored_credential("anthropic", &path).expect("v2")),
+            Some("v2")
+        );
+        storage.delete("anthropic").expect("delete");
+        assert!(read_stored_credential("anthropic", &path).is_none());
+    }
+
+    #[test]
+    fn stat_validated_cache_handles_concurrent_multithread_reads_and_writes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json").to_string_lossy().into_owned();
+        write_auth_file(&path, r#"{"anthropic":{"type":"api_key","key":"k0"}}"#).expect("seed");
+
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let mut handles = Vec::new();
+
+        // 1 writer thread doing 40 atomic rotations via write_auth_file.
+        {
+            let path = path.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for i in 1..=40 {
+                    let body = format!(r#"{{"anthropic":{{"type":"api_key","key":"k{i}"}}}}"#);
+                    write_auth_file(&path, &body).expect("concurrent write");
+                }
+            }));
+        }
+
+        // 4 reader threads hammering read_stored_credential concurrently.
+        for _ in 0..4 {
+            let path = path.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..100 {
+                    if let Some(cred) = read_stored_credential("anthropic", &path) {
+                        let key = credential_key(&cred).expect("key");
+                        assert!(key.starts_with('k'), "unexpected key {key}");
+                    }
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().expect("thread join");
+        }
+        assert_eq!(
+            credential_key(&read_stored_credential("anthropic", &path).expect("final")),
+            Some("k40")
+        );
+    }
+
+    #[test]
+    fn stat_validated_cache_enforces_max_entries_bound() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for idx in 0..(AUTH_FILE_CACHE_MAX_ENTRIES + 8) {
+            let path = tmp
+                .path()
+                .join(format!("auth-{idx}.json"))
+                .to_string_lossy()
+                .into_owned();
+            write_auth_file(
+                &path,
+                &format!(r#"{{"anthropic":{{"type":"api_key","key":"k{idx}"}}}}"#),
+            )
+            .expect("write");
+            let cred = read_stored_credential("anthropic", &path).expect("read");
+            assert_eq!(credential_key(&cred), Some(format!("k{idx}").as_str()));
+        }
+        let len = AUTH_FILE_CACHE
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        assert!(
+            len <= AUTH_FILE_CACHE_MAX_ENTRIES,
+            "cache size {len} exceeded bound {AUTH_FILE_CACHE_MAX_ENTRIES}"
+        );
     }
 }
