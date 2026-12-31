@@ -261,6 +261,28 @@ fn open_handle_no_access(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
+/// Open `dir` so that neither it nor a parent can be renamed or deleted while the handle lives.
+/// Windows has no `openat` in std, so the operations that follow use the verified path, and this
+/// handle keeps that path naming the verified directory. Listing access is requested because share
+/// modes are not enforced for a handle opened without data access.
+#[cfg(windows)]
+fn open_dir_fd_sync(dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_dir_fd_sync(_dir: &Path) -> std::io::Result<std::fs::File> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(unix)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileObject(u64, u64);
@@ -882,14 +904,8 @@ fn open_verified_parent(
     leaf: &OsStr,
     ctx: &IdentityContext,
 ) -> Result<(std::fs::File, PathBuf), MachineOpError> {
-    #[cfg(unix)]
     let parent_file =
         open_dir_fd_sync(parent).map_err(|err| io_or_denied(err, "open", parent, ctx))?;
-    #[cfg(windows)]
-    let parent_file =
-        open_handle_no_access(parent).map_err(|err| io_or_denied(err, "open", parent, ctx))?;
-    #[cfg(not(any(unix, windows)))]
-    let parent_file: std::fs::File = return Err(refused_reason(parent, "unsupported platform"));
 
     let parent_info = parent_file
         .metadata()
@@ -973,14 +989,15 @@ fn create_in_verified_parent(
 
     #[cfg(windows)]
     {
-        let _ = parent_file;
         let target = parent_real.join(leaf);
         let mut opts = std::fs::OpenOptions::new();
         opts.read(options.read)
             .write(options.write)
             .append(options.append)
             .create_new(true);
-        match opts.open(&target) {
+        let created = opts.open(&target);
+        drop(parent_file);
+        match created {
             Ok(file) => Ok(file),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 Err(CreateAttemptError::AlreadyExists)
@@ -1442,11 +1459,7 @@ pub(crate) async fn read_tool_dir_entries_ms(
     let ctx = IdentityContext::capture()?;
     let path_owned = path.to_path_buf();
     run_blocking_bounded(path, signal, deadline_ms, move || {
-        #[cfg(unix)]
         let dir_file = open_dir_fd_sync(&path_owned)
-            .map_err(|err| io_or_denied(err, "scandir", &path_owned, &ctx))?;
-        #[cfg(not(unix))]
-        let dir_file = open_for_stat_sync(&path_owned)
             .map_err(|err| io_or_denied(err, "scandir", &path_owned, &ctx))?;
 
         let info = dir_file
@@ -1553,13 +1566,8 @@ pub async fn create_tool_dir_all_ms(
 fn create_tool_dir_all_sync(dir: &Path, ctx: &IdentityContext) -> Result<(), MachineOpError> {
     let mut missing = Vec::new();
     let mut cursor = dir;
-    #[allow(unused_mut)]
     let mut cur_fd = loop {
-        #[cfg(unix)]
-        let res = open_dir_fd_sync(cursor);
-        #[cfg(not(unix))]
-        let res = open_for_stat_sync(cursor);
-        match res {
+        match open_dir_fd_sync(cursor) {
             Ok(fd) => break fd,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let (Some(name), Some(parent)) = (cursor.file_name(), cursor.parent()) else {
@@ -1583,7 +1591,7 @@ fn create_tool_dir_all_sync(dir: &Path, ctx: &IdentityContext) -> Result<(), Mac
         snap.check_path_and_object(&next_real, None)?;
 
         #[cfg(unix)]
-        {
+        let next_fd = {
             use nix::fcntl::OFlag;
             use nix::sys::stat::{Mode, mkdirat};
             use std::os::fd::AsRawFd;
@@ -1602,7 +1610,7 @@ fn create_tool_dir_all_sync(dir: &Path, ctx: &IdentityContext) -> Result<(), Mac
                     ));
                 }
             }
-            let next_fd = openat_file(
+            openat_file(
                 Some(cur_fd.as_raw_fd()),
                 Path::new(&comp),
                 OFlag::O_RDONLY
@@ -1612,16 +1620,11 @@ fn create_tool_dir_all_sync(dir: &Path, ctx: &IdentityContext) -> Result<(), Mac
                     | OFlag::O_NONBLOCK,
                 Mode::empty(),
             )
-            .map_err(|err| MachineOpError::from_io(&err, Some("mkdir"), Some(&next_real)))?;
-            let next_info = next_fd
-                .metadata()
-                .map_err(|err| MachineOpError::from_io(&err, Some("fstat"), Some(&next_real)))?;
-            cur_real = verify_opened_descriptor(&next_fd, &next_info, &next_real, ctx, None)?;
-            cur_fd = next_fd;
-        }
+            .map_err(|err| MachineOpError::from_io(&err, Some("mkdir"), Some(&next_real)))?
+        };
 
         #[cfg(not(unix))]
-        {
+        let next_fd = {
             match std::fs::create_dir(&next_real) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -1633,8 +1636,16 @@ fn create_tool_dir_all_sync(dir: &Path, ctx: &IdentityContext) -> Result<(), Mac
                     ));
                 }
             }
-            cur_real = next_real;
-        }
+            open_dir_fd_sync(&next_real)
+                .map_err(|err| MachineOpError::from_io(&err, Some("mkdir"), Some(&next_real)))?
+        };
+
+        let next_info = next_fd
+            .metadata()
+            .map_err(|err| MachineOpError::from_io(&err, Some("fstat"), Some(&next_real)))?;
+        cur_real = verify_opened_descriptor(&next_fd, &next_info, &next_real, ctx, None)?;
+        // The parent is released only once the verified child is held.
+        drop(std::mem::replace(&mut cur_fd, next_fd));
     }
     Ok(())
 }
@@ -1714,11 +1725,12 @@ fn remove_tool_file_sync(path: &Path, ctx: &IdentityContext) -> Result<(), Machi
 
     #[cfg(not(unix))]
     {
-        drop(parent_file);
         let target = parent_real.join(leaf);
         verify_path_not_protected_non_unix(&target, leaf, path, ctx)?;
-        std::fs::remove_file(&target)
-            .map_err(|err| MachineOpError::from_io(&err, Some("unlink"), Some(path)))
+        let removed = std::fs::remove_file(&target)
+            .map_err(|err| MachineOpError::from_io(&err, Some("unlink"), Some(path)));
+        drop(parent_file);
+        removed
     }
 }
 
@@ -1792,19 +1804,41 @@ fn rename_tool_file_sync(
 
     #[cfg(not(unix))]
     {
-        drop((from_parent_file, to_parent_file));
         let from_target = from_parent_real.join(from_leaf);
         let to_target = to_parent_real.join(to_leaf);
         verify_path_not_protected_non_unix(&from_target, from_leaf, from, ctx)?;
         verify_path_not_protected_non_unix(&to_target, to_leaf, to, ctx)?;
-        std::fs::rename(&from_target, &to_target)
-            .map_err(|err| MachineOpError::from_io(&err, Some("rename"), Some(to)))
+        let renamed = std::fs::rename(&from_target, &to_target)
+            .map_err(|err| MachineOpError::from_io(&err, Some("rename"), Some(to)));
+        drop((from_parent_file, to_parent_file));
+        renamed
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_verified_parent_cannot_be_swapped_while_it_is_held() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(temp.path()).expect("canon");
+        let outer = root.join("outer");
+        let parent = outer.join("inner");
+        std::fs::create_dir_all(&parent).expect("mkdir parent");
+        std::fs::write(parent.join("a.txt"), "a").expect("seed");
+        let ctx = IdentityContext::capture().expect("context");
+
+        let (held, real) =
+            open_verified_parent(&parent, OsStr::new("a.txt"), &ctx).expect("verified parent");
+        std::fs::rename(&parent, outer.join("moved")).expect_err("held directory was renamed");
+        std::fs::rename(&outer, root.join("moved")).expect_err("parent of it was renamed");
+        std::fs::rename(real.join("a.txt"), real.join("b.txt")).expect("rename inside");
+        std::fs::remove_file(real.join("b.txt")).expect("remove inside");
+        drop(held);
+        std::fs::rename(&parent, outer.join("moved")).expect("released directory");
+    }
 
     #[test]
     fn tool_open_options_defaults_and_custom_flags_normalization() {
