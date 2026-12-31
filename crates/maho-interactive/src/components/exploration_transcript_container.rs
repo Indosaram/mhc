@@ -101,18 +101,6 @@ impl ExplorationTranscriptContainer {
         self.display.can_warm()
     }
 
-    pub fn is_deferred_resize_warming(&self) -> bool {
-        self.display.is_deferred_resize_warming()
-    }
-
-    pub fn prepare_deferred_resize(&mut self, width: usize) -> bool {
-        self.display.prepare_deferred_resize(width)
-    }
-
-    pub fn cancel_deferred_resize(&mut self) {
-        self.display.cancel_deferred_resize();
-    }
-
     pub fn publish_all(&mut self) -> bool {
         self.display.publish_all()
     }

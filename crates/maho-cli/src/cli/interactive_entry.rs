@@ -568,8 +568,6 @@ pub async fn run(
         // senpi `applyTerminalTitle` / `setProgress`: written only when the value changes.
         let mut applied_title: Option<String> = None;
         let mut last_size = (terminal.columns(), terminal.rows());
-        let mut regular_displayed_size: Option<(u16, u16)> = None;
-        let mut deferred_resize_ready_width: Option<u16> = None;
         let mut last_rebuild_ms = 0_u64;
         let mut right_click_target: Option<Rc<RefCell<dyn Component>>> = None;
         while !mode.shutdown_requested {
@@ -732,9 +730,6 @@ pub async fn run(
                     screen.replace(mounted.screen);
                     mode.set_mounted_renderer(screen.clone());
                     fullscreen = next_mode == TuiMode::Fullscreen;
-                    regular_displayed_size = None;
-                    deferred_resize_ready_width = None;
-                    mode.cancel_deferred_resize();
                     screen.borrow_mut().base_mut().prepare_start();
                     screen.borrow_mut().before_terminal_start(&mut terminal, mouse_enabled, maho_tui::tui_alt_screen::prefers_button_motion_mouse());
                     screen.borrow_mut().base_mut().after_terminal_start(&mut terminal);
@@ -767,14 +762,10 @@ pub async fn run(
             // time-driven element runs. A long idle transcript is not re-laid-out every frame; a
             // once-per-second rebuild backs up any change that reached the mode without a signal.
             let size = (terminal.columns(), terminal.rows());
-            let mut resized = size != last_size;
+            let resized = size != last_size;
             last_size = size;
             mode.set_terminal_dimensions(size.0, size.1);
-            let mut hold_paint_for_deferred_resize = false;
             if let maho_interactive::tui_renderer::InteractiveTui::Fullscreen(alt) = &*screen.borrow() {
-                regular_displayed_size = None;
-                deferred_resize_ready_width = None;
-                mode.cancel_deferred_resize();
                 let scrolled_up = !alt.is_following_output();
                 let searching = alt.is_search_active();
                 mode.set_transcript_rearm_on_resize_suppressed(scrolled_up || searching);
@@ -786,69 +777,32 @@ pub async fn run(
                 }
             } else {
                 mode.set_transcript_rearm_on_resize_suppressed(true);
-                if mode.is_transcript_hydrating() {
-                    regular_displayed_size = None;
-                    deferred_resize_ready_width = None;
-                    mode.cancel_deferred_resize();
-                } else if let Some(displayed) = regular_displayed_size {
-                    if displayed.0 == size.0 {
-                        let cancelled = mode.is_deferred_resize_warming()
-                            || deferred_resize_ready_width.is_some();
-                        deferred_resize_ready_width = None;
-                        mode.cancel_deferred_resize();
-                        if cancelled && displayed == size {
-                            resized = false;
-                        }
-                    } else if deferred_resize_ready_width == Some(size.0) {
-                        deferred_resize_ready_width = None;
-                        resized = true;
-                    } else {
-                        deferred_resize_ready_width = None;
-                        hold_paint_for_deferred_resize =
-                            mode.prepare_deferred_resize(usize::from(size.0));
-                    }
-                }
             }
+            let host_requested = host.render.replace(false);
+            let backstop = now.saturating_sub(last_rebuild_ms) >= IDLE_REBUILD_BACKSTOP_MS;
+            let mode_requested = mode.take_frame_rebuild(clock.elapsed().as_secs_f64() * 1000.0);
             let mut content_changed = false;
-            let host_requested = if hold_paint_for_deferred_resize {
-                false
-            } else {
-                host.render.replace(false)
-            };
-            if !hold_paint_for_deferred_resize {
-                let backstop = now.saturating_sub(last_rebuild_ms) >= IDLE_REBUILD_BACKSTOP_MS;
-                let mode_requested = mode.take_frame_rebuild(clock.elapsed().as_secs_f64() * 1000.0);
-                if had_input || resized || host_requested || mode_requested || backstop {
-                    if resized || host_requested || mode_requested || backstop {
-                        mode.clear_cached_document_reuse();
-                    }
-                    last_rebuild_ms = now;
-                    let width = usize::from(terminal.columns());
-                    let cached_dock = if had_input && !resized && !host_requested && !mode_requested && !backstop {
-                        mode.render_dialog_dock_if_cached(width)
-                    } else {
-                        None
-                    };
-                    if let Some((doc_len, dock)) = cached_dock {
-                        if fullscreen && document_lines.borrow().len() == doc_len {
-                            if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
-                        } else if !fullscreen && rendered.borrow().0.len() >= doc_len {
-                            let mut rendered = rendered.borrow_mut();
-                            if rendered.0[doc_len..] != dock[..] {
-                                rendered.0.truncate(doc_len);
-                                rendered.0.extend(dock.iter().cloned());
-                                screen.borrow_mut().base_mut().stage_raw_tail_update(doc_len, dock);
-                                content_changed = true;
-                            }
-                        } else if fullscreen {
-                            let (document, dock) = mode.render_split(width);
-                            if *document_lines.borrow() != document { *document_lines.borrow_mut() = document; content_changed = true; }
-                            if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
-                        } else {
-                            screen.borrow_mut().base_mut().clear_staged_raw_tail();
-                            let lines = mode.render(width);
-                            let mut rendered = rendered.borrow_mut();
-                            if rendered.0 != lines { rendered.0 = lines; content_changed = true; }
+            if had_input || resized || host_requested || mode_requested || backstop {
+                if resized || host_requested || mode_requested || backstop {
+                    mode.clear_cached_document_reuse();
+                }
+                last_rebuild_ms = now;
+                let width = usize::from(terminal.columns());
+                let cached_dock = if had_input && !resized && !host_requested && !mode_requested && !backstop {
+                    mode.render_dialog_dock_if_cached(width)
+                } else {
+                    None
+                };
+                if let Some((doc_len, dock)) = cached_dock {
+                    if fullscreen && document_lines.borrow().len() == doc_len {
+                        if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
+                    } else if !fullscreen && rendered.borrow().0.len() >= doc_len {
+                        let mut rendered = rendered.borrow_mut();
+                        if rendered.0[doc_len..] != dock[..] {
+                            rendered.0.truncate(doc_len);
+                            rendered.0.extend(dock.iter().cloned());
+                            screen.borrow_mut().base_mut().stage_raw_tail_update(doc_len, dock);
+                            content_changed = true;
                         }
                     } else if fullscreen {
                         let (document, dock) = mode.render_split(width);
@@ -860,6 +814,15 @@ pub async fn run(
                         let mut rendered = rendered.borrow_mut();
                         if rendered.0 != lines { rendered.0 = lines; content_changed = true; }
                     }
+                } else if fullscreen {
+                    let (document, dock) = mode.render_split(width);
+                    if *document_lines.borrow() != document { *document_lines.borrow_mut() = document; content_changed = true; }
+                    if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
+                } else {
+                    screen.borrow_mut().base_mut().clear_staged_raw_tail();
+                    let lines = mode.render(width);
+                    let mut rendered = rendered.borrow_mut();
+                    if rendered.0 != lines { rendered.0 = lines; content_changed = true; }
                 }
             }
             // senpi `applySmoothStreamingRenderFps` + `requestRender(false, "input")`: the frame
@@ -869,26 +832,18 @@ pub async fn run(
             // `/settings` persists fullscreenCopyOnSelect; senpi pushes it with setCopyOnSelect.
             screen.borrow_mut().set_copy_on_select(session.with_settings_manager(|settings| settings.get_bool("fullscreenCopyOnSelect")).unwrap_or(true));
             screen.borrow_mut().base_mut().set_max_render_fps(mode.smooth_streaming_render_fps());
-            if !hold_paint_for_deferred_resize {
-                if had_input { screen.borrow_mut().base_mut().request_render_from(false, "input", now); } else if content_changed || resized || host_requested { screen.borrow_mut().base_mut().request_render(false, now); }
-                if screen.borrow_mut().base_mut().take_due_render(now) {
-                    screen.borrow_mut().do_render(&mut terminal);
-                    host.full_redraws.set(screen.borrow_mut().base_mut().full_redraws());
-                    if !fullscreen && !mode.is_transcript_hydrating() {
-                        regular_displayed_size = Some((terminal.columns(), terminal.rows()));
-                    }
-                }
+            if had_input { screen.borrow_mut().base_mut().request_render_from(false, "input", now); } else if content_changed || resized || host_requested { screen.borrow_mut().base_mut().request_render(false, now); }
+            if screen.borrow_mut().base_mut().take_due_render(now) {
+                screen.borrow_mut().do_render(&mut terminal);
+                host.full_redraws.set(screen.borrow_mut().base_mut().full_redraws());
             }
             let mut warm_completed = false;
-            if mode.can_warm_transcript() {
-                let was_deferred = mode.is_deferred_resize_warming();
-                if mode.warm_transcript_chunk() && terminal.columns() == size.0 {
-                    if was_deferred {
-                        deferred_resize_ready_width = Some(size.0);
-                    }
-                    mode.mark_frame_dirty();
-                    warm_completed = true;
-                }
+            if mode.can_warm_transcript()
+                && mode.warm_transcript_chunk()
+                && terminal.columns() == size.0
+            {
+                mode.mark_frame_dirty();
+                warm_completed = true;
             }
             // First poll of a turn started this iteration, and any action parked so this frame
             // could paint, run only after paint. Input is read next (`terminal.pump`).
