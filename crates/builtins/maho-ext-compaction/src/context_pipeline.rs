@@ -1,13 +1,23 @@
 use crate::{
-    context_reduction::{ReduceContextOptions, reduce_context_messages},
+    context_reduction::{
+        ReduceContextOptions, reduce_context_messages, should_apply_context_reduction,
+    },
     context_reduction_frontier::{ContextReductionState, reduce_context_with_frontier},
     emergency_prune::{EmergencyPruneLatch, engaged_emergency_prune},
     openai_remote::{OpenAiRemoteReplayBoundary, mark_openai_remote_replay_boundary},
     orchestration::{admit_owned_context_tool_results_tracked, inject_token_budget_reminder},
-    overflow_retry::estimate_total_tokens,
-    repair_tool_pairs::repair_orphaned_tool_results,
+    overflow_retry::{
+        estimate_total_tokens, try_estimate_total_tokens_agent_messages,
+        try_estimate_total_tokens_typed,
+    },
+    repair_tool_pairs::{
+        has_orphaned_tool_results_agent_messages, repair_orphaned_tool_results,
+        repair_orphaned_tool_results_owned,
+    },
+    tool_admission::resolve_tool_result_admission_cap_tokens,
 };
-use maho_ai::types::{Message, StopReason};
+use maho_ai::types::{ContentBlock, Message, StopReason};
+use maho_core::compaction::compaction::weighted_chars;
 use serde_json::Value;
 use std::borrow::Cow;
 
@@ -48,6 +58,112 @@ pub struct CompactionContextOutput {
     pub messages: Vec<Message>,
     pub emergency_prune_tokens: Option<(u64, u64)>,
     pub replay_boundary: Option<OpenAiRemoteReplayBoundary>,
+}
+
+pub(crate) struct PassthroughCheck<'a> {
+    pub messages: &'a [maho_ext_api::AgentMessage],
+    pub branch_entries: &'a [Value],
+    pub context_window: u64,
+    pub prompt_context_window: u64,
+    pub provider_native_path: bool,
+    pub tool_admission_enabled: bool,
+    pub breaker_fallback: bool,
+    pub lane_owns_compaction: bool,
+    pub context_reduction_state: Option<&'a ContextReductionState>,
+    pub context_overhead_tokens: u64,
+    pub reduction_ceiling_tokens: Option<u64>,
+    pub append_only_transcript: bool,
+    pub emergency_prune_latch: &'a EmergencyPruneLatch,
+    pub reminder: Option<&'a str>,
+}
+
+fn tool_result_within_admission_cap(content: &[ContentBlock], cap: u64) -> bool {
+    let mut total = 0u64;
+    for block in content {
+        if let ContentBlock::Text(text) = block {
+            total = total.saturating_add(weighted_chars(&text.text).div_ceil(4) as u64);
+            if total > cap {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn tokens_below_reduction_and_prune_thresholds(
+    tokens: u64,
+    managed: bool,
+    context_window: u64,
+    prompt_context_window: u64,
+    context_overhead_tokens: u64,
+    reduction_ceiling_tokens: Option<u64>,
+) -> bool {
+    if managed {
+        let projected = tokens.saturating_add(context_overhead_tokens);
+        let ceiling = reduction_ceiling_tokens.unwrap_or(prompt_context_window);
+        let pressure = ((ceiling as f64 * 0.95).max(0.0).floor()) as u64;
+        if projected >= pressure
+            || should_apply_context_reduction(
+                Some(projected as f64),
+                context_window as f64,
+                None,
+                false,
+            )
+        {
+            return false;
+        }
+    }
+    let emergency_target = (prompt_context_window as f64 * 0.95).floor() as u64;
+    tokens <= emergency_target
+}
+
+/// Returns `true` when `build_compaction_context` is guaranteed to return `check.messages`
+/// unchanged with no admission, reduction, emergency prune, replay boundary, reminder, or orphan
+/// repair, allowing callers to skip the `AgentMessage -> Value -> Message` round trip altogether.
+pub(crate) fn can_passthrough_unchanged_context(check: PassthroughCheck<'_>) -> bool {
+    if !maho_core::messages::is_unchanged_llm_transcript(check.messages) {
+        return false;
+    }
+    if check.lane_owns_compaction {
+        return !has_orphaned_tool_results_agent_messages(check.messages);
+    }
+    if !check.branch_entries.is_empty()
+        || check.reminder.is_some_and(|reminder| !reminder.is_empty())
+        || check.breaker_fallback
+        || check.emergency_prune_latch.engaged
+        || check.context_reduction_state.is_some_and(|state| {
+            state.engaged || state.cut_index > 0 || state.anchor_tokens.is_some()
+        })
+    {
+        return false;
+    }
+    if check.tool_admission_enabled {
+        let cap = resolve_tool_result_admission_cap_tokens(check.context_window);
+        let all_within_cap = check.messages.iter().all(|message| match message {
+            maho_ext_api::AgentMessage::Llm(Message::ToolResult(result)) => {
+                tool_result_within_admission_cap(&result.content, cap)
+            }
+            _ => true,
+        });
+        if !all_within_cap {
+            return false;
+        }
+    }
+    let Some(tokens) = try_estimate_total_tokens_agent_messages(check.messages) else {
+        return false;
+    };
+    let managed = !check.append_only_transcript && !check.provider_native_path;
+    if !tokens_below_reduction_and_prune_thresholds(
+        tokens,
+        managed,
+        check.context_window,
+        check.prompt_context_window,
+        check.context_overhead_tokens,
+        check.reduction_ceiling_tokens,
+    ) {
+        return false;
+    }
+    !has_orphaned_tool_results_agent_messages(check.messages)
 }
 
 fn typed_messages(messages: &[Value]) -> Result<Vec<Message>, serde_json::Error> {
@@ -143,7 +259,7 @@ fn realign_entry_ids(
 
 // PERF-DIVERGENCE(senpi compaction context-pipeline.ts): upstream runs each stage over the message objects; the port serialized the transcript once, copied it for admission and converted and deserialized it up to three times per provider request, and now admits the owned JSON in place, converts the typed messages once (the caller's, when proven equal) and reuses that conversion wherever the stage between left the messages unchanged.
 pub fn build_compaction_context(
-    input: CompactionContextInput<'_>,
+    mut input: CompactionContextInput<'_>,
 ) -> Result<CompactionContextOutput, serde_json::Error> {
     if input.lane_owns_compaction {
         let typed = match input.typed_messages {
@@ -151,7 +267,7 @@ pub fn build_compaction_context(
             None => typed_messages(&input.messages)?,
         };
         return Ok(CompactionContextOutput {
-            messages: repair_orphaned_tool_results(&typed, input.now),
+            messages: repair_orphaned_tool_results_owned(typed, input.now),
             emergency_prune_tokens: None,
             replay_boundary: None,
         });
@@ -161,6 +277,47 @@ pub fn build_compaction_context(
     let managed = !input.append_only_transcript && !native;
     let mut reduction_state = input.context_reduction_state;
     let mut local_reduction_state = ContextReductionState::default();
+    // Fast path: when managed context needs no admission, frontier reduction, emergency prune,
+    // replay boundary, or reminder, skip the `Message -> Value -> Message` round trips.
+    if managed
+        && input.branch_entries.is_empty()
+        && input.reminder.is_none_or(str::is_empty)
+        && !input.breaker_fallback
+        && input.unreduced_messages.is_none()
+        && !input.emergency_prune_latch.engaged
+        && reduction_state.as_deref().is_none_or(|state| {
+            !state.engaged && state.cut_index == 0 && state.anchor_tokens.is_none()
+        })
+        && let Some(typed) = input.typed_messages.as_deref()
+    {
+        let within_cap = !admission || {
+            let cap = resolve_tool_result_admission_cap_tokens(window);
+            typed.iter().all(|message| match message {
+                Message::ToolResult(result) => {
+                    tool_result_within_admission_cap(&result.content, cap)
+                }
+                _ => true,
+            })
+        };
+        if within_cap
+            && let Some(tokens) = try_estimate_total_tokens_typed(typed)
+            && tokens_below_reduction_and_prune_thresholds(
+                tokens,
+                true,
+                input.context_window,
+                input.prompt_context_window,
+                input.context_overhead_tokens,
+                input.reduction_ceiling_tokens,
+            )
+        {
+            let typed = input.typed_messages.take().expect("checked Some above");
+            return Ok(CompactionContextOutput {
+                messages: repair_orphaned_tool_results_owned(typed, input.now),
+                emergency_prune_tokens: None,
+                replay_boundary: None,
+            });
+        }
+    }
     // Admission keeps every message's timestamp and tool-call id, so `admitted` realigns the entry
     // stamps exactly as the unadmitted messages did. `typed_source` is `typed_messages(&source)`
     // where it is known without converting `source`.
@@ -814,6 +971,394 @@ mod tests {
         assert_eq!(
             readmit_typed(&typed, &admitted, &changed),
             Some(typed_messages(&admitted).expect("json conversion"))
+        );
+    }
+
+    fn plain_text_tool_image_transcript() -> Vec<maho_ext_api::AgentMessage> {
+        let messages = [
+            json!({"role":"user","content":"inspect logs and image","timestamp":1}),
+            assistant(
+                "toolUse",
+                json!([{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"a.txt"}}]),
+                2,
+            ),
+            tool_result(
+                "c1",
+                json!([{"type":"text","text":"line 1\nline 2\n한국어 테스트"}]),
+                3,
+            ),
+            assistant(
+                "toolUse",
+                json!([{"type":"toolCall","id":"img1","name":"read","arguments":{"path":"a.png"}}]),
+                4,
+            ),
+            tool_result(
+                "img1",
+                json!([
+                    {"type":"text","text":"Read image file [image/png]"},
+                    {"type":"image","data":"AAAA".repeat(1024),"mimeType":"image/png"}
+                ]),
+                5,
+            ),
+            assistant("stop", json!([{"type":"text","text":"all clear"}]), 6),
+            json!({"role":"user","content":"next step","timestamp":7}),
+        ];
+        messages
+            .into_iter()
+            .map(|value| serde_json::from_value(value).expect("agent message"))
+            .collect()
+    }
+
+    #[test]
+    fn typed_token_estimate_matches_json_wire_estimate() {
+        let messages = plain_text_tool_image_transcript();
+        let raw: Vec<Value> = messages
+            .iter()
+            .map(|message| serde_json::to_value(message).expect("message serializes"))
+            .collect();
+        let typed =
+            maho_core::messages::convert_agent_messages_to_llm(&messages).expect("typed messages");
+        assert_eq!(
+            try_estimate_total_tokens_agent_messages(&messages),
+            Some(estimate_total_tokens(&raw))
+        );
+        assert_eq!(
+            try_estimate_total_tokens_typed(&typed),
+            Some(estimate_total_tokens(&raw))
+        );
+        // Unusual optional metadata returns None so callers take the old JSON path.
+        let with_error: Message = serde_json::from_value(json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "partial"}],
+            "api": "a",
+            "provider": "p",
+            "model": "m",
+            "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
+                      "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}},
+            "stopReason": "stop",
+            "errorMessage": "note",
+            "timestamp": 1
+        }))
+        .expect("assistant message");
+        assert_eq!(try_estimate_total_tokens_typed(&[with_error]), None);
+    }
+
+    #[test]
+    fn passthrough_matches_old_pipeline_across_text_tool_image_and_lanes() {
+        let messages = plain_text_tool_image_transcript();
+        let raw: Vec<Value> = messages
+            .iter()
+            .map(|message| serde_json::to_value(message).expect("message serializes"))
+            .collect();
+        let typed =
+            maho_core::messages::convert_agent_messages_to_llm(&messages).expect("typed messages");
+        let mut passthrough_hits = 0usize;
+        for scenario in scenarios(&[400_000, 12_000, 2_000, 1_000]) {
+            let old = run(old_build_compaction_context, &raw, None, scenario);
+            assert_eq!(
+                run(
+                    build_compaction_context,
+                    &raw,
+                    Some(typed.clone()),
+                    scenario
+                ),
+                old,
+                "build_compaction_context diverged for {scenario:?}"
+            );
+            let state = ContextReductionState {
+                engaged: scenario.engaged,
+                ..Default::default()
+            };
+            let latch = EmergencyPruneLatch {
+                engaged: scenario.engaged,
+            };
+            let passthrough = can_passthrough_unchanged_context(PassthroughCheck {
+                messages: &messages,
+                branch_entries: &[],
+                context_window: scenario.window,
+                prompt_context_window: scenario.window,
+                provider_native_path: scenario.native,
+                tool_admission_enabled: scenario.admission,
+                breaker_fallback: scenario.breaker,
+                lane_owns_compaction: scenario.lane_owns,
+                context_reduction_state: Some(&state),
+                context_overhead_tokens: 100,
+                reduction_ceiling_tokens: None,
+                append_only_transcript: scenario.append_only,
+                emergency_prune_latch: &latch,
+                reminder: scenario.reminder,
+            });
+            if passthrough {
+                passthrough_hits += 1;
+                let expected: Outcome = (Ok((typed.clone(), None, None)), state, latch.engaged);
+                assert_eq!(
+                    expected, old,
+                    "passthrough diverged from old pipeline for {scenario:?}"
+                );
+            }
+        }
+        assert!(
+            passthrough_hits > 0,
+            "expected passthrough to engage for under-budget scenarios"
+        );
+    }
+
+    #[test]
+    fn passthrough_and_fast_path_fallback_for_compacted_pruned_custom_and_unknown() {
+        let base_window = 400_000u64;
+        let default_state = ContextReductionState::default();
+        let default_latch = EmergencyPruneLatch::default();
+
+        // 1. Already compacted context (compactionSummary + engaged frontier reduction state).
+        let compacted_messages: Vec<maho_ext_api::AgentMessage> = [
+            json!({"role":"compactionSummary","summary":"earlier work","tokensBefore":12000,"details":{"files":[]},"timestamp":1}),
+            json!({"role":"user","content":"continue","timestamp":2}),
+        ]
+        .into_iter()
+        .map(|value| serde_json::from_value(value).expect("agent message"))
+        .collect();
+        let compacted_raw: Vec<Value> = compacted_messages
+            .iter()
+            .map(|message| serde_json::to_value(message).expect("serialize"))
+            .collect();
+        let compacted_typed =
+            maho_core::messages::convert_agent_messages_to_llm(&compacted_messages).expect("typed");
+        let engaged_state = ContextReductionState {
+            engaged: true,
+            cut_index: 1,
+            ..Default::default()
+        };
+        assert!(!can_passthrough_unchanged_context(PassthroughCheck {
+            messages: &compacted_messages,
+            branch_entries: &[],
+            context_window: base_window,
+            prompt_context_window: base_window,
+            provider_native_path: false,
+            tool_admission_enabled: true,
+            breaker_fallback: false,
+            lane_owns_compaction: false,
+            context_reduction_state: Some(&engaged_state),
+            context_overhead_tokens: 100,
+            reduction_ceiling_tokens: None,
+            append_only_transcript: false,
+            emergency_prune_latch: &default_latch,
+            reminder: None,
+        }));
+        for scenario in scenarios(&[400_000, 12_000]) {
+            let old = run(old_build_compaction_context, &compacted_raw, None, scenario);
+            assert_eq!(
+                run(
+                    build_compaction_context,
+                    &compacted_raw,
+                    Some(compacted_typed.clone()),
+                    scenario
+                ),
+                old,
+                "compacted diverged for {scenario:?}"
+            );
+        }
+
+        // 2. Emergency-pruned context (engaged latch).
+        let plain = plain_text_tool_image_transcript();
+        let engaged_latch = EmergencyPruneLatch { engaged: true };
+        assert!(!can_passthrough_unchanged_context(PassthroughCheck {
+            messages: &plain,
+            branch_entries: &[],
+            context_window: base_window,
+            prompt_context_window: base_window,
+            provider_native_path: false,
+            tool_admission_enabled: true,
+            breaker_fallback: false,
+            lane_owns_compaction: false,
+            context_reduction_state: Some(&default_state),
+            context_overhead_tokens: 100,
+            reduction_ceiling_tokens: None,
+            append_only_transcript: false,
+            emergency_prune_latch: &engaged_latch,
+            reminder: None,
+        }));
+
+        // 3. Custom messages (custom, bashExecution, branchSummary).
+        let custom_messages: Vec<maho_ext_api::AgentMessage> = [
+            json!({"role":"custom","customType":"note","content":"remember","display":true,"timestamp":1}),
+            json!({"role":"bashExecution","command":"ls","output":"a b","exitCode":0,"cancelled":false,"truncated":false,"timestamp":2}),
+            json!({"role":"branchSummary","summary":"branch note","fromId":"e1","timestamp":3}),
+            json!({"role":"user","content":"go","timestamp":4}),
+        ]
+        .into_iter()
+        .map(|value| serde_json::from_value(value).expect("agent message"))
+        .collect();
+        let custom_raw: Vec<Value> = custom_messages
+            .iter()
+            .map(|message| serde_json::to_value(message).expect("serialize"))
+            .collect();
+        let custom_typed =
+            maho_core::messages::convert_agent_messages_to_llm(&custom_messages).expect("typed");
+        assert!(!can_passthrough_unchanged_context(PassthroughCheck {
+            messages: &custom_messages,
+            branch_entries: &[],
+            context_window: base_window,
+            prompt_context_window: base_window,
+            provider_native_path: false,
+            tool_admission_enabled: true,
+            breaker_fallback: false,
+            lane_owns_compaction: false,
+            context_reduction_state: Some(&default_state),
+            context_overhead_tokens: 100,
+            reduction_ceiling_tokens: None,
+            append_only_transcript: false,
+            emergency_prune_latch: &default_latch,
+            reminder: None,
+        }));
+        for scenario in scenarios(&[400_000, 12_000]) {
+            let old = run(old_build_compaction_context, &custom_raw, None, scenario);
+            assert_eq!(
+                run(
+                    build_compaction_context,
+                    &custom_raw,
+                    Some(custom_typed.clone()),
+                    scenario
+                ),
+                old,
+                "custom diverged for {scenario:?}"
+            );
+        }
+
+        // 4. Unknown message role in raw JSON (convert_to_llm drops unknown roles).
+        let unknown_raw = vec![
+            json!({"role":"user","content":"hello","timestamp":1}),
+            json!({"role":"unknownFutureRole","payload":"x","timestamp":2}),
+            assistant("stop", json!([{"type":"text","text":"hi"}]), 3),
+        ];
+        for scenario in scenarios(&[400_000, 12_000]) {
+            let old = run(old_build_compaction_context, &unknown_raw, None, scenario);
+            assert_eq!(
+                run(build_compaction_context, &unknown_raw, None, scenario),
+                old,
+                "unknown role diverged for {scenario:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bench_old_vs_new_compaction_pipeline() {
+        let mut messages = Vec::with_capacity(42);
+        messages.push(maho_ext_api::AgentMessage::Llm(Message::User(
+            maho_ai::types::UserMessage {
+                content: maho_ai::types::UserContent::Text("inspect images".into()),
+                details: None,
+                timestamp: 1,
+            },
+        )));
+        let image_b64 = "A".repeat(256 * 1024);
+        for i in 0..20usize {
+            let call_id = format!("call_{i}");
+            messages.push(maho_ext_api::AgentMessage::Llm(Message::Assistant(
+                std::sync::Arc::new(
+                    serde_json::from_value(assistant(
+                        "toolUse",
+                        json!([{"type":"toolCall","id":call_id,"name":"read","arguments":{}}]),
+                        (i as i64) * 2 + 2,
+                    ))
+                    .expect("assistant"),
+                ),
+            )));
+            messages.push(maho_ext_api::AgentMessage::Llm(Message::ToolResult(
+                maho_ai::types::ToolResultMessage {
+                    tool_call_id: format!("call_{i}"),
+                    tool_name: "read".into(),
+                    content: vec![
+                        ContentBlock::text("Read image file [image/png]"),
+                        ContentBlock::Image(maho_ai::types::ImageContent {
+                            data: image_b64.clone(),
+                            mime_type: "image/png".into(),
+                        }),
+                    ],
+                    details: None,
+                    usage: None,
+                    nested_calls: None,
+                    added_tool_names: None,
+                    is_error: false,
+                    timestamp: (i as i64) * 2 + 3,
+                },
+            )));
+        }
+
+        let mut old_us = Vec::with_capacity(5);
+        let mut new_us = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let raw: Vec<Value> = messages
+                .iter()
+                .map(|message| serde_json::to_value(message).expect("serialize"))
+                .collect();
+            let mut st_old = ContextReductionState::default();
+            let mut latch_old = EmergencyPruneLatch::default();
+            let old_res = old_build_compaction_context(CompactionContextInput {
+                messages: Cow::Owned(raw),
+                typed_messages: None,
+                entry_ids: &Vec::new,
+                model: None,
+                branch_entries: &[],
+                tools: &[],
+                context_window: 10_000_000,
+                prompt_context_window: 10_000_000,
+                usage_tokens: None,
+                provider_native_path: false,
+                tool_admission_enabled: true,
+                breaker_fallback: false,
+                lane_owns_compaction: false,
+                context_reduction_state: Some(&mut st_old),
+                unreduced_messages: None,
+                context_overhead_tokens: 100,
+                reduction_ceiling_tokens: None,
+                reduction_block_budget_ratio: None,
+                append_only_transcript: false,
+                emergency_prune_latch: &mut latch_old,
+                reminder: None,
+                now: 1,
+            })
+            .expect("old pipeline");
+            old_us.push(t0.elapsed().as_micros());
+
+            let t1 = std::time::Instant::now();
+            let st_new = ContextReductionState::default();
+            let latch_new = EmergencyPruneLatch::default();
+            let passed = can_passthrough_unchanged_context(PassthroughCheck {
+                messages: &messages,
+                branch_entries: &[],
+                context_window: 10_000_000,
+                prompt_context_window: 10_000_000,
+                provider_native_path: false,
+                tool_admission_enabled: true,
+                breaker_fallback: false,
+                lane_owns_compaction: false,
+                context_reduction_state: Some(&st_new),
+                context_overhead_tokens: 100,
+                reduction_ceiling_tokens: None,
+                append_only_transcript: false,
+                emergency_prune_latch: &latch_new,
+                reminder: None,
+            });
+            new_us.push(t1.elapsed().as_micros());
+
+            assert!(passed, "expected passthrough fast path to engage");
+            let passthrough_messages: Vec<Message> = messages
+                .iter()
+                .map(|message| match message {
+                    maho_ext_api::AgentMessage::Llm(llm) => llm.clone(),
+                    _ => unreachable!(),
+                })
+                .collect();
+            assert_eq!(passthrough_messages, old_res.messages);
+            assert_eq!(old_res.emergency_prune_tokens, None);
+            assert_eq!(old_res.replay_boundary, None);
+        }
+        old_us.sort_unstable();
+        new_us.sort_unstable();
+        eprintln!(
+            "compaction_pipeline bench (20x256KiB images): old_median={}us new_median={}us",
+            old_us[2], new_us[2]
         );
     }
 }
