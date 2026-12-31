@@ -195,8 +195,6 @@ pub struct Markdown {
     cached_text: Option<String>,
     cached_width: Option<usize>,
     cached_lines: Option<Vec<String>>,
-    cached_tokens_source: Option<String>,
-    cached_tokens: Option<Arc<Vec<Token>>>,
     streaming: bool,
 }
 
@@ -221,8 +219,6 @@ impl Markdown {
             cached_text: None,
             cached_width: None,
             cached_lines: None,
-            cached_tokens_source: None,
-            cached_tokens: None,
             streaming: false,
         }
     }
@@ -234,12 +230,7 @@ impl Markdown {
     }
 
     pub fn set_text(&mut self, text: &str) {
-        if self.text == text {
-            return;
-        }
         self.text = text.to_string();
-        self.cached_tokens_source = None;
-        self.cached_tokens = None;
         self.invalidate();
     }
 
@@ -293,54 +284,38 @@ impl Markdown {
             }
         };
 
-        let tokens: Arc<Vec<Token>> = if !self.streaming
-            && self.cached_tokens_source.as_deref() == Some(normalized_text.as_str())
-            && let Some(tokens) = &self.cached_tokens
-        {
-            // PERF-DIVERGENCE(senpi markdown.ts): upstream only caches parsed tokens in the global
-            // 128-entry parseCache, which thrashes on resizes of large transcripts. Keeping the
-            // parsed tokens on the Markdown instance avoids re-lexing and mutex contention across
-            // width changes while producing identical tokens.
-            Arc::clone(tokens)
-        } else {
-            let resolved = match &cache_keys {
-                None => Arc::new(lex_markdown(&normalized_text)),
-                Some(keys) => {
-                    let cached = {
-                        let cache = PARSE_CACHE
+        let tokens: Arc<Vec<Token>> = match &cache_keys {
+            None => Arc::new(lex_markdown(&normalized_text)),
+            Some(keys) => {
+                let cached = {
+                    let cache = PARSE_CACHE
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    cache
+                        .get(&keys.content_key)
+                        .filter(|entry| *entry.source == *normalized_text)
+                        .map(|entry| Arc::clone(&entry.value))
+                };
+                match cached {
+                    Some(tokens) => tokens,
+                    None => {
+                        let tokens = Arc::new(lex_markdown(&normalized_text));
+                        let mut cache = PARSE_CACHE
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        cache
-                            .get(&keys.content_key)
-                            .filter(|entry| *entry.source == *normalized_text)
-                            .map(|entry| Arc::clone(&entry.value))
-                    };
-                    match cached {
-                        Some(tokens) => tokens,
-                        None => {
-                            let tokens = Arc::new(lex_markdown(&normalized_text));
-                            let mut cache = PARSE_CACHE
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            cache_set(
-                                &mut cache,
-                                keys.content_key.clone(),
-                                CacheEntry {
-                                    source: Arc::clone(&keys.source),
-                                    value: Arc::clone(&tokens),
-                                },
-                                PARSE_CACHE_MAX,
-                            );
-                            tokens
-                        }
+                        cache_set(
+                            &mut cache,
+                            keys.content_key.clone(),
+                            CacheEntry {
+                                source: Arc::clone(&keys.source),
+                                value: Arc::clone(&tokens),
+                            },
+                            PARSE_CACHE_MAX,
+                        );
+                        tokens
                     }
                 }
-            };
-            if !self.streaming {
-                self.cached_tokens_source = Some(normalized_text);
-                self.cached_tokens = Some(Arc::clone(&resolved));
             }
-            resolved
         };
 
         let mut rendered_lines: Vec<String> = Vec::new();
@@ -1443,142 +1418,3 @@ fn trim_partial_closing_fences(tokens: &mut [Token]) {
 
 static FENCE_MARKER: LazyLock<crate::components::markdown_helpers::Rule> =
     LazyLock::new(|| crate::components::markdown_helpers::Rule::new(r"^(`{3,}|~{3,})", ""));
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::time::Instant;
-
-    use super::{Markdown, MarkdownOptions, MarkdownTheme, clear_render_cache};
-
-    fn test_theme() -> MarkdownTheme {
-        let id_fn: super::ThemeFn = Arc::new(|text: &str| text.to_string());
-        MarkdownTheme {
-            id: 1,
-            heading: Arc::clone(&id_fn),
-            link: Arc::clone(&id_fn),
-            link_url: Arc::clone(&id_fn),
-            code: Arc::clone(&id_fn),
-            code_block: Arc::clone(&id_fn),
-            code_block_border: Arc::clone(&id_fn),
-            quote: Arc::clone(&id_fn),
-            quote_border: Arc::clone(&id_fn),
-            hr: Arc::clone(&id_fn),
-            list_bullet: Arc::clone(&id_fn),
-            bold: Arc::clone(&id_fn),
-            italic: Arc::clone(&id_fn),
-            strikethrough: Arc::clone(&id_fn),
-            underline: Arc::clone(&id_fn),
-            strong: None,
-            emphasis: None,
-            deleted: None,
-            highlight_code: None,
-            code_block_indent: None,
-        }
-    }
-
-    #[test]
-    fn resize_reuses_per_instance_tokens_without_parse_cache_thrash() {
-        clear_render_cache();
-        let theme = test_theme();
-        let mut items: Vec<Markdown> = (0..180)
-            .map(|i| {
-                Markdown::new(
-                    &format!(
-                        "## Turn {i}\n\nParagraph with **bold**, *italic*, and `inline_code_{i}` that wraps across widths.\n\n- item a {i}\n- item b {i}"
-                    ),
-                    1,
-                    0,
-                    theme.clone(),
-                    None,
-                    MarkdownOptions::default(),
-                )
-            })
-            .collect();
-
-        for item in &mut items {
-            let _ = item.render(120);
-            assert!(item.cached_tokens.is_some());
-        }
-
-        // set_text with identical content (e.g. TransformedMarkdown on resize) must keep tokens.
-        let same_text = items[0].text.clone();
-        items[0].set_text(&same_text);
-        assert!(items[0].cached_tokens.is_some());
-
-        // set_text with new content invalidates tokens.
-        items[0].set_text("## Updated\n\nNew content");
-        assert!(items[0].cached_tokens.is_none());
-        let updated = items[0].render(80);
-        let mut fresh_updated = Markdown::new(
-            "## Updated\n\nNew content",
-            1,
-            0,
-            theme.clone(),
-            None,
-            MarkdownOptions::default(),
-        );
-        assert_eq!(updated, fresh_updated.render(80));
-
-        // Re-rendering all remaining items at a new width matches fresh Markdown instances.
-        for item in items.iter_mut().skip(1) {
-            let resized = item.render(80);
-            let mut fresh = Markdown::new(
-                &item.text,
-                1,
-                0,
-                theme.clone(),
-                None,
-                MarkdownOptions::default(),
-            );
-            assert_eq!(resized, fresh.render(80));
-        }
-    }
-
-    #[test]
-    fn benchmark_resize_relayout_before_after() {
-        const COUNT: usize = 240;
-        let theme = test_theme();
-        let texts: Vec<String> = (0..COUNT)
-            .map(|i| {
-                format!(
-                    "### Response {i}\n\nHere is a **detailed** answer for turn {i} with `code_{i}` and [a link](https://example.com/{i}) spanning multiple words.\n\n```rust\nfn turn_{i}(x: usize) -> usize {{ x + {i} }}\n```\n\n- bullet one for {i}\n- bullet two for {i}"
-                )
-            })
-            .collect();
-
-        let mut items: Vec<Markdown> = texts
-            .iter()
-            .map(|t| Markdown::new(t, 1, 0, theme.clone(), None, MarkdownOptions::default()))
-            .collect();
-        for item in &mut items {
-            let _ = item.render(120);
-        }
-
-        // Legacy behavior: no per-instance token cache, so >128 distinct turns thrash PARSE_CACHE.
-        clear_render_cache();
-        let mut legacy_items: Vec<Markdown> = texts
-            .iter()
-            .map(|t| Markdown::new(t, 1, 0, theme.clone(), None, MarkdownOptions::default()))
-            .collect();
-        for item in &mut legacy_items {
-            let _ = item.render(120);
-            item.cached_tokens_source = None;
-            item.cached_tokens = None;
-        }
-        let legacy_start = Instant::now();
-        let legacy_out: Vec<Vec<String>> = legacy_items.iter_mut().map(|m| m.render(80)).collect();
-        let legacy_elapsed = legacy_start.elapsed();
-
-        // New behavior: per-instance token cache avoids re-lexing and PARSE_CACHE contention.
-        clear_render_cache();
-        let new_start = Instant::now();
-        let new_out: Vec<Vec<String>> = items.iter_mut().map(|m| m.render(80)).collect();
-        let new_elapsed = new_start.elapsed();
-
-        assert_eq!(new_out, legacy_out);
-        eprintln!(
-            "markdown_resize_bench ({COUNT} blocks 120->80): old={legacy_elapsed:?} new={new_elapsed:?}"
-        );
-    }
-}

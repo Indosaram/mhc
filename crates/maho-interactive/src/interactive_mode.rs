@@ -1556,13 +1556,24 @@ impl InteractiveMode {
         self.chat.can_warm()
     }
 
-    /// Advances background transcript hydration by one bounded chunk without
-    /// rebuilding the visible frame. Returns `true` when hydration just
+    pub fn is_deferred_resize_warming(&self) -> bool {
+        self.chat.is_deferred_resize_warming()
+    }
+
+    pub fn prepare_deferred_resize(&mut self, width: usize) -> bool {
+        let transcript_width = self.transcript_width(width);
+        self.chat.prepare_deferred_resize(transcript_width)
+    }
+
+    pub fn cancel_deferred_resize(&mut self) {
+        self.chat.cancel_deferred_resize();
+    }
+
+    /// Advances background transcript hydration or deferred resize warming by one bounded chunk
+    /// without rebuilding the visible frame. Returns `true` when the active warm phase just
     /// completed so the host can publish the full transcript once.
     pub fn warm_transcript_chunk(&mut self) -> bool {
-        let was_hydrated = self.chat.is_fully_hydrated();
-        self.chat.warm_next_chunk();
-        !was_hydrated && self.chat.is_fully_hydrated()
+        self.chat.warm_next_chunk_completed()
     }
 
     pub fn publish_all_transcript(&mut self) -> bool {

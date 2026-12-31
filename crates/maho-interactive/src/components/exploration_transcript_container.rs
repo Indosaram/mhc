@@ -101,6 +101,18 @@ impl ExplorationTranscriptContainer {
         self.display.can_warm()
     }
 
+    pub fn is_deferred_resize_warming(&self) -> bool {
+        self.display.is_deferred_resize_warming()
+    }
+
+    pub fn prepare_deferred_resize(&mut self, width: usize) -> bool {
+        self.display.prepare_deferred_resize(width)
+    }
+
+    pub fn cancel_deferred_resize(&mut self) {
+        self.display.cancel_deferred_resize();
+    }
+
     pub fn publish_all(&mut self) -> bool {
         self.display.publish_all()
     }
@@ -143,7 +155,11 @@ impl ExplorationTranscriptContainer {
     /// (100) would make that paint lay out 100 extra rows, so the paint path advances at most
     /// [`PAINT_PATH_WARM_CAP`] children and does not render them itself.
     pub fn warm_next_chunk(&mut self) {
-        self.display.warm_next_chunk_limited(PAINT_PATH_WARM_CAP);
+        let _ = self.display.warm_next_chunk_limited(PAINT_PATH_WARM_CAP);
+    }
+
+    pub fn warm_next_chunk_completed(&mut self) -> bool {
+        self.display.warm_next_chunk_limited(PAINT_PATH_WARM_CAP)
     }
 
     fn forget_projection(&mut self) {

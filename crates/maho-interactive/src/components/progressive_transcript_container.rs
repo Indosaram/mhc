@@ -36,6 +36,8 @@ pub struct ProgressiveTranscriptContainer {
     last_render_width: Option<usize>,
     in_render: bool,
     rearm_on_resize_suppressed: bool,
+    deferred_resize_target_width: Option<usize>,
+    deferred_resize_warmed_from: usize,
 }
 
 impl ProgressiveTranscriptContainer {
@@ -51,6 +53,8 @@ impl ProgressiveTranscriptContainer {
             last_render_width: None,
             in_render: false,
             rearm_on_resize_suppressed: false,
+            deferred_resize_target_width: None,
+            deferred_resize_warmed_from: 0,
         }
     }
 
@@ -66,9 +70,20 @@ impl ProgressiveTranscriptContainer {
         (self.published_from == 0 && self.warmed_from == 0) || self.hydration_halted
     }
 
+    pub fn is_deferred_resize_warming(&self) -> bool {
+        self.deferred_resize_target_width.is_some()
+    }
+
     pub fn can_warm(&self) -> bool {
+        if self.hydration_halted || self.warm_chunk_size == 0 || self.in_render {
+            return false;
+        }
+        if self.deferred_resize_target_width.is_some() {
+            return self.deferred_resize_warmed_from > 0;
+        }
         !self.is_fully_hydrated()
             && self.warmed_from != PENDING_FIRST_PAINT
+            && self.warmed_from > 0
             && self.last_render_width.is_some()
     }
 
@@ -76,15 +91,51 @@ impl ProgressiveTranscriptContainer {
         self.published_from = PENDING_FIRST_PAINT;
         self.warmed_from = PENDING_FIRST_PAINT;
         self.hydration_halted = false;
+        self.deferred_resize_target_width = None;
+        self.deferred_resize_warmed_from = 0;
     }
 
     pub fn set_rearm_on_resize_suppressed(&mut self, suppressed: bool) {
         self.rearm_on_resize_suppressed = suppressed;
     }
 
+    /// Begins or retargets background resize warming for `width` without emitting an intermediate
+    /// partial-tail frame (used in regular mode so superseded resizes write zero bytes and a single
+    /// resize emits at most one scrollback replay). Returns `true` while warming is in progress.
+    /// If `width` already matches `last_render_width`, cancels any pending resize warming and
+    /// returns `false` so the caller can skip replaying scrollback.
+    pub fn prepare_deferred_resize(&mut self, width: usize) -> bool {
+        if self.last_render_width == Some(width) {
+            self.cancel_deferred_resize();
+            return false;
+        }
+        if self.deferred_resize_target_width == Some(width) {
+            return self.deferred_resize_warmed_from > 0;
+        }
+        let total = self.children.children.len();
+        if self.last_render_width.is_some()
+            && self.is_fully_hydrated()
+            && !self.hydration_halted
+            && self.warm_chunk_size > 0
+            && total > self.tail_budget
+        {
+            self.deferred_resize_target_width = Some(width);
+            self.deferred_resize_warmed_from = total;
+            return true;
+        }
+        self.cancel_deferred_resize();
+        false
+    }
+
+    pub fn cancel_deferred_resize(&mut self) {
+        self.deferred_resize_target_width = None;
+        self.deferred_resize_warmed_from = 0;
+    }
+
     /// Immediately expose all deferred children (for example, when the user opens
     /// transcript search or scrolls to the top of the published tail).
     pub fn publish_all(&mut self) -> bool {
+        self.cancel_deferred_resize();
         if self.published_from == 0 && self.warmed_from == 0 {
             return false;
         }
@@ -165,6 +216,7 @@ impl Component for ProgressiveTranscriptContainer {
 
     fn dispose(&mut self) {
         self.hydration_halted = true;
+        self.cancel_deferred_resize();
         self.children.dispose();
     }
 }
@@ -173,22 +225,43 @@ impl ProgressiveTranscriptContainer {
     /// One bounded hydration step. Warms the next deferred chunk into each child's own width
     /// cache while keeping `published_from` fixed until `warmed_from` reaches `0`.
     pub fn warm_next_chunk(&mut self) {
-        self.warm_next_chunk_limited(self.warm_chunk_size);
+        let _ = self.warm_next_chunk_limited(self.warm_chunk_size);
     }
 
-    /// Advance hydration by at most `limit` children. `render` sets `in_render`, so a warm that
-    /// re-enters the paint call does not widen the frame it is already painting.
-    pub(crate) fn warm_next_chunk_limited(&mut self, limit: usize) {
-        if self.in_render
-            || self.hydration_halted
-            || self.warmed_from == 0
-            || self.warmed_from == PENDING_FIRST_PAINT
-            || limit == 0
-        {
-            return;
+    /// Advance hydration or deferred resize warming by at most `limit` children. `render` sets
+    /// `in_render`, so a warm that re-enters the paint call does not widen the frame it is
+    /// already painting. Returns `true` when the active warm phase just completed.
+    pub(crate) fn warm_next_chunk_limited(&mut self, limit: usize) -> bool {
+        if self.in_render || self.hydration_halted || limit == 0 || self.warm_chunk_size == 0 {
+            return false;
+        }
+        if let Some(target_width) = self.deferred_resize_target_width {
+            let total = self.children.children.len();
+            let chunk_end = self.deferred_resize_warmed_from.min(total);
+            if chunk_end == 0 {
+                self.cancel_deferred_resize();
+                return false;
+            }
+            let step = self.warm_chunk_size.min(limit);
+            let chunk_start = chunk_end.saturating_sub(step);
+            for index in chunk_start..chunk_end {
+                if let Some(child) = self.children.children.get(index) {
+                    let _ = child.borrow_mut().render(target_width);
+                }
+            }
+            self.deferred_resize_warmed_from = chunk_start;
+            if chunk_start == 0 {
+                self.deferred_resize_target_width = None;
+                (self.request_render)();
+                return true;
+            }
+            return false;
+        }
+        if self.warmed_from == 0 || self.warmed_from == PENDING_FIRST_PAINT {
+            return false;
         }
         let Some(width) = self.last_render_width else {
-            return;
+            return false;
         };
         let total = self.children.children.len();
         let chunk_end = self.warmed_from.min(total);
@@ -208,7 +281,9 @@ impl ProgressiveTranscriptContainer {
         if chunk_start == 0 {
             self.published_from = 0;
             (self.request_render)();
+            return true;
         }
+        false
     }
 }
 
@@ -518,9 +593,92 @@ mod tests {
 
         assert_eq!(transcript.render(80).len(), 10);
         assert!(!transcript.is_fully_hydrated());
+        assert!(transcript.can_warm());
         assert!(transcript.publish_all());
         assert!(transcript.is_fully_hydrated());
+        assert!(!transcript.can_warm());
         assert_eq!(transcript.render(80).len(), 40);
+    }
+
+    #[test]
+    fn deferred_resize_warms_retargets_and_cancels_on_return_to_displayed_width() {
+        let mut transcript = container(10, 100);
+        let layout_calls = Rc::new(Cell::new(0usize));
+        for id in 0..40 {
+            transcript.add_child(Rc::new(RefCell::new(WidthCachedRow::new(
+                id,
+                Rc::clone(&layout_calls),
+            ))));
+        }
+
+        let _ = transcript.render(120);
+        while transcript.can_warm() {
+            let _ = transcript.warm_next_chunk_limited(8);
+        }
+        assert!(transcript.is_fully_hydrated());
+        assert!(!transcript.can_warm());
+
+        // Start deferred resize to 100, warm 1 chunk, then retarget to 90.
+        assert!(transcript.prepare_deferred_resize(100));
+        assert!(transcript.is_deferred_resize_warming());
+        assert!(transcript.can_warm());
+        assert!(!transcript.warm_next_chunk_limited(8));
+
+        assert!(transcript.prepare_deferred_resize(90));
+        assert!(!transcript.warm_next_chunk_limited(8));
+
+        // Returning to the already-displayed width (120) cancels warming immediately.
+        assert!(!transcript.prepare_deferred_resize(120));
+        assert!(!transcript.is_deferred_resize_warming());
+        assert!(!transcript.can_warm());
+
+        // Starting a real deferred resize to 80 warms all 40 children and completes once.
+        assert!(transcript.prepare_deferred_resize(80));
+        let mut completions = 0usize;
+        while transcript.can_warm() {
+            if transcript.warm_next_chunk_limited(8) {
+                completions += 1;
+            }
+        }
+        assert_eq!(completions, 1);
+        assert!(!transcript.is_deferred_resize_warming());
+        assert!(!transcript.can_warm());
+
+        // Final render at 80 reuses all 40 warmed caches with 0 extra layout calls.
+        transcript.set_rearm_on_resize_suppressed(true);
+        let before_final = layout_calls.get();
+        let settled = transcript.render(80);
+        assert_eq!(settled.len(), 40);
+        assert_eq!(settled[0], "turn-0000-w80");
+        assert_eq!(settled[39], "turn-0039-w80");
+        assert_eq!(layout_calls.get(), before_final);
+        assert!(!transcript.can_warm());
+    }
+
+    #[test]
+    fn can_warm_is_false_when_no_progress_possible() {
+        let mut zero_chunk = container(10, 0);
+        let layout_calls = Rc::new(Cell::new(0usize));
+        for id in 0..30 {
+            zero_chunk.add_child(Rc::new(RefCell::new(WidthCachedRow::new(
+                id,
+                Rc::clone(&layout_calls),
+            ))));
+        }
+        let _ = zero_chunk.render(80);
+        assert!(!zero_chunk.can_warm());
+
+        let mut halted = container(10, 100);
+        for id in 0..30 {
+            halted.add_child(Rc::new(RefCell::new(WidthCachedRow::new(
+                id,
+                Rc::clone(&layout_calls),
+            ))));
+        }
+        let _ = halted.render(80);
+        assert!(halted.can_warm());
+        halted.dispose();
+        assert!(!halted.can_warm());
     }
 
     #[test]
