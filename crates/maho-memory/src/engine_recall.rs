@@ -406,6 +406,10 @@ mod tests {
 
         // 1b. Edit with the EXACT SAME byte length AND restore the EXACT SAME mtime.
         std::fs::write(&note_path, body_b).expect("write b");
+        store
+            .commit_paths(&["notes/deploy.md".to_owned()], "same-len same-mtime edit")
+            .expect("commit b");
+        // Restored after the commit: git itself compares size and mtime, so it could miss the edit.
         std::fs::OpenOptions::new()
             .write(true)
             .open(&note_path)
@@ -417,10 +421,14 @@ mod tests {
             .modified()
             .expect("mtime after");
         assert_eq!(original_mtime, after_mtime, "mtime must remain unchanged");
-        store
-            .commit_paths(&["notes/deploy.md".to_owned()], "same-len same-mtime edit")
-            .expect("commit b");
         let files_b = store.committed_files().expect("files b");
+        assert!(
+            files_b.iter().any(|file| file
+                .content
+                .as_deref()
+                .is_some_and(|text| text.contains("bravo5678"))),
+            "the edit must be committed"
+        );
         assert_eq!(
             recall_notes(&store, "s-same-len-3", &q_alpha, Ok(&files_b), 2).expect("recall"),
             None,
