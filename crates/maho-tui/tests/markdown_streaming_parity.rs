@@ -620,3 +620,479 @@ fn streaming_parity_randomized_chunk_fuzz_55_tricky_documents() {
         }
     });
 }
+
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn new(seed: u64) -> Self {
+        Self(seed.max(1))
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn next_range(&mut self, upper: usize) -> usize {
+        (self.next_u64() as usize) % upper
+    }
+
+    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.next_range(items.len())]
+    }
+}
+
+fn generate_seeded_markdown(rng: &mut XorShift64, num_blocks: usize) -> String {
+    const WORDS: &[&str] = &[
+        "alpha",
+        "beta",
+        "gamma",
+        "**bold**",
+        "*italic*",
+        "`code`",
+        "~~del~~",
+        "[ref][k1]",
+        "[ref2][K2]",
+        "[dup][d1]",
+        "한글",
+        "日本語",
+        "中文",
+        "🚀",
+        "👨‍👩‍👧‍👦",
+        "e\u{0301}",
+        "$x^2$",
+        "\\(a+b\\)",
+    ];
+    const LANGS: &[&str] = &["rust", "ts", "py", "json", "diff", ""];
+
+    let mut out = String::new();
+    let use_crlf = rng.next_range(4) == 0;
+    let nl = if use_crlf { "\r\n" } else { "\n" };
+
+    let line_of_words = |rng: &mut XorShift64, count: usize| -> String {
+        let mut s = String::new();
+        for i in 0..count {
+            if i > 0 {
+                s.push(if rng.next_range(9) == 0 { '\t' } else { ' ' });
+            }
+            s.push_str(rng.pick(WORDS));
+        }
+        s
+    };
+
+    for block_idx in 0..num_blocks {
+        match rng.next_range(14) {
+            // ATX heading
+            0 => {
+                let depth = 1 + rng.next_range(4);
+                out.push_str(&"#".repeat(depth));
+                out.push(' ');
+                let words = 2 + rng.next_range(4);
+                out.push_str(&line_of_words(rng, words));
+                out.push_str(nl);
+            }
+            // Setext heading
+            1 => {
+                let words = 2 + rng.next_range(3);
+                out.push_str(&line_of_words(rng, words));
+                out.push_str(nl);
+                if rng.next_range(2) == 0 {
+                    out.push_str(&line_of_words(rng, 2));
+                    out.push_str(nl);
+                }
+                out.push_str(if rng.next_range(2) == 0 { "===" } else { "---" });
+                out.push_str(nl);
+            }
+            // Paragraph (sometimes with hard break or lazy-looking line)
+            2 => {
+                let lines = 1 + rng.next_range(3);
+                for l in 0..lines {
+                    let words = 3 + rng.next_range(5);
+                    out.push_str(&line_of_words(rng, words));
+                    if l + 1 < lines && rng.next_range(3) == 0 {
+                        out.push_str("  ");
+                    }
+                    out.push_str(nl);
+                }
+            }
+            // Nested list (tight or loose, ordered or unordered)
+            3 => {
+                let ordered = rng.next_range(2) == 0;
+                let loose = rng.next_range(2) == 0;
+                let items = 2 + rng.next_range(3);
+                for i in 0..items {
+                    if ordered {
+                        out.push_str(&format!("{}. ", i + 1));
+                    } else {
+                        out.push_str(if rng.next_range(2) == 0 { "- " } else { "* " });
+                    }
+                    let words = 2 + rng.next_range(3);
+                    out.push_str(&line_of_words(rng, words));
+                    out.push_str(nl);
+                    if rng.next_range(2) == 0 {
+                        // Lazy continuation or nested item
+                        if rng.next_range(2) == 0 {
+                            out.push_str(&line_of_words(rng, 2));
+                            out.push_str(nl);
+                        } else {
+                            out.push_str("  - ");
+                            out.push_str(&line_of_words(rng, 2));
+                            out.push_str(nl);
+                        }
+                    }
+                    if loose && i + 1 < items {
+                        out.push_str(nl);
+                    }
+                }
+            }
+            // Table
+            4 => {
+                out.push_str("| ColA | 한글 | Emoji |");
+                out.push_str(nl);
+                out.push_str("| :--- | :---: | ---: |");
+                out.push_str(nl);
+                let rows = 1 + rng.next_range(3);
+                for _ in 0..rows {
+                    out.push_str(&format!(
+                        "| {} | {} | {} |{}",
+                        rng.pick(WORDS),
+                        rng.pick(WORDS),
+                        rng.pick(WORDS),
+                        nl
+                    ));
+                }
+            }
+            // Fenced code block (backticks or tildes, sometimes nested fence)
+            5 => {
+                let fence = rng.pick(&["```", "````", "~~~"]);
+                let lang = rng.pick(LANGS);
+                out.push_str(fence);
+                out.push_str(lang);
+                out.push_str(nl);
+                out.push_str("fn sample() {");
+                out.push_str(nl);
+                if fence == "````" {
+                    out.push_str("```nested");
+                    out.push_str(nl);
+                    out.push_str("```");
+                    out.push_str(nl);
+                } else {
+                    out.push_str("    let x = \"hello 한글 🚀\";");
+                    out.push_str(nl);
+                    out.push_str("    /* multi");
+                    out.push_str(nl);
+                    out.push_str("       comment */");
+                    out.push_str(nl);
+                }
+                out.push('}');
+                out.push_str(nl);
+                if rng.next_range(5) != 0 || block_idx + 1 < num_blocks {
+                    out.push_str(fence);
+                    out.push_str(nl);
+                }
+            }
+            // Blockquote with lazy continuation and nested quote
+            6 => {
+                out.push_str("> ");
+                out.push_str(&line_of_words(rng, 3));
+                out.push_str(nl);
+                out.push_str(&line_of_words(rng, 2)); // lazy continuation
+                out.push_str(nl);
+                if rng.next_range(2) == 0 {
+                    out.push_str("> > ");
+                    out.push_str(&line_of_words(rng, 2));
+                    out.push_str(nl);
+                    out.push_str("lazy nested");
+                    out.push_str(nl);
+                }
+            }
+            // Indented code block
+            7 => {
+                out.push_str("    indented line 1");
+                out.push_str(nl);
+                if rng.next_range(2) == 0 {
+                    out.push_str(nl);
+                    out.push_str("    indented line 2");
+                    out.push_str(nl);
+                }
+            }
+            // HTML block (comment, pre, div, script)
+            8 => match rng.next_range(4) {
+                0 => {
+                    out.push_str("<!-- html comment");
+                    out.push_str(nl);
+                    out.push_str(nl);
+                    out.push_str("still comment -->");
+                    out.push_str(nl);
+                }
+                1 => {
+                    out.push_str("<pre>");
+                    out.push_str(nl);
+                    out.push_str("raw line 1");
+                    out.push_str(nl);
+                    out.push_str(nl);
+                    out.push_str("raw line 2");
+                    out.push_str(nl);
+                    out.push_str("</pre>");
+                    out.push_str(nl);
+                }
+                2 => {
+                    out.push_str("<div>");
+                    out.push_str(nl);
+                    out.push_str("block html");
+                    out.push_str(nl);
+                    out.push_str("</div>");
+                    out.push_str(nl);
+                }
+                _ => {
+                    out.push_str("<script>");
+                    out.push_str(nl);
+                    out.push_str("const a = 1;");
+                    out.push_str(nl);
+                    out.push_str(nl);
+                    out.push_str("</script>");
+                    out.push_str(nl);
+                }
+            },
+            // Link reference definition (single-line, next-line title, or blank-line title)
+            9 => {
+                let key = rng.pick(&["k1", "K2", "d1", "D1"]);
+                match rng.next_range(4) {
+                    0 => {
+                        out.push_str(&format!("[{key}]: https://example.com/{block_idx}{nl}"));
+                    }
+                    1 => {
+                        out.push_str(&format!(
+                            "[{key}]: https://example.com/{block_idx}{nl}\"title line 1{nl}{nl}title line 2\"{nl}"
+                        ));
+                    }
+                    2 => {
+                        out.push_str(&format!(
+                            "[{key}]: https://example.com/{block_idx}{nl}(paren title 1{nl}{nl}paren title 2){nl}"
+                        ));
+                    }
+                    _ => {
+                        out.push_str(&format!(
+                            "[{key}]: https://example.com/{block_idx} \"inline{nl}{nl}multiline\"{nl}"
+                        ));
+                    }
+                }
+            }
+            // Block math spanning blank lines
+            10 => {
+                let (open, close) = if rng.next_range(2) == 0 {
+                    ("$$", "$$")
+                } else {
+                    ("\\[", "\\]")
+                };
+                out.push_str(open);
+                out.push_str(nl);
+                out.push_str("x = 1");
+                out.push_str(nl);
+                out.push_str(nl);
+                out.push_str("y = 2");
+                out.push_str(nl);
+                out.push_str(close);
+                out.push_str(nl);
+            }
+            // Thematic break
+            11 => {
+                out.push_str(rng.pick(&["---", "***", "___"]));
+                out.push_str(nl);
+            }
+            // Standalone bare CR line
+            12 => {
+                out.push_str("bare cr line 1\rbare cr line 2");
+                out.push_str(nl);
+            }
+            // Paragraph that looks like a partial link def or math opener
+            _ => {
+                out.push_str(rng.pick(&[
+                    "[not-a-def] plain text",
+                    "$$ unclosed with `backtick`",
+                    "> single quote line",
+                ]));
+                out.push_str(nl);
+            }
+        }
+
+        // Blank line separator (sometimes omitted to test tight block transitions)
+        if rng.next_range(4) != 0 {
+            out.push_str(nl);
+        }
+    }
+    out
+}
+
+#[test]
+fn streaming_parity_def_next_line_multiline_titles_and_duplicates() {
+    with_capabilities(TerminalCapabilities::default(), || {
+        let cases: &[(&str, &str)] = &[
+            (
+                "def_next_line_double_quote_title_blank_line",
+                concat!(
+                    "Intro [link][foo].\n\n",
+                    "[foo]: https://example.com\n",
+                    "\"title line 1\n\n",
+                    "title line 2\"\n\n",
+                    "Outro.\n"
+                ),
+            ),
+            (
+                "def_next_line_paren_title_blank_line",
+                concat!(
+                    "Intro [link][foo].\n\n",
+                    "[foo]: https://example.com\n",
+                    "(paren line 1\n\n",
+                    "paren line 2)\n\n",
+                    "Outro.\n"
+                ),
+            ),
+            (
+                "duplicate_def_next_line_multiline_title",
+                concat!(
+                    "[foo]: https://first.example\n\n",
+                    "Para 1.\n\n",
+                    "Para 2.\n\n",
+                    "[FOO]: https://second.example\n",
+                    "\"dup title 1\n\n",
+                    "dup title 2\"\n\n",
+                    "After dup.\n"
+                ),
+            ),
+            (
+                "heading_before_duplicate_def_multiline_title_at_eof",
+                concat!(
+                    "[dup]: https://first.example\n\n",
+                    "Para 1.\n\n",
+                    "# Heading Before Dup\n",
+                    "[DUP]: https://second.example \"line 1\n\n",
+                    "line 2\"\n"
+                ),
+            ),
+            (
+                "heading_before_duplicate_def_next_line_title_at_eof",
+                concat!(
+                    "[dup]: https://first.example\n\n",
+                    "Para 1.\n\n",
+                    "# Heading Before Dup\n",
+                    "[DUP]: https://second.example\n",
+                    "\"line 1\n\n",
+                    "line 2\"\n"
+                ),
+            ),
+            (
+                "paragraph_hr_setext_lookback_without_blank_line",
+                concat!(
+                    "**bold** *italic* alpha\n",
+                    "***\n",
+                    "gamma ~~del~~ 🚀 `code`\n",
+                    "한글 👨‍👩‍👧‍👦\n",
+                    "---\n\n",
+                    "After.\n"
+                ),
+            ),
+            (
+                "html_blocks_closed_late",
+                concat!(
+                    "Intro.\n\n",
+                    "<script>\nlet a = 1;\n\nlet b = 2;\n</script>\n\n",
+                    "<!-- multi\n\nline comment -->\n\n",
+                    "<pre>\npre 1\n\npre 2\n</pre>\n\n",
+                    "<style>\nbody { color: red; }\n\nh1 { color: blue; }\n</style>\n\n",
+                    "<![CDATA[\ncdata 1\n\ncdata 2\n]]>\n\n",
+                    "Done.\n"
+                ),
+            ),
+        ];
+
+        for &(name, doc) in cases {
+            assert_streaming_parity(name, doc, &[1, 5, 19], 72, 1, 0, None, true);
+        }
+    });
+}
+
+#[test]
+fn streaming_parity_seeded_random_differential_with_width_and_theme_changes() {
+    with_capabilities(TerminalCapabilities::default(), || {
+        let mut rng = XorShift64::new(0x10_10_46_de_ad_be_ef);
+        let widths = [24usize, 40, 64, 80, 110];
+        let doc_count: usize = std::env::var("MAHO_STREAMING_FUZZ_DOCS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(120);
+
+        for doc_idx in 0..doc_count {
+            let num_blocks = 4 + rng.next_range(8);
+            let doc = generate_seeded_markdown(&mut rng, num_blocks);
+            let padding_x = rng.next_range(3);
+            let padding_y = rng.next_range(2);
+            let mut with_highlight = doc_idx % 2 == 0;
+            let mut width = widths[rng.next_range(widths.len())];
+
+            let mut streaming = Markdown::new(
+                "",
+                padding_x,
+                padding_y,
+                test_theme(with_highlight),
+                None,
+                MarkdownOptions::default(),
+            );
+            streaming.set_streaming(true);
+
+            let mut pos = 0usize;
+            let mut step = 0usize;
+            while pos < doc.len() {
+                let chunk = 1 + rng.next_range(23);
+                let mut next = (pos + chunk).min(doc.len());
+                while next < doc.len() && !doc.is_char_boundary(next) {
+                    next += 1;
+                }
+                pos = next;
+                step += 1;
+
+                // Periodically change width mid-stream.
+                if step.is_multiple_of(7) {
+                    width = widths[rng.next_range(widths.len())];
+                }
+                // Periodically simulate a theme switch mid-stream (recreating Markdown with a
+                // new theme while continuing to stream the same growing document).
+                if step.is_multiple_of(17) {
+                    with_highlight = !with_highlight;
+                    streaming = Markdown::new(
+                        "",
+                        padding_x,
+                        padding_y,
+                        test_theme(with_highlight),
+                        None,
+                        MarkdownOptions::default(),
+                    );
+                    streaming.set_streaming(true);
+                }
+
+                let prefix = &doc[..pos];
+                streaming.set_text(prefix);
+                let actual = streaming.render(width);
+
+                let mut oneshot = Markdown::new(
+                    prefix,
+                    padding_x,
+                    padding_y,
+                    test_theme(with_highlight),
+                    None,
+                    MarkdownOptions::default(),
+                );
+                let expected = oneshot.render(width);
+
+                assert_eq!(
+                    actual, expected,
+                    "seeded random diff mismatch doc#{doc_idx} step={step} pos={pos} width={width} hl={with_highlight}\nprefix={prefix:?}\ndoc={doc:?}"
+                );
+            }
+        }
+    });
+}

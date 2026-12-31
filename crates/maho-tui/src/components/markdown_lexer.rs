@@ -531,14 +531,18 @@ impl Lexer {
         }
 
         let mut tokens = Vec::new();
-        self.block_tokens_inner(&src, &mut tokens, None, false, false);
+        self.block_tokens_inner(&src, &mut tokens, None, None, false, false);
         self.finish_inline(&mut tokens);
         tokens
     }
 
-    /// Lexes an already `\r\n`/`\r`-normalized slice and returns `(tokens, end_offsets)` where
-    /// `end_offsets[i]` is the exact byte offset in `src` immediately after `tokens[i]` (including
-    /// any single trailing `\n` folded into `tokens[i]` by `tokenizer_space`).
+    /// Lexes an already `\r\n`/`\r`-normalized slice and returns
+    /// `(tokens, end_offsets, unsafe_commit_limit)` where `end_offsets[i]` is the exact byte
+    /// offset in `src` immediately after `tokens[i]` (including any single trailing `\n` folded
+    /// into `tokens[i]` by `tokenizer_space`), and `unsafe_commit_limit` (when `Some(idx)`) caps
+    /// incremental prefix commits to at most `idx` tokens because a title-less `Token::Def`
+    /// (including a skipped duplicate) could still absorb a following multi-line title once more
+    /// text arrives.
     ///
     /// `has_prior_tokens` must be `true` when `src` is a suffix after already-committed top-level
     /// tokens so that a single `\n` following a skipped duplicate `Token::Def` at the start of
@@ -547,18 +551,20 @@ impl Lexer {
         &mut self,
         src: &str,
         has_prior_tokens: bool,
-    ) -> (Vec<Token>, Vec<usize>) {
+    ) -> (Vec<Token>, Vec<usize>, Option<usize>) {
         let mut tokens = Vec::new();
         let mut end_offsets = Vec::new();
+        let mut unsafe_commit_limit: Option<usize> = None;
         self.block_tokens_inner(
             src,
             &mut tokens,
             Some(&mut end_offsets),
+            Some(&mut unsafe_commit_limit),
             false,
             has_prior_tokens,
         );
         self.finish_inline(&mut tokens);
-        (tokens, end_offsets)
+        (tokens, end_offsets, unsafe_commit_limit)
     }
 
     fn finish_inline(&mut self, tokens: &mut [Token]) {
@@ -597,7 +603,7 @@ impl Lexer {
         tokens: &mut Vec<Token>,
         last_paragraph_clipped_in: bool,
     ) {
-        self.block_tokens_inner(source, tokens, None, last_paragraph_clipped_in, false);
+        self.block_tokens_inner(source, tokens, None, None, last_paragraph_clipped_in, false);
     }
 
     fn block_tokens_inner(
@@ -605,6 +611,7 @@ impl Lexer {
         source: &str,
         tokens: &mut Vec<Token>,
         mut end_offsets: Option<&mut Vec<usize>>,
+        mut unsafe_commit_limit: Option<&mut Option<usize>>,
         last_paragraph_clipped_in: bool,
         has_prior_tokens: bool,
     ) {
@@ -745,17 +752,33 @@ impl Lexer {
                 } else if let Token::Def {
                     tag, href, title, ..
                 } = &token
-                    && !self.links.contains_key(tag)
                 {
-                    self.links.insert(
-                        tag.clone(),
-                        Link {
-                            href: href.clone(),
-                            title: title.clone(),
-                        },
-                    );
-                    tokens.push(token);
-                    record_push(&mut end_offsets, src);
+                    let after_line = src.trim_start_matches([' ', '\t']);
+                    let next_line = after_line.strip_prefix('\n').unwrap_or(after_line);
+                    let may_absorb_next_line_title = title.is_none()
+                        && matches!(
+                            next_line.trim_start_matches([' ', '\t']).as_bytes().first(),
+                            None | Some(b'"' | b'\'' | b'(')
+                        );
+                    if may_absorb_next_line_title
+                        && let Some(limit) = unsafe_commit_limit.as_deref_mut()
+                    {
+                        let cap = tokens.len().saturating_sub(1);
+                        *limit = Some(limit.map_or(cap, |prev| prev.min(cap)));
+                    }
+                    if !self.links.contains_key(tag) {
+                        self.links.insert(
+                            tag.clone(),
+                            Link {
+                                href: href.clone(),
+                                title: title.clone(),
+                            },
+                        );
+                        tokens.push(token);
+                        record_push(&mut end_offsets, src);
+                    } else {
+                        record_merge(&mut end_offsets, src);
+                    }
                 } else {
                     record_merge(&mut end_offsets, src);
                 }

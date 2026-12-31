@@ -410,7 +410,7 @@ fn can_finalize_line(
     }
     if language == "rust" {
         let trimmed = raw_line.trim_end();
-        if trimmed.is_empty() || trimmed.ends_with("let") {
+        if trimmed.is_empty() || trimmed.ends_with("let") || trimmed.contains('\x1b') {
             return false;
         }
     }
@@ -908,5 +908,161 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn streaming_markdown_with_real_highlighter_theme_and_width_changes() {
+        use crate::components::markdown_transform::get_markdown_theme;
+        use maho_tui::components::markdown::{Markdown, MarkdownOptions};
+        use maho_tui::terminal_image::{TerminalCapabilities, with_capabilities};
+
+        with_capabilities(TerminalCapabilities::default(), || {
+            let doc = concat!(
+                "# Streaming Theme + Width Parity\r\n\r\n",
+                "Intro with **bold**, 한글 🚀, and [late link][ref1].\r\n\r\n",
+                "```rust\r\n",
+                "fn compute(n: i32) -> i32 {\r\n",
+                "    let\r\n\r\n",
+                "    acc = n * 2;\r\n",
+                "    /* multi-line\r\n",
+                "       comment */\r\n",
+                "    acc + 1\r\n",
+                "}\r\n",
+                "```\r\n\r\n",
+                "| Lang | Sample |\r\n",
+                "| --- | --- |\r\n",
+                "| ts | `const x = 1` |\r\n\r\n",
+                "```typescript\r\n",
+                "const msg = `line 1\r\n",
+                "  ${1 + 2} 한글`;\r\n",
+                "console.log(msg);\r\n",
+                "```\r\n\r\n",
+                "[ref1]: https://example.com/late\r\n",
+                "\"multiline title\r\n\r\n",
+                "second line\"\r\n"
+            );
+
+            let themes = [
+                ("dark", ColorMode::Truecolor),
+                ("light", ColorMode::Truecolor),
+                ("dark", ColorMode::Color256),
+                ("light", ColorMode::Color256),
+            ];
+            let widths = [72usize, 40, 100, 32, 80];
+
+            let mut theme_idx = 0usize;
+            let mut active_theme = Theme::builtin(themes[0].0, themes[0].1).expect("builtin theme");
+            let mut streaming = Markdown::new(
+                "",
+                1,
+                0,
+                get_markdown_theme(&active_theme),
+                None,
+                MarkdownOptions::default(),
+            );
+            streaming.set_streaming(true);
+
+            let mut pos = 0usize;
+            let mut step = 0usize;
+            while pos < doc.len() {
+                let mut next = (pos + 11).min(doc.len());
+                while next < doc.len() && !doc.is_char_boundary(next) {
+                    next += 1;
+                }
+                pos = next;
+                step += 1;
+
+                if step.is_multiple_of(9) {
+                    theme_idx = (theme_idx + 1) % themes.len();
+                    active_theme = Theme::builtin(themes[theme_idx].0, themes[theme_idx].1)
+                        .expect("builtin theme");
+                    streaming = Markdown::new(
+                        "",
+                        1,
+                        0,
+                        get_markdown_theme(&active_theme),
+                        None,
+                        MarkdownOptions::default(),
+                    );
+                    streaming.set_streaming(true);
+                }
+
+                let width = widths[step % widths.len()];
+                let prefix = &doc[..pos];
+                streaming.set_text(prefix);
+                let actual = streaming.render(width);
+
+                let mut oneshot = Markdown::new(
+                    prefix,
+                    1,
+                    0,
+                    get_markdown_theme(&active_theme),
+                    None,
+                    MarkdownOptions::default(),
+                );
+                let expected = oneshot.render(width);
+                assert_eq!(
+                    actual, expected,
+                    "real highlighter streaming mismatch at step={step} pos={pos} width={width} theme={:?}",
+                    themes[theme_idx]
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn bench_streaming_highlight_before_vs_after() {
+        use std::time::Instant;
+
+        let theme = theme();
+        let mut code = String::with_capacity(8000);
+        for i in 0..120 {
+            code.push_str(&format!(
+                "fn compute_{i}(x: i32) -> i32 {{ let val = x + {i}; val * 2 }}\n"
+            ));
+        }
+
+        let mut boundaries = Vec::new();
+        let mut pos = 0usize;
+        while pos < code.len() {
+            let mut next = (pos + 48).min(code.len());
+            while next < code.len() && !code.is_char_boundary(next) {
+                next += 1;
+            }
+            pos = next;
+            boundaries.push(pos);
+        }
+
+        let mut base_ms = Vec::new();
+        let mut inc_ms = Vec::new();
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            let mut sum0 = 0usize;
+            for &end in &boundaries {
+                sum0 += oneshot_highlight(&theme, &code[..end], "rust").len();
+            }
+            base_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = Instant::now();
+            let mut sum1 = 0usize;
+            for &end in &boundaries {
+                sum1 += highlight_code_with(&theme, &code[..end], Some("rust"), true).len();
+            }
+            inc_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(sum0, sum1);
+        }
+
+        let avg_base: f64 = base_ms.iter().sum::<f64>() / base_ms.len() as f64;
+        let avg_inc: f64 = inc_ms.iter().sum::<f64>() / inc_ms.len() as f64;
+        eprintln!(
+            "streaming_highlight bench ({} bytes, {} frames): baseline={:.2}ms ({:?}) incremental={:.2}ms ({:?}) speedup={:.2}x",
+            code.len(),
+            boundaries.len(),
+            avg_base,
+            base_ms,
+            avg_inc,
+            inc_ms,
+            avg_base / avg_inc.max(0.001)
+        );
     }
 }
