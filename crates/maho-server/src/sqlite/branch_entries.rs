@@ -8,39 +8,54 @@ pub fn scan_branch(
     session: &str,
     query: &StorageBranchScan,
 ) -> Result<Vec<Entry>, ValueError> {
-    let ids = scan_branch_ids(db, session, query)?;
-    let entries = entries::read_entries(db, session, &ids)?;
-    let mut by_id = entries
-        .into_iter()
-        .map(|entry| (entry.id.clone(), entry))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    Ok(ids.into_iter().filter_map(|id| by_id.remove(&id)).collect())
+    // PERF-DIVERGENCE(senpi): upstream runs a two-pass ID scan followed by `read_entries` and a `BTreeMap` re-sort. Because the segment query already joins `entries e`, we project and decode full `Entry` rows directly in segment `b.entry_seq` order in a single pass. Identical rows and order.
+    scan_branch_rows(
+        db,
+        session,
+        query,
+        "e.id,e.parent_id,e.seq,e.type,e.custom_type,e.timestamp,e.payload",
+        entries::extract_raw_entry_row,
+        entries::decode_raw_entry_row,
+    )
 }
 pub fn scan_branch_structure(
     db: &Connection,
     session: &str,
     query: &StorageBranchScan,
 ) -> Result<Vec<EntryStructure>, ValueError> {
-    entries::read_entry_structures(db, session, &scan_branch_ids(db, session, query)?)
+    // PERF-DIVERGENCE(senpi): upstream runs a two-pass ID scan followed by N+1 `read_entry_structures` queries. We project `EntryStructure` columns directly from the already-joined `entries e` table in a single pass. Identical rows and order.
+    scan_branch_rows(
+        db,
+        session,
+        query,
+        "e.id,e.parent_id,e.seq,e.type,e.custom_type,e.timestamp",
+        entries::extract_raw_entry_structure_row,
+        entries::decode_raw_entry_structure_row,
+    )
 }
-fn scan_branch_ids(
+fn scan_branch_rows<Raw, Out>(
     db: &Connection,
     session: &str,
     query: &StorageBranchScan,
-) -> Result<Vec<String>, ValueError> {
-    let (mut branch,mut upper)=db.query_row("SELECT b.branch_id,b.entry_seq FROM branch_entries b JOIN branch_meta m ON m.session_id=b.session_id AND m.branch_id=b.branch_id WHERE b.session_id=?1 AND b.entry_id=?2 AND ((m.base_seq IS NULL AND b.entry_seq>0) OR (m.base_seq IS NOT NULL AND b.entry_seq>m.base_seq)) AND b.entry_seq<=m.tip_seq ORDER BY m.tip_seq DESC,b.branch_id LIMIT 1",params![session,query.start],|row|Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?)))?;
+    select_columns: &str,
+    extract: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Raw>,
+    decode: fn(Raw) -> Result<Out, ValueError>,
+) -> Result<Vec<Out>, ValueError> {
+    let (mut branch, mut upper) = db
+        .prepare_cached("SELECT b.branch_id,b.entry_seq FROM branch_entries b JOIN branch_meta m ON m.session_id=b.session_id AND m.branch_id=b.branch_id WHERE b.session_id=?1 AND b.entry_id=?2 AND ((m.base_seq IS NULL AND b.entry_seq>0) OR (m.base_seq IS NOT NULL AND b.entry_seq>m.base_seq)) AND b.entry_seq<=m.tip_seq ORDER BY m.tip_seq DESC,b.branch_id LIMIT 1")?
+        .query_row(params![session, query.start], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
     let mut segments = Vec::new();
     loop {
-        let (base, lower) = db.query_row(
-            "SELECT base_branch_id,base_seq FROM branch_meta WHERE session_id=?1 AND branch_id=?2",
-            params![session, branch],
-            |row| {
+        let (base, lower) = db
+            .prepare_cached("SELECT base_branch_id,base_seq FROM branch_meta WHERE session_id=?1 AND branch_id=?2")?
+            .query_row(params![session, branch], |row| {
                 Ok((
                     row.get::<_, Option<String>>(0)?,
                     row.get::<_, Option<i64>>(1)?,
                 ))
-            },
-        )?;
+            })?;
         segments.push((branch, lower.unwrap_or(0), upper));
         if let Some(base) = base {
             branch = base;
@@ -67,14 +82,28 @@ fn scan_branch_ids(
         .and_then(|v| v.as_str().map(str::to_owned));
     let mut output = Vec::new();
     let limit = query.limit.unwrap_or(usize::MAX);
+    let cursor = query.cursor.map(|c| c.seq);
+    let aggregate = if oldest { "MIN" } else { "MAX" };
+    let order = if oldest { "ASC" } else { "DESC" };
+    let cursor_filter = if oldest {
+        "b.entry_seq>?8"
+    } else {
+        "b.entry_seq<?8"
+    };
+    let has_stop = stop_type.is_some() || query.stop_at_id.is_some();
     for (branch, lower, upper) in segments {
         if output.len() >= limit {
             break;
         }
-        let aggregate = if oldest { "MIN" } else { "MAX" };
-        let order = if oldest { "ASC" } else { "DESC" };
-        // PERF-DIVERGENCE(senpi): upstream re-prepares this SQL on every segment; we use the connection's statement cache (the text has only a few variants). Rows are identical.
-        let stop=db.prepare_cached(&format!("SELECT {aggregate}(entry_seq) FROM branch_entries WHERE session_id=?1 AND branch_id=?2 AND entry_seq>?3 AND entry_seq<=?4 AND ((?5 IS NOT NULL AND entry_type=?5) OR (?6 IS NOT NULL AND entry_id=?6))"))?.query_row(params![session,branch,lower,upper,stop_type,query.stop_at_id],|row|row.get::<_,Option<i64>>(0))?;
+        // PERF-DIVERGENCE(senpi): upstream re-prepares this SQL on every segment and executes it even when neither stop_at_type nor stop_at_id is set; we skip the query when both are None (the predicate is identically FALSE) and reuse the connection's statement cache otherwise. Rows are identical.
+        let stop = if has_stop {
+            db.prepare_cached(&format!("SELECT {aggregate}(entry_seq) FROM branch_entries WHERE session_id=?1 AND branch_id=?2 AND entry_seq>?3 AND entry_seq<=?4 AND ((?5 IS NOT NULL AND entry_type=?5) OR (?6 IS NOT NULL AND entry_id=?6))"))?
+                .query_row(params![session, branch, lower, upper, stop_type, query.stop_at_id], |row| {
+                    row.get::<_, Option<i64>>(0)
+                })?
+        } else {
+            None
+        };
         let (lower, upper) = if let Some(stop) = stop {
             if oldest {
                 (lower, stop)
@@ -84,31 +113,25 @@ fn scan_branch_ids(
         } else {
             (lower, upper)
         };
-        let cursor = query.cursor.map(|c| c.seq);
         let remaining = i64::try_from(limit - output.len()).unwrap_or(i64::MAX);
-        let cursor_filter = if oldest {
-            "b.entry_seq>?8"
-        } else {
-            "b.entry_seq<?8"
-        };
-        // PERF-DIVERGENCE(senpi): upstream re-prepares this SQL per segment; we reuse the cached statement (a handful of text variants). Rows are identical.
-        let mut statement=db.prepare_cached(&format!("SELECT b.entry_id FROM branch_entries b CROSS JOIN entries e ON e.session_id=b.session_id AND e.id=b.entry_id WHERE b.session_id=?1 AND b.branch_id=?2 AND b.entry_seq>?3 AND b.entry_seq<=?4 AND (?5 IS NULL OR b.entry_type=?5) AND (?6 IS NULL OR e.custom_type=?6) AND (?8 IS NULL OR {cursor_filter}) ORDER BY b.entry_seq {order} LIMIT ?7"))?;
-        let ids = statement
-            .query_map(
-                params![
-                    session,
-                    branch,
-                    lower,
-                    upper,
-                    entry_type,
-                    query.custom_type,
-                    remaining,
-                    cursor
-                ],
-                |row| row.get::<_, String>(0),
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        output.extend(ids);
+        // PERF-DIVERGENCE(senpi): upstream selects only `b.entry_id` and re-queries `entries` in a second pass; we project the needed `entries` columns directly in this cached segment join. Rows and order are identical.
+        let mut statement = db.prepare_cached(&format!("SELECT {select_columns} FROM branch_entries b CROSS JOIN entries e ON e.session_id=b.session_id AND e.id=b.entry_id WHERE b.session_id=?1 AND b.branch_id=?2 AND b.entry_seq>?3 AND b.entry_seq<=?4 AND (?5 IS NULL OR b.entry_type=?5) AND (?6 IS NULL OR e.custom_type=?6) AND (?8 IS NULL OR {cursor_filter}) ORDER BY b.entry_seq {order} LIMIT ?7"))?;
+        let rows = statement.query_map(
+            params![
+                session,
+                branch,
+                lower,
+                upper,
+                entry_type,
+                query.custom_type,
+                remaining,
+                cursor
+            ],
+            extract,
+        )?;
+        for row in rows {
+            output.push(decode(row?)?);
+        }
         if stop.is_some() {
             break;
         }
