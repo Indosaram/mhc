@@ -7,7 +7,7 @@
 //! [`crate::recall_planner`]; touched projects are [`crate::project_scope`]. This module owns the
 //! event feed, the decision to wake the helper, the helper's tool loop, and the messages and
 //! entries the extension sends.
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -19,10 +19,11 @@ use serde_json::{Value, json};
 
 use crate::bm25::{QueryExpansions, RecallDocument};
 use crate::engine::{EngineConfig, MemoryStore};
+use crate::engine_recall::RecallInput;
 use crate::kibitzer::{DeliveryOutcome, DeliveryVia, Kibitzer, Nudge, ToolResultGate};
 use crate::ledger::{SessionLedger, Surfaced, content_hash};
 use crate::project_scope::{ProjectScope, Touched};
-use crate::select::{SelectOptions, select_candidates};
+use crate::select::{RecallCandidate, SelectOptions, select_candidates};
 
 /// The helper's hint tool (an interface fact).
 pub const NUDGE_TOOL: &str = "nudge";
@@ -36,7 +37,10 @@ pub const HINT_MAX_CHARS: usize = 180;
 pub const WAKE_TIMEOUT: Duration = Duration::from_secs(120);
 
 const EVENT_WINDOW: usize = 16;
-const MAX_CANDIDATES: usize = 8;
+/// Candidates per wake, unless `memory.recall.max_items` allows more nudges than this.
+const MIN_CANDIDATES: usize = 2;
+/// The newest session entries searched for note paths the agent has already seen.
+const MENTION_ENTRIES: usize = 200;
 const READ_CAP: usize = 4000;
 const ACTIVITY_MAX: usize = 30;
 const SEARCH_HITS: usize = 8;
@@ -173,11 +177,6 @@ impl Feed {
         out.join("\n")
     }
 
-    /// The texts recall plans its queries from.
-    pub fn texts(&self) -> Vec<String> {
-        self.events.iter().cloned().collect()
-    }
-
     fn consume(&mut self) {
         self.fresh = false;
     }
@@ -301,7 +300,7 @@ fn ranked(
     expansions: Option<QueryExpansions>,
     surfaced: &BTreeSet<String>,
     max: usize,
-) -> Vec<Note> {
+) -> Vec<RecallCandidate> {
     select_candidates(
         &documents(notes),
         queries,
@@ -312,18 +311,71 @@ fn ranked(
             ..SelectOptions::default()
         },
     )
-    .into_iter()
-    .filter_map(|hit| notes.iter().find(|note| note.key == hit.path).cloned())
-    .collect()
 }
 
-/// The deterministic top candidates for the feed, skipping paths already surfaced.
-pub fn candidates(notes: &[Note], texts: &[String], surfaced: &BTreeSet<String>) -> Vec<Note> {
-    let queries = crate::recall_planner::plan_recall_queries(texts, None);
+/// The deterministic top candidates for what the user asked and the agent touched, skipping paths
+/// already surfaced.
+pub fn candidates(
+    notes: &[Note],
+    input: &RecallInput,
+    surfaced: &BTreeSet<String>,
+    max: usize,
+) -> Vec<RecallCandidate> {
+    let queries =
+        crate::recall_planner::plan_recall_queries(&input.user_texts, Some(&input.tool_texts));
     if queries.is_empty() {
         return Vec::new();
     }
-    ranked(notes, &queries, None, surfaced, MAX_CANDIDATES)
+    ranked(notes, &queries, None, surfaced, max)
+}
+
+/// The notes whose path occurs in `entries`: the agent has already read, searched up or been shown
+/// them.
+fn mentioned(notes: &[Note], entries: &[Value]) -> BTreeSet<String> {
+    let keys: HashSet<&str> = notes.iter().map(|note| note.key.as_str()).collect();
+    let mut found = BTreeSet::new();
+    for entry in entries {
+        find_mentions(entry, &keys, &mut found);
+    }
+    found
+}
+
+fn find_mentions(value: &Value, keys: &HashSet<&str>, found: &mut BTreeSet<String>) {
+    match value {
+        Value::String(text) => find_paths(text, keys, found),
+        Value::Array(items) => {
+            for item in items {
+                find_mentions(item, keys, found);
+            }
+        }
+        Value::Object(fields) => {
+            for field in fields.values() {
+                find_mentions(field, keys, found);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// One pass over `text`: every `.md` that ends a path is looked up with each of its `/` suffixes,
+/// so an absolute path into the memory repository counts as a mention of the note.
+fn find_paths(text: &str, keys: &HashSet<&str>, found: &mut BTreeSet<String>) {
+    let ends_path = |ch: char| ch.is_whitespace() || "\"'`])}>:;,!?\\".contains(ch);
+    let before_path = |ch: char| ch.is_whitespace() || "\"'`([{<:;,=|\\".contains(ch);
+    for (at, extension) in text.match_indices(".md") {
+        let end = at + extension.len();
+        if !text[end..].chars().next().is_none_or(ends_path) {
+            continue;
+        }
+        let stem = text[..at].rsplit(before_path).next().unwrap_or_default();
+        let path = &text[at - stem.len()..end];
+        let starts = std::iter::once(0).chain(path.match_indices('/').map(|(slash, _)| slash + 1));
+        for start in starts {
+            if let Some(key) = keys.get(&path[start..]) {
+                found.insert((*key).to_owned());
+            }
+        }
+    }
 }
 
 /// One tool call the helper made.
@@ -411,17 +463,17 @@ impl Conversation {
 const HELPER_INSTRUCTIONS: &str = "You sit beside a coding agent while it works and look after the \
 person's stored memory notes. You never speak to the agent. The one thing that can reach it is a \
 `nudge` call: it shows the agent a single note path with a one-sentence hint.\n\n\
-Each update lists candidate notes and the agent's latest activity. You may look closer with the \
-`memory` tool (search or read notes) and the `recent_activity` tool (recent entries of the main \
-session). Then decide:\n\
+Each update lists candidate notes, with an excerpt of each, and the agent's latest activity. You \
+may look closer with the `memory` tool (search or read notes) and the `recent_activity` tool \
+(recent entries of the main session). Then decide:\n\
 - Silence is the normal result. Being about the same topic, tool or project is no reason to \
 speak, and neither is having candidates listed. Stop without calling `nudge`.\n\
 - Call `nudge` only when knowing the note would make the agent act differently in its very next \
 steps: the note shows that the current approach already failed, names a limit the agent is about \
 to break, or holds an answer the agent is about to work out again. Give that note's path and one \
-short factual sentence with the fact that matters.\n\
-- If the only thing to say is that a note is about something else, say nothing.\n\
-- A note you passed over stays passed over unless newer activity makes it matter.\n\n\
+short factual sentence with the fact that matters. Only a candidate listed in the current update \
+can be nudged; other notes you find are background for your decision.\n\
+- If the only thing to say is that a note is about something else, say nothing.\n\n\
 A hint reports the note; it does not tell the agent what to do, does not judge the note, and \
 does not repeat what the agent already has in front of it. Never put passwords, keys or tokens in \
 a hint.";
@@ -500,7 +552,8 @@ pub struct Wake<'a> {
     pub settings: &'a Settings,
     /// Every note the helper may search or read.
     pub notes: &'a [Note],
-    pub candidates: &'a [Note],
+    /// The only notes a nudge may point at.
+    pub candidates: &'a [RecallCandidate],
     pub events: String,
     pub activity: &'a [String],
     pub surfaced: &'a BTreeSet<String>,
@@ -513,19 +566,23 @@ pub struct WakeOutcome {
     pub tool_calls: usize,
 }
 
-fn update_text(wake: &Wake<'_>) -> String {
-    let listed: Vec<String> = wake
-        .candidates
+fn listing(notes: &[RecallCandidate]) -> String {
+    let lines: Vec<String> = notes
         .iter()
-        .map(|note| format!("- {} — {}", note.key, note.description))
+        .map(|note| {
+            format!(
+                "- {} — {}\n  excerpt: {}",
+                note.path, note.description, note.excerpt
+            )
+        })
         .collect();
+    lines.join("\n")
+}
+
+fn update_text(wake: &Wake<'_>) -> String {
     format!(
         "Candidate notes:\n{}\n\nLatest activity:\n{}",
-        if listed.is_empty() {
-            "(none ranked; search if something looks relevant)".to_owned()
-        } else {
-            listed.join("\n")
-        },
+        listing(wake.candidates),
         wake.events
     )
 }
@@ -544,11 +601,6 @@ pub async fn run_wake(
         .messages
         .push(HelperMessage::User(update_text(&wake)));
     let tools = helper_tools(wake.settings.query_expansion);
-    let mut offered: BTreeSet<String> = wake
-        .candidates
-        .iter()
-        .map(|note| note.key.clone())
-        .collect();
     let mut outcome = WakeOutcome::default();
     loop {
         let reply = model
@@ -585,7 +637,7 @@ pub async fn run_wake(
                 )
             } else {
                 outcome.tool_calls += 1;
-                let result = answer(&call, &wake, &mut offered, &mut outcome);
+                let result = answer(&call, &wake, &mut outcome);
                 if outcome.nudges.len() >= wake.settings.max_items {
                     ended = true;
                 }
@@ -612,12 +664,7 @@ fn text_arg<'a>(call: &'a HelperCall, key: &str) -> Option<&'a str> {
         .filter(|text| !text.is_empty())
 }
 
-fn answer(
-    call: &HelperCall,
-    wake: &Wake<'_>,
-    offered: &mut BTreeSet<String>,
-    outcome: &mut WakeOutcome,
-) -> (String, bool) {
+fn answer(call: &HelperCall, wake: &Wake<'_>, outcome: &mut WakeOutcome) -> (String, bool) {
     match call.name.as_str() {
         MEMORY_TOOL => match text_arg(call, "operation") {
             Some("search") => {
@@ -645,14 +692,7 @@ fn answer(
                 if hits.is_empty() {
                     return ("No note matches.".to_owned(), false);
                 }
-                let lines: Vec<String> = hits
-                    .iter()
-                    .map(|note| {
-                        offered.insert(note.key.clone());
-                        format!("{} — {}", note.key, note.description)
-                    })
-                    .collect();
-                (lines.join("\n"), false)
+                (listing(&hits), false)
             }
             Some("read") => {
                 let Some(path) = text_arg(call, "path") else {
@@ -681,9 +721,9 @@ fn answer(
             let (Some(path), Some(hint)) = (text_arg(call, "path"), text_arg(call, "hint")) else {
                 return ("nudge needs a path and a hint".to_owned(), true);
             };
-            if !offered.contains(path) {
+            if !wake.candidates.iter().any(|note| note.path == path) {
                 return (
-                    format!("{path} was not offered or found by a search in this wake"),
+                    format!("{path} is not one of the candidates in this update"),
                     true,
                 );
             }
@@ -755,6 +795,34 @@ pub fn activity_entries(session: &dyn maho_ext_api::SessionManager) -> Vec<Value
     newest
 }
 
+/// What an admitted wake reads from the main session.
+#[derive(Clone, Debug, Default)]
+pub struct SessionRead {
+    /// The entries of the `recent_activity` tool ([`activity_entries`]).
+    pub activity: Vec<Value>,
+    /// The texts the candidates are ranked by.
+    pub recall: RecallInput,
+    /// The newest [`MENTION_ENTRIES`] entries: a note they name is no candidate.
+    pub recent: Vec<Value>,
+}
+
+pub fn read_session(session: &dyn maho_ext_api::SessionManager) -> SessionRead {
+    let mut recent = Vec::with_capacity(MENTION_ENTRIES);
+    session.for_each_entry_rev_where(&|_| true, &mut |entry| {
+        recent.push(crate::engine_session::entry_value(entry));
+        if recent.len() == MENTION_ENTRIES {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    });
+    SessionRead {
+        activity: activity_entries(session),
+        recall: crate::engine_recall::recall_input(session, ""),
+        recent,
+    }
+}
+
 /// Whether an entry, in its resident form, may make an activity line. It reads only the short
 /// `type` and `message.role` fields, which are never resident tokens.
 pub(crate) fn is_activity_message(entry: &Value) -> bool {
@@ -823,6 +891,8 @@ impl Delivery {
 #[derive(Default)]
 struct SessionHelper {
     feed: Feed,
+    /// The latest prompt; at a prompt wake the session history does not hold it yet.
+    prompt: String,
     conversation: Conversation,
     surfaced: BTreeSet<String>,
     /// Candidate paths a completed wake already judged; listing them again starts no wake.
@@ -926,6 +996,7 @@ impl Advisor {
         let line = event_line(FeedEvent::Prompt(prompt), settings.caps);
         self.with(session, |state| {
             state.feed.push(line);
+            state.prompt = prompt.to_owned();
             state.wakes_this_turn = 0;
             state.results_this_turn = 0;
         });
@@ -1019,18 +1090,10 @@ impl Advisor {
         self.with(session, |state| state.feed.push(line));
     }
 
-    /// An accepted compaction: the notes surfaced so far (here and in the recall ledger) and the
-    /// project notices may be shown again. Notes the helper passed over stay passed over.
-    pub fn on_compact(&self, session: &str, store: Option<&MemoryStore>) {
-        self.with(session, |state| {
-            for path in std::mem::take(&mut state.surfaced) {
-                state.offered.remove(&path);
-            }
-            state.scope.reset_notices();
-        });
-        if let Some(store) = store {
-            let _ignored = std::fs::remove_file(ledger_path(store, session));
-        }
+    /// An accepted compaction: the project notices may be shown again. The notes surfaced so far
+    /// (here and in the recall ledger) stay surfaced for the rest of the session.
+    pub fn on_compact(&self, session: &str) {
+        self.with(session, |state| state.scope.reset_notices());
     }
 
     /// Session shutdown: drop held nudges and cancel a running wake.
@@ -1070,14 +1133,14 @@ impl Advisor {
     }
 
     /// Start a wake when the session's state allows one; `None` when it does not. The returned
-    /// future runs the helper and must be spawned by the caller. `read_entries` gives the session
+    /// future runs the helper and must be spawned by the caller. `read` gives the session
     /// entries of the `recent_activity` tool (`activity_entries`); it is called only once the wake
     /// is admitted.
     pub fn begin_wake(
         self: &Arc<Self>,
         request: WakeRequest,
         child_session: bool,
-        read_entries: impl FnOnce() -> Vec<Value>,
+        read: impl FnOnce() -> SessionRead,
     ) -> Option<Pin<Box<dyn Future<Output = WakeReport> + Send>>> {
         let settings = Settings::from_config(&request.config);
         if child_session || !settings.enabled {
@@ -1103,16 +1166,21 @@ impl Advisor {
             state.feed.consume();
             Some((
                 state.feed.render(),
-                state.feed.texts(),
+                state.prompt.clone(),
                 state.surfaced.clone(),
                 state.offered.clone(),
                 std::mem::take(&mut state.conversation),
             ))
         });
-        let (events, texts, mut surfaced, offered, mut conversation) = ready?;
+        let (events, prompt, mut surfaced, offered, mut conversation) = ready?;
         // PERF-DIVERGENCE(memory-surface.md §6.3): the entries were read before admission, so a
         // refused wake paid for them too; they are read only for an admitted wake.
-        let entries = read_entries();
+        let SessionRead {
+            activity,
+            mut recall,
+            recent,
+        } = read();
+        recall.lead_with(&prompt);
         let advisor = Arc::clone(self);
         let projects = if settings.project_recall {
             self.recent_projects(&request.session)
@@ -1129,11 +1197,12 @@ impl Advisor {
             );
             let gathered = crate::engine::off_worker(move || {
                 let mut notes = unsuppressed_notes(&store, None);
-                let seen = ledger_surfaced(&store, &session, &notes);
+                let mut seen = ledger_surfaced(&store, &session, &notes);
                 for identity in projects {
                     let project = MemoryStore::new(&root, &identity);
                     notes.extend(unsuppressed_notes(&project, Some(&identity)));
                 }
+                seen.extend(mentioned(&notes, &recent));
                 (notes, seen)
             })
             .await;
@@ -1146,17 +1215,20 @@ impl Advisor {
                 }
             };
             surfaced.extend(seen);
-            let mut texts = texts;
-            texts.retain(|text| !text.trim().is_empty());
             // Judged notes are dropped after the ranking, not before it: excluding them from the
             // ranking would only promote weaker matches to judge next.
-            let mut candidates = candidates(&notes, &texts, &surfaced);
-            candidates.retain(|note| !offered.contains(&note.key));
+            let mut candidates = candidates(
+                &notes,
+                &recall,
+                &surfaced,
+                settings.max_items.max(MIN_CANDIDATES),
+            );
+            candidates.retain(|note| !offered.contains(&note.path));
             if candidates.is_empty() {
                 advisor.skip_wake(&request.session, conversation);
                 return WakeReport::default();
             }
-            let activity = activity_lines(&entries);
+            let activity = activity_lines(&activity);
             let result = tokio::time::timeout(
                 WAKE_TIMEOUT,
                 run_wake(
@@ -1193,7 +1265,7 @@ impl Advisor {
                 advisor.with(&request.session, |state| {
                     state
                         .offered
-                        .extend(candidates.into_iter().map(|note| note.key));
+                        .extend(candidates.into_iter().map(|note| note.path));
                 });
             }
             advisor.finish_wake(&request, &settings, conversation, count, result)
@@ -1499,10 +1571,19 @@ mod tests {
         }
     }
 
+    fn candidate(path: &str) -> RecallCandidate {
+        RecallCandidate {
+            path: path.to_owned(),
+            description: "how to build".to_owned(),
+            excerpt: String::new(),
+            score: 1.0,
+        }
+    }
+
     async fn wake_with(
         model: &Scripted,
         settings: &Settings,
-        candidates: &[Note],
+        candidates: &[RecallCandidate],
     ) -> (WakeOutcome, Conversation) {
         let notes = vec![
             note(
@@ -1552,18 +1633,24 @@ mod tests {
             NUDGE_TOOL,
             json!({"path": "notes/build.md", "hint": "The build note names scripts/verify-local.sh as the test entry point."}),
         )])]);
-        let candidate = vec![note("notes/build.md", "how to build", "")];
+        let candidate = vec![candidate("notes/build.md")];
         let (outcome, _) = wake_with(&model, &settings(), &candidate).await;
         assert_eq!(outcome.nudges.len(), 1);
         assert_eq!(outcome.nudges[0].path, "notes/build.md");
     }
 
     #[tokio::test]
-    async fn a_nudge_for_a_path_that_was_not_offered_is_refused() {
-        let model = Scripted::new(vec![calls(&[(
-            NUDGE_TOOL,
-            json!({"path": "notes/deploy.md", "hint": "Deploys happen on Fridays."}),
-        )])]);
+    async fn a_nudge_for_a_note_only_a_search_found_is_refused() {
+        let model = Scripted::new(vec![
+            calls(&[(
+                MEMORY_TOOL,
+                json!({"operation": "search", "query": "deploy"}),
+            )]),
+            calls(&[(
+                NUDGE_TOOL,
+                json!({"path": "notes/deploy.md", "hint": "Deploys happen on Fridays."}),
+            )]),
+        ]);
         let (outcome, conversation) = wake_with(&model, &settings(), &[]).await;
         assert!(outcome.nudges.is_empty());
         assert_eq!(error_results(&conversation).len(), 1);
@@ -1571,7 +1658,7 @@ mod tests {
 
     #[tokio::test]
     async fn long_or_secret_hints_are_refused() {
-        let candidate = vec![note("notes/build.md", "how to build", "")];
+        let candidate = vec![candidate("notes/build.md")];
         let long = format!("The build note {}", "x".repeat(HINT_MAX_CHARS));
         let model = Scripted::new(vec![
             calls(&[(NUDGE_TOOL, json!({"path": "notes/build.md", "hint": long}))]),
@@ -1762,7 +1849,11 @@ mod tests {
         let model: Arc<dyn HelperModel> = Arc::new(Scripted::new(Vec::new()));
         assert!(
             advisor
-                .begin_wake(request(dir.path(), model, config), false, Vec::new)
+                .begin_wake(
+                    request(dir.path(), model, config),
+                    false,
+                    SessionRead::default
+                )
                 .is_none()
         );
     }
@@ -1777,7 +1868,7 @@ mod tests {
                 .begin_wake(
                     request(dir.path(), Arc::clone(&model), EngineConfig::default()),
                     false,
-                    Vec::new
+                    SessionRead::default
                 )
                 .is_none()
         );
@@ -1787,7 +1878,7 @@ mod tests {
                 .begin_wake(
                     request(dir.path(), model, EngineConfig::default()),
                     true,
-                    Vec::new
+                    SessionRead::default
                 )
                 .is_none()
         );
@@ -1813,7 +1904,7 @@ mod tests {
             .begin_wake(
                 request(dir.path(), model, EngineConfig::default()),
                 false,
-                Vec::new,
+                SessionRead::default,
             )
             .expect("a wake");
         assert!(wake.await.gate.is_none());
@@ -1834,7 +1925,7 @@ mod tests {
                 .begin_wake(
                     request(dir.path(), helper, EngineConfig::default()),
                     false,
-                    Vec::new,
+                    SessionRead::default,
                 )
                 .expect("a wake")
                 .await;
@@ -1845,6 +1936,76 @@ mod tests {
             advisor.wake_due("s1"),
             "a skipped wake leaves nothing running"
         );
+    }
+
+    #[tokio::test]
+    async fn a_note_the_session_already_shows_cannot_be_nudged() {
+        let dir = tempfile::tempdir().expect("dir");
+        let advisor = advisor(dir.path());
+        commit_build_note(dir.path());
+        let helper: Arc<dyn HelperModel> = Arc::new(Scripted::new(vec![calls(&[(
+            NUDGE_TOOL,
+            json!({"path": "notes/build.md", "hint": "The tests run through scripts/verify-local.sh."}),
+        )])]));
+        advisor.on_prompt("s1", "please run the tests", &settings());
+        let read = || SessionRead {
+            recent: vec![
+                json!({"type": "message", "message": {"role": "assistant", "content": [
+                    {"type": "toolCall", "name": "read", "arguments": {"path": "/repo/notes/build.md"}}
+                ]}}),
+            ],
+            ..SessionRead::default()
+        };
+        advisor
+            .begin_wake(
+                request(dir.path(), helper, EngineConfig::default()),
+                false,
+                read,
+            )
+            .expect("a wake")
+            .await;
+        assert!(advisor.drain_for_prompt("s1").is_none());
+    }
+
+    #[test]
+    fn a_mention_is_a_whole_path_ending() {
+        let notes = [
+            note("notes/build.md", "", ""),
+            note("@app-1/notes/x.md", "", ""),
+        ];
+        let found = |text: &str| mentioned(&notes, &[json!({"content": [{"text": text}]})]);
+        for text in [
+            "see notes/build.md, then",
+            "`/m/repo/notes/build.md`",
+            "notes/build.md",
+        ] {
+            assert!(found(text).contains("notes/build.md"), "{text}");
+        }
+        assert!(found("- @app-1/notes/x.md: a hint").contains("@app-1/notes/x.md"));
+        for text in [
+            "notes/build.mdx",
+            "notes/rebuild.md",
+            "build.md",
+            "mynotes/build.md",
+        ] {
+            assert!(found(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn candidates_follow_the_newest_user_text_and_carry_an_excerpt() {
+        let notes = [
+            note("notes/build.md", "", "compile with the nightly toolchain"),
+            note("notes/deploy.md", "", "kubernetes rollout steps"),
+        ];
+        let input = RecallInput {
+            user_texts: vec!["kubernetes".to_owned(), "nightly".to_owned()],
+            tool_texts: Vec::new(),
+        };
+        let top = candidates(&notes, &input, &BTreeSet::new(), 1);
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].path, "notes/deploy.md");
+        assert!(top[0].excerpt.contains("kubernetes rollout"));
     }
 
     #[test]
@@ -1963,7 +2124,7 @@ mod tests {
         let reads = std::cell::Cell::new(0);
         let read = || {
             reads.set(reads.get() + 1);
-            Vec::new()
+            SessionRead::default()
         };
         let wake = |child| {
             advisor.begin_wake(
@@ -1999,20 +2160,24 @@ mod tests {
                 .begin_wake(
                     request(dir.path(), Arc::clone(&model), config.clone()),
                     false,
-                    Vec::new
+                    SessionRead::default
                 )
                 .is_none()
         );
         drop(held);
         assert!(
             advisor
-                .begin_wake(request(dir.path(), model, config), false, Vec::new)
+                .begin_wake(
+                    request(dir.path(), model, config),
+                    false,
+                    SessionRead::default
+                )
                 .is_some()
         );
     }
 
     #[tokio::test]
-    async fn an_accepted_nudge_is_recorded_in_the_recall_ledger_until_a_compaction() {
+    async fn an_accepted_nudge_stays_surfaced_across_a_compaction() {
         let dir = tempfile::tempdir().expect("dir");
         let advisor = advisor(dir.path());
         let store = commit_build_note(dir.path());
@@ -2031,7 +2196,7 @@ mod tests {
             .begin_wake(
                 request(dir.path(), model, EngineConfig::default()),
                 false,
-                Vec::new,
+                SessionRead::default,
             )
             .expect("a wake");
         let report = wake.await;
@@ -2039,8 +2204,8 @@ mod tests {
         let notes = notes_of(&store, None);
         assert!(ledger_surfaced(&store, "s1", &notes).contains("notes/build.md"));
         assert!(ledger_surfaced(&store, "s2", &notes).is_empty());
-        advisor.on_compact("s1", Some(&store));
-        assert!(ledger_surfaced(&store, "s1", &notes).is_empty());
+        advisor.on_compact("s1");
+        assert!(ledger_surfaced(&store, "s1", &notes).contains("notes/build.md"));
     }
 
     #[test]

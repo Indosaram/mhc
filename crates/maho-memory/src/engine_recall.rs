@@ -18,19 +18,19 @@ const USER_TEXTS: usize = 6;
 const TOOL_TEXTS: usize = 20;
 const TOOL_ARGUMENTS: [&str; 5] = ["path", "file_path", "filePath", "command", "pattern"];
 
-/// The texts recall plans its queries from: recent user messages and tool arguments.
+/// The texts recall plans its queries from: recent user messages and tool arguments, each newest
+/// first, the order [`plan_recall_queries`] ranks by.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecallInput {
     pub user_texts: Vec<String>,
     pub tool_texts: Vec<String>,
 }
 
-/// Read the last user messages and tool-call arguments from the session history, then add `prompt`.
+/// Read the last user messages and tool-call arguments from the session history, then put `prompt` first.
 // PERF-DIVERGENCE(memory-engine.md §6): every prompt copied the whole history for these few texts;
 // this walks it newest first and materializes only messages of a role that still lacks texts.
 pub fn recall_input(session: &dyn maho_ext_api::SessionManager, prompt: &str) -> RecallInput {
     let (users, tools) = (Cell::new(0), Cell::new(0));
-    // Both newest first.
     let mut user_texts = Vec::new();
     let mut tool_texts = Vec::new();
     let wanted = |entry: &Value| {
@@ -75,15 +75,22 @@ pub fn recall_input(session: &dyn maho_ext_api::SessionManager, prompt: &str) ->
         }
     });
     user_texts.truncate(USER_TEXTS);
-    user_texts.reverse();
     tool_texts.truncate(TOOL_TEXTS);
-    tool_texts.reverse();
-    if !prompt.trim().is_empty() {
-        user_texts.push(prompt.to_owned());
-    }
-    RecallInput {
+    let mut input = RecallInput {
         user_texts,
         tool_texts,
+    };
+    input.lead_with(prompt);
+    input
+}
+
+impl RecallInput {
+    /// Put the prompt being answered first, unless the history already ends with it.
+    pub fn lead_with(&mut self, prompt: &str) {
+        let known = self.user_texts.first().map(|text| text.trim());
+        if !prompt.trim().is_empty() && known != Some(prompt.trim()) {
+            self.user_texts.insert(0, prompt.to_owned());
+        }
     }
 }
 
@@ -230,12 +237,12 @@ mod tests {
             serde_json::json!({"type": "custom", "id": "3", "customType": "x", "data": {}}),
         ];
         let input = recall_input(&ResidentHistory::new(entries), "and now?");
-        assert_eq!(input.user_texts, vec!["first question", "and now?"]);
+        assert_eq!(input.user_texts, vec!["and now?", "first question"]);
         assert_eq!(input.tool_texts, vec!["src/deploy.rs"]);
     }
 
     #[test]
-    fn recall_keeps_the_newest_texts_in_order_and_reads_no_further_back() {
+    fn recall_lists_the_newest_texts_first_and_reads_no_further_back() {
         let mut history = Vec::new();
         for n in 0..30 {
             history.push(serde_json::json!({"type": "message", "message": {"role": "user", "content": format!("question {n}")}}));
@@ -247,12 +254,14 @@ mod tests {
         }
         let session = ResidentHistory::new(history);
         let input = recall_input(&session, "now");
-        let users: Vec<String> = (24..30).map(|n| format!("question {n}")).collect();
-        assert_eq!(input.user_texts[..USER_TEXTS], users);
+        let users: Vec<String> = (24..30).rev().map(|n| format!("question {n}")).collect();
+        assert_eq!(input.user_texts[0], "now");
+        assert_eq!(input.user_texts[1..], users);
         let tools: Vec<String> = (0..30)
-            .flat_map(|n| [format!("a{n}"), format!("b{n}"), format!("c{n}")])
+            .rev()
+            .flat_map(|n| [format!("c{n}"), format!("b{n}"), format!("a{n}")])
             .collect();
-        assert_eq!(input.tool_texts, tools[tools.len() - TOOL_TEXTS..]);
+        assert_eq!(input.tool_texts, tools[..TOOL_TEXTS]);
         // Seven assistant messages hold the twenty arguments, six user messages the texts.
         assert_eq!(
             session

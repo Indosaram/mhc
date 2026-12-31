@@ -932,11 +932,9 @@ impl MemoryExtension {
                             maho_ext_api::SessionCompactEvent::Accepted { .. },
                         ) = event
                         {
-                            let session = ctx.session_manager.session_id();
-                            let bound = engine.bound_store(session);
                             engine
                                 .advisor()
-                                .on_compact(session, bound.as_ref().map(|(store, _)| store));
+                                .on_compact(ctx.session_manager.session_id());
                         }
                         Ok(EventResult::None)
                     })
@@ -1719,7 +1717,7 @@ fn start_wake(engine: &Arc<Engine>, sender: &Arc<ExtensionApi>, ctx: &ExtensionC
         model,
     };
     let Some(wake) = advisor.begin_wake(request, false, || {
-        crate::recall_helper::activity_entries(ctx.session_manager.as_ref())
+        crate::recall_helper::read_session(ctx.session_manager.as_ref())
     }) else {
         return;
     };

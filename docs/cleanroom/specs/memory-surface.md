@@ -562,7 +562,7 @@ false and a helper model resolves (§6.4).
 | `tool_result` | `mark_tool_finished`; feed the event to the helper (§6.3); if `ToolResultGate{held>0, not steering, no pending messages, not idle}.admits_steer()` then `steer` and send one hidden custom message with `deliver_as: Steer` (`DeliverAs::Steer`, `maho-ext-api/src/types.rs:4164`) |
 | `before_agent_start` (prompt) | `drain_for_prompt`; held nudges join the existing hidden recall message as an extra block |
 | a nudge accepted while the session is idle | nothing: it stays held for the next prompt. A nudge never starts a turn |
-| `session_compact` accepted | forget which paths were surfaced this session (they may be surfaced again) |
+| `session_compact` accepted | project notices may be shown again (§6.5); surfaced paths stay surfaced for the rest of the session |
 | `session_shutdown` | `on_session_shutdown`; cancel a running wake |
 
 Hidden message custom type: `omo-kibitzer:recall` (interface fact: old sessions carry it and the
@@ -596,22 +596,27 @@ Neutral module `recall_helper.rs`.
 - Machine-wide concurrency: `memory.recall.max_concurrent_wakes` (default 2) slot lock files under
   `<memory root>/recall-wake/slot-<k>.lock` using the existing lock module (record with pid/host,
   dead holders reclaimed). No free slot → skip this wake silently (no queue).
-- Candidates: the top 8 notes from the deterministic recall ranking (`engine_recall` /
-  `recall_planner`) for the event text, excluding paths already surfaced in this session, `system/`
-  paths (already in the prompt), and notes whose content was retracted (`memory-kibitzer.md`
+- Candidates: the top 2 notes (`memory.recall.max_items` when that is larger) from the deterministic
+  recall ranking. The queries come from the user's messages and the tool arguments, newest first
+  (`engine_recall::recall_input`, `memory-engine.md` §6), never from the event feed, whose labels are
+  not search terms. Excluded are paths already surfaced in this session, paths named anywhere in the
+  newest 200 session entries (the agent has already seen them), `system/` paths (already in the
+  prompt), and notes whose content was retracted (`memory-kibitzer.md`
   "retracted" rule). Plus, when `memory.project_scope.recall` is true, candidates from up to 4
-  touched projects (§6.5), labelled with their identity.
+  touched projects (§6.5), labelled with their identity. Each is listed with its path, description
+  and matching excerpt.
 - The helper is a small tool-using model loop run in-process through `maho-ai` (the same registry
   route as the facts lane's `RegistryModel`, `engine_session.rs:411-424`). Tools offered to the
   helper only (never to the main agent):
-  - `memory` — operations `search` (query → ranked note paths + descriptions) and `read` (path →
+  - `memory` — operations `search` (query → ranked note paths, descriptions and
+    excerpts) and `read` (path →
     body, capped 4000 chars) over the bound identity's committed notes (read-only). When
     `memory.recall.query_expansion` is true, `search` accepts an extra optional field of up to 4
     added terms that widen the query; when false, the field is absent from the schema.
   - `recent_activity` (helper-only, neutral name) — read the last N (≤ 30) main-session entries as text, excluding hidden
     custom types (`omo-kibitzer:*`, `memory-recall`, the memory notice).
-  - `nudge` (interface fact: tool name) — parameters `path` (string, must be one of the offered or
-    searched paths) and `hint` (string, one sentence, ≤ 180 characters, no secret-like material, no
+  - `nudge` (interface fact: tool name) — parameters `path` (string, must be one of this wake's
+    candidates; a note only a search found is background) and `hint` (string, one sentence, ≤ 180 characters, no secret-like material, no
     instruction to the agent beyond pointing at the note). Rejected calls return an error result
     the helper can read. At most `memory.recall.max_items` accepted nudges per wake (default 1);
     the call that reaches the limit ends the helper's turn.
@@ -659,7 +664,7 @@ that point at the session dir, home or the memory root).
   steer message of type `omo-kibitzer:recall` is sent and an `omo-kibitzer:nudged` entry with
   `via:"steer"` appended; with pending messages none is sent and the next prompt carries it with
   `via:"prompt"`.
-- A `nudge` call naming a path that was not offered → error result, nothing accepted.
+- A `nudge` call naming a path that is not a candidate, a search hit included → error result, nothing accepted.
 - A hint over 180 characters, or containing `sk-` key material → rejected.
 - With `tool_budget: 2`, the third tool call is refused and the wake ends.
 - With `max_concurrent_wakes: 1` and one slot held by a live process → no wake starts.

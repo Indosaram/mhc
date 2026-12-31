@@ -468,7 +468,8 @@ When `memory.recall.enabled` is not false, on a non-preview `before_agent_start`
 `prompt`:
 
 1. Queries: `recall_planner::plan_recall_queries` over the session's last 6 user message texts plus
-   the current prompt (newest last), and the paths/commands of the last 20 tool calls as tool texts.
+   the current prompt, and the paths/commands of the last 20 tool calls as tool texts. Both lists
+   are newest first, the order the planner ranks by.
 2. Documents: committed content outside `system/` (system blocks are already in the prompt), as
    `bm25::RecallDocument {path, description, body}`.
 3. `recall_wire::recall_for_session` with the session ledger stored at
@@ -481,7 +482,8 @@ When `memory.recall.enabled` is not false, on a non-preview `before_agent_start`
 
 The mid-task advisor (`memory-surface.md` §6) runs beside this deterministic recall. It shares the
 ledger: notes the ledger already shows are not offered to its helper, a note it points at is
-recorded there, and an accepted compaction clears the ledger so notes may be shown again.
+recorded there. A compaction does not clear the ledger; a note is shown again only when its
+content changes.
 
 ## 7. Facts lane
 
