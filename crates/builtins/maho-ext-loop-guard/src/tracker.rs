@@ -1,10 +1,45 @@
-use crate::policy::TRACK_WINDOW;
+use crate::{
+    policy::TRACK_WINDOW,
+    similarity::{BigramCounts, bigram_counts, dice_similarity},
+};
 use serde_json::Value;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCallRecord {
     pub tool_name: String,
     pub args_json: String,
     pub signature: String,
+    pub(crate) target_identity: Option<String>,
+    pub(crate) prev_similarity_bits: Option<u64>,
+}
+
+impl ToolCallRecord {
+    pub(crate) fn prev_similarity(&self) -> Option<f64> {
+        self.prev_similarity_bits.map(f64::from_bits)
+    }
+}
+
+// PERF-DIVERGENCE(loop-guard detectors.ts): upstream parses `record.args_json` with JSON.parse on
+// every `detect_similar_run` call; we extract the same target-identity field once from the live
+// `Value` when recording the call. Extracted identities are identical.
+pub(crate) fn extract_target_identity(tool_name: &str, args: Option<&Value>) -> Option<String> {
+    let fields: &[&str] = match tool_name {
+        "read" => &["path"],
+        "bash_output" => &["bash_id"],
+        "task_output" => &["task_id", "name"],
+        "task_update" => &["task_id"],
+        "task_send" => &["to"],
+        "lsp_diagnostics" => &["filePath"],
+        _ => return None,
+    };
+    let object = args?.as_object()?;
+    fields.iter().find_map(|field| {
+        object
+            .get(*field)?
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    })
 }
 pub fn canonicalize_args(args: Option<&Value>) -> String {
     match args {
@@ -46,14 +81,41 @@ fn stable_stringify(value: &Value) -> String {
 #[derive(Default)]
 pub struct ToolCallTracker {
     calls: Vec<ToolCallRecord>,
+    last_bigrams: Option<BigramCounts>,
 }
 impl ToolCallTracker {
     pub fn record(&mut self, tool_name: &str, args: Option<&Value>) -> ToolCallRecord {
         let args_json = canonicalize_args(args);
+        // PERF-DIVERGENCE(loop-guard tracker.ts / detectors.ts): upstream recomputes UTF-16 bigram
+        // Dice similarity across the full trailing run on every call; we cache only the most recent
+        // record's bigrams and compute each adjacent same-tool similarity once at record time,
+        // short-circuiting identical canonical args to 1.0.
+        let prev_similarity_bits = match self.calls.last() {
+            Some(prev) if prev.tool_name == tool_name => {
+                let similarity = if prev.args_json == args_json {
+                    1.0
+                } else {
+                    let prev_grams = self
+                        .last_bigrams
+                        .get_or_insert_with(|| bigram_counts(&prev.args_json));
+                    let cur_grams = bigram_counts(&args_json);
+                    let score = dice_similarity(prev_grams, &cur_grams);
+                    self.last_bigrams = Some(cur_grams);
+                    score
+                };
+                Some(similarity.to_bits())
+            }
+            _ => {
+                self.last_bigrams = None;
+                None
+            }
+        };
         let record = ToolCallRecord {
             tool_name: tool_name.into(),
             signature: format!("{tool_name}\0{args_json}"),
             args_json,
+            target_identity: extract_target_identity(tool_name, args),
+            prev_similarity_bits,
         };
         self.calls.push(record.clone());
         if self.calls.len() > TRACK_WINDOW {
@@ -66,6 +128,7 @@ impl ToolCallTracker {
     }
     pub fn reset(&mut self) {
         self.calls.clear();
+        self.last_bigrams = None;
     }
 }
 #[cfg(test)]
