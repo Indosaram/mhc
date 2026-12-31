@@ -32,6 +32,12 @@ pub struct TurnAdditions {
     pub recall: Option<String>,
 }
 
+struct CachedCommitted {
+    head: String,
+    files: Arc<Vec<CommittedFile>>,
+    recall_corpus: Option<Arc<crate::select::PreparedRecallCorpus>>,
+}
+
 struct SessionState {
     store: MemoryStore,
     config: EngineConfig,
@@ -44,8 +50,9 @@ struct SessionState {
     turn_started: tokio::sync::Notify,
     /// Runs this session launched or reserved, for the completion and health cards.
     tracker: Mutex<crate::cards::CompletionTracker>,
-    /// The committed files last read for the projection, with the `HEAD` they were read at.
-    committed: Mutex<Option<(String, Arc<Vec<CommittedFile>>)>>,
+    /// The committed files last read for the projection, with the `HEAD` they were read at and
+    /// their lazily built recall corpus.
+    committed: Mutex<Option<CachedCommitted>>,
 }
 
 impl SessionState {
@@ -70,24 +77,92 @@ impl SessionState {
             && tokio::time::timeout(idle, turn_started).await.is_err()
     }
 
-    /// The store's committed files, read again only when `HEAD` names another commit than at the
-    /// last read (a commit's tree never changes).
-    fn committed_files(&self) -> Result<Arc<Vec<CommittedFile>>, String> {
+    /// The store's committed files and the `HEAD` commit they were read at, read again only when
+    /// `HEAD` names another commit than at the last read (a commit's tree never changes).
+    fn committed_files_with_head(
+        &self,
+    ) -> Result<(Option<String>, Arc<Vec<CommittedFile>>), String> {
         let Some(head) = self.store.head() else {
-            return Ok(Arc::default());
+            return Ok((None, Arc::default()));
         };
         let mut committed = self
             .committed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((sha, files)) = committed.as_ref()
-            && *sha == head
+        if let Some(cached) = committed.as_ref()
+            && cached.head == head
         {
-            return Ok(Arc::clone(files));
+            return Ok((Some(head), Arc::clone(&cached.files)));
         }
         let files = Arc::new(self.store.committed_files_at(&head)?);
-        *committed = Some((head, Arc::clone(&files)));
-        Ok(files)
+        *committed = Some(CachedCommitted {
+            head: head.clone(),
+            files: Arc::clone(&files),
+            recall_corpus: None,
+        });
+        Ok((Some(head), files))
+    }
+
+    /// The store's committed files, read again only when `HEAD` names another commit than at the
+    /// last read (a commit's tree never changes).
+    #[cfg(test)]
+    fn committed_files(&self) -> Result<Arc<Vec<CommittedFile>>, String> {
+        self.committed_files_with_head().map(|(_, files)| files)
+    }
+
+    /// The prepared recall corpus for an already-resolved `head` SHA, built at most once per
+    /// commit SHA and shared across every prompt turn until `HEAD` moves.
+    // PERF-DIVERGENCE(memory-engine.md §6): caches the lazily-built inverted BM25 index,
+    // pre-normalized haystacks, and CJK share per `HEAD` commit alongside `committed_files`,
+    // reusing the `HEAD` already resolved for the turn's projection without spawning a second
+    // `git` process.
+    fn recall_corpus_for_head(
+        &self,
+        head: Option<&str>,
+    ) -> Result<Arc<crate::select::PreparedRecallCorpus>, String> {
+        let Some(head) = head else {
+            return Ok(Arc::new(crate::select::PreparedRecallCorpus::new(
+                Vec::new(),
+                None,
+            )));
+        };
+        let mut committed = self
+            .committed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let files = match committed.as_mut() {
+            Some(cached) if cached.head == head => {
+                if let Some(corpus) = cached.recall_corpus.as_ref() {
+                    return Ok(Arc::clone(corpus));
+                }
+                Arc::clone(&cached.files)
+            }
+            _ => {
+                let files = Arc::new(self.store.committed_files_at(head)?);
+                *committed = Some(CachedCommitted {
+                    head: head.to_owned(),
+                    files: Arc::clone(&files),
+                    recall_corpus: None,
+                });
+                files
+            }
+        };
+        let corpus = Arc::new(crate::engine_recall::prepare_committed_corpus(
+            &files,
+            Some(head.to_owned()),
+        ));
+        if let Some(cached) = committed.as_mut() {
+            cached.recall_corpus = Some(Arc::clone(&corpus));
+        }
+        Ok(corpus)
+    }
+
+    /// The prepared recall corpus for `HEAD`, built at most once per commit SHA and shared across
+    /// every prompt turn until `HEAD` moves.
+    #[cfg(test)]
+    fn recall_corpus(&self) -> Result<Arc<crate::select::PreparedRecallCorpus>, String> {
+        let head = self.store.head();
+        self.recall_corpus_for_head(head.as_deref())
     }
 }
 
@@ -1008,16 +1083,19 @@ impl Engine {
         // PERF-DIVERGENCE(memory engine §4.1, §6): every turn reads the committed files twice
         // (projection, then recall) with `ls-tree` and `cat-file --batch`; this port reads them once
         // per `HEAD` commit and shares them between the two.
-        let files = state.committed_files();
-        let projected = files.as_ref().map_err(String::clone).map(|files| {
-            crate::engine_prompt::project_files(
-                store,
-                files,
-                &state.config,
-                now,
-                reminder.as_deref(),
-            )
-        });
+        let files_with_head = state.committed_files_with_head();
+        let projected = files_with_head
+            .as_ref()
+            .map_err(String::clone)
+            .map(|(_, files)| {
+                crate::engine_prompt::project_files(
+                    store,
+                    files,
+                    &state.config,
+                    now,
+                    reminder.as_deref(),
+                )
+            });
         match projected {
             Ok(projected) => {
                 if !projected.omitted.is_empty()
@@ -1069,13 +1147,21 @@ impl Engine {
                     .number("/recall/max_items", crate::engine_recall::DEFAULT_MAX_ITEMS),
             )
             .unwrap_or(2);
-            match crate::engine_recall::recall_notes(
-                store,
-                ctx.session_manager.session_id(),
-                &input,
-                files.as_deref().map(Vec::as_slice).map_err(String::clone),
-                max_items,
-            ) {
+            let recall = match files_with_head {
+                Ok((head, _)) => state
+                    .recall_corpus_for_head(head.as_deref())
+                    .and_then(|corpus| {
+                        crate::engine_recall::recall_notes_with_corpus(
+                            store,
+                            ctx.session_manager.session_id(),
+                            &input,
+                            &corpus,
+                            max_items,
+                        )
+                    }),
+                Err(error) => Err(error),
+            };
+            match recall {
                 Ok(recall) => additions.recall = recall,
                 Err(error) => crate::engine::warn(&format!("memory recall: {error}")),
             }
@@ -2454,6 +2540,85 @@ mod tests {
         let third = state.committed_files().expect("files");
         assert!(third.iter().any(|file| file.path == "notes/a.md"));
         assert_eq!(*third, state.store.committed_files().expect("files"));
+    }
+
+    #[test]
+    fn the_recall_corpus_is_reused_until_head_moves() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        store.open().expect("open");
+        let state = SessionState {
+            config: EngineConfig::default(),
+            store,
+            reminders: Mutex::default(),
+            reported_omitted: AtomicBool::new(false),
+            warned_size: AtomicBool::new(false),
+            settles: AtomicU64::new(0),
+            turn_generation: AtomicU64::new(0),
+            turn_started: tokio::sync::Notify::new(),
+            tracker: Mutex::default(),
+            committed: Mutex::default(),
+        };
+        let first = state.recall_corpus().expect("corpus 1");
+        let second = state.recall_corpus().expect("corpus 2");
+        assert!(Arc::ptr_eq(&first, &second));
+
+        std::fs::create_dir_all(state.store.paths.repo.join("notes")).expect("notes");
+        std::fs::write(
+            state.store.paths.repo.join("notes/fresh.md"),
+            "---\ndescription: fresh\n---\nbody with unique token zephyr\n",
+        )
+        .expect("note");
+        state
+            .store
+            .commit_paths(&["notes/fresh.md".to_owned()], "memory: add notes/fresh.md")
+            .expect("commit");
+        let third = state.recall_corpus().expect("corpus 3");
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert!(
+            third
+                .documents()
+                .iter()
+                .any(|doc| doc.path == "notes/fresh.md")
+        );
+
+        // A commit made by an external `git` process must also invalidate `SessionState::recall_corpus`.
+        std::fs::write(
+            state.store.paths.repo.join("notes/external.md"),
+            "---\ndescription: external\n---\nbody from external process\n",
+        )
+        .expect("external note");
+        let add = std::process::Command::new("git")
+            .current_dir(&state.store.paths.repo)
+            .args(["add", "notes/external.md"])
+            .status()
+            .expect("git add");
+        assert!(add.success());
+        let commit = std::process::Command::new("git")
+            .current_dir(&state.store.paths.repo)
+            .args([
+                "-c",
+                "user.name=External",
+                "-c",
+                "user.email=external@example.invalid",
+                "commit",
+                "-q",
+                "--no-verify",
+                "-m",
+                "external commit",
+            ])
+            .status()
+            .expect("git commit");
+        assert!(commit.success());
+
+        let fourth = state.recall_corpus().expect("corpus 4");
+        assert!(!Arc::ptr_eq(&third, &fourth));
+        assert!(
+            fourth
+                .documents()
+                .iter()
+                .any(|doc| doc.path == "notes/external.md")
+        );
     }
 
     #[test]

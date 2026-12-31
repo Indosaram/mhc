@@ -6,7 +6,9 @@
 //! the whole behavioural contract of recall.
 use crate::bm25::RecallDocument;
 use crate::ledger::{SessionLedger, Surfaced, content_hash};
-use crate::select::{SelectOptions, select_candidates};
+use crate::select::{
+    PreparedRecallCorpus, SelectOptions, select_candidates, select_candidates_prepared,
+};
 
 /// One candidate as recall reports it, with the content the caller must have to show it.
 #[derive(Clone, Debug, PartialEq)]
@@ -85,6 +87,75 @@ pub fn recall_for_session(
             hash: content_hash(&hit.content),
         })
         .collect();
+    ledger.mark_surfaced(&recorded, at);
+
+    SessionRecall { hits, unreadable }
+}
+
+/// Run one recall pass against a [`PreparedRecallCorpus`], reusing its lazily-cached inverted
+/// BM25 index and pre-normalized haystacks, and hashing only bodies that are already recorded in
+/// `ledger` or newly surfaced as hits.
+// PERF-DIVERGENCE(memory-recall-wiring.md): avoids hashing untouched note bodies and rebuilding
+// the BM25/haystack structures on every turn when the caller holds a prepared corpus for the
+// current snapshot.
+pub fn recall_for_session_prepared(
+    ledger: &mut SessionLedger,
+    corpus: &PreparedRecallCorpus,
+    queries: &[String],
+    max_items: usize,
+    at: &str,
+) -> SessionRecall {
+    let documents = corpus.documents();
+    let already_current: std::collections::BTreeSet<String> = if ledger.is_empty() {
+        std::collections::BTreeSet::new()
+    } else {
+        documents
+            .iter()
+            .filter(|document| {
+                ledger.surfaced_at(&document.path).is_some()
+                    && ledger.is_current(&document.path, &content_hash(&document.body))
+            })
+            .map(|document| document.path.clone())
+            .collect()
+    };
+
+    let selected = select_candidates_prepared(
+        corpus,
+        queries,
+        &SelectOptions {
+            max_items,
+            surfaced: already_current,
+            exclude_paths: None,
+            expansions: None,
+            strategy: None,
+        },
+    );
+
+    let mut hits = Vec::with_capacity(selected.len());
+    let mut unreadable = Vec::new();
+    let mut recorded = Vec::with_capacity(selected.len());
+    for candidate in selected {
+        match documents
+            .iter()
+            .find(|document| document.path == candidate.path)
+        {
+            Some(document) => {
+                recorded.push(Surfaced {
+                    path: candidate.path.clone(),
+                    hash: content_hash(&document.body),
+                });
+                hits.push(SessionRecallHit {
+                    path: candidate.path,
+                    description: candidate.description,
+                    excerpt: candidate.excerpt,
+                    score: candidate.score,
+                    content: document.body.clone(),
+                });
+            }
+            None => unreadable.push(candidate.path),
+        }
+    }
+
     ledger.mark_surfaced(&recorded, at);
 
     SessionRecall { hits, unreadable }

@@ -133,8 +133,8 @@ pub mod write_guard;
 pub use agreements::{Agreement, Agreements, Block, Projection, ProjectionError};
 pub use banks::{BankScope, Banks, Scoping};
 pub use bm25::{
-    QueryExpansions, RankedDocument, RecallDocument, expansion_weights, rank_documents,
-    recall_document_terms, recall_terms, tokenize_recall_text,
+    InvertedBm25Index, QueryExpansions, RankedDocument, RecallDocument, expansion_weights,
+    rank_documents, recall_document_terms, recall_terms, tokenize_recall_text,
 };
 pub use cursor::{
     CursorError, REFLECTION_SNAPSHOT_MAX_BYTES, REFLECTION_STATE_SCHEMA_VERSION,
@@ -211,7 +211,9 @@ pub use payload_cap::{
 pub use people_store::{PeopleBook, WriteOutcome, WriteRefusal};
 pub use prompt::{PromptBudget, SLOT_ORDER, assemble};
 pub use recall::{RecallOptions, RecallResult};
-pub use recall_wire::{SessionRecall, SessionRecallHit, recall_for_session};
+pub use recall_wire::{
+    SessionRecall, SessionRecallHit, recall_for_session, recall_for_session_prepared,
+};
 pub use receipts::{
     DETAIL_LIMIT, Receipt, ReceiptEvent, ReceiptKind, ReceiptLog, read_journal, receipts_path,
 };
@@ -229,7 +231,8 @@ pub use secret_scan_records::{
     is_scanned_blob, is_submodule, is_zero_sha, parse_blob_records, parse_raw_diff, short_sha,
 };
 pub use select::{
-    EXCERPT_CHARS, RRF_K, RecallCandidate, SelectOptions, build_excerpt, select_candidates,
+    EXCERPT_CHARS, PreparedRecallCorpus, RRF_K, RecallCandidate, SelectOptions, build_excerpt,
+    select_candidates, select_candidates_prepared,
 };
 pub use stale_holder::{
     LockReadError, ProcessLiveness, ReflectionLockProbe, ReflectionLockVerdict,
