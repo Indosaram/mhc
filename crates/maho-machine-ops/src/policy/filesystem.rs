@@ -92,6 +92,16 @@ fn canonicalize_missing(path: &Path, depth: usize) -> std::io::Result<PathBuf> {
     }
 }
 
+pub(crate) fn canonicalize_filesystem_path_sync(path: &Path) -> Result<PathBuf, MachineOpError> {
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    canonicalize_missing(&path, 0)
+        .map_err(|error| MachineOpError::from_io(&error, Some("realpath"), Some(&path)))
+}
+
 pub async fn canonicalize_filesystem_path(path: &Path) -> Result<PathBuf, MachineOpError> {
     let path = if path.is_absolute() {
         path.to_path_buf()
