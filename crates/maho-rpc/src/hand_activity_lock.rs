@@ -141,6 +141,14 @@ pub async fn hold_activity_lock(
             FlockBackend::Std => match file.try_lock_shared() {
                 Ok(()) => return Ok(ActivityHold { file: Some(file) }),
                 Err(std::fs::TryLockError::WouldBlock) => {}
+                // A Windows volume without locks (some network drives) answers with
+                // ERROR_NOT_SUPPORTED or ERROR_INVALID_FUNCTION, not with an errno.
+                Err(std::fs::TryLockError::Error(err))
+                    if err.kind() == std::io::ErrorKind::Unsupported
+                        || (cfg!(windows) && err.raw_os_error() == Some(1)) =>
+                {
+                    return Ok(ActivityHold::none());
+                }
                 Err(std::fs::TryLockError::Error(err)) => {
                     let errno = err.raw_os_error().unwrap_or(0);
                     match classify_flock_errno(errno) {

@@ -281,15 +281,10 @@ pub fn parse_owned_op_lookup(record: &Args) -> Result<OwnedOpLookup, String> {
     })
 }
 
+/// Whether `path` is absolute on this machine, which is the one that will use it: a drive path
+/// is relative on Unix and must not be joined to the working directory there.
 fn is_absolute_wire_path(path: &str) -> bool {
-    if path.starts_with('/') || path.starts_with("\\\\") {
-        return true;
-    }
-    let bytes = path.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/')
+    path.starts_with('/') || std::path::Path::new(path).is_absolute()
 }
 
 /// The `machine_op` record's fields, or the first problem with them.

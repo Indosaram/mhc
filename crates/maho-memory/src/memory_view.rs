@@ -326,8 +326,19 @@ fn git_processes_in(dirs: &[PathBuf]) -> Result<Vec<String>, String> {
                 String::from_utf8_lossy(&output.stdout)
                     .lines()
                     .find_map(|line| line.strip_prefix('n').map(PathBuf::from))
-            })
-            .ok_or_else(|| format!("cannot tell where {name} pid {pid} runs"))?;
+            });
+        let Some(cwd) = cwd else {
+            // It may have ended since `ps` listed it; only one that still runs is unknown.
+            let running = std::process::Command::new("ps")
+                .args(["-p", pid, "-o", "stat="])
+                .output()
+                .map_err(|error| format!("cannot list processes: {error}"))?;
+            let state = String::from_utf8_lossy(&running.stdout).trim().to_owned();
+            if state.is_empty() || state.starts_with('Z') {
+                continue;
+            }
+            return Err(format!("cannot tell where {name} pid {pid} runs"));
+        };
         if dirs.iter().any(|dir| cwd.starts_with(dir)) {
             found.push(format!("{name} pid {pid}"));
         }
@@ -409,6 +420,11 @@ fn git_processes_in(dirs: &[PathBuf]) -> Result<Vec<String>, String> {
             .is_some_and(|cmdline| cmdline_in_dirs(cmdline, &target_dirs));
         if in_cwd || in_args {
             found.push(format!("{} pid {}", proc_info.name, proc_info.pid));
+        } else if proc_info.cwd.is_none() {
+            return Err(format!(
+                "cannot tell where {} pid {} runs",
+                proc_info.name, proc_info.pid
+            ));
         }
     }
     Ok(found)

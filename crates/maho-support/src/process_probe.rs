@@ -249,8 +249,8 @@ pub struct WindowsProcessInfo {
 
 /// Lists running Windows processes (excluding the current process) whose executable name starts
 /// with `exe_prefix` (ASCII case-insensitive), reading each accessible process's current working
-/// directory and command line from its PEB via Win32 APIs. Processes that exit mid-scan or refuse
-/// `OpenProcess` with `ERROR_ACCESS_DENIED` (another user or elevated session) are skipped.
+/// directory and command line from its PEB via Win32 APIs. Processes that ended are left out; one
+/// that runs but cannot be read (another user or an elevated session) has neither field.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub fn windows_processes_with_prefix(exe_prefix: &str) -> Result<Vec<WindowsProcessInfo>, String> {
@@ -258,15 +258,17 @@ pub fn windows_processes_with_prefix(exe_prefix: &str) -> Result<Vec<WindowsProc
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::PathBuf;
     use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
-    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, UNICODE_STRING};
+    use windows_sys::Win32::Foundation::{
+        ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE, STILL_ACTIVE, UNICODE_STRING,
+    };
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PEB, PROCESS_BASIC_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
-        RTL_USER_PROCESS_PARAMETERS,
+        GetExitCodeProcess, OpenProcess, PEB, PROCESS_BASIC_INFORMATION, PROCESS_QUERY_INFORMATION,
+        PROCESS_VM_READ, RTL_USER_PROCESS_PARAMETERS,
     };
 
     /// Matches Windows' `RTL_USER_PROCESS_PARAMETERS` layout through `CommandLine`, exposing
@@ -311,6 +313,60 @@ pub fn windows_processes_with_prefix(exe_prefix: &str) -> Result<Vec<WindowsProc
         Some(String::from_utf16_lossy(&buf))
     }
 
+    /// The working directory and command line in the process's parameters, each `None` when it
+    /// cannot be read.
+    fn read_parameters(process: *mut c_void) -> (Option<PathBuf>, Option<String>) {
+        fn read_struct<T>(process: *mut c_void, address: *const c_void) -> Option<T> {
+            let mut value = std::mem::MaybeUninit::<T>::zeroed();
+            let mut read = 0usize;
+            // SAFETY: `process` is a live handle opened with `PROCESS_VM_READ` and `value` has
+            // room for `size_of::<T>()` bytes.
+            let ok = unsafe {
+                ReadProcessMemory(
+                    process,
+                    address,
+                    value.as_mut_ptr().cast(),
+                    std::mem::size_of::<T>(),
+                    &mut read,
+                )
+            };
+            // SAFETY: only called for the plain C structs below, valid for any bytes.
+            (ok != 0 && read == std::mem::size_of::<T>()).then(|| unsafe { value.assume_init() })
+        }
+
+        // SAFETY: `PROCESS_BASIC_INFORMATION` is a plain C struct.
+        let mut basic: PROCESS_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let mut length = 0u32;
+        // SAFETY: `process` is open for queries; `basic` and `length` are writable locals.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                process,
+                ProcessBasicInformation,
+                (&raw mut basic).cast(),
+                std::mem::size_of::<PROCESS_BASIC_INFORMATION>() as u32,
+                &mut length,
+            )
+        };
+        if status < 0 || basic.PebBaseAddress.is_null() {
+            return (None, None);
+        }
+        let Some(peb) = read_struct::<PEB>(process, basic.PebBaseAddress.cast()) else {
+            return (None, None);
+        };
+        if peb.ProcessParameters.is_null() {
+            return (None, None);
+        }
+        let Some(params) =
+            read_struct::<RtlUserProcessParameters>(process, peb.ProcessParameters.cast())
+        else {
+            return (None, None);
+        };
+        (
+            read_unicode_string(process, params.current_directory_dos_path).map(PathBuf::from),
+            read_unicode_string(process, params.command_line),
+        )
+    }
+
     let prefix_lower = exe_prefix.to_ascii_lowercase();
     let own_pid = std::process::id();
 
@@ -349,82 +405,35 @@ pub fn windows_processes_with_prefix(exe_prefix: &str) -> Result<Vec<WindowsProc
                 // SAFETY: `OpenProcess` takes no pointers.
                 let raw_proc =
                     unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
-                if !raw_proc.is_null() {
+                if raw_proc.is_null() {
+                    // The process is gone when its id is no longer valid; any other failure
+                    // (another user, an elevated session) leaves it running but unreadable.
+                    if io::Error::last_os_error().raw_os_error()
+                        != Some(ERROR_INVALID_PARAMETER.cast_signed())
+                    {
+                        results.push(WindowsProcessInfo {
+                            pid,
+                            name,
+                            cwd: None,
+                            cmdline: None,
+                        });
+                    }
+                } else {
                     // SAFETY: `raw_proc` is a valid handle owned exclusively here.
-                    let proc_handle = unsafe { OwnedHandle::from_raw_handle(raw_proc) };
-                    // SAFETY: `PROCESS_BASIC_INFORMATION` is a plain C struct.
-                    let mut pbi: PROCESS_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-                    let mut ret_len = 0u32;
-                    let Ok(pbi_size) =
-                        u32::try_from(std::mem::size_of::<PROCESS_BASIC_INFORMATION>())
-                    else {
-                        return Err("cannot inspect process: info size overflow".to_owned());
-                    };
-                    // SAFETY: `proc_handle` is open with `PROCESS_QUERY_INFORMATION`, and `pbi`
-                    // and `ret_len` are valid writable locals.
-                    let status = unsafe {
-                        NtQueryInformationProcess(
-                            proc_handle.as_raw_handle(),
-                            ProcessBasicInformation,
-                            (&raw mut pbi).cast(),
-                            pbi_size,
-                            &mut ret_len,
-                        )
-                    };
-                    if status >= 0 && !pbi.PebBaseAddress.is_null() {
-                        // SAFETY: `PEB` is a plain C struct.
-                        let mut peb: PEB = unsafe { std::mem::zeroed() };
-                        let mut read = 0usize;
-                        // SAFETY: `proc_handle` is open with `PROCESS_VM_READ`; `peb` is a valid
-                        // writable local.
-                        let ok = unsafe {
-                            ReadProcessMemory(
-                                proc_handle.as_raw_handle(),
-                                pbi.PebBaseAddress.cast(),
-                                (&raw mut peb).cast(),
-                                std::mem::size_of::<PEB>(),
-                                &mut read,
-                            )
-                        };
-                        if ok != 0
-                            && read >= std::mem::size_of::<PEB>()
-                            && !peb.ProcessParameters.is_null()
-                        {
-                            // SAFETY: `RtlUserProcessParameters` is a plain `#[repr(C)]` struct.
-                            let mut params: RtlUserProcessParameters =
-                                unsafe { std::mem::zeroed() };
-                            let mut params_read = 0usize;
-                            // SAFETY: `proc_handle` is open with `PROCESS_VM_READ`; `params` is a
-                            // valid writable local.
-                            let params_ok = unsafe {
-                                ReadProcessMemory(
-                                    proc_handle.as_raw_handle(),
-                                    peb.ProcessParameters.cast(),
-                                    (&raw mut params).cast(),
-                                    std::mem::size_of::<RtlUserProcessParameters>(),
-                                    &mut params_read,
-                                )
-                            };
-                            if params_ok != 0
-                                && params_read >= std::mem::size_of::<RtlUserProcessParameters>()
-                            {
-                                let cwd = read_unicode_string(
-                                    proc_handle.as_raw_handle(),
-                                    params.current_directory_dos_path,
-                                )
-                                .map(PathBuf::from);
-                                let cmdline = read_unicode_string(
-                                    proc_handle.as_raw_handle(),
-                                    params.command_line,
-                                );
-                                results.push(WindowsProcessInfo {
-                                    pid,
-                                    name,
-                                    cwd,
-                                    cmdline,
-                                });
-                            }
-                        }
+                    let handle = unsafe { OwnedHandle::from_raw_handle(raw_proc) };
+                    let (cwd, cmdline) = read_parameters(handle.as_raw_handle());
+                    let mut exit_code = 0u32;
+                    // SAFETY: `handle` is open for queries and `exit_code` is a writable local.
+                    let ended =
+                        unsafe { GetExitCodeProcess(handle.as_raw_handle(), &mut exit_code) } != 0
+                            && exit_code != STILL_ACTIVE.cast_unsigned();
+                    if !ended {
+                        results.push(WindowsProcessInfo {
+                            pid,
+                            name,
+                            cwd,
+                            cmdline,
+                        });
                     }
                 }
             }
