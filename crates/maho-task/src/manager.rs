@@ -540,20 +540,6 @@ impl TaskManager {
         }))
     }
 
-    /// Saves `record`, keeping the pending list stored on disk (the pending list is only changed
-    /// through [`TaskManager::update`]).
-    fn persist(&self, record: &TaskRecord) {
-        let mut record = record.clone();
-        {
-            let _io = lock(&self.io);
-            if let Some(stored) = self.options.state.load(&record.id) {
-                record.pending_messages = stored.pending_messages;
-            }
-            let _ = self.options.state.save(&record);
-        }
-        self.changed(&record);
-    }
-
     /// Loads, changes and saves the record of `id` under the record lock.
     ///
     /// # Errors
@@ -1043,14 +1029,33 @@ impl TaskManager {
     /// The record of `id`, reconciled against live processes.
     pub fn get(&self, id: &str) -> Option<TaskRecord> {
         // A task saves its final record before leaving `live`: checking before the load keeps a
-        // concurrently finishing task from being overwritten as interrupted, and checking after
-        // keeps the original guard for one that starts in between.
+        // concurrently finishing task from being overwritten as interrupted.
         let live_before = self.is_live(id);
-        let mut record = self.options.state.load(id)?;
-        if reconcile(&mut record, live_before || self.is_live(id)) {
-            self.persist(&record);
+        let record = self.options.state.load(id)?;
+        Some(self.reconciled(record, live_before))
+    }
+
+    /// `record` as loaded, or marked interrupted when nothing runs it. A start saves its record
+    /// before it is in `live`, both under the record lock, so what looks orphaned is judged again
+    /// under that lock.
+    fn reconciled(&self, record: TaskRecord, live_before: bool) -> TaskRecord {
+        let id = record.id.clone();
+        if !reconcile(&mut record.clone(), live_before || self.is_live(&id)) {
+            return record;
         }
-        Some(record)
+        let stored = {
+            let _io = lock(&self.io);
+            let Some(mut stored) = self.options.state.load(&id) else {
+                return record;
+            };
+            if !reconcile(&mut stored, self.is_live(&id)) {
+                return stored;
+            }
+            let _ = self.options.state.save(&stored);
+            stored
+        };
+        self.changed(&stored);
+        stored
     }
 
     /// Every task of this state directory, oldest first.
@@ -1060,12 +1065,9 @@ impl TaskManager {
             .state
             .load_all()
             .into_iter()
-            .map(|mut record| {
-                let owned = live.contains(&record.id) || self.is_live(&record.id);
-                if reconcile(&mut record, owned) {
-                    self.persist(&record);
-                }
-                record
+            .map(|record| {
+                let live_before = live.contains(&record.id);
+                self.reconciled(record, live_before)
             })
             .collect()
     }
@@ -1197,15 +1199,18 @@ impl TaskManager {
             isolation_apply: request.options.isolation.apply,
             isolation_merge: request.options.isolation.merge.clone(),
         };
-        state
-            .save(&record)
-            .map_err(|error| format!("cannot save the task record: {error}"))?;
         let prompt = format!(
             "{}{}",
             request.options.skill_prefix,
             compose_prompt(request.context.as_deref(), &request.task)
         );
-        self.launch(record.clone(), prompt, request.choice.fallback.clone());
+        {
+            let _io = lock(&self.io);
+            state
+                .save(&record)
+                .map_err(|error| format!("cannot save the task record: {error}"))?;
+            self.launch(record.clone(), prompt, request.choice.fallback.clone());
+        }
         self.changed(&record);
         Ok(record)
     }
@@ -2914,6 +2919,36 @@ mod tests {
         );
         let text = manager.result_text("Old").expect("text");
         assert!(text.contains("status=\"interrupted\""));
+    }
+
+    /// A reader between the save of a starting run and its entry in `live` used to mark the run
+    /// interrupted, and whoever was told so never heard of its real end.
+    #[tokio::test]
+    async fn a_run_that_starts_is_never_read_as_interrupted() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (manager, _runner) = manager(dir.path(), 1);
+        let mut record = crate::record::sample("Job");
+        record.pid = None;
+        record.status = TaskStatus::Queued;
+        let read = {
+            // What `start` and `resume` do, stopped between their two steps.
+            let _io = lock(&manager.io);
+            manager.state().save(&record).expect("save");
+            let (answer, read) = std::sync::mpsc::channel();
+            let reader = Arc::clone(&manager);
+            std::thread::spawn(move || {
+                answer.send(reader.get("Job")).expect("answer");
+                answer.send(reader.list().pop()).expect("answer");
+            });
+            read.recv_timeout(Duration::from_millis(200))
+                .expect_err("a start under way was judged");
+            manager.launch(record, "x".to_owned(), None);
+            read
+        };
+        for _ in 0..2 {
+            let seen = read.recv_timeout(Duration::from_secs(10)).expect("answer");
+            assert_ne!(seen.expect("record").status, TaskStatus::Interrupted);
+        }
     }
 
     #[derive(Default)]

@@ -105,14 +105,9 @@ static RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         "currently experiencing high demand",
         "rate.?limit",
         "too many requests",
-        "429",
-        "500",
-        "502",
-        "503",
-        "504",
-        "520",
-        "522",
-        "524",
+        // DIVERGENCE(status digits): upstream matches a code anywhere, also inside the port of a
+        // URL in the message (`127.0.0.1:52257`), which made such a request retryable by chance.
+        r"(?:^|[^0-9])(?:429|50[0234]|52[024])(?:[^0-9]|$)",
         "service.?unavailable",
         "server.?error",
         "internal.?error",
@@ -802,6 +797,27 @@ mod tests {
             classify_error_message("400 Third-party apps now draw from your extra usage"),
             ErrorMessageClass::NonRetryable
         );
+    }
+
+    #[test]
+    fn a_status_code_inside_a_longer_number_is_not_a_status() {
+        for text in [
+            "error sending request for url (http://127.0.0.1:52257/v1/messages)",
+            "error sending request for url (http://127.0.0.1:15000/v1/messages)",
+        ] {
+            assert_eq!(
+                classify_error_message(text),
+                ErrorMessageClass::Unknown,
+                "{text}"
+            );
+        }
+        for text in ["429", "HTTP503", "status_522: no answer", "failed (500)"] {
+            assert_eq!(
+                classify_error_message(text),
+                ErrorMessageClass::Retryable,
+                "{text}"
+            );
+        }
     }
 
     /// "keeps provider retry hints above the jittered schedule"

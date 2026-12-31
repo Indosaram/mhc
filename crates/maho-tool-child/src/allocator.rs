@@ -251,6 +251,19 @@ mod tests {
             .expect("RssAnon")
     }
 
+    /// The resident size once it is below `target`, or after 5 s.
+    #[cfg(target_os = "linux")]
+    fn resident_kb_below(target: usize) -> usize {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let resident = resident_kb();
+            if resident < target || std::time::Instant::now() >= deadline {
+                return resident;
+            }
+            std::thread::yield_now();
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn freed_transcript_strings_interleaved_with_small_survivors_return_to_the_os() {
@@ -265,7 +278,9 @@ mod tests {
         assert!(grown >= before + 48 * 1024, "{before} -> {grown}");
         drop(transient);
         reclaim_unused_heap();
-        let after = resident_kb();
+        // jemalloc skips an explicit purge while its background thread is purging the same arena,
+        // so the pages can leave a moment later.
+        let after = resident_kb_below(before + 16 * 1024);
         assert!(
             after < before + 16 * 1024,
             "RssAnon stayed at {after} kB with {} small survivors (was {before}, peak {grown})",
@@ -289,16 +304,9 @@ mod tests {
         assert!(grown >= before + 48 * 1024, "{before} -> {grown}");
         drop(transient);
 
-        let target = before + 16 * 1024;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::time::Instant::now() < deadline {
-            if resident_kb() < target {
-                return;
-            }
-            std::thread::yield_now();
-        }
-        let after = resident_kb();
-        panic!(
+        let after = resident_kb_below(before + 16 * 1024);
+        assert!(
+            after < before + 16 * 1024,
             "background thread did not decay freed pages within 5s: RssAnon stayed at {after} kB (was {before}, peak {grown})"
         );
     }
