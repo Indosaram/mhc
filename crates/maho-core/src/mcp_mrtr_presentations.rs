@@ -25,7 +25,11 @@ pub struct McpMrtrPresentation {
 
 struct Entry {
     ui: Weak<dyn ExtensionUi>,
-    presentation: McpMrtrPresentation,
+    host_ui: Weak<dyn ExtensionUi>,
+    signal: AbortSignal,
+    admit: Option<PresentationCallback>,
+    presented: Option<PresentationCallback>,
+    private_forms: Option<McpFormBinding>,
 }
 
 static PRESENTATIONS: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
@@ -41,14 +45,15 @@ fn key(ui: &Arc<dyn ExtensionUi>) -> *const () {
     Arc::as_ptr(ui).cast::<()>()
 }
 
-fn set(ui: &Arc<dyn ExtensionUi>, presentation: McpMrtrPresentation) {
+fn set(ui: &Arc<dyn ExtensionUi>, entry: Entry) {
     let mut entries = presentations();
-    entries
-        .retain(|entry| entry.ui.strong_count() > 0 && entry.ui.as_ptr().cast::<()>() != key(ui));
-    entries.push(Entry {
-        ui: Arc::downgrade(ui),
-        presentation,
+    entries.retain(|existing| {
+        existing.ui.strong_count() > 0
+            && existing.host_ui.strong_count() > 0
+            && !existing.signal.aborted()
+            && existing.ui.as_ptr().cast::<()>() != key(ui)
     });
+    entries.push(entry);
 }
 
 pub fn register_mcp_mrtr_presentation(
@@ -59,8 +64,9 @@ pub fn register_mcp_mrtr_presentation(
 ) -> Arc<dyn ExtensionUi> {
     set(
         &ui,
-        McpMrtrPresentation {
-            ui: ui.clone(),
+        Entry {
+            ui: Arc::downgrade(&ui),
+            host_ui: Arc::downgrade(&ui),
             signal,
             admit,
             presented: None,
@@ -74,8 +80,16 @@ pub fn get_mcp_mrtr_presentation(ui: &Arc<dyn ExtensionUi>) -> Option<McpMrtrPre
     presentations()
         .iter()
         .find(|entry| entry.ui.strong_count() > 0 && entry.ui.as_ptr().cast::<()>() == key(ui))
-        .map(|entry| entry.presentation.clone())
-        .filter(|presentation| !presentation.signal.aborted())
+        .filter(|entry| !entry.signal.aborted())
+        .and_then(|entry| {
+            Some(McpMrtrPresentation {
+                ui: entry.host_ui.upgrade()?,
+                signal: entry.signal.clone(),
+                admit: entry.admit.clone(),
+                presented: entry.presented.clone(),
+                private_forms: entry.private_forms.clone(),
+            })
+        })
 }
 
 /// Preserve host identity across runner wrapping; private dialogs still use the raw host UI.
@@ -83,8 +97,20 @@ pub fn inherit_mcp_mrtr_presentation(
     source: &Arc<dyn ExtensionUi>,
     wrapper: Arc<dyn ExtensionUi>,
 ) -> Arc<dyn ExtensionUi> {
-    if let Some(presentation) = get_mcp_mrtr_presentation(source) {
-        set(&wrapper, presentation);
+    let inherited = presentations()
+        .iter()
+        .find(|entry| entry.ui.strong_count() > 0 && entry.ui.as_ptr().cast::<()>() == key(source))
+        .filter(|entry| !entry.signal.aborted() && entry.host_ui.strong_count() > 0)
+        .map(|entry| Entry {
+            ui: Arc::downgrade(&wrapper),
+            host_ui: Weak::clone(&entry.host_ui),
+            signal: entry.signal.clone(),
+            admit: entry.admit.clone(),
+            presented: entry.presented.clone(),
+            private_forms: entry.private_forms.clone(),
+        });
+    if let Some(entry) = inherited {
+        set(&wrapper, entry);
     }
     wrapper
 }
@@ -164,5 +190,27 @@ pub(crate) mod tests {
         let source: Arc<dyn ExtensionUi> = Arc::new(Ui);
         let wrapper = inherit_mcp_mrtr_presentation(&source, Arc::new(Ui));
         assert!(get_mcp_mrtr_presentation(&wrapper).is_none());
+    }
+
+    #[test]
+    fn presentations_do_not_pin_dropped_host_or_wrapper_ui() {
+        let host: Arc<dyn ExtensionUi> = Arc::new(Ui);
+        let wrapper: Arc<dyn ExtensionUi> = Arc::new(Ui);
+        let host_weak = Arc::downgrade(&host);
+        let wrapper_weak = Arc::downgrade(&wrapper);
+        let abort = AbortController::new();
+        register_mcp_mrtr_presentation(host.clone(), abort.signal(), None, None);
+        let wrapper = inherit_mcp_mrtr_presentation(&host, wrapper);
+        assert!(get_mcp_mrtr_presentation(&wrapper).is_some());
+        drop(wrapper);
+        assert!(
+            wrapper_weak.upgrade().is_none(),
+            "wrapper UI must not be pinned by PRESENTATIONS"
+        );
+        drop(host);
+        assert!(
+            host_weak.upgrade().is_none(),
+            "host UI must not be pinned by PRESENTATIONS"
+        );
     }
 }

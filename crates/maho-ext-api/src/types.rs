@@ -5835,6 +5835,10 @@ impl ExtensionRuntime {
             unsubscribe();
         }
     }
+    pub fn weak_state_alive(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let weak = Arc::downgrade(&self.state);
+        move || weak.strong_count() > 0
+    }
     fn invalidate_state(&self, message: &str) {
         let mut state = self
             .state
@@ -5862,6 +5866,11 @@ impl ExtensionRuntime {
         state.live_message_renderers.clear();
         state.live_entry_renderers.clear();
         state.live_filesystem_policies.clear();
+        state.actions = None;
+        state.session_actions = None;
+        if state.registered_providers.is_empty() {
+            state.provider_actions = None;
+        }
     }
     pub fn bind_providers(
         &self,
@@ -5905,10 +5914,12 @@ impl ExtensionRuntime {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (
-                state.provider_actions.clone(),
-                std::mem::take(&mut state.registered_providers),
-            )
+            let actions = if state.stale.is_some() {
+                state.provider_actions.take()
+            } else {
+                state.provider_actions.clone()
+            };
+            (actions, std::mem::take(&mut state.registered_providers))
         };
         if let Some(actions) = actions {
             for (name, path) in providers {

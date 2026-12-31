@@ -9,6 +9,8 @@ mod auth_commands;
 mod close_admission;
 #[path = "close_response_reservations.rs"]
 mod close_response_reservations;
+#[path = "closed_session_leak.rs"]
+mod closed_session_leak;
 #[path = "connection_queue.rs"]
 mod connection_queue;
 #[path = "ensure_endpoint.rs"]

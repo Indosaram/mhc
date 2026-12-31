@@ -13826,7 +13826,9 @@ impl AgentSession {
             .await;
         self.run_before_session_replace();
         self.invalidate_extension_runtime().await;
+        let previous_session_id = self.session_id();
         self.with_session_manager_mut(|manager| manager.new_session(options));
+        crate::permission_mode::release_session_permission_decision(&previous_session_id);
         self.finish_session_replacement(maho_ext_api::SessionReason::New, previous)
             .await?;
         Ok(true)
@@ -13912,8 +13914,12 @@ impl AgentSession {
             .await;
         self.run_before_session_replace();
         self.invalidate_extension_runtime().await;
+        let previous_session_id = self.session_id();
         // Nothing writes to the replaced manager any more, so it releases its writer claim.
         self.with_session_manager_mut(|manager| std::mem::replace(manager, target).dispose());
+        if self.session_id() != previous_session_id {
+            crate::permission_mode::release_session_permission_decision(&previous_session_id);
+        }
         self.state().cwd = self.with_session_manager(|manager| manager.cwd().to_owned());
         let cwd_changed = self.cwd() != previous_cwd;
         if cwd_changed {
@@ -22911,12 +22917,16 @@ impl AgentSession {
         lock(&self.mcp_wire_status_retention).take();
         lock(&self.extension_rpc_event_forwarding).take();
         lock(&self.extension_rpc_event_listeners).clear();
+        *lock(&self.control_endpoint_host) = None;
+        lock(&self.pending_control_endpoints).clear();
+        crate::permission_mode::release_session_permission_decision(&self.session_id());
         {
             let mut guard = self.extension_runner.lock().await;
             if let Some(runner) = guard.as_mut() {
                 runner.invalidate(
                     "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
                 );
+                let _ = runner.runtime.dispose_providers();
             }
         }
         // In-process offload jobs are closed with the child: replacement awaits both before the next session runs.
@@ -22955,6 +22965,11 @@ impl AgentSession {
             state.base_system_prompt = String::new();
             state.resolved_system_prompt = None;
             state.abort_provenance = Default::default();
+            state.extension_runner_snapshot = None;
+            state.extension_tool_context = None;
+            state.extension_command_catalog = None;
+            state.extension_bound_ui = None;
+            state.extension_commands.clear();
         }
         self.with_session_manager_mut(|manager| manager.dispose());
         maho_tool_child::allocator::reclaim_unused_heap();

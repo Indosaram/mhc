@@ -13,7 +13,7 @@ use maho_ext_api::{
 };
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
     future::Future,
     pin::Pin,
@@ -84,9 +84,27 @@ impl fmt::Display for DispatchError {
 }
 impl std::error::Error for DispatchError {}
 
+const MAX_RETIRED_TOMBSTONES: usize = 512;
+
 struct Registration {
-    authorizer: Arc<dyn DispatchAuthorizer>,
+    session_id: String,
+    authorizer: Mutex<Option<Arc<dyn DispatchAuthorizer>>>,
     retired: AbortSignal,
+}
+impl Registration {
+    fn authorizer(&self) -> Option<Arc<dyn DispatchAuthorizer>> {
+        self.authorizer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+    fn release_authorizer(&self) {
+        self.retired.abort();
+        *self
+            .authorizer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
 }
 struct Approval {
     registration: Arc<Registration>,
@@ -100,13 +118,43 @@ struct Approval {
 // senpi keys authorizers on the runner's stable `sessionManager`. DIVERGENCE: the host hands each
 // context a session-manager adapter it rebuilds on every UI/core rebind (RPC reattach) without a
 // new `session_start`, so the adapter pointer is not stable; the session id is. Retired
-// registrations are retained like senpi's, so required authority stays distinguishable from a
-// session where enforcement was never loaded. Approvals stay keyed on the live input identity; a
-// dead input drops its entry on the next access.
+// registrations drop their authorizer immediately so session runtimes are never pinned, while
+// keeping a bounded ring of retired tombstones so recently closed sessions still distinguish
+// required authority (`Retired`) from a session where enforcement was never loaded (`Unavailable`).
+// Approvals stay keyed on the live input identity; a dead input drops its entry on the next access.
 static AUTHORIZERS: LazyLock<Mutex<HashMap<String, Arc<Registration>>>> =
     LazyLock::new(Default::default);
+static RETIRED_ORDER: LazyLock<Mutex<VecDeque<String>>> = LazyLock::new(Default::default);
 type ApprovalMap = Mutex<HashMap<usize, (WeakInvocationInput, Arc<Approval>)>>;
 static APPROVALS: LazyLock<ApprovalMap> = LazyLock::new(Default::default);
+
+fn record_retired_tombstone(session_id: String) {
+    let mut order = RETIRED_ORDER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    order.push_back(session_id);
+    if order.len() <= MAX_RETIRED_TOMBSTONES {
+        return;
+    }
+    let mut evicted = Vec::new();
+    while order.len() > MAX_RETIRED_TOMBSTONES {
+        if let Some(oldest) = order.pop_front() {
+            evicted.push(oldest);
+        }
+    }
+    drop(order);
+    let mut authorizers = AUTHORIZERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for id in evicted {
+        if authorizers
+            .get(&id)
+            .is_some_and(|reg| reg.retired.is_aborted())
+        {
+            authorizers.remove(&id);
+        }
+    }
+}
 
 fn registration_for(session: &Arc<dyn SessionManager>) -> Option<Arc<Registration>> {
     AUTHORIZERS
@@ -132,9 +180,10 @@ fn input_text(input: &Value) -> String {
 pub struct DispatchRetirement(Arc<Registration>);
 impl DispatchRetirement {
     pub fn retire(&self) {
-        // The retired registration is retained, so required authority cannot become
-        // indistinguishable from a session where enforcement was never loaded.
-        self.0.retired.abort();
+        // Release the authorizer immediately so retired sessions never pin their runtime, while
+        // keeping a bounded tombstone so late callbacks still see `DispatchError::Retired`.
+        self.0.release_authorizer();
+        record_retired_tombstone(self.0.session_id.clone());
     }
 }
 
@@ -143,16 +192,18 @@ pub fn register_dispatch_authorizer(
     session: &Arc<dyn SessionManager>,
     authorizer: Arc<dyn DispatchAuthorizer>,
 ) -> DispatchRetirement {
+    let session_id = session.session_id().to_owned();
     let registration = Arc::new(Registration {
-        authorizer,
+        session_id: session_id.clone(),
+        authorizer: Mutex::new(Some(authorizer)),
         retired: AbortSignal::default(),
     });
     let previous = AUTHORIZERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(session.session_id().to_owned(), Arc::clone(&registration));
+        .insert(session_id, Arc::clone(&registration));
     if let Some(previous) = previous {
-        previous.retired.abort();
+        previous.release_authorizer();
     }
     DispatchRetirement(registration)
 }
@@ -276,7 +327,10 @@ impl DispatchFence {
         if input_text(&request.input) != self.approved_input {
             return false;
         }
-        let Ok(current) = self.registration.authorizer.policy(request, &self.ctx) else {
+        let Some(authorizer) = self.registration.authorizer() else {
+            return false;
+        };
+        let Ok(current) = authorizer.policy(request, &self.ctx) else {
             return false;
         };
         match current.action {
@@ -307,8 +361,8 @@ pub async fn authorize_tool_dispatch(
     if registration.retired.is_aborted() {
         return Err(DispatchError::Retired);
     }
-    let policy = registration
-        .authorizer
+    let authorizer = registration.authorizer().ok_or(DispatchError::Retired)?;
+    let policy = authorizer
         .policy(request, ctx)
         .map_err(DispatchError::Failed)?;
     if policy.action == Action::Deny {
@@ -328,7 +382,7 @@ pub async fn authorize_tool_dispatch(
             biased;
             () = aborted(signal.as_ref()) => Err(DispatchError::Aborted),
             () = registration.retired.cancelled() => Err(DispatchError::Retired),
-            answer = registration.authorizer.ask(request, ctx, wait.clone()) => {
+            answer = authorizer.ask(request, ctx, wait.clone()) => {
                 answer.map_err(DispatchError::Failed)
             }
         };
