@@ -23,8 +23,9 @@ pub use files::filesystem_answer::{
 };
 pub use files::glob::{FdResolver, glob_to_regex};
 pub use files::identity_access::{
-    IDENTITY_FILE_REFUSED, check_identity_access, identity_files_for_native_search, is_same_file,
-    open_tool_file, open_tool_file_ms, with_device_identity_directory,
+    IDENTITY_FILE_REFUSED, ToolOpenOptions, check_identity_access, create_tool_dir_all_ms,
+    identity_files_for_native_search, is_same_file, open_tool_file, open_tool_file_ms,
+    remove_tool_file, rename_tool_file, with_device_identity_directory,
 };
 pub use files::identity_walk::{identity_walk, protected_directories};
 pub use files::local_files::write_whole;

@@ -10,7 +10,9 @@ use crate::filesystem_policy::{FilesystemPolicyChecker, canonicalize_filesystem_
 use crate::fs_error_code::{machine_error_fs_code, tool_error_from_machine};
 use crate::machine::{ToolMachine, default_tool_machine};
 use crate::write_core::{CoreWriteToolOptions, create_core_write_tool_definition};
-use maho_machine_ops::{FILESYSTEM_ANSWER_DEADLINE_MS, OpErrorCode, open_tool_file_ms};
+use maho_machine_ops::{
+    FILESYSTEM_ANSWER_DEADLINE_MS, OpErrorCode, ToolOpenOptions, open_tool_file_ms,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
@@ -25,9 +27,9 @@ async fn read_write_baseline_within(
     path: &Path,
     deadline_ms: u64,
 ) -> Result<WriteBaseline, ToolError> {
-    let mut options = tokio::fs::OpenOptions::new();
-    options.read(true);
-    let mut file = match open_tool_file_ms(path, &options, None, deadline_ms).await {
+    let mut file = match open_tool_file_ms(path, ToolOpenOptions::read_only(), None, deadline_ms)
+        .await
+    {
         Ok(file) => file,
         Err(error)
             if error.is_filesystem_not_answering() || error.code == OpErrorCode::PolicyDenied =>

@@ -40,14 +40,18 @@ impl PatchFileSnapshot {
 /// Opens through the identity guard, so a patch can neither read nor replace a device identity file (senpi#7528).
 pub async fn read_patch_file_snapshot(path: &Path) -> Result<PatchFileSnapshot, std::io::Error> {
     use tokio::io::AsyncReadExt;
-    let mut options = tokio::fs::OpenOptions::new();
-    options.read(true);
-    let mut file = match maho_machine_ops::open_tool_file(path, &options, None).await {
+    let mut file = match maho_machine_ops::open_tool_file(
+        path,
+        maho_machine_ops::ToolOpenOptions::read_only(),
+        None,
+    )
+    .await
+    {
         Ok(file) => file,
         Err(error) if error.code == maho_machine_ops::OpErrorCode::NotFound => {
             return Ok(PatchFileSnapshot::default());
         }
-        Err(error) => return Err(std::io::Error::other(error.message)),
+        Err(error) => return Err(crate::apply::machine_op_to_io(error)),
     };
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).await?;
@@ -84,7 +88,7 @@ pub(crate) async fn read_move_destination(
     let same_file = snapshot.exists
         && maho_machine_ops::is_same_file(source, destination)
             .await
-            .map_err(|error| std::io::Error::other(error.message))?;
+            .map_err(crate::apply::machine_op_to_io)?;
     Ok((!same_file).then_some(snapshot))
 }
 pub fn build_patch_preview_file(
