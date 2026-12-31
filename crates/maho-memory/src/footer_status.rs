@@ -266,7 +266,7 @@ mod tests {
             .git_ok(&store.paths.repo, &["init", "-q"])
             .expect("init");
         assert_eq!(
-            status_value(&store, "s1", chrono::Utc::now().timestamp_millis(), None),
+            status_value(&store, "s1", jiff::Timestamp::now().as_millisecond(), None),
             Ok(None)
         );
     }
@@ -276,7 +276,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let store = MemoryStore::new(dir.path(), "proj-12345678");
         store.open().expect("open");
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         assert_eq!(
             status_value(&store, "s1", now, None),
             Ok(Some("mem:proj-12345678 just now".to_owned()))

@@ -124,8 +124,8 @@ pub fn visible_message(entry: &Value) -> Option<VisibleMessage> {
     let entry_time = entry
         .get("timestamp")
         .and_then(Value::as_str)
-        .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
-        .map(|parsed| parsed.timestamp_millis());
+        .and_then(|stamp| stamp.parse::<jiff::Timestamp>().ok())
+        .map(|parsed| parsed.as_millisecond());
     let time = message_time.or(entry_time);
     Some(VisibleMessage {
         text: extract_text_content(message),

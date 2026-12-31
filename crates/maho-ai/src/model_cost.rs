@@ -8,10 +8,10 @@ pub fn cost_card_at(cost: &ModelCost, at_ms: i64) -> ModelCostCard {
     let mut started_at = i64::MIN;
     for rate in cost.effective_rates.iter().flatten() {
         // Like Date.parse's NaN, an invalid date never matches a request time.
-        let Ok(from) = chrono::DateTime::parse_from_rfc3339(&rate.effective_from) else {
+        let Ok(from) = rate.effective_from.parse::<jiff::Timestamp>() else {
             continue;
         };
-        let from = from.timestamp_millis();
+        let from = from.as_millisecond();
         if from <= at_ms && from > started_at {
             selected = Some(&rate.card);
             started_at = from;

@@ -132,10 +132,11 @@ pub fn account_usage_limit_error(provider: &str, raw: Option<&str>) -> String {
 }
 
 pub fn format_reset_time(epoch_ms: i64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(epoch_ms)
+    jiff::Timestamp::from_millisecond(epoch_ms)
+        .ok()
         .map(|dt| {
-            let local = dt.with_timezone(&chrono::Local);
-            local.format("%b %-d, %-I:%M %p %Z").to_string()
+            let local = dt.to_zoned(jiff::tz::TimeZone::system());
+            local.strftime("%b %-d, %-I:%M %p %:z").to_string()
         })
         .unwrap_or_default()
 }

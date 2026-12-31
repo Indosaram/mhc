@@ -117,8 +117,9 @@ pub fn create_custom_message(
 }
 
 fn parse_timestamp(timestamp: &str) -> i64 {
-    chrono::DateTime::parse_from_rfc3339(timestamp)
-        .map(|value| value.timestamp_millis())
+    timestamp
+        .parse::<jiff::Timestamp>()
+        .map(|value| value.as_millisecond())
         .unwrap_or(0)
 }
 

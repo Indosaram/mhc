@@ -36,8 +36,8 @@ pub struct Binding {
 impl Binding {
     fn expired(&self) -> bool {
         self.expires_at.as_deref().is_some_and(|at| {
-            chrono::DateTime::parse_from_rfc3339(at)
-                .is_ok_and(|at| at.with_timezone(&chrono::Utc) <= chrono::Utc::now())
+            at.parse::<jiff::Timestamp>()
+                .is_ok_and(|at| at <= jiff::Timestamp::now())
         })
     }
 }
@@ -170,8 +170,12 @@ pub(crate) fn bind(env: &ThreadEnv, params: &Value) -> Outcome<ToolOutcome> {
         })));
     }
     let expires_at = ttl.map(|seconds| {
-        (chrono::Utc::now() + chrono::Duration::seconds(i64::try_from(seconds).unwrap_or(i64::MAX)))
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        let ts = jiff::Timestamp::now()
+            .checked_add(jiff::SignedDuration::from_secs(
+                i64::try_from(seconds).unwrap_or(i64::MAX),
+            ))
+            .unwrap_or(jiff::Timestamp::MAX);
+        format!("{ts:.3}")
     });
     let binding = Binding {
         binding_id: uuid::Uuid::new_v4().simple().to_string(),

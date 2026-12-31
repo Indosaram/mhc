@@ -70,7 +70,7 @@ impl HistorySearchOverlay {
         theme: &Theme,
         done: Rc<dyn Fn(Option<HistoryEntry>)>,
     ) -> SelectList {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let items = filtered
             .iter()
             .take(250)

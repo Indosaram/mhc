@@ -1503,7 +1503,7 @@ impl ExtensionRunner {
                         *wait
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
-                            serde_json::json!({"kind": if matches!(kind, UiPromptKind::Confirm) { "approval" } else { "question" }, "requestId": uuid::Uuid::new_v4().to_string(), "revision": 1, "since": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)}),
+                            serde_json::json!({"kind": if matches!(kind, UiPromptKind::Confirm) { "approval" } else { "question" }, "requestId": uuid::Uuid::new_v4().to_string(), "revision": 1, "since": format!("{:.3}", jiff::Timestamp::now())}),
                         );
                     }
                     ExtensionEvent::UiPromptEnd { .. } => {

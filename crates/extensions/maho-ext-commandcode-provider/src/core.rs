@@ -88,7 +88,6 @@ pub fn generate_request_body(
     env: &ProviderEnv,
     max_tokens: u64,
 ) -> Value {
-    use chrono::Utc;
     let options = maho_ai::types::SimpleStreamOptions::default();
     let thread_id = uuid::Uuid::new_v4();
     let mut params = json!({
@@ -118,7 +117,7 @@ pub fn generate_request_body(
     if let Some(effort) = reasoning {
         params["reasoning_effort"] = json!(effort);
     }
-    json!({"config":{"workingDir":env.cwd,"date":Utc::now().format("%Y-%m-%d").to_string(),"environment":format!("{}-{}, Node.js rust-port", std::env::consts::OS, std::env::consts::ARCH),"structure":[],"isGitRepo":false,"currentBranch":"","mainBranch":"","gitStatus":"","recentCommits":[]},"memory":null,"taste":null,"skills":null,"params":params,"threadId":thread_id.to_string()})
+    json!({"config":{"workingDir":env.cwd,"date":jiff::Timestamp::now().strftime("%Y-%m-%d").to_string(),"environment":format!("{}-{}, Node.js rust-port", std::env::consts::OS, std::env::consts::ARCH),"structure":[],"isGitRepo":false,"currentBranch":"","mainBranch":"","gitStatus":"","recentCommits":[]},"memory":null,"taste":null,"skills":null,"params":params,"threadId":thread_id.to_string()})
 }
 
 const GENERATE_BASE_RETRY_DELAY_MS: u64 = 500;
@@ -136,8 +135,8 @@ pub fn retry_after_seconds(raw: Option<&str>) -> Option<f64> {
     {
         return Some(seconds);
     }
-    chrono::DateTime::parse_from_rfc2822(raw).ok().map(|at| {
-        let delta = at.timestamp_millis() - chrono::Utc::now().timestamp_millis();
+    jiff::fmt::rfc2822::parse(raw).ok().map(|at| {
+        let delta = at.timestamp().as_millisecond() - jiff::Timestamp::now().as_millisecond();
         (delta.max(0) as f64) / 1000.0
     })
 }
@@ -518,7 +517,7 @@ fn request_body(
     Ok(json!({
         "config": {
             "workingDir": env.cwd,
-            "date": chrono::Utc::now().format("%Y-%m-%d").to_string(),
+            "date": jiff::Timestamp::now().strftime("%Y-%m-%d").to_string(),
             "environment": format!("{}-{}, Node.js rust-port", std::env::consts::OS, std::env::consts::ARCH),
             "structure": [],
             "isGitRepo": false,

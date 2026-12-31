@@ -126,7 +126,9 @@ pub fn consent_recorded_in_agent_dir(agent_dir: &str, provider: &str) -> bool {
 }
 
 pub fn record_consent(settings: &mut SettingsManager, provider: &str) -> Result<(), String> {
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now = jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
     let mut nested = Settings::new();
     nested.insert(canonical_provider(provider).to_owned(), Value::String(now));
     settings.set_nested(SettingsScope::Global, CONSENT_SETTINGS_KEY, &nested)
@@ -172,7 +174,9 @@ pub fn record_rotation_consent(
     settings: &mut SettingsManager,
     provider: &str,
 ) -> Result<(), String> {
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now = jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
     let mut nested = Settings::new();
     nested.insert(rotation_key(provider), Value::String(now));
     settings.set_nested(SettingsScope::Global, CONSENT_SETTINGS_KEY, &nested)
@@ -290,7 +294,7 @@ mod tests {
         let stamp = settings.get_global()[CONSENT_SETTINGS_KEY]["github-copilot"]
             .as_str()
             .expect("timestamp");
-        assert!(chrono::DateTime::parse_from_rfc3339(stamp).is_ok());
+        assert!(stamp.parse::<jiff::Timestamp>().is_ok());
     }
 
     #[test]

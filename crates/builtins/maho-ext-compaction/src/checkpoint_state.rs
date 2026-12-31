@@ -89,7 +89,7 @@ pub fn capture_live_agent_checkpoint(
         model.as_ref(),
         &api.get_active_tools()?,
         thinking.as_str(),
-        chrono::Utc::now().timestamp_millis() as f64,
+        jiff::Timestamp::now().as_millisecond() as f64,
     ))
 }
 pub fn persist_checkpoint(

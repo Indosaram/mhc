@@ -120,11 +120,11 @@ mod tests {
             refuse_if_stalled(&paths, "g", "/s", None).is_ok(),
             "no evidence"
         );
-        let at = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
         crate::host_stalled_evidence::write_stall_evidence(
             &generation.dir,
             &crate::host_stalled_evidence::HostStallEvidence {
-                at: at.to_rfc3339(),
+                at: maho_support::format_rfc3339_utc(at),
                 drift_ms: 9_000.,
                 process_cpu_ms: 0.,
                 heap_delta_mb: 0.,

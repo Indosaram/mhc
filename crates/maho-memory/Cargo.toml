@@ -28,7 +28,7 @@ serde_json.workspace = true
 serde_yaml.workspace = true
 sha2.workspace = true
 sha1 = "=0.10.6"
-chrono = { workspace = true, features = ["clock", "std"] }
+jiff = { workspace = true }
 unicode-normalization.workspace = true
 unicode-general-category.workspace = true
 # Wakes an idle session when a reflection or dream run records its completion.

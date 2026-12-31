@@ -25,8 +25,8 @@ pub struct SessionFailureReport {
 
 fn request_duration_ms(recorded_at: Option<&str>, started_at: Option<f64>) -> u64 {
     let ended_at = recorded_at
-        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
-        .map(|time| time.timestamp_millis() as f64);
+        .and_then(|text| text.parse::<jiff::Timestamp>().ok())
+        .map(|time| time.as_millisecond() as f64);
     match (ended_at, started_at) {
         (Some(end), Some(start)) if start.is_finite() && end > start => (end - start) as u64,
         _ => 0,

@@ -519,7 +519,7 @@ pub fn delivery_message_with_stamp(input: &Value, stamp: &DeliveryStamp) -> Valu
     if let Some(chain_count) = stamp.chain_count {
         details["chain_count"] = json!(chain_count);
     }
-    let mut message = json!({"role":"custom","customType":SESSION_CONTROL_DELIVERY_TYPE,"content":input["text"],"display":true,"details":details,"timestamp":chrono::Utc::now().timestamp_millis()});
+    let mut message = json!({"role":"custom","customType":SESSION_CONTROL_DELIVERY_TYPE,"content":input["text"],"display":true,"details":details,"timestamp":jiff::Timestamp::now().as_millisecond()});
     if let Some(turn_mark) = stamp.turn_mark {
         crate::turn_origin::mark_input_turn_origin(&mut message, turn_mark);
     }

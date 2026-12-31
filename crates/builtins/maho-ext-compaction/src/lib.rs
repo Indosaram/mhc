@@ -413,7 +413,7 @@ impl maho_ext_api::Extension for CompactionExtension {
                     if lane_policy::live_disables_senpi_compaction(&idle_lane,context)? || !matches!(context.mode,maho_ext_api::ExtensionMode::Tui | maho_ext_api::ExtensionMode::Rpc) {return Ok(maho_ext_api::EventResult::None);}
                     let settings = extension_wiring::live_settings(context)?;
                     let usage = context.get_context_usage()?;
-                    let (last_yield,tripped) = {let state=idle_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);(state.last_yield,circuit_breaker::is_tripped(&state,chrono::Utc::now().timestamp_millis() as f64))};
+                    let (last_yield,tripped) = {let state=idle_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);(state.last_yield,circuit_breaker::is_tripped(&state,jiff::Timestamp::now().as_millisecond() as f64))};
                     let decision = idle::IdleCompactionDecision {will_retry:will_retry.unwrap_or(false),aborted:aborted.unwrap_or(false),settings:&settings,tokens:usage.as_ref().and_then(|usage|usage.tokens).map(|tokens|tokens as f64),context_window:usage.as_ref().map_or_else(||context.model.as_ref().map_or(200000,|model|model.context_window),|usage|usage.context_window) as f64,breaker_tripped:tripped,last_yield,mode:context.mode};
                     let above_threshold = idle::should_run_idle_compaction(&decision);
                     if !above_threshold && openai_remote_model::is_openai_remote_compaction_model(context.model.as_ref()) {return Ok(maho_ext_api::EventResult::None);}
@@ -447,7 +447,7 @@ impl maho_ext_api::Extension for CompactionExtension {
                                 if settled.error.is_none() {break settled;}
                                 if !idle.load(std::sync::atomic::Ordering::SeqCst) || generation.load(std::sync::atomic::Ordering::SeqCst)!=watching.generation {return;}
                                 let Ok(Some(usage))=context.get_context_usage() else {return;};
-                                let (last_yield,tripped)={let state=state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);(state.last_yield,circuit_breaker::is_tripped(&state,chrono::Utc::now().timestamp_millis() as f64))};
+                                let (last_yield,tripped)={let state=state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);(state.last_yield,circuit_breaker::is_tripped(&state,jiff::Timestamp::now().as_millisecond() as f64))};
                                 let decision=idle::IdleCompactionDecision {will_retry:false,aborted:false,settings:&watching.snapshot.preparation.settings,tokens:usage.tokens.map(|tokens|tokens as f64),context_window:usage.context_window as f64,breaker_tripped:tripped,last_yield,mode:context.mode};
                                 if !idle_retry::should_retry_idle_warmup(&idle_retry::IdleWarmupRetryDecision {attempt,transient:settled.error.as_ref().is_some_and(|error|transient_failure::is_transient_summarization_failure(error.classification,&error.message)),is_idle:context.is_idle(),breaker_tripped:tripped,still_warm_eligible:idle::should_warm_at_idle(&decision)}) {return;}
                                 tokio::time::sleep(std::time::Duration::from_millis(idle_retry::IDLE_WARMUP_RETRY_DELAY_MS)).await;
@@ -468,7 +468,7 @@ impl maho_ext_api::Extension for CompactionExtension {
                             let Some(compaction)=settled.result else {return;};
                             if !idle.load(std::sync::atomic::Ordering::SeqCst) || !context.is_idle() || generation.load(std::sync::atomic::Ordering::SeqCst)!=watching.generation {return;}
                             if warm.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_none_or(|job|job.generation!=watching.generation) {return;}
-                            let (last_yield,tripped)={let state=state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);(state.last_yield,circuit_breaker::is_tripped(&state,chrono::Utc::now().timestamp_millis() as f64))};
+                            let (last_yield,tripped)={let state=state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);(state.last_yield,circuit_breaker::is_tripped(&state,jiff::Timestamp::now().as_millisecond() as f64))};
                             let Ok(Some(usage))=context.get_context_usage() else {return;};
                             if tripped || !policy::should_trigger_compaction(usage.tokens.map(|tokens|tokens as f64),usage.context_window as f64,&watching.snapshot.preparation.settings,last_yield) {return;}
                             if matches!(speculative::apply_generated_compaction(&context,Some(&watching.snapshot),generation.load(std::sync::atomic::Ordering::SeqCst),Some(compaction),None).await,Ok(speculative::SpeculativeCompactionResult::Applied)) {
@@ -505,7 +505,7 @@ impl maho_ext_api::Extension for CompactionExtension {
                             last_yield: state.last_yield,
                             breaker_tripped: circuit_breaker::is_tripped(
                                 &state,
-                                chrono::Utc::now().timestamp_millis() as f64,
+                                jiff::Timestamp::now().as_millisecond() as f64,
                             ),
                             lane_owns_compaction,
                             append_only_transcript,
@@ -678,7 +678,7 @@ impl maho_ext_api::Extension for CompactionExtension {
                         Some(maho_ext_api::SessionBeforeEventResult { cancel: Some(true), rejection_cause: Some(maho_ext_api::CompactionRejectionCause::ExternalOwner), reason: Some(lane_policy::SDK_NATIVE_LANE_REJECTION_REASON.into()), ..Default::default() })
                     } else if !event.signal.is_aborted() && event.reason != maho_ext_api::CompactionReason::Manual && per_turn_cap::should_reject_by_cap(&state).cancel {
                         Some(maho_ext_api::SessionBeforeEventResult { cancel: Some(true), rejection_cause: Some(maho_ext_api::CompactionRejectionCause::PerTurnCap), reason: Some("automatic compaction refused after repeated ineffective attempts; run /compact to force one".into()), ..Default::default() })
-                    } else if !event.signal.is_aborted() && circuit_breaker::is_tripped(&state, chrono::Utc::now().timestamp_millis() as f64) && !circuit_breaker::should_bypass(&state, false, Some(event.reason)) {
+                    } else if !event.signal.is_aborted() && circuit_breaker::is_tripped(&state, jiff::Timestamp::now().as_millisecond() as f64) && !circuit_breaker::should_bypass(&state, false, Some(event.reason)) {
                         Some(maho_ext_api::SessionBeforeEventResult { cancel: Some(true), rejection_cause: Some(maho_ext_api::CompactionRejectionCause::CircuitBreaker), ..Default::default() })
                     } else { None }
                 } else { None };
@@ -827,7 +827,7 @@ impl maho_ext_api::Extension for CompactionExtension {
                 idle_since_end.store(false,std::sync::atomic::Ordering::SeqCst);
                 // PERF-DIVERGENCE(senpi compaction): upstream hands every session entry to the checkpoint lookup; we ask the host for the newest checkpoint entry whose data parses (the one `get_latest_checkpoint` picks), which it reads from its resident entries newest-first instead of re-reading the session file once a compaction trimmed them. The chosen checkpoint is identical.
                 let checkpoint = context.session_manager.find_latest_custom_data(checkpoint_state::CHECKPOINT_CUSTOM_TYPE, &mut |data: &serde_json::Value| checkpoint_state::parse_checkpoint(data));
-                let checkpoint = extension_wiring::recent_checkpoint(checkpoint, chrono::Utc::now().timestamp_millis() as f64);
+                let checkpoint = extension_wiring::recent_checkpoint(checkpoint, jiff::Timestamp::now().as_millisecond() as f64);
                 let pending = restoration_tracker::consume_pending_payload(&mut restoration.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
                 let message = checkpoint_state::attach_restoration_directive(&mut directive.lock().unwrap_or_else(std::sync::PoisonError::into_inner), checkpoint.as_ref(), pending);
                 let result = message.map(|message| Ok(maho_ext_api::CustomMessage {
@@ -849,7 +849,7 @@ impl maho_ext_api::Extension for CompactionExtension {
                     let window = usage.as_ref().map_or_else(||context.model.as_ref().map_or(200000,|model|model.context_window),|usage|usage.context_window) as f64;
                     let tokens = usage.and_then(|usage|usage.tokens).map(|tokens|tokens as f64);
                     let additional = extension_wiring::estimate_pending_prompt_tokens(Some(&event.prompt),event.images.as_ref().map_or(0,Vec::len)) as f64;
-                    let (last_yield,tripped) = {let state=state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);(state.last_yield,circuit_breaker::is_tripped(&state,chrono::Utc::now().timestamp_millis() as f64))};
+                    let (last_yield,tripped) = {let state=state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);(state.last_yield,circuit_breaker::is_tripped(&state,jiff::Timestamp::now().as_millisecond() as f64))};
                     let geometry = orchestration::resolve_compaction_geometry(window,&settings,last_yield);
                     let hard = policy::is_at_hard_limit(tokens,window,geometry.reserve_tokens,additional);
                     let threshold = !tripped && policy::should_trigger_compaction(tokens.map(|tokens|tokens+additional),window,&settings,last_yield);
@@ -950,7 +950,7 @@ impl maho_ext_api::Extension for CompactionExtension {
                             {
                                 circuit_breaker::record_failure(
                                     previous,
-                                    chrono::Utc::now().timestamp_millis() as f64,
+                                    jiff::Timestamp::now().as_millisecond() as f64,
                                     Some(*reason),
                                     None,
                                 )

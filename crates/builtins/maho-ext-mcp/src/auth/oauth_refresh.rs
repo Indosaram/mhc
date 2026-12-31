@@ -84,7 +84,7 @@ impl McpRefreshManager {
         let record = tokio::task::spawn_blocking(move || provider.store.read())
             .await
             .map_err(|error| OAuthRequestError::Invalid(error.to_string()))??;
-        let now = chrono::Utc::now().timestamp_millis() as f64;
+        let now = jiff::Timestamp::now().as_millisecond() as f64;
         if record
             .as_ref()
             .and_then(|record| record.access_token.as_ref())
@@ -154,7 +154,7 @@ impl McpRefreshManager {
         let runtime=tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move ||provider.store.with_lock(|store| {
             let result=runtime.block_on(async {
-                let current=store.read()?;let now=chrono::Utc::now().timestamp_millis() as f64;
+                let current=store.read()?;let now=jiff::Timestamp::now().as_millisecond() as f64;
                 if !force && !is_token_stale(current.as_ref(),now) && let Some(tokens)=stored_auth_to_tokens(current.as_ref(),now){return Ok(tokens);}
                 let refresh=current.as_ref().and_then(|record|record.refresh_token.clone()).ok_or_else(||OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::NeedsAuth,format!("MCP server {} has no refresh token",store.server_name)))))?;
                 let info=match &discover {Some(discover)=>discover(&store.server_url).await?,None=>super::oauth::discover(&provider,&client).await?};
@@ -187,7 +187,7 @@ impl McpRefreshManager {
                                 store.write_unlocked(None)?;
                                 return Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::NeedsAuth,"MCP refresh response names a different issuer."))));
                             }
-                            let now=chrono::Utc::now().timestamp_millis() as f64;
+                            let now=jiff::Timestamp::now().as_millisecond() as f64;
                             let mut base=current_record.clone();
                             base.issuer=Some(authorization_server.clone());
                             base.resource=Some(resource.clone());

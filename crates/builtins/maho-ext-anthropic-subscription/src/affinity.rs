@@ -53,11 +53,10 @@ impl std::fmt::Display for AllAccountsBlockedError {
             None => f.write_str("All Anthropic Subscription accounts are blocked until re-login."),
             Some(at) => {
                 let date =
-                    chrono::DateTime::from_timestamp_millis(at as i64).ok_or(std::fmt::Error)?;
+                    jiff::Timestamp::from_millisecond(at as i64).map_err(|_| std::fmt::Error)?;
                 write!(
                     f,
-                    "All Anthropic Subscription accounts are blocked until {}.",
-                    date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                    "All Anthropic Subscription accounts are blocked until {date:.3}."
                 )
             }
         }

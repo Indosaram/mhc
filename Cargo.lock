@@ -1092,9 +1092,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "4.1.3"
+version = "4.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
+checksum = "00ec63202285a38b173f6a32e4d8accb41002d00329bffad4e59b9f2741dc8e2"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
@@ -1216,7 +1216,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1517,17 +1517,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
 dependencies = [
  "event-listener",
- "pin-project-lite",
-]
-
-[[package]]
-name = "eventsource-stream"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74fef4569247a5f429d9156b9d0a2599914385dd189c539334c625d8099d90ab"
-dependencies = [
- "futures-core",
- "nom 7.1.3",
  "pin-project-lite",
 ]
 
@@ -2967,7 +2956,7 @@ dependencies = [
 name = "maho-agent-home"
 version = "0.0.0"
 dependencies = [
- "chrono",
+ "jiff",
  "serde",
  "serde_json",
  "tempfile",
@@ -2982,9 +2971,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
- "chrono",
  "dirs",
- "eventsource-stream",
  "fancy-regex",
  "flate2",
  "futures",
@@ -2995,6 +2982,7 @@ dependencies = [
  "idna",
  "indexmap",
  "ipnet",
+ "jiff",
  "js-sys",
  "maho-chord",
  "maho-support",
@@ -3105,11 +3093,11 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
- "chrono",
  "crossterm",
  "flate2",
  "futures",
  "icu_collator",
+ "jiff",
  "libc",
  "maho-agent",
  "maho-agent-home",
@@ -3296,7 +3284,7 @@ dependencies = [
 name = "maho-config"
 version = "0.0.0"
 dependencies = [
- "chrono",
+ "jiff",
  "maho-core",
  "maho-ext-api",
  "maho-support",
@@ -3332,7 +3320,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
- "chrono",
  "fancy-regex",
  "filetime",
  "flate2",
@@ -3446,8 +3433,8 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "chrono",
  "dirs",
+ "jiff",
  "maho-agent",
  "maho-ai",
  "maho-core",
@@ -3545,7 +3532,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
- "chrono",
+ "jiff",
  "maho-agent",
  "maho-ai",
  "maho-apply-patch",
@@ -3580,8 +3567,8 @@ dependencies = [
 name = "maho-ext-commandcode-provider"
 version = "0.0.0"
 dependencies = [
- "chrono",
  "futures",
+ "jiff",
  "maho-ai",
  "maho-core",
  "maho-ext-api",
@@ -3600,8 +3587,8 @@ dependencies = [
 name = "maho-ext-compaction"
 version = "0.0.0"
 dependencies = [
- "chrono",
  "icu_collator",
+ "jiff",
  "maho-agent",
  "maho-ai",
  "maho-core",
@@ -3624,8 +3611,8 @@ dependencies = [
 name = "maho-ext-config-reload"
 version = "0.0.0"
 dependencies = [
- "chrono",
  "futures",
+ "jiff",
  "maho-ai",
  "maho-core",
  "maho-ext-api",
@@ -3646,7 +3633,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "chrono",
+ "jiff",
  "maho-ai",
  "maho-core",
  "maho-ext-anthropic-subscription",
@@ -3697,7 +3684,6 @@ dependencies = [
 name = "maho-ext-goal"
 version = "0.0.0"
 dependencies = [
- "chrono",
  "dirs",
  "icu_collator",
  "jiff",
@@ -3796,9 +3782,10 @@ dependencies = [
 name = "maho-ext-history-search"
 version = "0.0.0"
 dependencies = [
- "chrono",
+ "jiff",
  "maho-ext-api",
  "maho-interactive",
+ "maho-support",
  "maho-tui",
  "serde",
  "serde_json",
@@ -3810,10 +3797,10 @@ dependencies = [
 name = "maho-ext-hooks"
 version = "0.0.0"
 dependencies = [
- "chrono",
  "dirs",
  "fancy-regex",
  "futures",
+ "jiff",
  "maho-core",
  "maho-ext-api",
  "maho-ext-ask-user",
@@ -3837,7 +3824,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "chrono",
+ "jiff",
  "maho-ai",
  "maho-core",
  "maho-ext-api",
@@ -3916,7 +3903,6 @@ dependencies = [
 name = "maho-ext-loop"
 version = "0.0.0"
 dependencies = [
- "chrono",
  "hex",
  "indexmap",
  "maho-agent",
@@ -3954,13 +3940,13 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
- "chrono",
  "fancy-regex",
  "futures",
  "getrandom 0.4.2",
  "globset",
  "hmac",
  "icu_collator",
+ "jiff",
  "maho-agent",
  "maho-ai",
  "maho-core",
@@ -4163,7 +4149,6 @@ dependencies = [
 name = "maho-ext-pi-goal"
 version = "0.0.0"
 dependencies = [
- "chrono",
  "maho-ext-api",
  "serde",
  "serde_json",
@@ -4337,7 +4322,7 @@ name = "maho-ext-schedule"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "chrono",
+ "jiff",
  "maho-agent",
  "maho-ai",
  "maho-core",
@@ -4568,7 +4553,7 @@ dependencies = [
 name = "maho-gateway"
 version = "0.0.0"
 dependencies = [
- "chrono",
+ "jiff",
  "maho-config",
  "maho-ext-api",
  "maho-git",
@@ -4630,9 +4615,9 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
- "chrono",
  "futures",
  "icu_collator",
+ "jiff",
  "libc",
  "maho-agent",
  "maho-ai",
@@ -4734,7 +4719,7 @@ dependencies = [
 name = "maho-memory"
 version = "0.0.0"
 dependencies = [
- "chrono",
+ "jiff",
  "maho-ai",
  "maho-apply-patch",
  "maho-config",
@@ -4819,13 +4804,13 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
- "chrono",
  "ed25519-dalek",
  "futures",
  "getrandom 0.3.4",
  "hex",
  "hkdf",
  "hmac",
+ "jiff",
  "libc",
  "libproc",
  "maho-agent",
@@ -5053,7 +5038,7 @@ dependencies = [
 name = "maho-side-panel"
 version = "0.0.0"
 dependencies = [
- "chrono",
+ "jiff",
  "maho-config",
  "maho-core",
  "maho-ext-api",
@@ -5092,6 +5077,7 @@ dependencies = [
  "flate2",
  "h2",
  "http",
+ "jiff",
  "libc",
  "nix 0.28.0",
  "rcgen",
@@ -5280,7 +5266,7 @@ dependencies = [
 name = "maho-ulw-loop"
 version = "0.0.0"
 dependencies = [
- "chrono",
+ "jiff",
  "regex",
  "serde",
  "serde_json",
@@ -6110,7 +6096,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.45.0",
 ]
 
 [[package]]
@@ -7189,9 +7175,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.45"
+version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d41d731c7d2f962d1ccc364cec258de3c0e93b38c2fb3ba97ac74513048d634"
+checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -7254,9 +7240,9 @@ checksum = "f87165f0995f63a9fbeea62b64d10b4d9d8e78ec6d7d51fb2125fda7bb36788f"
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.15"
+version = "0.103.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3c3cf1d8b1e7d4927e2d154c3fcb02979afb9939629c62cd9048d4f07b60ac2"
+checksum = "4443b1b6d39d7c663139942cc4558262562d2c84123bb6282ef177009ca8b281"
 dependencies = [
  "aws-lc-rs",
  "ring",
@@ -7492,10 +7478,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap",
  "itoa",
  "memchr",
@@ -8051,9 +8038,9 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tokio"
-version = "1.52.3"
+version = "1.53.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fc7f01b389ac15039e4dc9531aa973a135d7a4135281b12d7c1bc79fd57fffe"
+checksum = "ce3335fa71841cda333a58d7615b03901380ecf09d59b3296d21f8bbac0dde4e"
 dependencies = [
  "bytes",
  "libc",
@@ -8853,18 +8840,18 @@ dependencies = [
 
 [[package]]
 name = "webpki-root-certs"
-version = "1.0.9"
+version = "1.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b96554aa2acc8ccdb7e1c9a58a7a68dd5d13bccc69cd124cb09406db612a1c9b"
+checksum = "58ec80e73fd8baf57bf0d9615554c75348bda990d6d5bbeab964dd068319fecb"
 dependencies = [
  "rustls-pki-types",
 ]
 
 [[package]]
 name = "webpki-roots"
-version = "1.0.5"
+version = "1.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12bed680863276c63889429bfd6cab3b99943659923822de1c8a39c49e4d722c"
+checksum = "1c1c8e20c8a38fc7d65abfe74eb7280e4aa667e8eec8bc84996d2874810748d9"
 dependencies = [
  "rustls-pki-types",
 ]
@@ -9666,9 +9653,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "5.19.0"
+version = "5.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5db4be7c075cb421e4b7ee645541604239bd243ba7c357511f4ff3a74b555907"
+checksum = "ab2f4ff70bd33dde7eeb4f4cc8d227d919fdbb45227c26ea72e4e343fb9ffd7b"
 dependencies = [
  "async-broadcast",
  "async-executor",
@@ -9726,9 +9713,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "5.19.0"
+version = "5.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2990635d09ade6df1868f72f8cac69a876a90981e8bd3c40b1be413f8dc88f40"
+checksum = "c7c03dd632319a517712c52b4839b3ea69b4fe702dc4d695886db808dc5307bd"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -9940,9 +9927,9 @@ dependencies = [
 
 [[package]]
 name = "zvariant"
-version = "5.15.0"
+version = "5.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1d34c27cc6cdd1f458427519dd6b8612f7b7e3f7b9a0b2355d041dda9869147"
+checksum = "e00fd8728c81d48b67a05acc60dae50faeefd3e22affd54593d1012f6d766346"
 dependencies = [
  "endi",
  "enumflags2",
@@ -9969,9 +9956,9 @@ dependencies = [
 
 [[package]]
 name = "zvariant_utils"
-version = "4.2.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bad0294361a320b694a328460dc73add56c306150f5cb6bfafc44446120008a3"
+checksum = "4ffb822eb6f6c1e6270fb5b36ed350e44ac6ae864ac333f9e055d72007b507da"
 dependencies = [
  "proc-macro2",
  "quote",

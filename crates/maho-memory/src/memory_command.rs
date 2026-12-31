@@ -131,7 +131,7 @@ impl MemoryCommand {
         let (store, config) = (scope.store.clone(), scope.config.clone());
         let checked = crate::engine::off_worker(move || {
             let report =
-                memory_doctor::run_checks(&store, &config, chrono::Utc::now().timestamp_millis());
+                memory_doctor::run_checks(&store, &config, jiff::Timestamp::now().as_millisecond());
             let mut fixes = Vec::new();
             let mut fixed = false;
             if options.fix {

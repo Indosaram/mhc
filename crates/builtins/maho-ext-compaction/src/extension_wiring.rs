@@ -691,7 +691,7 @@ pub async fn generate_core_route_compaction(
                             signal: &signal,
                             timeout: remote_deadline.next_attempt(),
                             deadline: remote_deadline.clone(),
-                            now_ms: chrono::Utc::now().timestamp_millis() as u64,
+                            now_ms: jiff::Timestamp::now().as_millisecond() as u64,
                             client: &client,
                             runner: &runner,
                             provider_request: Some(&prepared),
@@ -894,7 +894,7 @@ pub async fn apply_live_blocking_compaction(
     {
         return Ok(Outcome::Rejected);
     }
-    let now = || chrono::Utc::now().timestamp_millis() as f64;
+    let now = || jiff::Timestamp::now().as_millisecond() as f64;
     {
         let state = state.lock().unwrap_or_else(PoisonError::into_inner);
         if crate::circuit_breaker::is_tripped(&state, now())

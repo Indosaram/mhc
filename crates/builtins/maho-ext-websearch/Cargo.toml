@@ -8,7 +8,7 @@ autotests = false
 
 [dependencies]
 url = "=2.5.9"
-serde_json = { version = "=1.0.149", features = ["raw_value"] }
+serde_json = { version = "=1.0.157", features = ["raw_value"] }
 regex = "=1.12.3"
 dom_query = { version = "=0.27.0", default-features = false }
 sha2.workspace = true
@@ -21,7 +21,7 @@ maho-tools = { path = "../../maho-tools" }
 maho-tui = { path = "../../maho-tui" }
 maho-interactive = { path = "../../maho-interactive" }
 reqwest = { version = "=0.13.2", default-features = false, features = ["rustls", "socks"] }
-tokio = { version = "=1.52.3", features = ["time", "net", "io-util", "macros", "rt", "fs", "sync"] }
+tokio = { version = "=1.53.3", features = ["time", "net", "io-util", "macros", "rt", "fs", "sync"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

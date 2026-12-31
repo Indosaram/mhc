@@ -213,14 +213,16 @@ fn require_non_empty_string(
 }
 
 fn parse_rfc3339_millis(value: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(value)
+    value
+        .parse::<jiff::Timestamp>()
         .ok()
-        .map(|time| time.timestamp_millis())
+        .map(|time| time.as_millisecond())
 }
 
 fn format_rfc3339_millis(millis: i64) -> Option<String> {
-    chrono::DateTime::from_timestamp_millis(millis)
-        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    jiff::Timestamp::from_millisecond(millis)
+        .ok()
+        .map(|time| format!("{time:.3}"))
 }
 
 /// Accept only the exact form this crate writes, so two spellings of one instant can never compare unequal.

@@ -2,7 +2,7 @@
 
 use crate::cst::{self, Member, Node, NodeKind};
 use crate::env::{Env, home_dir};
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::Timestamp;
 use maho_support::{parse_jsonc_lenient, write_atomically, write_exclusive};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -47,7 +47,7 @@ pub struct WriteOptions {
     /// A backup path chosen in advance (reused when it already holds identical content).
     pub planned_backup: Option<PathBuf>,
     /// Clock used for backup names (tests inject it).
-    pub now: Option<DateTime<Utc>>,
+    pub now: Option<Timestamp>,
 }
 
 impl WriteOptions {
@@ -107,9 +107,9 @@ fn pick_in_dir(dir: &Path) -> PathBuf {
 }
 
 /// The ISO-8601 timestamp used in backup names, with `:` and `.` replaced by `-`.
-pub fn backup_timestamp(now: DateTime<Utc>) -> String {
-    now.to_rfc3339_opts(SecondsFormat::Millis, true)
-        .replace([':', '.'], "-")
+pub fn backup_timestamp(now: Timestamp) -> String {
+    let truncated = Timestamp::from_millisecond(now.as_millisecond()).unwrap_or(now);
+    format!("{truncated:.3}").replace([':', '.'], "-")
 }
 
 /// `<base>`, else `<base>.1`, `<base>.2`, … — the first path for which `free` holds.
@@ -198,7 +198,7 @@ fn write_backup(path: &Path, bytes: &[u8], options: &WriteOptions) -> Result<Pat
             planned.clone()
         }
         None => {
-            let stamp = backup_timestamp(options.now.unwrap_or_else(Utc::now));
+            let stamp = backup_timestamp(options.now.unwrap_or_else(Timestamp::now));
             PathBuf::from(format!("{}.bak.{stamp}", path.display()))
         }
     };

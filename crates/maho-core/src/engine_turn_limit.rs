@@ -145,8 +145,8 @@ impl EngineTurnHistory {
             let at = entry
                 .get("timestamp")
                 .and_then(Value::as_str)
-                .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
-                .map_or(0, |time| time.timestamp_millis());
+                .and_then(|text| text.parse::<jiff::Timestamp>().ok())
+                .map_or(0, |time| time.as_millisecond());
             self.starts.push(EngineTurnStartRecord {
                 at,
                 tool_used: false,

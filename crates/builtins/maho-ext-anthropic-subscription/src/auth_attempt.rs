@@ -11,8 +11,8 @@ pub fn record_limit_windows(message: &Value, account_name: &str) {
         subscription_limits(),
         message,
         account_name,
-        chrono::DateTime::from_timestamp_millis(maho_ai::utils::diagnostics::now_ms())
-            .unwrap_or_default(),
+        jiff::Timestamp::from_millisecond(maho_ai::utils::diagnostics::now_ms())
+            .unwrap_or(jiff::Timestamp::UNIX_EPOCH),
     );
 }
 /// [`record_limit_windows`] against an explicit limit store and time.
@@ -20,7 +20,7 @@ pub fn record_limit_windows_in(
     store: &SubscriptionLimitStore,
     message: &Value,
     account_name: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) {
     if message["type"] == "rate_limit_event" {
         store.record(
@@ -73,7 +73,7 @@ mod tests {
     #[test]
     fn rate_limit_events_record_the_attempt_account_windows() {
         let store = SubscriptionLimitStore::new();
-        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("time");
+        let now = jiff::Timestamp::from_second(1_700_000_000).expect("time");
         record_limit_windows_in(
             &store,
             &serde_json::json!({"type":"stream_event"}),

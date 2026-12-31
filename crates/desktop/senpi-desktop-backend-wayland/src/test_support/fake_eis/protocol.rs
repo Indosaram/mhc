@@ -46,6 +46,7 @@ pub(super) async fn serve(
     devices: &SharedDevices,
 ) -> Result<(), String> {
     let context = eis::Context::new(stream).map_err(|error| error.to_string())?;
+    #[allow(deprecated)]
     let fd = AsyncFd::new(context.clone()).map_err(|error| error.to_string())?;
     let mut handshaker = EisHandshaker::new(&context, 0);
     let mut converter: Option<EisRequestConverter> = None;

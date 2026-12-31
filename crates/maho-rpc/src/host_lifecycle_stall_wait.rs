@@ -23,9 +23,8 @@ pub fn loop_lag_error_ms(env: &HashMap<String, String>) -> i64 {
 }
 
 fn iso(ms: i64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    let ts = jiff::Timestamp::from_millisecond(ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    format!("{ts:.3}")
 }
 
 /// The child the wait is for (senpi `waitForExit(child, timeoutMs)`): whether it exited within `timeout_ms`.

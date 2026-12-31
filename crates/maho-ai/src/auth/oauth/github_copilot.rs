@@ -208,8 +208,8 @@ async fn fetch_with_rate_limit_retry(
             let seconds = retry_after.parse::<f64>();
             delay_ms = match seconds {
                 Ok(seconds) => seconds * 1000.0,
-                Err(_) => match chrono::DateTime::parse_from_rfc2822(&retry_after) {
-                    Ok(when) => when.timestamp_millis() as f64 - transport.now_ms(),
+                Err(_) => match jiff::fmt::rfc2822::parse(&retry_after) {
+                    Ok(when) => when.timestamp().as_millisecond() as f64 - transport.now_ms(),
                     Err(_) => f64::NAN,
                 },
             };

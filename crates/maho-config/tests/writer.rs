@@ -111,9 +111,9 @@ fn existing_json_file_is_the_target() {
 fn backup_names_avoid_collisions_and_reuse_identical_planned_paths() {
     let t = Tree::new();
     let path = t.write("home/.omo/omo.jsonc", "{\"a\": 1}");
-    let now = chrono::DateTime::parse_from_rfc3339("2026-10-27T01:02:03.456Z")
-        .expect("time")
-        .to_utc();
+    let now = "2026-10-27T01:02:03.456Z"
+        .parse::<jiff::Timestamp>()
+        .expect("time");
     let stamp = backup_timestamp(now);
     assert_eq!(stamp, "2026-10-27T01-02-03-456Z");
     let taken = t.root.join(format!("home/.omo/omo.jsonc.bak.{stamp}"));

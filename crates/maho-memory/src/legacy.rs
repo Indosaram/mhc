@@ -416,8 +416,8 @@ fn month_hint(path: &str) -> Option<String> {
 
 fn modified_iso(path: &Path) -> Option<String> {
     let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    let time: chrono::DateTime<chrono::Utc> = modified.into();
-    Some(time.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+    let time = jiff::Timestamp::try_from(modified).ok()?;
+    Some(time.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
 }
 
 /// Whether a content-root-relative path is memory content rather than bookkeeping.
@@ -524,7 +524,7 @@ fn collect_files(root: &Path, dir: &Path, report: &mut ImportReport, out: &mut V
 
 /// Imports the legacy store at `options.root` into `store`.
 pub fn import(store: &Store, options: &ImportOptions) -> Result<ImportReport, String> {
-    import_at(store, options, chrono::Utc::now().timestamp_millis())
+    import_at(store, options, jiff::Timestamp::now().as_millisecond())
 }
 
 /// [`import`] with an explicit import time (epoch milliseconds, UTC); expiries are judged and
@@ -846,7 +846,8 @@ fn working_tree_revision(
     let modified = meta
         .modified()
         .ok()
-        .map(|time| chrono::DateTime::<chrono::Utc>::from(time).timestamp_millis())
+        .and_then(|time| jiff::Timestamp::try_from(time).ok())
+        .map(|time| time.as_millisecond())
         .unwrap_or(last.committed_at_millis);
     // A modification time can predate the last commit (a checkout restores an old one), and a row
     // closed before it begins is not a window the store may record.
@@ -938,7 +939,7 @@ fn file_history(path: &Path) -> Result<FileHistory, String> {
     }
     let commits: Vec<_> = crate::git_log::parse_log(&String::from_utf8_lossy(&out.stdout))
         .into_iter()
-        .filter(|commit| chrono::DateTime::parse_from_rfc3339(&commit.committed_at).is_ok())
+        .filter(|commit| commit.committed_at.parse::<jiff::Timestamp>().is_ok())
         .collect();
     let specs: Vec<String> = commits
         .iter()
@@ -972,7 +973,7 @@ fn file_history(path: &Path) -> Result<FileHistory, String> {
     };
     let mut blobs = blobs.into_iter();
     for (commit, size) in commits.iter().zip(&sizes) {
-        let Ok(when) = chrono::DateTime::parse_from_rfc3339(&commit.committed_at) else {
+        let Ok(when) = commit.committed_at.parse::<jiff::Timestamp>() else {
             continue;
         };
         let text = if within_limit(*size) {
@@ -986,7 +987,7 @@ fn file_history(path: &Path) -> Result<FileHistory, String> {
         history.revisions.push(Revision {
             sha: commit.sha.clone(),
             subject: commit.subject.clone(),
-            committed_at_millis: when.timestamp_millis(),
+            committed_at_millis: when.as_millisecond(),
             text,
         });
     }
@@ -1008,14 +1009,14 @@ fn within_limit(size: Option<u64>) -> bool {
 fn single_blob_history(top: &Path, rel: &str, commits: &[crate::git_log::Commit]) -> FileHistory {
     let mut history = FileHistory::default();
     for commit in commits {
-        let Ok(when) = chrono::DateTime::parse_from_rfc3339(&commit.committed_at) else {
+        let Ok(when) = commit.committed_at.parse::<jiff::Timestamp>() else {
             continue;
         };
         let spec = format!("{}:{rel}", commit.sha);
         history.revisions.push(Revision {
             sha: commit.sha.clone(),
             subject: commit.subject.clone(),
-            committed_at_millis: when.timestamp_millis(),
+            committed_at_millis: when.as_millisecond(),
             text: None,
         });
         let Ok(size) = git_at(top).arg("cat-file").arg("-s").arg(&spec).output() else {
@@ -1419,9 +1420,9 @@ mod tests {
     }
 
     fn instant(iso: &str) -> i64 {
-        chrono::DateTime::parse_from_rfc3339(iso)
+        iso.parse::<jiff::Timestamp>()
             .expect("iso")
-            .timestamp_millis()
+            .as_millisecond()
     }
 
     fn expires_line(line: &str) -> Option<String> {

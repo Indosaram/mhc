@@ -26,7 +26,7 @@ senpi-desktop-core = { package = "maho-senpi-desktop-core", path = "../senpi-des
 senpi-desktop-safety = { package = "maho-senpi-desktop-safety", path = "../senpi-desktop-safety" }
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
 xkeysym = "=0.2.1"
-zbus = { version = "=5.19.0", default-features = false, features = [
+zbus = { version = "=5.19.2", default-features = false, features = [
     "async-io",
     "blocking-api",
 ] }

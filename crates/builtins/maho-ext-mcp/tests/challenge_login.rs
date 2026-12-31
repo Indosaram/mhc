@@ -102,7 +102,7 @@ async fn forced_interactive_login_replaces_a_fresh_token_and_renews_the_connecti
     store
         .write(McpStoredAuth {
             access_token: Some("fresh-old".into()),
-            expires_at: Some(chrono::Utc::now().timestamp_millis() as f64 + 3_600_000.0),
+            expires_at: Some(jiff::Timestamp::now().as_millisecond() as f64 + 3_600_000.0),
             ..Default::default()
         })
         .expect("test fixture");

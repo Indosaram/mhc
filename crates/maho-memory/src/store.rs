@@ -24,13 +24,13 @@ pub(crate) fn sql_err(error: rusqlite::Error) -> String {
 
 /// Current time as UTC ISO-8601 with milliseconds and `Z` (`toUtcIso`).
 pub fn now_iso() -> String {
-    chrono::Utc::now()
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+    jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string()
 }
 
 fn today() -> String {
-    chrono::Utc::now().format("%Y-%m-%d").to_string()
+    jiff::Timestamp::now().strftime("%Y-%m-%d").to_string()
 }
 
 /// First 16 hex characters of SHA-256 (`sha256Hex16`).
@@ -60,7 +60,7 @@ pub fn generate_id(content: &str, timestamp: &str) -> String {
     let nonce = format!(
         "{}:{}:{counter}",
         std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        jiff::Timestamp::now().as_nanosecond()
     );
     sha256_hex16(&format!("{content}\0{timestamp}\0{nonce}"))
 }
@@ -529,8 +529,8 @@ impl Store {
     pub fn prune(&self, policy: &crate::retention::RetentionPolicy) -> Result<PruneReport> {
         let policy = policy.clone().clamped();
         let cutoff = |days: i64| {
-            (chrono::Utc::now() - chrono::Duration::days(days))
-                .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            (jiff::Timestamp::now() - jiff::SignedDuration::from_secs(days.saturating_mul(86_400)))
+                .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
                 .to_string()
         };
         let now = now_iso();
@@ -1025,8 +1025,8 @@ mod tests {
     }
 
     fn aged(days: i64) -> String {
-        (chrono::Utc::now() - chrono::Duration::days(days))
-            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        (jiff::Timestamp::now() - jiff::SignedDuration::from_secs(days.saturating_mul(86_400)))
+            .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string()
     }
 

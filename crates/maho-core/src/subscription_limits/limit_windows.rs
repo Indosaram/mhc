@@ -39,8 +39,8 @@ fn iso(epoch_seconds: Option<f64>) -> Option<String> {
         return None;
     }
     // Bounded above, so the cast is exact.
-    let instant = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(millis as i64)?;
-    Some(instant.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+    let instant = jiff::Timestamp::from_millisecond(millis as i64).ok()?;
+    Some(instant.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
 }
 
 /// `300` -> `5h`, `10080` -> `7d`, otherwise minutes.

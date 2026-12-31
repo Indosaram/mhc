@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use chrono::{SecondsFormat, Utc};
+use jiff::Timestamp;
 
 use crate::config::get_debug_log_path;
 use crate::log_file_rotation::rotate_log_if_needed;
@@ -26,7 +26,7 @@ pub fn append_debug_log_entry_to(debug_log_path: &Path, header: &str, text: &str
 fn append_debug_log_entry_capped(debug_log_path: &Path, header: &str, text: &str, max_bytes: u64) {
     let prefix = format!(
         "[{}] {header}\n",
-        Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+        Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
     );
     let redacted = redact_sensitive_output(text);
     let suffix = if redacted.ends_with('\n') { "" } else { "\n" };

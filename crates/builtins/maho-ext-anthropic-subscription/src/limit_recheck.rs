@@ -73,8 +73,10 @@ pub(crate) fn recheck_selection(
                         && entry.account == account.name
                         && entry.error.is_none()
                         && !entry.windows.is_empty()
-                        && chrono::DateTime::parse_from_rfc3339(&entry.reported_at)
-                            .is_ok_and(|at| at.timestamp_millis() as f64 > blocked_at)
+                        && entry
+                            .reported_at
+                            .parse::<jiff::Timestamp>()
+                            .is_ok_and(|at| at.as_millisecond() as f64 > blocked_at)
                 })
             });
             if !attempted.contains(&account.name)

@@ -4,7 +4,7 @@
 use serde_json::Value;
 
 fn now_iso() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    format!("{:.3}", jiff::Timestamp::now())
 }
 
 /// Stamps `observedAt` on a lifecycle object.

@@ -692,7 +692,7 @@ mod tests {
         run_checks(
             store,
             &EngineConfig::default(),
-            chrono::Utc::now().timestamp_millis(),
+            jiff::Timestamp::now().as_millisecond(),
         )
     }
 

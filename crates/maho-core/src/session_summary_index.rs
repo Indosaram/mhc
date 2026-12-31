@@ -68,8 +68,8 @@ fn recency(entry: &IndexEntry) -> i64 {
             .header
             .get("timestamp")
             .and_then(serde_json::Value::as_str)
-            .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
-            .map_or(0, |time| time.timestamp_millis())
+            .and_then(|time| time.parse::<jiff::Timestamp>().ok())
+            .map_or(0, |time| time.as_millisecond())
     })
 }
 

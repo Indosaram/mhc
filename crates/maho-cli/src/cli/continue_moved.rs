@@ -60,10 +60,9 @@ where
 mod tests {
     use super::*;
     use crate::cli::cross_project_session::REBIND_PROMPT;
-    use chrono::{TimeZone, Utc};
 
     fn session(id: &str, cwd: &str, path: &str) -> SessionInfo {
-        let at = Utc.timestamp_millis_opt(0).single().expect("epoch");
+        let at = jiff::Timestamp::UNIX_EPOCH;
         SessionInfo {
             path: path.to_owned(),
             id: id.to_owned(),

@@ -539,8 +539,8 @@ fn parse_entry_timestamp(entry: &Value) -> i64 {
     entry
         .get("timestamp")
         .and_then(Value::as_str)
-        .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
-        .map(|value| value.timestamp_millis())
+        .and_then(|timestamp| timestamp.parse::<jiff::Timestamp>().ok())
+        .map(|value| value.as_millisecond())
         .unwrap_or(0)
 }
 
@@ -5476,7 +5476,9 @@ impl SessionManager {
 }
 
 pub fn now_iso_millis() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
 }
 
 pub fn serialize_entry(entry: &Value) -> String {

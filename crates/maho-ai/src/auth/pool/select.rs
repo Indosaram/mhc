@@ -26,8 +26,8 @@ impl AllSlotsBlockedError {
             None => "All credential slots are blocked until re-login. Sign in again or add a new API key for this provider, or choose another model.".to_string(),
             Some(millis) => {
                 let datetime = js_date(millis);
-                let iso = datetime.map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()).unwrap_or_default();
-                let local = datetime.map(|dt| dt.with_timezone(&chrono::Local).format("%b %-d, %Y, %-I:%M %p %:z").to_string()).unwrap_or_default();
+                let iso = datetime.map(|dt| dt.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()).unwrap_or_default();
+                let local = datetime.map(|dt| dt.to_zoned(jiff::tz::TimeZone::system()).strftime("%b %-d, %Y, %-I:%M %p %:z").to_string()).unwrap_or_default();
                 format!("All credential slots are blocked until {local} ({iso}). Wait until then, or choose another model.")
             }
         };
@@ -38,10 +38,10 @@ impl AllSlotsBlockedError {
     }
 }
 
-fn js_date(millis_since_epoch: f64) -> Option<chrono::DateTime<chrono::Utc>> {
+fn js_date(millis_since_epoch: f64) -> Option<jiff::Timestamp> {
     let secs = (millis_since_epoch / 1000.0).floor() as i64;
-    let nanos = (((millis_since_epoch % 1000.0) + 1000.0) % 1000.0 * 1_000_000.0) as u32;
-    chrono::DateTime::from_timestamp(secs, nanos)
+    let nanos = (((millis_since_epoch % 1000.0) + 1000.0) % 1000.0 * 1_000_000.0) as i32;
+    jiff::Timestamp::new(secs, nanos).ok()
 }
 
 #[derive(Debug, Clone, Default)]

@@ -34,7 +34,10 @@ pub fn cancel_scheduled_job(
     }
     write_atomic(
         &tombstone_path(dir, id),
-        &format!("{}\n", chrono::Utc::now().to_rfc3339()),
+        &format!(
+            "{}\n",
+            maho_support::format_rfc3339_utc(jiff::Timestamp::now())
+        ),
     )?;
     let in_flight = !occurrence_numbers(dir, "firing", id)?.is_empty();
     unlink_if_present(&dir.join("pending").join(format!("{id}.json")))?;

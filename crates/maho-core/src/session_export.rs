@@ -14,8 +14,9 @@ pub trait ExportSessionManager {
 }
 
 fn export_file_name() -> String {
-    let stamp = chrono::Utc::now()
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    let stamp = jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
         .replace([':', '.'], "-");
     format!("session-{stamp}.jsonl")
 }

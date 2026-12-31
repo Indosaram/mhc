@@ -192,12 +192,7 @@ impl ConfigReloadLogger {
             };
         }
         let mut entry = Map::new();
-        entry.insert(
-            "ts".into(),
-            chrono::Utc::now()
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-                .into(),
-        );
+        entry.insert("ts".into(), format!("{:.3}", jiff::Timestamp::now()).into());
         entry.insert("level".into(), level.as_str().into());
         entry.insert("event".into(), event.name().into());
         match event {

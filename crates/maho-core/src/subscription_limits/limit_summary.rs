@@ -3,8 +3,9 @@
 use super::limit_store::{AccountLimits, SubscriptionLimitStore, subscription_limits};
 
 fn format_account_retry_time(epoch_ms: i64) -> String {
-    chrono::DateTime::from_timestamp_millis(epoch_ms)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+    jiff::Timestamp::from_millisecond(epoch_ms)
+        .ok()
+        .map(|dt| dt.strftime("%Y-%m-%d %H:%M UTC").to_string())
         .unwrap_or_else(|| format!("{epoch_ms}ms"))
 }
 
@@ -43,8 +44,8 @@ pub fn describe_account_limits(limits: Option<&AccountLimits>, now_ms: i64) -> S
             let resets_at = window
                 .resets_at
                 .as_deref()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.timestamp_millis());
+                .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                .map(|dt| dt.as_millisecond());
             if let Some(resets) = resets_at
                 && resets <= now_ms
             {
@@ -61,8 +62,10 @@ pub fn describe_account_limits(limits: Option<&AccountLimits>, now_ms: i64) -> S
             }
         })
         .collect();
-    let reported_ms = chrono::DateTime::parse_from_rfc3339(&limits.reported_at)
-        .map(|dt| dt.timestamp_millis())
+    let reported_ms = limits
+        .reported_at
+        .parse::<jiff::Timestamp>()
+        .map(|dt| dt.as_millisecond())
         .unwrap_or(now_ms);
     let reading = format!("updated {}", reading_age(now_ms - reported_ms));
     let failed = match &limits.error {

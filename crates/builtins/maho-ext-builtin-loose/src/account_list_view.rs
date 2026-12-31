@@ -1,7 +1,7 @@
 //! One account block of a TUI account list (`senpi#6288`): a header line with the label and
 //! short tags, then aligned `label  value` rows for status and each limit window.
 
-use chrono::{DateTime, Local, TimeZone};
+use jiff::{Timestamp, tz::TimeZone};
 use maho_ext_api::AccountLimits;
 
 pub struct AccountListEntry {
@@ -55,31 +55,29 @@ fn relative(ms: i64) -> String {
     }
 }
 
-fn clock_in_tz<Tz: TimeZone>(epoch_ms: i64, now: i64, zone: &Tz) -> Option<String>
-where
-    Tz::Offset: std::fmt::Display,
-{
-    let at = zone.timestamp_millis_opt(epoch_ms).single()?;
-    let now_dt = zone.timestamp_millis_opt(now).single()?;
-    let formatted = if at.date_naive() == now_dt.date_naive() {
-        at.format("%-I:%M %p").to_string()
+fn clock_in_tz(epoch_ms: i64, now: i64, zone: &TimeZone) -> Option<String> {
+    let at = Timestamp::from_millisecond(epoch_ms)
+        .ok()?
+        .to_zoned(zone.clone());
+    let now_dt = Timestamp::from_millisecond(now)
+        .ok()?
+        .to_zoned(zone.clone());
+    let formatted = if at.date() == now_dt.date() {
+        at.strftime("%-I:%M %p").to_string()
     } else if epoch_ms - now < 6 * DAY_MS {
-        at.format("%a %-I:%M %p").to_string()
+        at.strftime("%a %-I:%M %p").to_string()
     } else {
-        at.format("%b %-d, %-I:%M %p").to_string()
+        at.strftime("%b %-d, %-I:%M %p").to_string()
     };
     Some(formatted.replace('\u{202f}', " "))
 }
 
 /// `"in 3 h (10:44 PM)"`: how long first, then the local clock time without year or time zone.
 pub fn format_when(epoch_ms: i64, now: i64) -> String {
-    format_when_in_tz(epoch_ms, now, &Local)
+    format_when_in_tz(epoch_ms, now, &TimeZone::system())
 }
 
-pub fn format_when_in_tz<Tz: TimeZone>(epoch_ms: i64, now: i64, zone: &Tz) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
+pub fn format_when_in_tz(epoch_ms: i64, now: i64, zone: &TimeZone) -> String {
     let rel = relative(epoch_ms - now);
     match clock_in_tz(epoch_ms, now, zone) {
         Some(clock) => format!("{rel} ({clock})"),
@@ -89,17 +87,10 @@ where
 
 /// An account-level block in list wording; the reasons match `describeAccountBlock` (`senpi#4092`).
 pub fn describe_block_status(block: &AccountBlock, now: i64) -> String {
-    describe_block_status_in_tz(block, now, &Local)
+    describe_block_status_in_tz(block, now, &TimeZone::system())
 }
 
-pub fn describe_block_status_in_tz<Tz: TimeZone>(
-    block: &AccountBlock,
-    now: i64,
-    zone: &Tz,
-) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
+pub fn describe_block_status_in_tz(block: &AccountBlock, now: i64, zone: &TimeZone) -> String {
     if !block.blocked {
         return "available".into();
     }
@@ -124,10 +115,10 @@ where
 }
 
 fn reading_age(now: i64, reported_at: &str) -> String {
-    let Ok(at) = DateTime::parse_from_rfc3339(reported_at) else {
+    let Ok(at) = reported_at.parse::<Timestamp>() else {
         return "unknown".into();
     };
-    let minutes = ((now - at.timestamp_millis()) as f64 / MINUTE_MS as f64).floor() as i64;
+    let minutes = ((now - at.as_millisecond()) as f64 / MINUTE_MS as f64).floor() as i64;
     if minutes < 1 {
         return "just now".into();
     }
@@ -141,14 +132,11 @@ fn reading_age(now: i64, reported_at: &str) -> String {
     format!("{} d ago", hours / 24)
 }
 
-fn limit_rows<'a, Tz: TimeZone>(
+fn limit_rows<'a>(
     limits: Option<&'a AccountLimits>,
     now: i64,
-    zone: &Tz,
-) -> Vec<(&'a str, String)>
-where
-    Tz::Offset: std::fmt::Display,
-{
+    zone: &TimeZone,
+) -> Vec<(&'a str, String)> {
     let Some(limits) = limits else {
         return vec![("limits", "not reported yet".into())];
     };
@@ -168,8 +156,8 @@ where
             let resets_at = window
                 .resets_at
                 .as_deref()
-                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-                .map(|at| at.timestamp_millis());
+                .and_then(|at| at.parse::<Timestamp>().ok())
+                .map(|at| at.as_millisecond());
             if let Some(resets_at) = resets_at
                 && resets_at <= now
             {
@@ -206,19 +194,16 @@ pub fn render_account_list(
     footer: &[&str],
     now: i64,
 ) -> String {
-    render_account_list_in_tz(title, entries, footer, now, &Local)
+    render_account_list_in_tz(title, entries, footer, now, &TimeZone::system())
 }
 
-pub fn render_account_list_in_tz<Tz: TimeZone>(
+pub fn render_account_list_in_tz(
     title: &str,
     entries: &[AccountListEntry],
     footer: &[&str],
     now: i64,
-    zone: &Tz,
-) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
+    zone: &TimeZone,
+) -> String {
     if entries.is_empty() {
         let mut lines = vec![format!("{title}: none")];
         lines.extend(footer.iter().map(|line| (*line).to_owned()));

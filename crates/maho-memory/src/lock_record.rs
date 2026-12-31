@@ -67,7 +67,7 @@ pub fn parse_lock_record(content: &str) -> Option<LockRecord> {
     let hostname = non_empty_str(object.get("hostname")?)?;
     let nonce = non_empty_str(object.get("nonce")?)?;
     let created_at = non_empty_str(object.get("created_at")?)?;
-    if chrono::DateTime::parse_from_rfc3339(&created_at).is_err() {
+    if created_at.parse::<jiff::Timestamp>().is_err() {
         return None;
     }
     let purpose = non_empty_str(object.get("purpose")?)?;

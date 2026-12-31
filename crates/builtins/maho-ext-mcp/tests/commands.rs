@@ -371,7 +371,7 @@ async fn auth_start_with_valid_token_reports_already_authorized_and_reconnects()
     McpTokenStore::new(root.path(), "remote", &server_url)
         .write(McpStoredAuth {
             access_token: Some("valid-access-token".into()),
-            expires_at: Some((chrono::Utc::now().timestamp_millis() + 60_000) as f64),
+            expires_at: Some((jiff::Timestamp::now().as_millisecond() + 60_000) as f64),
             ..Default::default()
         })
         .unwrap();

@@ -90,7 +90,7 @@ pub struct MigrationEnv {
 impl Default for MigrationEnv {
     fn default() -> Self {
         Self {
-            now_ms: Arc::new(|| chrono::Utc::now().timestamp_millis()),
+            now_ms: Arc::new(|| jiff::Timestamp::now().as_millisecond()),
             pid: i64::from(std::process::id()),
             is_alive: Arc::new(process_alive),
             lease_ms: lock::LEASE_MS,
@@ -107,8 +107,9 @@ impl MigrationEnv {
         }
     }
 
-    fn now(&self) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::from_timestamp_millis((self.now_ms)()).unwrap_or_else(chrono::Utc::now)
+    fn now(&self) -> jiff::Timestamp {
+        jiff::Timestamp::from_millisecond((self.now_ms)())
+            .unwrap_or_else(|_| jiff::Timestamp::now())
     }
 
     /// The ISO-8601 timestamp (`:` and `.` replaced by `-`) used in backup names.

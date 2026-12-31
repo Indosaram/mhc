@@ -59,8 +59,8 @@ pub fn status(env: &ProviderEnv) -> RuntimeStatus {
         model_count: loaded.models.len(),
         last_success: None,
         last_attempt: Some(
-            chrono::Utc::now()
-                .format("%Y-%m-%d %H:%M:%S UTC")
+            jiff::Timestamp::now()
+                .strftime("%Y-%m-%d %H:%M:%S UTC")
                 .to_string(),
         ),
         cache_path: env.cache_path.display().to_string(),

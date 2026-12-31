@@ -73,12 +73,12 @@ pub fn no_slots_message(slots: &[RunSlot], now: u64) -> String {
             if let Some(until) = slot.blocked_until.filter(|until| *until > now)
                 && let Some(date) = i64::try_from(until)
                     .ok()
-                    .and_then(chrono::DateTime::from_timestamp_millis)
+                    .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
             {
                 return format!(
                     "{} ({reason} until {})",
                     slot.name,
-                    date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                    date.strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
                 );
             }
             if reason == "account_disabled" {

@@ -15,7 +15,7 @@ regex.workspace = true
 sha2.workspace = true
 futures = "=0.3.34"
 tokio.workspace = true
-chrono = { workspace = true, features = ["clock"] }
+jiff = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 notify = "=9.0.1"

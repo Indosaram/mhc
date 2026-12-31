@@ -31,7 +31,7 @@ pub struct ServedCredentials {
 
 impl Default for ServedCredentials {
     fn default() -> Self {
-        Self::new(Box::new(|| chrono::Utc::now().timestamp_millis()))
+        Self::new(Box::new(|| jiff::Timestamp::now().as_millisecond()))
     }
 }
 

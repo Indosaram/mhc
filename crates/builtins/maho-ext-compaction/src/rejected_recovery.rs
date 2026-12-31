@@ -27,7 +27,7 @@ pub fn would_compaction_overflow(
     let mut entries = path_entries.to_vec();
     entries.push(json!({
         "type": "compaction", "id": simulated_id, "parentId": current_leaf.get("id"),
-        "timestamp": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "timestamp": format!("{:.3}", jiff::Timestamp::now()),
         "summary": result.summary, "firstKeptEntryId": result.first_kept_entry_id,
         "tokensBefore": result.tokens_before, "details": result.details, "fromHook": from_extension,
     }));

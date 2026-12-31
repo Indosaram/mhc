@@ -78,8 +78,7 @@ pub fn register_hooks_command(api: &mut maho_ext_api::types::ExtensionApi) {
                             return Ok(());
                         };
                         let action = parse_hooks_command(args);
-                        let updated_at =
-                            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                        let updated_at = format!("{:.3}", jiff::Timestamp::now());
                         let entry = if matches!(action, HookCommand::Trust(_)) {
                             crate::trust::create_hook_trust_entry(handler, platform, &updated_at)
                                 .map_err(|error| ExtensionFailure::new(error.to_string()))?

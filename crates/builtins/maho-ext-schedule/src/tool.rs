@@ -63,22 +63,19 @@ fn fail(message: impl Into<String>) -> ExtensionFailure {
 fn iso(ms: u64) -> String {
     i64::try_from(ms)
         .ok()
-        .and_then(chrono::DateTime::from_timestamp_millis)
-        .map_or_else(
-            || "Invalid Date".into(),
-            |date| date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        )
+        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+        .map_or_else(|| "Invalid Date".into(), |date| format!("{date:.3}"))
 }
 
 fn local(ms: u64) -> String {
     i64::try_from(ms)
         .ok()
-        .and_then(chrono::DateTime::from_timestamp_millis)
+        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
         .map_or_else(
             || "Invalid Date".into(),
             |date| {
-                date.with_timezone(&chrono::Local)
-                    .format("%a %b %d %Y %H:%M:%S GMT%z")
+                date.to_zoned(jiff::tz::TimeZone::system())
+                    .strftime("%a %b %d %Y %H:%M:%S GMT%z")
                     .to_string()
             },
         )
@@ -126,9 +123,10 @@ fn parse_absolute(at: &str) -> Result<Option<u64>, ExtensionFailure> {
     };
     let seconds = captures.get(2).map_or(":00", |seconds| seconds.as_str());
     let text = format!("{}{seconds}{}", &captures[1], &captures[3]);
-    let parsed = chrono::DateTime::parse_from_rfc3339(&text)
+    let parsed = text
+        .parse::<jiff::Timestamp>()
         .map_err(|_| fail(format!("at is not a valid date-time: {at}")))?;
-    Ok(u64::try_from(parsed.timestamp_millis()).ok())
+    Ok(u64::try_from(parsed.as_millisecond()).ok())
 }
 
 fn resolve_due_at(

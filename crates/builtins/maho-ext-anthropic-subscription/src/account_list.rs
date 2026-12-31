@@ -6,7 +6,7 @@ use crate::{
     affinity::PinSource,
     provider_id::ANTHROPIC_SUBSCRIPTION_PROVIDER_ID,
 };
-use chrono::{DateTime, Local, TimeZone};
+use jiff::{Timestamp, tz::TimeZone};
 use maho_ai::auth::pool::slots::account_label;
 use maho_core::subscription_limits::limit_store::{AccountLimits, subscription_limits};
 
@@ -23,10 +23,7 @@ const TITLE: &str = "Anthropic Subscription accounts";
 const MANAGE_HINT: &str =
     "Manage: /claude-account add | pin <id> | unpin | unblock <id> | remove <id>";
 
-fn format_when<Tz: TimeZone>(at: f64, now: f64, zone: &Tz) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
+fn format_when(at: f64, now: f64, zone: &TimeZone) -> String {
     let minutes = ((at - now) / 60_000.0).ceil();
     let hours = (minutes / 60.0).floor();
     let days = (hours / 24.0).floor();
@@ -45,28 +42,30 @@ where
             rest => format!("in {days} d {rest} h"),
         }
     };
-    // The slot and limit store carry epoch milliseconds; Chrono takes whole milliseconds.
-    let (Some(at_clock), Some(now_clock)) = (
-        zone.timestamp_millis_opt(at as i64).single(),
-        zone.timestamp_millis_opt(now as i64).single(),
+    // The slot and limit store carry epoch milliseconds.
+    let (Ok(at_ts), Ok(now_ts)) = (
+        Timestamp::from_millisecond(at as i64),
+        Timestamp::from_millisecond(now as i64),
     ) else {
         return relative;
     };
-    let clock = if at_clock.date_naive() == now_clock.date_naive() {
+    let at_clock = at_ts.to_zoned(zone.clone());
+    let now_clock = now_ts.to_zoned(zone.clone());
+    let clock = if at_clock.date() == now_clock.date() {
         "%-I:%M %p"
     } else if at - now < 6.0 * 86_400_000.0 {
         "%a %-I:%M %p"
     } else {
         "%b %-d, %-I:%M %p"
     };
-    format!("{relative} ({})", at_clock.format(clock))
+    format!("{relative} ({})", at_clock.strftime(clock))
 }
 
 fn reading_age(now: f64, reported_at: &str) -> String {
-    let Ok(at) = DateTime::parse_from_rfc3339(reported_at) else {
+    let Ok(at) = reported_at.parse::<Timestamp>() else {
         return "unknown".into();
     };
-    let minutes = ((now - at.timestamp_millis() as f64) / 60_000.0).floor();
+    let minutes = ((now - at.as_millisecond() as f64) / 60_000.0).floor();
     let hours = (minutes / 60.0).floor();
     match (minutes, hours) {
         (minutes, _) if minutes < 1.0 => "just now".into(),
@@ -139,8 +138,8 @@ fn limit_rows<'a>(
             let reset = window
                 .resets_at
                 .as_deref()
-                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-                .map(|at| at.timestamp_millis() as f64);
+                .and_then(|at| at.parse::<Timestamp>().ok())
+                .map(|at| at.as_millisecond() as f64);
             let value = if reset.is_some_and(|at| at <= now) {
                 "reset since this reading".into()
             } else {
@@ -166,7 +165,8 @@ fn limit_rows<'a>(
 pub fn format_claude_account_list(input: ClaudeAccountListInput<'_>) -> String {
     let limits = subscription_limits().snapshot();
     let now = input.now;
-    render(input, &limits, |at| format_when(at, now, &Local))
+    let tz = TimeZone::system();
+    render(input, &limits, |at| format_when(at, now, &tz))
 }
 
 fn render(
@@ -256,14 +256,15 @@ mod tests {
 
     #[test]
     fn renders_aligned_status_and_limit_rows_with_relative_retry_times() {
-        let now = DateTime::parse_from_rfc3339("2026-11-09T12:00:00Z")
+        let now = "2026-11-09T12:00:00Z"
+            .parse::<Timestamp>()
             .expect("fixture clock")
-            .timestamp_millis() as f64;
+            .as_millisecond() as f64;
         let hour = 3_600_000.0;
         let at = |hours: f64| {
-            DateTime::from_timestamp_millis((now + hours * hour) as i64)
-                .expect("fixture clock")
-                .to_rfc3339()
+            maho_support::format_rfc3339_utc(
+                Timestamp::from_millisecond((now + hours * hour) as i64).expect("fixture clock"),
+            )
         };
         let window = |label: &str, used_percent, reset_hours| LimitWindow {
             id: label.into(),
@@ -328,7 +329,7 @@ mod tests {
                 now,
             },
             &limits,
-            |at| format_when(at, now, &chrono::Utc),
+            |at| format_when(at, now, &TimeZone::UTC),
         );
         assert!(output.contains(
             "\nPersonal (alpha)  [pinned in settings, next turn]\n  status   available\n"

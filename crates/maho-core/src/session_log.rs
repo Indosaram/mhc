@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use chrono::{SecondsFormat, Utc};
+use jiff::Timestamp;
 use regex::Regex;
 
 use crate::brand::env_value;
@@ -74,7 +74,11 @@ fn format_line(
     let mut entry = serde_json::Map::new();
     entry.insert(
         "ts".into(),
-        serde_json::Value::String(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)),
+        serde_json::Value::String(
+            Timestamp::now()
+                .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+                .to_string(),
+        ),
     );
     entry.insert("level".into(), serde_json::Value::String(level.to_owned()));
     entry.insert("event".into(), serde_json::Value::String(safe_text(event)));

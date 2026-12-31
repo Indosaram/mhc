@@ -174,7 +174,7 @@ pub async fn generate_summary_message(
     on_progress: &(dyn Fn(&str) + Sync),
 ) -> Result<Option<maho_ai::types::AssistantMessage>, SummaryStreamError> {
     let mut messages = options.messages.to_vec();
-    messages.push(json!({"role":"user","content":[{"type":"text","text":options.prompt.user}],"timestamp":chrono::Utc::now().timestamp_millis()}));
+    messages.push(json!({"role":"user","content":[{"type":"text","text":options.prompt.user}],"timestamp":jiff::Timestamp::now().as_millisecond()}));
     let mut typed = maho_core::messages::convert_to_llm(messages)
         .into_iter()
         .map(serde_json::from_value)
@@ -197,7 +197,7 @@ pub async fn generate_summary_message(
     }
     let messages = crate::repair_tool_pairs::repair_orphaned_tool_results(
         &crate::summarization_turn_order::normalize_summarization_turn_order(&typed),
-        chrono::Utc::now().timestamp_millis(),
+        jiff::Timestamp::now().as_millisecond(),
     );
     let context = maho_ai::types::Context {
         active_tool_names: None,

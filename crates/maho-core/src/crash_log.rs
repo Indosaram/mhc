@@ -216,7 +216,9 @@ pub struct CrashInput<'a> {
 /// Best-effort persistence for callers that are already crashing.
 pub fn record_crash(crash: CrashInput<'_>, path: &str) -> Option<CrashRecord> {
     let record = CrashRecord {
-        timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        timestamp: jiff::Timestamp::now()
+            .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string(),
         version: crate::engine_build_identity::engine_version().to_owned(),
         kind: crash.kind,
         message: crash.message.to_owned(),
@@ -236,9 +238,10 @@ pub fn record_crash(crash: CrashInput<'_>, path: &str) -> Option<CrashRecord> {
 }
 
 fn timestamp_ms(timestamp: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(timestamp)
+    timestamp
+        .parse::<jiff::Timestamp>()
         .ok()
-        .map(|time| time.timestamp_millis())
+        .map(|time| time.as_millisecond())
 }
 
 /// Return the newest recent crash, marking pending records as announced.
@@ -310,7 +313,7 @@ mod tests {
         let records = read_crash_log(&path);
         assert_eq!(records.len(), 5);
         assert_eq!(records[0].message, "boom 2");
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         assert_eq!(
             take_unnotified_crash(&path, now)
                 .map(|c| c.message)

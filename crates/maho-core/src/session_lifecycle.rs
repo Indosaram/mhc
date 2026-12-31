@@ -150,7 +150,9 @@ impl LifecycleActivity {
 }
 
 fn now_iso() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
 }
 
 /// `projectWaitItems(record)`: the named items a custody record or source carries, in wire form.
@@ -426,9 +428,10 @@ impl SessionLifecycleController {
             self.deadline_stop = Some(DeadlineStopCapture {
                 run_id,
                 kind,
-                at: chrono::DateTime::from_timestamp_millis(at_ms)
-                    .unwrap_or_default()
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                at: jiff::Timestamp::from_millisecond(at_ms)
+                    .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+                    .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+                    .to_string(),
                 persisted: None,
             });
         }

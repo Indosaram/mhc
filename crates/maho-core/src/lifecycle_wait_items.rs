@@ -104,8 +104,9 @@ pub fn wait_item_signature(detail: &WaitSourceItems) -> String {
 }
 
 fn iso_from_ms(ms: f64) -> Option<String> {
-    chrono::DateTime::from_timestamp_millis(ms as i64)
-        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    jiff::Timestamp::from_millisecond(ms as i64)
+        .ok()
+        .map(|at| at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
 }
 
 pub fn project_wait_items(detail: &WaitSourceItems) -> ProjectedWaitItems {
@@ -144,12 +145,9 @@ pub fn read_wait_items(value: Option<&Value>, omitted: Option<&Value>) -> Projec
                     if let Some(ms) = object
                         .get("startedAt")
                         .and_then(Value::as_str)
-                        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                        .and_then(|at| at.parse::<jiff::Timestamp>().ok())
                     {
-                        out.insert(
-                            "startedAtMs".into(),
-                            serde_json::json!(ms.timestamp_millis()),
-                        );
+                        out.insert("startedAtMs".into(), serde_json::json!(ms.as_millisecond()));
                     }
                     Value::Object(out)
                 })

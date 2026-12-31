@@ -16,7 +16,7 @@ fn write(root: &Path, name: &str, texts: &[(&str, i64)]) {
     std::fs::create_dir_all(root).expect("mkdir");
     let mut lines = vec![json!({"type":"session","id":name,"cwd":"/repo"}).to_string()];
     for (text, time) in texts {
-        lines.push(json!({"type":"message","timestamp":chrono::DateTime::from_timestamp_millis(*time).expect("timestamp").to_rfc3339(),"message":{"role":"user","content":[{"type":"text","text":text}]}}).to_string());
+        lines.push(json!({"type":"message","timestamp":maho_support::format_rfc3339_utc(jiff::Timestamp::from_millisecond(*time).expect("timestamp")),"message":{"role":"user","content":[{"type":"text","text":text}]}}).to_string());
     }
     std::fs::write(root.join(name), lines.join("\n")).expect("fixture");
 }

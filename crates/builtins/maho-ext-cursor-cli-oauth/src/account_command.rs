@@ -144,7 +144,7 @@ pub fn register_with_router(
                         if windows.is_empty() {lines.push("  Block windows: none".into());}else {
                             lines.push("  Block windows:".into());
                             for window in windows {
-                                let state=match window.blocked_until {Some(at)=>format!("expires {}",chrono::DateTime::from_timestamp_millis(at as i64).ok_or_else(||anyhow::anyhow!("invalid block timestamp"))?.to_rfc3339_opts(chrono::SecondsFormat::Millis,true)),None=>"until re-login".into()};
+                                let state=match window.blocked_until {Some(at)=>format!("expires {:.3}",jiff::Timestamp::from_millisecond(at as i64).map_err(|_|anyhow::anyhow!("invalid block timestamp"))?),None=>"until re-login".into()};
                                 lines.push(format!("    {}: {}, {state}",window.account,window.reason));
                             }
                         }
@@ -205,7 +205,7 @@ pub fn register_with_router(
                         let answer=ctx.ui.input(crate::guardrails::NO_APPROVAL_EXPLANATION,Some("yes"),Default::default()).await;
                         runtime.assert_active()?;
                         if answer.as_deref().is_some_and(|answer|["yes","y"].contains(&answer.trim().to_lowercase().as_str())) {
-                            let at=chrono::DateTime::from_timestamp_millis((oauth.now)()).ok_or_else(||anyhow::anyhow!("invalid acknowledgement timestamp"))?.to_rfc3339_opts(chrono::SecondsFormat::Millis,true);
+                            let at=format!("{:.3}",jiff::Timestamp::from_millisecond((oauth.now)()).map_err(|_|anyhow::anyhow!("invalid acknowledgement timestamp"))?);
                             (oauth.persist_acknowledgement)(&at)?;
                             ctx.ui.notify(&format!("Acknowledged unattended Cursor CLI tool execution at {at}."),maho_ext_api::NotificationType::Info);
                         } else {
@@ -240,7 +240,7 @@ pub fn register_with_router(
                         if accounts.is_empty() {lines.push("  (none)".into());}
                         for slot in &accounts {
                             let status=if slot.block_reason==Some(crate::accounts::BlockReason::AuthError) {"blocked until re-login".into()}else if let Some(until)=slot.blocked_until.filter(|until|*until>now) {
-                                let until=chrono::DateTime::from_timestamp_millis(until as i64).ok_or_else(||anyhow::anyhow!("invalid account block timestamp"))?.to_rfc3339_opts(chrono::SecondsFormat::Millis,true);
+                                let until=format!("{:.3}",jiff::Timestamp::from_millisecond(until as i64).map_err(|_|anyhow::anyhow!("invalid account block timestamp"))?);
                                 format!("blocked until {until} (rate_limit)")
                             }else {"available".into()};
                             let mut states=vec![label(&slot.name),match slot.source {crate::accounts::AccountSource::Login=>"login",crate::accounts::AccountSource::Import=>"import"}.into(),status];

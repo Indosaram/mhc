@@ -446,10 +446,8 @@ impl<'de> de::Deserialize<'de> for FastLineRecord {
                             let time = msg.timestamp.or_else(|| {
                                 entry_timestamp
                                     .as_deref()
-                                    .and_then(|stamp| {
-                                        chrono::DateTime::parse_from_rfc3339(stamp).ok()
-                                    })
-                                    .map(|parsed| parsed.timestamp_millis())
+                                    .and_then(|stamp| stamp.parse::<jiff::Timestamp>().ok())
+                                    .map(|parsed| parsed.as_millisecond())
                             });
                             Some((role, msg.text, time))
                         });

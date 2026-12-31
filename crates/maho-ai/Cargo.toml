@@ -24,9 +24,8 @@ base64 = "=0.22.1"
 bytes = "=1.12.1"
 prost = "=0.14.4"
 http = "=1.4.0"
-chrono = { workspace = true, features = ["alloc", "clock"] }
+jiff = { workspace = true }
 dirs = { workspace = true }
-eventsource-stream = "=0.2.3"
 fancy-regex = { workspace = true }
 flate2 = { workspace = true }
 futures = { workspace = true }

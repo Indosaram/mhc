@@ -988,7 +988,7 @@ async fn t27_wired_usage_and_memory_readers_render_their_sections() {
         let windows = maho_side_panel::usage::usage_windows(
             &accounts,
             provider.as_deref(),
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         );
         Box::pin(async move { windows }) as HostFuture<Option<Vec<sections::UsageWindow>>>
     }));

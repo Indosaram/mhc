@@ -27,6 +27,7 @@ pub mod program;
 #[cfg(all(feature = "test-env", unix))]
 pub mod test_env;
 pub mod text;
+pub mod time;
 
 pub use atomic::{
     AtomicStep, is_sharing_violation, rename_over, rename_over_with, replace_file,
@@ -48,3 +49,4 @@ pub use paths::{
 };
 pub use program::{ProgramSearch, find_program, is_executable_file, spawn_program};
 pub use text::{NotText, decode_text};
+pub use time::format_rfc3339_utc;

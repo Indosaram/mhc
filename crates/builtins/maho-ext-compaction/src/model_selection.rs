@@ -64,7 +64,7 @@ pub fn handle_live_compaction_model_select(
     callbacks: (impl FnMut(), impl FnMut()),
 ) -> Result<(), maho_ext_api::ExtensionFailure> {
     let breaker_tripped =
-        crate::circuit_breaker::is_tripped(state, chrono::Utc::now().timestamp_millis() as f64);
+        crate::circuit_breaker::is_tripped(state, jiff::Timestamp::now().as_millisecond() as f64);
     let shrank = event
         .previous_model
         .as_ref()

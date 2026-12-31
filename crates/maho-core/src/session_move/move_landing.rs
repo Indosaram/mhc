@@ -21,7 +21,7 @@ pub struct StampClock {
 impl Default for StampClock {
     fn default() -> Self {
         Self {
-            now: Arc::new(|| chrono::Utc::now().timestamp_millis()),
+            now: Arc::new(|| jiff::Timestamp::now().as_millisecond()),
             uptime: Arc::new(system_uptime_ms),
             host: gethostname::gethostname().to_string_lossy().into_owned(),
         }
@@ -48,8 +48,8 @@ pub fn stamp_fields(clock: &StampClock) -> BTreeMap<String, Value> {
 
 fn wall_age(value: &Value, now: i64) -> Option<i64> {
     let at = value.get("at").and_then(Value::as_str)?;
-    let parsed = chrono::DateTime::parse_from_rfc3339(at).ok()?;
-    Some(now - parsed.timestamp_millis())
+    let parsed: jiff::Timestamp = at.parse().ok()?;
+    Some(now - parsed.as_millisecond())
 }
 
 fn machine_age(value: &Value, clock: &StampClock) -> Option<i64> {

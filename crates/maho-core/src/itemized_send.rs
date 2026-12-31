@@ -2,7 +2,7 @@
 use crate::extensions::types::{SendMessageItem, SendMessageReceipt};
 use serde_json::{Value, json};
 pub fn item_notice_message(message: &Value, item: &SendMessageItem) -> Value {
-    let mut r = json!({"role":"custom","customType":message["customType"],"content":item.content.as_ref().or_else(||message.get("content")).cloned().unwrap_or(json!([])),"display":message["display"],"timestamp":chrono::Utc::now().timestamp_millis()});
+    let mut r = json!({"role":"custom","customType":message["customType"],"content":item.content.as_ref().or_else(||message.get("content")).cloned().unwrap_or(json!([])),"display":message["display"],"timestamp":jiff::Timestamp::now().as_millisecond()});
     if let Some(details) = &item.details {
         r["details"] = details.clone();
     }

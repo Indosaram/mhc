@@ -1783,7 +1783,9 @@ fn lifecycle_last_stop(
         cause: detail.cause,
         run_id: run_id.to_owned(),
         at: detail.at.unwrap_or_else(|| {
-            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            jiff::Timestamp::now()
+                .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+                .to_string()
         }),
         epoch: ledger.current["epoch"].as_u64().unwrap_or(0),
         deadline: detail.deadline,
@@ -4964,9 +4966,10 @@ impl AgentSession {
                     LifecycleDeadlineKind::MaxRuntime
                 }
             },
-            at: chrono::DateTime::from_timestamp_millis(at_ms)
-                .unwrap_or_default()
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            at: jiff::Timestamp::from_millisecond(at_ms)
+                .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+                .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+                .to_string(),
             persisted: None,
         });
     }
@@ -4979,7 +4982,7 @@ impl crate::turn_deadline::DeadlineSessionOwner for AgentSession {
         &self,
         deadline: &crate::turn_deadline::TurnDeadline,
     ) -> Result<(), String> {
-        let at = chrono::Utc::now().timestamp_millis();
+        let at = jiff::Timestamp::now().as_millisecond();
         // The lifecycle stop is captured before the write, so a refused write keeps it for this run (senpi#3864).
         self.lifecycle_deadline_stopped(deadline.kind, at);
         let mut data = deadline.to_value();
@@ -6457,7 +6460,7 @@ impl AgentSession {
                         .collect::<Vec<_>>();
                     state
                         .queued_input_ages
-                        .take_outlived(&ids, chrono::Utc::now().timestamp_millis())
+                        .take_outlived(&ids, jiff::Timestamp::now().as_millisecond())
                 };
                 for input in outlived {
                     self.emit_extension_event(
@@ -6782,7 +6785,7 @@ impl AgentSession {
             let id = uuid::Uuid::new_v4().to_string();
             entry["id"] = json!(id);
             entry["parentId"] = self.with_session_manager(|manager| json!(manager.leaf_id()));
-            entry["timestamp"] = json!(chrono::Utc::now().to_rfc3339());
+            entry["timestamp"] = json!(maho_support::format_rfc3339_utc(jiff::Timestamp::now()));
             if entry["type"] == "compaction" && entry["firstKeptEntryId"].is_null() {
                 entry["firstKeptEntryId"] = json!(id);
             }
@@ -7463,7 +7466,7 @@ impl AgentSession {
 
     fn human_input_admitted(&self, kind: HumanInputKind) {
         self.lifecycle_human_pending.store(true, Ordering::SeqCst);
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = maho_support::format_rfc3339_utc(jiff::Timestamp::now());
         lock(&self.lifecycle).human_input(&now, |record| self.persist_lifecycle_record(record));
         let at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -9798,7 +9801,7 @@ impl AgentSession {
 
     fn begin_user_abort(&self) -> Option<bool> {
         *lock(&self.stop_interrupt) = Some(
-            json!({"pauseSeq":self.user_abort_generation.load(Ordering::SeqCst)+1,"at":chrono::Utc::now().to_rfc3339()}),
+            json!({"pauseSeq":self.user_abort_generation.load(Ordering::SeqCst)+1,"at":maho_support::format_rfc3339_utc(jiff::Timestamp::now())}),
         );
         // senpi abort(): streaming aborts are carried by agent_end provenance; only gaps need session_abort.
         let streaming = self.is_streaming();
@@ -11292,8 +11295,8 @@ impl AgentSession {
                 .as_ref()
                 .and_then(|compaction| compaction.get("timestamp"))
                 .and_then(Value::as_str)
-                .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
-                .is_some_and(|timestamp| assistant.timestamp <= timestamp.timestamp_millis())
+                .and_then(|timestamp| timestamp.parse::<jiff::Timestamp>().ok())
+                .is_some_and(|timestamp| assistant.timestamp <= timestamp.as_millisecond())
         })
     }
 
@@ -23169,7 +23172,7 @@ impl AgentSession {
         let queued_id = admitted_queued_id.unwrap_or_else(|| mint_queued_id(&mut state));
         state
             .queued_input_ages
-            .note_queued(&queued_id, chrono::Utc::now().timestamp_millis());
+            .note_queued(&queued_id, jiff::Timestamp::now().as_millisecond());
         state.queued_input_order.push(QueuedInput {
             text: text.to_owned(),
             mode,
@@ -24067,7 +24070,8 @@ impl AgentSession {
             || {
                 format!(
                     "session-{}.jsonl",
-                    chrono::Utc::now().to_rfc3339().replace([':', '.'], "-")
+                    maho_support::format_rfc3339_utc(jiff::Timestamp::now())
+                        .replace([':', '.'], "-")
                 )
             },
             str::to_owned,
@@ -24081,7 +24085,7 @@ impl AgentSession {
             "type": "session",
             "version": crate::session_manager::CURRENT_SESSION_VERSION,
             "id": self.session_id(),
-            "timestamp": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "timestamp": jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
             "cwd": self.with_session_manager(|manager| manager.cwd().to_owned()),
         });
         let branch = self.with_session_manager(|manager| manager.current_branch());
@@ -25146,8 +25150,9 @@ pub(crate) fn session_message_from_value(
     mut message: Value,
 ) -> Result<AgentMessage, serde_json::Error> {
     if let Some(timestamp) = message.get("timestamp").and_then(Value::as_str) {
-        let millis = chrono::DateTime::parse_from_rfc3339(timestamp)
-            .map(|time| time.timestamp_millis())
+        let millis = timestamp
+            .parse::<jiff::Timestamp>()
+            .map(|time| time.as_millisecond())
             .unwrap_or(0);
         message["timestamp"] = Value::from(millis);
     }

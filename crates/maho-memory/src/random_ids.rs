@@ -16,7 +16,7 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 /// started in the same nanosecond still differ by pid; two calls in one process differ by counter.
 pub fn random_id() -> String {
     let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let nanos = jiff::Timestamp::now().as_nanosecond();
     let seed = format!("{}:{nanos}:{sequence}", std::process::id());
     sha256_hex(&seed).chars().take(32).collect()
 }

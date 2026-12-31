@@ -22,7 +22,9 @@ impl SelectorCooldowns {
         now: impl Fn() -> f64 + Send + Sync + 'static,
         random: impl Fn() -> f64 + Send + Sync + 'static,
     ) -> Result<Self, regex::Error> {
-        Self::with_wall_clock(now, random, || chrono::Utc::now().timestamp_millis() as f64)
+        Self::with_wall_clock(now, random, || {
+            jiff::Timestamp::now().as_millisecond() as f64
+        })
     }
 
     pub fn with_wall_clock(
