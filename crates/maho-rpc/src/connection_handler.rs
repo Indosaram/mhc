@@ -3312,6 +3312,7 @@ impl RpcConnectionHandler {
     pub async fn release(&self) {
         // senpi `sessionControl?.dispose()`: every control edge source stops here.
         self.session_control.dispose();
+        self.session.set_control_endpoint_host(None);
         self.grant_presentation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

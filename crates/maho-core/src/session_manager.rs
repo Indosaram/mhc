@@ -1349,10 +1349,14 @@ impl SessionManager {
     pub fn dispose(&mut self) {
         self.transcript_file.reset();
         crate::session_write_reservation::unregister_session_writer(&self.writer_owner());
-        self.ownership
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .hold = None;
+        {
+            let mut ownership = self
+                .ownership
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ownership.hold = None;
+            ownership.retention_lock = None;
+        }
         self.release_blobs_dir_unless_shared();
         // Entries stay readable after disposal (callers audit them for late applies); only the
         // derived materialized view is dropped.

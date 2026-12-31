@@ -159,3 +159,9 @@ pub fn bind_session_permission_decision(
         recorded_preset: std::sync::Arc::new(move || persisted_client_preset(&read_entries())),
     });
 }
+
+pub fn release_session_permission_decision(session_id: &str) {
+    crate::permission_decision::release_decision_preset(session_id);
+    mark_client_permission_preset(session_id, None);
+    mark_host_default_preset_flag(session_id, false);
+}

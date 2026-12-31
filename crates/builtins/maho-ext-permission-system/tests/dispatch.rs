@@ -315,3 +315,27 @@ async fn authorizes_through_a_rebound_adapter_for_the_same_session_id() {
         DispatchError::Retired
     );
 }
+
+#[tokio::test]
+async fn retire_drops_authorizer_while_preserving_retired_error() {
+    let fx = fixture();
+    let weak_authorizer = Arc::downgrade(&fx.authorizer);
+    let session = Arc::clone(&fx.session);
+    let ctx = fx.ctx.clone();
+    let call = fx.request();
+    let retire = fx.retire;
+    drop(fx.authorizer);
+
+    assert!(weak_authorizer.upgrade().is_some());
+    retire.retire();
+    assert!(
+        weak_authorizer.upgrade().is_none(),
+        "retired registration must release its authorizer immediately"
+    );
+    assert_eq!(
+        authorize_tool_dispatch(&session, &call, &ctx, None)
+            .await
+            .expect_err("retired"),
+        DispatchError::Retired
+    );
+}
