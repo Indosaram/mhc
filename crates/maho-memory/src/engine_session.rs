@@ -848,6 +848,10 @@ impl Engine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(session.to_owned(), Arc::clone(&state));
+        if !self.role.memory_denied() {
+            let store = state.store.clone();
+            std::thread::spawn(move || store.collect_garbage());
+        }
         Ok(state)
     }
 

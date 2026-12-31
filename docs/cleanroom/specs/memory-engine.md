@@ -257,6 +257,17 @@ A commit stages exactly the paths the operation touched (`git add -A -- <paths>`
 `git add -A` on the whole tree, so a user's uncommitted hand edit elsewhere is not swept into an
 engine commit. A commit with nothing staged is "no changes", not an error.
 
+A `git prune` can remove an empty `.git/objects/<xx>` directory just before git writes into it; git
+then fails with `unable to create temporary file: No such file or directory`. The steps of a commit and
+the merges of the reflection lane run again on that error only, up to 5 times (25 ms, doubling); a merge
+is aborted first.
+
+mhc runs git with `maintenance.auto=false` and `gc.auto=0` and pins both in the repository, so no
+commit starts a background collection. Instead, the first time a session that may write memory opens its
+store, a background thread runs `git gc --auto` under the writer lock (§3.3), with a limit of about 1000
+loose objects and a 4 s timeout, which is shorter than a writer waits. It does not wait for the lock: a
+busy store is left for the next session.
+
 ### 3.5 Push
 
 After a successful engine commit, if `memory.sync.enabled` is not `false` and a remote is

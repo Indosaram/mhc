@@ -40,6 +40,12 @@ pub(crate) const PUSH_TIMEOUT: Duration = Duration::from_secs(60);
 /// uses it up.
 const PIPE_GRACE: Duration = Duration::from_secs(1);
 const WRITER_LOCK_WAIT: Duration = Duration::from_secs(5);
+/// Shorter than [`WRITER_LOCK_WAIT`], so a write that waits for a collection still gets its turn.
+const COLLECT_TIMEOUT: Duration = Duration::from_secs(4);
+/// About how many loose objects a repository holds before they are packed.
+const COLLECT_LOOSE_OBJECTS: &str = "gc.auto=1000";
+const OBJECT_RACE_ATTEMPTS: u32 = 5;
+const OBJECT_RACE_PAUSE: Duration = Duration::from_millis(25);
 const WRITER_LOCK_STEP: Duration = Duration::from_millis(25);
 const SAFE_ID_MAX: usize = 48;
 
@@ -412,6 +418,34 @@ impl GitOutput {
             .unwrap_or("git failed")
             .to_owned()
     }
+
+    /// Whether git failed because a concurrent `git prune` removed the empty `.git/objects/<xx>`
+    /// directory it was about to write into. The same command succeeds when it runs again.
+    fn lost_object_directory(&self) -> bool {
+        !self.success
+            && self
+                .stderr
+                .contains("unable to create temporary file: No such file or directory")
+    }
+}
+
+/// Run a git command again while it fails by [`GitOutput::lost_object_directory`], calling `undo`
+/// after each such failure.
+fn retry_object_race(
+    run: impl Fn() -> Result<GitOutput, String>,
+    undo: impl Fn(),
+) -> Result<GitOutput, String> {
+    let mut pause = OBJECT_RACE_PAUSE;
+    for _ in 1..OBJECT_RACE_ATTEMPTS {
+        let output = run()?;
+        if !output.lost_object_directory() {
+            return Ok(output);
+        }
+        undo();
+        blocking_in_place(|| std::thread::sleep(pause));
+        pause *= 2;
+    }
+    run()
 }
 
 /// Run git in `dir` with no prompt, no pager and the user's hooks disabled, killed after `timeout`.
@@ -482,8 +516,16 @@ fn git_command(dir: &Path, hooks: &Path, args: &[&str]) -> Command {
         .arg("core.autocrlf=false")
         .arg("-c")
         .arg("core.eol=lf")
+        // A commit or merge must not start a collection that outlives it and races the next write;
+        // [`MemoryStore::collect_garbage`] does that work under the writer lock.
+        .arg("-c")
+        .arg("maintenance.auto=false")
+        .arg("-c")
+        .arg("gc.auto=0")
         .args(args)
         .current_dir(dir)
+        // Failures are recognised by their text, which git translates.
+        .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat");
     command
@@ -688,7 +730,11 @@ impl MemoryStore {
         args: &[&str],
         stdin: Option<&[u8]>,
     ) -> Result<String, String> {
-        let output = run_git_on(dir, &self.hooks_dir(), index, args, stdin, GIT_TIMEOUT)?;
+        let hooks = self.hooks_dir();
+        let output = retry_object_race(
+            || run_git_on(dir, &hooks, index, args, stdin, GIT_TIMEOUT),
+            || {},
+        )?;
         if output.success {
             Ok(output.text())
         } else {
@@ -697,6 +743,46 @@ impl MemoryStore {
                 args.first().unwrap_or(&""),
                 output.reason()
             ))
+        }
+    }
+
+    /// Run the merge `args` in `dir`. A merge that failed while writing its commit is still in
+    /// progress and has to be aborted before it can run again.
+    pub(crate) fn merge_in(&self, dir: &Path, args: &[&str]) -> Result<GitOutput, String> {
+        retry_object_race(
+            || self.git_in(dir, args),
+            || {
+                let _ignored = self.git_in(dir, &["merge", "--abort"]);
+            },
+        )
+    }
+
+    /// Pack the repository when it has collected many loose objects or packs (§3.4); git decides
+    /// whether it has. A store somebody is writing to is left for the next session.
+    pub(crate) fn collect_garbage(&self) {
+        let lock = crate::locks::memory_writer_lock_path(&self.paths.locks);
+        let Ok(_guard) = acquire_lock(&lock, "memory-gc", Duration::ZERO) else {
+            return;
+        };
+        let collected = run_git(
+            &self.paths.repo,
+            &self.hooks_dir(),
+            &[
+                "-c",
+                COLLECT_LOOSE_OBJECTS,
+                "-c",
+                "gc.autoDetach=false",
+                "gc",
+                "--auto",
+                "--quiet",
+            ],
+            None,
+            COLLECT_TIMEOUT,
+        );
+        match collected {
+            Ok(output) if output.success => {}
+            Ok(output) => warn(&format!("memory gc: {}", output.reason())),
+            Err(error) => warn(&format!("memory gc: {error}")),
         }
     }
 
@@ -763,10 +849,15 @@ impl MemoryStore {
                 self.git_ok(&self.paths.repo, &["config", "--local", key, value])?;
             }
         }
-        // For a git the owner or an agent runs here by hand; mhc's own git carries both settings, so
+        // For a git the owner or an agent runs here by hand; mhc's own git carries these settings, so
         // a store that cannot be pinned now opens all the same and the next open tries again.
         let mut pinned = true;
-        for (key, value) in [("core.autocrlf", "false"), ("core.eol", "lf")] {
+        for (key, value) in [
+            ("core.autocrlf", "false"),
+            ("core.eol", "lf"),
+            ("maintenance.auto", "false"),
+            ("gc.auto", "0"),
+        ] {
             let set = self
                 .git_in(&self.paths.repo, &["config", "--local", "--get", key])
                 .is_ok_and(|output| output.success && output.text().trim() == value);
@@ -2225,6 +2316,132 @@ mod tests {
             )
             .expect("core.autocrlf");
         assert_eq!(set.trim(), "false");
+    }
+
+    /// Leave the repository as a `git prune` does that removes each object directory right after git
+    /// looked for it: every one is a dangling link until `heal.sh` runs for the second time.
+    #[cfg(unix)]
+    fn lose_object_directories(store: &MemoryStore) {
+        let git_dir = store.paths.repo.join(".git");
+        git(&store.paths.repo, &["gc", "-q"]);
+        for name in 0..=0xff_u8 {
+            std::os::unix::fs::symlink("missing", git_dir.join(format!("objects/{name:02x}")))
+                .expect("dangling object directory");
+        }
+        std::fs::write(
+            git_dir.join("heal.sh"),
+            "if [ -e .git/failed-once ]; then find .git/objects -type l -exec rm {} +; fi\n\
+             : > .git/failed-once\n",
+        )
+        .expect("script");
+    }
+
+    #[cfg(unix)]
+    fn write_note(store: &MemoryStore, body: &str) {
+        let note = store.paths.repo.join("notes/a.md");
+        std::fs::create_dir_all(note.parent().expect("parent")).expect("notes");
+        std::fs::write(note, format!("---\ndescription: a\n---\n{body}\n")).expect("note");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_survives_a_prune_that_removes_its_object_directory() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        store.open().expect("open");
+        let repo = &store.paths.repo;
+        lose_object_directories(&store);
+        std::fs::write(repo.join(".git/info/attributes"), "*.md filter=heal\n").expect("filter");
+        git(
+            repo,
+            &["config", "filter.heal.clean", "sh .git/heal.sh && cat"],
+        );
+        write_note(&store, "kept");
+
+        let sha = store
+            .commit_paths(&["notes/a.md".to_owned()], "add a note")
+            .expect("commit");
+
+        assert_eq!(sha, store.head());
+        assert!(
+            store
+                .committed_text("notes/a.md")
+                .is_some_and(|text| text.ends_with("kept\n"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_merge_survives_a_prune_that_removes_its_object_directory() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        store.open().expect("open");
+        let repo = &store.paths.repo;
+        let commit = |body: &str| {
+            write_note(&store, body);
+            store
+                .commit_paths(&["notes/a.md".to_owned()], body)
+                .expect("commit");
+        };
+        commit("base");
+        git(repo, &["checkout", "-q", "-b", "run"]);
+        commit("theirs");
+        git(repo, &["checkout", "-q", "-"]);
+        commit("ours");
+        lose_object_directories(&store);
+        std::fs::write(repo.join(".git/info/attributes"), "*.md merge=heal\n").expect("driver");
+        git(
+            repo,
+            &[
+                "config",
+                "merge.heal.driver",
+                "sh .git/heal.sh && cat %B >> %A",
+            ],
+        );
+
+        let merged = store
+            .merge_in(repo, &["merge", "--no-ff", "--no-edit", "run"])
+            .expect("merge");
+
+        assert!(merged.success, "{}", merged.stderr);
+        let text = store.committed_text("notes/a.md").expect("note");
+        assert!(text.contains("ours") && text.contains("theirs"), "{text}");
+    }
+
+    #[test]
+    fn a_commit_never_collects_garbage_and_collect_garbage_does() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        store.open().expect("open");
+        let repo = &store.paths.repo;
+        // A git that collects at every commit, and before the commit returns.
+        for (key, value) in [
+            ("gc.auto", "1"),
+            ("gc.autoDetach", "false"),
+            ("maintenance.auto", "true"),
+            ("maintenance.autoDetach", "false"),
+        ] {
+            git(repo, &["config", key, value]);
+        }
+        std::fs::create_dir_all(repo.join("notes")).expect("notes");
+        let notes: Vec<String> = (0..2_500).map(|n| format!("notes/{n}.md")).collect();
+        for note in &notes {
+            std::fs::write(repo.join(note), format!("{note}\n")).expect("note");
+        }
+        let packed = || {
+            let counts = store.git_ok(repo, &["count-objects", "-v"]).expect("count");
+            !counts.lines().any(|line| line == "packs: 0")
+        };
+
+        store.commit_paths(&notes, "many notes").expect("commit");
+        assert!(!packed(), "the commit collected garbage");
+
+        store.collect_garbage();
+        assert!(packed(), "nothing was packed");
+        assert_eq!(
+            store.committed_text("notes/7.md").as_deref(),
+            Some("notes/7.md\n")
+        );
     }
 
     #[test]

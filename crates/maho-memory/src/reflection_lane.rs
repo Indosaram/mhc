@@ -1474,13 +1474,13 @@ fn execute(
             }
             let subject = format!("merge(reflection): {trigger} {}", run.run_id);
             let merge_args: [&str; 6] = ["merge", "--no-ff", "--no-edit", "-m", &subject, &branch];
-            let merge = store.git(&merge_args)?;
+            let merge = store.merge_in(&store.paths.repo, &merge_args)?;
             if merge.success {
                 return Ok(ReflectionOutcome::Merged);
             }
             let _ignored = store.git(&["merge", "--abort"]);
             if absorb_head(store, &worktree, &run_dir, &paths)? {
-                if store.git(&merge_args)?.success {
+                if store.merge_in(&store.paths.repo, &merge_args)?.success {
                     return Ok(ReflectionOutcome::Merged);
                 }
                 let _ignored = store.git(&["merge", "--abort"]);
@@ -1519,7 +1519,7 @@ fn absorb_head(
     let attributes = run_dir.join("union.gitattributes");
     std::fs::write(&attributes, "* merge=union\n").map_err(|error| error.to_string())?;
     let union = format!("core.attributesFile={}", attributes.display());
-    let merged = store.git_in(worktree, &["-c", &union, "merge", "--no-edit", head.trim()])?;
+    let merged = store.merge_in(worktree, &["-c", &union, "merge", "--no-edit", head.trim()])?;
     if !merged.success {
         let _ignored = store.git_in(worktree, &["merge", "--abort"]);
         return Ok(false);
