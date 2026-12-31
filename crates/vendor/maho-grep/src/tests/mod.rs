@@ -3,5 +3,7 @@ mod binary_and_prefix;
 mod cancel;
 mod context_and_columns;
 mod corpus;
+mod differential_and_bench;
 mod ordering;
+mod perf_regression;
 mod regex_and_filters;

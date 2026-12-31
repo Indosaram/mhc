@@ -30,4 +30,21 @@ pub fn senpi_grep_abi_sentinel() -> String {
 }
 
 #[cfg(test)]
+pub(crate) mod test_stats {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(crate) static READ_BYTES: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static SEARCHER_BUILDS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static CHUNK_BARRIERS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static WALK_LOCK_ACQUISITIONS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn reset() {
+        READ_BYTES.store(0, Ordering::Relaxed);
+        SEARCHER_BUILDS.store(0, Ordering::Relaxed);
+        CHUNK_BARRIERS.store(0, Ordering::Relaxed);
+        WALK_LOCK_ACQUISITIONS.store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
 mod tests;

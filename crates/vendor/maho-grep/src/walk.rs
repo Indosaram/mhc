@@ -83,6 +83,14 @@ fn in_git(path: &Path) -> bool {
 }
 
 pub(crate) fn display_path(path: &Path, cwd: &Path) -> String {
+    if let Ok(rel) = path.strip_prefix(cwd) {
+        let s = rel.to_string_lossy();
+        return if s.contains('\\') {
+            s.replace('\\', "/")
+        } else {
+            s.into_owned()
+        };
+    }
     let path_parts: Vec<_> = path.components().collect();
     let cwd_parts: Vec<_> = cwd.components().collect();
     let common = path_parts
@@ -107,7 +115,7 @@ pub(crate) fn order_candidates(files: &mut Vec<Candidate>) {
     files.sort_by(|a, b| a.display.as_bytes().cmp(b.display.as_bytes()));
     // Sort by display first so each canonical identity keeps its smallest
     // alias, regardless of root order or visitor completion order.
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_capacity(files.len());
     files.retain(|file| seen.insert(file.path.clone()));
 }
 
@@ -238,15 +246,56 @@ pub(crate) fn collect(
         .filter_entry(move |entry| {
             !in_git(entry.path()) && !excluded.iter().any(|dir| entry.path().starts_with(dir))
         });
+    struct ThreadCollector<'a> {
+        files: Vec<Candidate>,
+        warnings: Vec<GrepWarning>,
+        shared_files: &'a Mutex<Vec<Candidate>>,
+        shared_warnings: &'a Mutex<Vec<GrepWarning>>,
+    }
+
+    impl Drop for ThreadCollector<'_> {
+        fn drop(&mut self) {
+            if !self.files.is_empty() {
+                #[cfg(test)]
+                crate::test_stats::WALK_LOCK_ACQUISITIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut shared = self.shared_files.lock().unwrap();
+                if shared.is_empty() {
+                    *shared = std::mem::take(&mut self.files);
+                } else {
+                    shared.append(&mut self.files);
+                }
+            }
+            if !self.warnings.is_empty() {
+                let mut shared = self.shared_warnings.lock().unwrap();
+                if shared.is_empty() {
+                    *shared = std::mem::take(&mut self.warnings);
+                } else {
+                    shared.append(&mut self.warnings);
+                }
+            }
+        }
+    }
+
+    let files_ref = &files;
+    let warnings_ref = &warnings;
+    let globs_ref = &globs;
+    let types_ref = &types;
+    let roots_ref = &roots;
     builder.build_parallel().run(|| {
-        Box::new(|entry| {
+        let mut local = ThreadCollector {
+            files: Vec::new(),
+            warnings: Vec::new(),
+            shared_files: files_ref,
+            shared_warnings: warnings_ref,
+        };
+        Box::new(move |entry| {
             if cancel.check(Checkpoint::Walk).is_err() {
                 return WalkState::Quit;
             }
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
-                    warnings.lock().unwrap().push(GrepWarning {
+                    local.warnings.push(GrepWarning {
                         path: None,
                         code: "WALK_ERROR".into(),
                         message: error.to_string(),
@@ -261,21 +310,21 @@ pub(crate) fn collect(
                 return WalkState::Continue;
             }
             let display = display_path(path, cwd);
-            if !globs.accepts(Path::new(&display)) || types.matched(path, false).is_ignore() {
+            if !globs_ref.accepts(Path::new(&display)) || types_ref.matched(path, false).is_ignore() {
                 return WalkState::Continue;
             }
             // Walk depth identifies the exact root even when roots overlap.
             // With links disabled below roots, appending relative components
             // gives canonical identity without a filesystem call per file.
             let root = path.ancestors().nth(entry.depth()).unwrap();
-            let mut canonical = roots[root].clone();
+            let mut canonical = roots_ref[root].clone();
             canonical.extend(path.strip_prefix(root).unwrap().components());
-            files.lock().unwrap().push(Candidate {
+            local.files.push(Candidate {
                 path: canonical,
                 display,
             });
             if let Some(error) = entry.error() {
-                warnings.lock().unwrap().push(GrepWarning {
+                local.warnings.push(GrepWarning {
                     path: Some(display_path(entry.path(), cwd)),
                     code: "WALK_ERROR".into(),
                     message: error.to_string(),
