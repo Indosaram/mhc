@@ -4694,6 +4694,7 @@ dependencies = [
  "maho-support",
  "nix 0.28.0",
  "regex",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",
@@ -4701,6 +4702,7 @@ dependencies = [
  "tokio",
  "unicode-normalization",
  "vt100",
+ "windows-sys 0.61.2",
  "winsafe",
 ]
 

@@ -98,6 +98,20 @@ fn temporary_path(path: &Path) -> PathBuf {
 struct FileOperations {
     permissions: Option<std::fs::Permissions>,
 }
+pub(crate) fn machine_op_to_io(err: maho_machine_ops::MachineOpError) -> std::io::Error {
+    let kind = match err.code {
+        maho_machine_ops::OpErrorCode::NotFound => std::io::ErrorKind::NotFound,
+        maho_machine_ops::OpErrorCode::PermissionDenied
+        | maho_machine_ops::OpErrorCode::PolicyDenied => std::io::ErrorKind::PermissionDenied,
+        _ => match err.fs_code.as_deref() {
+            Some("EEXIST") => std::io::ErrorKind::AlreadyExists,
+            Some("ENOTDIR") => std::io::ErrorKind::NotADirectory,
+            Some("EISDIR") => std::io::ErrorKind::IsADirectory,
+            _ => std::io::ErrorKind::Other,
+        },
+    };
+    std::io::Error::new(kind, err.message)
+}
 impl crate::types::AtomicWriteOperations for FileOperations {
     fn write_file<'a>(
         &'a self,
@@ -106,13 +120,20 @@ impl crate::types::AtomicWriteOperations for FileOperations {
     ) -> crate::types::AtomicWriteFuture<'a> {
         Box::pin(async move {
             use tokio::io::AsyncWriteExt;
-            let mut options = tokio::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            if self.permissions.is_some() {
-                options.mode(0o600);
-            }
-            let mut file = options.open(path).await?;
+            let options = maho_machine_ops::ToolOpenOptions {
+                write: true,
+                create_new: true,
+                #[cfg(unix)]
+                mode: if self.permissions.is_some() {
+                    0o600
+                } else {
+                    0o666
+                },
+                ..Default::default()
+            };
+            let mut file = maho_machine_ops::open_tool_file(path, options, None)
+                .await
+                .map_err(machine_op_to_io)?;
             file.write_all(content).await?;
             file.flush().await?;
             if let Some(permissions) = &self.permissions {
@@ -122,10 +143,18 @@ impl crate::types::AtomicWriteOperations for FileOperations {
         })
     }
     fn rename<'a>(&'a self, from: &'a Path, to: &'a Path) -> crate::types::AtomicWriteFuture<'a> {
-        Box::pin(tokio::fs::rename(from, to))
+        Box::pin(async move {
+            maho_machine_ops::rename_tool_file(from, to)
+                .await
+                .map_err(machine_op_to_io)
+        })
     }
     fn unlink<'a>(&'a self, path: &'a Path) -> crate::types::AtomicWriteFuture<'a> {
-        Box::pin(tokio::fs::remove_file(path))
+        Box::pin(async move {
+            maho_machine_ops::remove_tool_file(path)
+                .await
+                .map_err(machine_op_to_io)
+        })
     }
 }
 /// Writes an existing file in place, like write and edit.
@@ -152,7 +181,12 @@ async fn create_file(
         Some(source) => Some(tokio::fs::metadata(source).await?.permissions()),
         None => None,
     };
-    tokio::fs::create_dir_all(path.parent().expect("resolved parent")).await?;
+    maho_machine_ops::create_tool_dir_all_ms(
+        path.parent().expect("resolved parent"),
+        None,
+        FILESYSTEM_ANSWER_DEADLINE_MS,
+    )
+    .await?;
     write_file_atomic_with_operations(path, content, &FileOperations { permissions })
         .await
         .map_err(MutationError::from)
@@ -163,27 +197,28 @@ async fn create_file(
 /// SAFETY-DIVERGENCE(senpi gpt-apply-patch/apply.ts): upstream compares the paths only and unlinks the source.
 async fn rename_same_file(source: &Path, destination: &Path) -> Result<(), MutationError> {
     let aside = temporary_path(source);
-    let (source, destination) = (source.to_path_buf(), destination.to_path_buf());
-    // One blocking task: a cancelled call cannot stop between the two steps.
-    tokio::task::spawn_blocking(move || -> Result<(), MutationError> {
-        std::fs::rename(&source, &aside)?;
-        let moved = match std::fs::metadata(&destination) {
-            Ok(_) => std::fs::remove_file(&aside),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::rename(&aside, &destination)
-            }
-            Err(error) => Err(error),
-        };
-        moved.map_err(|error| match std::fs::rename(&aside, &source) {
-            Ok(()) => MutationError::from(error),
+    maho_machine_ops::rename_tool_file(source, &aside).await?;
+    let moved = match tokio::fs::metadata(destination).await {
+        Ok(_) => maho_machine_ops::remove_tool_file(&aside).await,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            maho_machine_ops::rename_tool_file(&aside, destination).await
+        }
+        Err(error) => Err(maho_machine_ops::MachineOpError::from_io(
+            &error,
+            Some("stat"),
+            Some(destination),
+        )),
+    };
+    moved
+        .map_err(MutationError::from)
+        .map_err(|error| match std::fs::rename(&aside, source) {
+            Ok(()) => error,
             Err(restore) => MutationError::from(format!(
-                "{error}; the file is now at {}: {restore}",
+                "{}; the file is now at {}: {restore}",
+                error.message,
                 aside.display()
             )),
         })
-    })
-    .await
-    .map_err(std::io::Error::other)?
 }
 pub async fn write_file_atomic_with_operations(
     path: &Path,
@@ -240,7 +275,7 @@ async fn apply_single_hunk(
         }
         ParsedPatch::Delete { .. } => {
             let preview = build_patch_preview_file(hunk, &source, "", None);
-            tokio::fs::remove_file(&path).await?;
+            maho_machine_ops::remove_tool_file(&path).await?;
             Ok((format!("delete: {file}"), file.clone(), 0, preview))
         }
         ParsedPatch::Update {
@@ -311,7 +346,7 @@ async fn apply_single_hunk(
                     } else {
                         create_file(destination_path, bytes, Some(&path)).await?;
                     }
-                    tokio::fs::remove_file(&path).await?;
+                    maho_machine_ops::remove_tool_file(&path).await?;
                 }
             }
             let destination = destination.as_ref().expect("move destination");

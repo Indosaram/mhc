@@ -3,7 +3,7 @@
 use crate::definition::ToolError;
 use crate::edit_diff::{Edit, EditDiffResult, edit_file_bytes, generate_diff_string};
 use crate::fs_error_code::{machine_error_fs_code, tool_error_from_machine};
-use maho_machine_ops::{OpErrorCode, open_tool_file};
+use maho_machine_ops::{OpErrorCode, ToolOpenOptions, open_tool_file};
 use tokio::io::AsyncReadExt;
 
 /// Compute the diff for one or more edit operations without applying them.
@@ -14,9 +14,7 @@ pub async fn compute_edits_diff(
     cwd: &std::path::Path,
 ) -> Result<EditDiffResult, ToolError> {
     let absolute = crate::path_utils::resolve_to_cwd(path, cwd);
-    let mut options = tokio::fs::OpenOptions::new();
-    options.read(true);
-    let mut file = match open_tool_file(&absolute, &options, None).await {
+    let mut file = match open_tool_file(&absolute, ToolOpenOptions::read_only(), None).await {
         Ok(file) => file,
         // A filesystem that did not answer says so in its message, which its io_error code alone would hide
         // (senpi#6736); a refused identity file keeps its own message (senpi#7528).
