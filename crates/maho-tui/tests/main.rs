@@ -15,6 +15,8 @@ pub mod layout_tests;
 pub mod markdown_emphasis;
 #[path = "markdown_golden.rs"]
 pub mod markdown_golden;
+#[path = "markdown_streaming_parity.rs"]
+pub mod markdown_streaming_parity;
 #[path = "mouse_input_tests.rs"]
 pub mod mouse_input_tests;
 #[path = "select_list_tests.rs"]
