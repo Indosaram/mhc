@@ -37,6 +37,21 @@ impl PatchFileSnapshot {
         })
     }
 }
+fn io_error_from_machine_op(error: maho_machine_ops::MachineOpError) -> std::io::Error {
+    let kind = match error.fs_code.as_deref() {
+        Some("ENOENT") => std::io::ErrorKind::NotFound,
+        Some("EACCES" | "EPERM") => std::io::ErrorKind::PermissionDenied,
+        Some("EEXIST") => std::io::ErrorKind::AlreadyExists,
+        Some("ENOTDIR") => std::io::ErrorKind::NotADirectory,
+        Some("EISDIR") => std::io::ErrorKind::IsADirectory,
+        _ => match error.code {
+            maho_machine_ops::OpErrorCode::NotFound => std::io::ErrorKind::NotFound,
+            maho_machine_ops::OpErrorCode::PermissionDenied => std::io::ErrorKind::PermissionDenied,
+            _ => std::io::ErrorKind::Other,
+        },
+    };
+    std::io::Error::new(kind, error.message)
+}
 /// Opens through the identity guard, so a patch can neither read nor replace a device identity file (senpi#7528).
 pub async fn read_patch_file_snapshot(path: &Path) -> Result<PatchFileSnapshot, std::io::Error> {
     use tokio::io::AsyncReadExt;
@@ -47,7 +62,7 @@ pub async fn read_patch_file_snapshot(path: &Path) -> Result<PatchFileSnapshot, 
         Err(error) if error.code == maho_machine_ops::OpErrorCode::NotFound => {
             return Ok(PatchFileSnapshot::default());
         }
-        Err(error) => return Err(std::io::Error::other(error.message)),
+        Err(error) => return Err(io_error_from_machine_op(error)),
     };
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).await?;

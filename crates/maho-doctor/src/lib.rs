@@ -522,10 +522,7 @@ mod tests {
     }
 
     fn canonical(path: &Path) -> String {
-        std::fs::canonicalize(path)
-            .expect("canonical path")
-            .to_string_lossy()
-            .into_owned()
+        maho_core::trust_manager::normalize_cwd(&path.to_string_lossy())
     }
 
     #[test]

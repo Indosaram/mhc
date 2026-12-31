@@ -538,13 +538,14 @@ mod tests {
         // When it is not trusted, then the user file is used and the project directory is named
         let untrusted = discover(&fixture.locations, &fixture.cwd, false);
         assert_eq!(untrusted.commands[0].body, "USER");
+        let project_commands = fixture.cwd.join(".claude").join("commands");
         assert_eq!(
             untrusted.skipped_project_dirs,
-            [fixture.cwd.join(".claude/commands")]
+            std::slice::from_ref(&project_commands)
         );
         assert!(
             untrusted_notice(&untrusted.skipped_project_dirs)
-                .contains(&fixture.cwd.join(".claude/commands").display().to_string())
+                .contains(&project_commands.display().to_string())
         );
     }
 
