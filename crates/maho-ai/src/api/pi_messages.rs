@@ -940,6 +940,7 @@ where
     // Decode complete SSE frames, not transport chunks: UTF-8 sequences and CRLF pairs
     // may both span chunks. Lossy decoding matches TextDecoder's replacement behavior.
     let mut buffer = Vec::new();
+    let mut search_from = 0;
     loop {
         let chunk = match &options.request.signal {
             Some(signal) => tokio::select! {
@@ -952,25 +953,23 @@ where
         let Some(chunk) = chunk else { break };
         let chunk = chunk.map_err(|error| PiMessagesError::Message(error.to_string()))?;
         buffer.extend_from_slice(&chunk);
-        while let Some(split) = buffer
-            .windows(2)
-            .position(|pair| pair == b"\n\n")
-            .map(|index| index + 2)
-            .into_iter()
-            .chain(
-                buffer
-                    .windows(3)
-                    .position(|triple| triple == b"\n\r\n")
-                    .map(|index| index + 3),
-            )
-            .min()
+        // PERF-DIVERGENCE(senpi pi-messages.ts): upstream scans from byte 0 for `\n\n` and `\n\r\n` on every chunk and drains per event; this port scans once from an offset cursor and drains the consumed prefix once per chunk. Events and lossy UTF-8 decoding are identical.
+        let mut pos = 0;
+        let mut scan_from = search_from;
+        while let Some(split) =
+            crate::utils::sse_framing::find_lf_or_crlf_event_end(&buffer, scan_from)
         {
-            let raw = String::from_utf8_lossy(&buffer[..split]).replace("\r\n", "\n");
+            let raw = String::from_utf8_lossy(&buffer[pos..split]).replace("\r\n", "\n");
+            pos = split;
+            scan_from = pos;
             if forward_pi_messages_event(&raw, model, options, converter, sink).await? {
                 return Ok(());
             }
-            buffer.drain(..split);
         }
+        if pos > 0 {
+            buffer.drain(..pos);
+        }
+        search_from = crate::utils::sse_framing::lf_or_crlf_event_resume_offset(buffer.len());
     }
 
     let raw = String::from_utf8_lossy(&buffer).replace("\r\n", "\n");
@@ -1369,5 +1368,137 @@ mod tests {
             resolve_cache_retention(Some(CacheRetention::None), Some(&env)),
             Some(CacheRetention::None)
         );
+    }
+
+    #[tokio::test]
+    async fn sse_trickle_delimiters_utf8_and_12k_burst() {
+        let model = converter_model();
+        let done = serde_json::to_string(&PiMessagesEvent::Done {
+            reason: "stop".into(),
+            usage: Usage::default(),
+            response_id: None,
+            provider_thinking_level: None,
+            rewrite: None,
+        })
+        .expect("done JSON");
+
+        // Trickle: 1, 2, 3, 64 byte chunks with \n\n, \n\r\n, \r\n\r\n and split UTF-8.
+        let wire = format!(
+            "data: {{\"type\":\"text_start\",\"contentIndex\":0}}\n\n\
+             data: {{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"a\\u00e9\"}}\n\r\n\
+             data: {{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"\u{d55c}\u{ae00}\u{1f600}\"}}\r\n\r\n\
+             data: {done}"
+        );
+        for chunk_len in [1usize, 2, 3, 64] {
+            let mut converter = EventConverter::new(&model);
+            let sink = create_assistant_message_event_stream();
+            let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = wire
+                .as_bytes()
+                .chunks(chunk_len)
+                .map(|c| Ok(bytes::Bytes::copy_from_slice(c)))
+                .collect();
+            read_pi_messages_events(
+                futures::stream::iter(chunks),
+                &model,
+                &StreamOptions::default(),
+                &mut converter,
+                &sink,
+            )
+            .await
+            .expect("pi trickle stream");
+            assert_eq!(
+                converter.partial.content,
+                vec![ContentBlock::text("a\u{e9}\u{d55c}\u{ae00}\u{1f600}")],
+                "chunk_len={chunk_len}"
+            );
+            assert_eq!(
+                converter.partial.stop_reason,
+                StopReason::Stop,
+                "chunk_len={chunk_len}"
+            );
+        }
+
+        // Burst: 12,000 events in a single chunk.
+        let mut burst = String::with_capacity(12_000 * 64);
+        burst.push_str("data: {\"type\":\"text_start\",\"contentIndex\":0}\n\n");
+        for _ in 0..12_000 {
+            burst
+                .push_str("data: {\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"x\"}\n\n");
+        }
+        burst.push_str(&format!("data: {done}\n\n"));
+        let mut converter = EventConverter::new(&model);
+        let sink = create_assistant_message_event_stream();
+        read_pi_messages_events(
+            futures::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from(burst))]),
+            &model,
+            &StreamOptions::default(),
+            &mut converter,
+            &sink,
+        )
+        .await
+        .expect("pi burst stream");
+        assert_eq!(
+            converter.partial.content,
+            vec![ContentBlock::text("x".repeat(12_000))]
+        );
+        assert_eq!(converter.partial.stop_reason, StopReason::Stop);
+    }
+
+    #[tokio::test]
+    async fn sse_truncated_eof_dropped_connection_and_abort() {
+        let model = converter_model();
+
+        // 1) Truncated mid-frame EOF without terminal event.
+        let mut converter = EventConverter::new(&model);
+        let sink = create_assistant_message_event_stream();
+        let err = read_pi_messages_events(
+            futures::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from(
+                "data: {\"type\":\"text_start\",\"contentIndex\":0}\n\ndata: {\"type\":\"text_delta",
+            ))]),
+            &model,
+            &StreamOptions::default(),
+            &mut converter,
+            &sink,
+        )
+        .await;
+        assert!(matches!(err, Err(PiMessagesError::Message(_))));
+
+        // 2) Dropped connection mid-stream.
+        let mut converter = EventConverter::new(&model);
+        let sink = create_assistant_message_event_stream();
+        let err = read_pi_messages_events(
+            futures::stream::iter([
+                Ok(bytes::Bytes::from(
+                    "data: {\"type\":\"text_start\",\"contentIndex\":0}\n\n",
+                )),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "dropped",
+                )),
+            ]),
+            &model,
+            &StreamOptions::default(),
+            &mut converter,
+            &sink,
+        )
+        .await;
+        assert!(matches!(err, Err(PiMessagesError::Message(msg)) if msg.contains("dropped")));
+
+        // 3) Abort signal cancelled before stream completes.
+        let mut converter = EventConverter::new(&model);
+        let sink = create_assistant_message_event_stream();
+        let controller = crate::utils::abort::AbortController::new();
+        controller.abort(None);
+        let mut options = StreamOptions::default();
+        options.request.signal = Some(controller.signal());
+        let err = read_pi_messages_events(
+            futures::stream::pending::<Result<bytes::Bytes, std::io::Error>>(),
+            &model,
+            &options,
+            &mut converter,
+            &sink,
+        )
+        .await;
+        assert!(matches!(err, Err(PiMessagesError::Message(msg)) if msg == "Request was aborted"));
     }
 }
