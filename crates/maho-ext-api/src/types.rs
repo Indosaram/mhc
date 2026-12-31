@@ -6002,22 +6002,24 @@ impl ExtensionRuntime {
             .load(std::sync::atomic::Ordering::Acquire)
     }
     /// Bitmask of `EventKind::index()` values that currently have non-empty live handlers for any
-    /// extension path in `paths`, computed under a single lock acquisition.
-    pub fn live_handler_kind_mask(&self, paths: &[&str]) -> u64 {
+    /// extension path in `paths`, paired with the `live_handlers_generation` observed under the
+    /// same lock acquisition so caches cannot associate a mask with a mismatched generation.
+    pub fn live_handler_kind_mask(&self, paths: &[&str]) -> (u64, u64) {
         if self.live_handlers_generation() == 0 {
-            return 0;
+            return (0, 0);
         }
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let generation = self.live_handlers_generation();
         let mut mask = 0u64;
         for ((path, kind), handlers) in &state.live_handlers {
             if !handlers.is_empty() && paths.contains(&path.as_str()) {
                 mask |= 1u64 << kind.index();
             }
         }
-        mask
+        (mask, generation)
     }
     pub fn has_live_handlers(&self, path: &str, kind: EventKind) -> bool {
         if self.live_handlers_generation() == 0 {

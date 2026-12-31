@@ -18,7 +18,6 @@ pub struct McpServerRegistry {
     // declaration list on every `createContext`; this port tracks an atomic non-empty flag and
     // caches the deduplicated `Vec` in `RegistryState`, invalidating on every mutation.
     has_declarations: std::sync::atomic::AtomicBool,
-    generation: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
@@ -43,12 +42,6 @@ impl McpServerRegistry {
         let non_empty = entries.iter().any(|entry| !entry.declarations.is_empty());
         self.has_declarations
             .store(non_empty, std::sync::atomic::Ordering::Release);
-        self.generation
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn track(&self, path: &str, declarations: Vec<RegisteredMcpServerDeclaration>) {
