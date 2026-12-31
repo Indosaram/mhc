@@ -371,7 +371,11 @@ mod tests {
             resolve_linked_worktree_source(Path::new(&linked()), &linked_worktree_probe()).unwrap();
         assert_eq!(
             source.legacy_hash_source.to_string_lossy(),
-            format!("{}{}", under("main"), std::path::MAIN_SEPARATOR)
+            format!(
+                "{}{}",
+                normalize(Path::new(&under("main"))).display(),
+                std::path::MAIN_SEPARATOR
+            )
         );
         let nested = resolve_linked_worktree_source(
             Path::new(&format!("{}/src", linked())),

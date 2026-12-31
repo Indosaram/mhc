@@ -440,7 +440,7 @@ mod tests {
         fn which(&self, program: &str) -> Option<PathBuf> {
             self.programs
                 .contains(&program)
-                .then(|| PathBuf::from("/usr/bin").join(program))
+                .then(|| PathBuf::from(format!("/usr/bin/{program}")))
         }
 
         fn runs(&self, _argv: &[String]) -> bool {

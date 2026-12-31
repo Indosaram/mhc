@@ -1851,7 +1851,15 @@ mod tests {
     #[test]
     fn auto_identity_path_keeps_a_linked_worktree_apart_and_git_joins_it_to_main() {
         let dir = tempfile::tempdir().expect("dir");
-        let main = dir.path().join("main");
+        // Resolve platform temp-dir aliases (macOS `/var -> /private/var`, Windows 8.3 short
+        // names) without keeping a Windows `\\?\` verbatim prefix, matching the real path `git
+        // worktree add` records in `.git`.
+        let canon = dir.path().canonicalize().expect("dir");
+        let base = canon
+            .to_str()
+            .and_then(|text| text.strip_prefix(r"\\?\"))
+            .map_or(canon.clone(), PathBuf::from);
+        let main = base.join("main");
         std::fs::create_dir_all(&main).expect("main");
         git(&main, &["init", "-q"]);
         git(
@@ -1868,7 +1876,7 @@ mod tests {
                 "init",
             ],
         );
-        let feat = dir.path().join("feat");
+        let feat = base.join("feat");
         git(
             &main,
             &[
@@ -1891,8 +1899,7 @@ mod tests {
         assert_ne!(on_feat_path, on_feat_git);
         // An unset key keeps the identity existing stores were created under: the main checkout
         // path with the trailing separator `Path::join("")` leaves.
-        let real_main = main.canonicalize().expect("main");
-        let legacy_hash: String = sha256_hex(&real_main.join("").to_string_lossy())
+        let legacy_hash: String = sha256_hex(&main.join("").to_string_lossy())
             .chars()
             .take(8)
             .collect();

@@ -65,21 +65,20 @@ impl Banks {
 
     /// `<data>/mnemopi.db` for the default bank, `<data>/banks/<name>/mnemopi.db` otherwise.
     pub fn db_path(&self, name: &str) -> Result<PathBuf, String> {
-        let mut path = self.data_dir.clone();
+        let mut relative = Vec::with_capacity(3);
         if !name.is_empty() && name != DEFAULT_BANK {
             validate_name(name)?;
-            path = path.join("banks").join(name);
+            relative.push("banks");
+            relative.push(name);
         }
-        path.push(DB_FILENAME);
-        reject_symlinks(&path)?;
-        Ok(path)
+        relative.push(DB_FILENAME);
+        reject_symlinks_under(&self.data_dir, &relative)
     }
 
     /// `default` plus every bank directory, sorted.
     pub fn list(&self) -> Vec<String> {
         let mut banks = vec![DEFAULT_BANK.to_owned()];
-        let dir = self.data_dir.join("banks");
-        if reject_symlinks(&dir).is_ok()
+        if let Ok(dir) = reject_symlinks_under(&self.data_dir, &["banks"])
             && let Ok(entries) = std::fs::read_dir(dir)
         {
             for entry in entries.flatten() {
@@ -97,20 +96,27 @@ impl Banks {
     }
 }
 
-fn reject_symlinks(path: &Path) -> Result<(), String> {
-    let mut prefix = PathBuf::new();
-    for component in path.components() {
+/// Checks `root` itself and every component appended under it for symlinks, without walking
+/// ancestors above `root` (such as `/var -> /private/var` on macOS or a symlinked home directory).
+fn reject_symlinks_under(root: &Path, relative: &[&str]) -> Result<PathBuf, String> {
+    let mut prefix = root.to_path_buf();
+    reject_symlink_entry(&prefix)?;
+    for component in relative {
         prefix.push(component);
-        match std::fs::symlink_metadata(&prefix) {
-            Ok(meta) if meta.is_symlink() => {
-                return Err(format!("symlink in memory bank path: {}", prefix.display()));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("{}: {error}", prefix.display())),
-        }
+        reject_symlink_entry(&prefix)?;
     }
-    Ok(())
+    Ok(prefix)
+}
+
+fn reject_symlink_entry(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => {
+            Err(format!("symlink in memory bank path: {}", path.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
 }
 
 /// Bank names are 1-64 characters of `[A-Za-z0-9_-]`.
@@ -271,5 +277,68 @@ mod tests {
             bank_scope(Scoping::Global, Path::new("/x")).bank,
             DEFAULT_BANK
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_ancestor_is_accepted_while_symlinks_inside_bank_tree_are_refused() {
+        let dir = tempfile::tempdir().expect("dir");
+        let real_parent = dir.path().join("real");
+        let link_parent = dir.path().join("via-link");
+        std::fs::create_dir_all(real_parent.join("mnemopi/banks/legit")).expect("dirs");
+        std::os::unix::fs::symlink(&real_parent, &link_parent).expect("ancestor link");
+
+        // A data directory reached through a symlinked ancestor (like `/var -> /private/var` on
+        // macOS or a symlinked home directory) works normally.
+        let banks = Banks::new(link_parent.join("mnemopi"));
+        assert!(banks.db_path(DEFAULT_BANK).is_ok());
+        assert!(banks.db_path("legit").is_ok());
+        assert_eq!(banks.list(), vec!["default", "legit"]);
+
+        // Symlinks inside the bank tree are refused.
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::fs::write(outside.join("victim.db"), b"x").expect("victim");
+
+        let default_db = real_parent.join("mnemopi").join(DB_FILENAME);
+        std::os::unix::fs::symlink(outside.join("victim.db"), &default_db).expect("db link");
+        let err = banks
+            .db_path(DEFAULT_BANK)
+            .expect_err("symlinked default db must be refused");
+        assert!(err.contains("symlink in memory bank path"), "{err}");
+        std::fs::remove_file(&default_db).expect("remove db link");
+
+        std::os::unix::fs::symlink(&outside, real_parent.join("mnemopi/banks/evil"))
+            .expect("bank dir link");
+        let err = banks
+            .db_path("evil")
+            .expect_err("symlinked bank dir must be refused");
+        assert!(err.contains("symlink in memory bank path"), "{err}");
+        assert!(!banks.list().contains(&"evil".to_owned()));
+
+        let nested_db = real_parent.join("mnemopi/banks/legit").join(DB_FILENAME);
+        std::os::unix::fs::symlink(outside.join("victim.db"), &nested_db).expect("nested db link");
+        let err = banks
+            .db_path("legit")
+            .expect_err("symlinked nested db must be refused");
+        assert!(err.contains("symlink in memory bank path"), "{err}");
+
+        // A symlinked `banks` directory itself is refused.
+        std::fs::remove_dir_all(real_parent.join("mnemopi/banks")).expect("rm banks");
+        std::os::unix::fs::symlink(&outside, real_parent.join("mnemopi/banks"))
+            .expect("banks link");
+        let err = banks
+            .db_path("legit")
+            .expect_err("symlinked banks dir must be refused");
+        assert!(err.contains("symlink in memory bank path"), "{err}");
+        assert_eq!(banks.list(), vec!["default"]);
+
+        // A symlink at `data_dir` itself is refused.
+        let linked_root = dir.path().join("linked-root");
+        std::os::unix::fs::symlink(&outside, &linked_root).expect("root link");
+        let err = Banks::new(&linked_root)
+            .db_path(DEFAULT_BANK)
+            .expect_err("symlinked data_dir must be refused");
+        assert!(err.contains("symlink in memory bank path"), "{err}");
     }
 }

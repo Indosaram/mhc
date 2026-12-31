@@ -237,6 +237,205 @@ pub fn windows_start_token(ticks: u64) -> String {
     (ticks / 10 * 10).to_string()
 }
 
+/// Snapshot of a running Windows process whose executable name matched a prefix.
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    pub cwd: Option<std::path::PathBuf>,
+    pub cmdline: Option<String>,
+}
+
+/// Lists running Windows processes (excluding the current process) whose executable name starts
+/// with `exe_prefix` (ASCII case-insensitive), reading each accessible process's current working
+/// directory and command line from its PEB via Win32 APIs. Processes that exit mid-scan or refuse
+/// `OpenProcess` with `ERROR_ACCESS_DENIED` (another user or elevated session) are skipped.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn windows_processes_with_prefix(exe_prefix: &str) -> Result<Vec<WindowsProcessInfo>, String> {
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::PathBuf;
+    use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
+    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, UNICODE_STRING};
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PEB, PROCESS_BASIC_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+        RTL_USER_PROCESS_PARAMETERS,
+    };
+
+    /// Matches Windows' `RTL_USER_PROCESS_PARAMETERS` layout through `CommandLine`, exposing
+    /// `CurrentDirectory.DosPath` which `winternl.h` leaves inside `Reserved2`.
+    #[repr(C)]
+    struct RtlUserProcessParameters {
+        reserved1: [u8; 16],
+        reserved2_before_curdir: [*mut c_void; 5],
+        current_directory_dos_path: UNICODE_STRING,
+        current_directory_handle: *mut c_void,
+        dll_path: UNICODE_STRING,
+        image_path_name: UNICODE_STRING,
+        command_line: UNICODE_STRING,
+    }
+
+    const _: () = assert!(
+        std::mem::offset_of!(RtlUserProcessParameters, command_line)
+            == std::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, CommandLine)
+    );
+
+    fn read_unicode_string(process: *mut c_void, us: UNICODE_STRING) -> Option<String> {
+        let byte_len = usize::from(us.Length);
+        if byte_len == 0 || !byte_len.is_multiple_of(2) || us.Buffer.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; byte_len / 2];
+        let mut read = 0usize;
+        // SAFETY: `process` is a live handle opened with `PROCESS_VM_READ`, `buf` has
+        // `byte_len` writable bytes, and `read` is a valid local `usize`.
+        let ok = unsafe {
+            ReadProcessMemory(
+                process,
+                us.Buffer.cast(),
+                buf.as_mut_ptr().cast(),
+                byte_len,
+                &mut read,
+            )
+        };
+        if ok == 0 || read < byte_len {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf))
+    }
+
+    let prefix_lower = exe_prefix.to_ascii_lowercase();
+    let own_pid = std::process::id();
+
+    // SAFETY: `CreateToolhelp32Snapshot` takes no pointers.
+    let raw_snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if raw_snap == INVALID_HANDLE_VALUE || raw_snap.is_null() {
+        return Err(format!(
+            "cannot list processes: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `raw_snap` is a valid snapshot handle owned exclusively here.
+    let snap = unsafe { OwnedHandle::from_raw_handle(raw_snap) };
+
+    // SAFETY: `PROCESSENTRY32W` is a plain C struct where all-zero bytes are valid.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    let Ok(entry_size) = u32::try_from(std::mem::size_of::<PROCESSENTRY32W>()) else {
+        return Err("cannot list processes: entry size overflow".to_owned());
+    };
+    entry.dwSize = entry_size;
+
+    // SAFETY: `snap` is a valid snapshot handle and `entry` has `dwSize` set.
+    let mut has_entry = unsafe { Process32FirstW(snap.as_raw_handle(), &mut entry) } != 0;
+    let mut results = Vec::new();
+
+    while has_entry {
+        let pid = entry.th32ProcessID;
+        if pid != 0 && pid != own_pid {
+            let nul = entry
+                .szExeFile
+                .iter()
+                .position(|&ch| ch == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
+            if name.to_ascii_lowercase().starts_with(&prefix_lower) {
+                // SAFETY: `OpenProcess` takes no pointers.
+                let raw_proc =
+                    unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
+                if !raw_proc.is_null() {
+                    // SAFETY: `raw_proc` is a valid handle owned exclusively here.
+                    let proc_handle = unsafe { OwnedHandle::from_raw_handle(raw_proc) };
+                    // SAFETY: `PROCESS_BASIC_INFORMATION` is a plain C struct.
+                    let mut pbi: PROCESS_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                    let mut ret_len = 0u32;
+                    let Ok(pbi_size) =
+                        u32::try_from(std::mem::size_of::<PROCESS_BASIC_INFORMATION>())
+                    else {
+                        return Err("cannot inspect process: info size overflow".to_owned());
+                    };
+                    // SAFETY: `proc_handle` is open with `PROCESS_QUERY_INFORMATION`, and `pbi`
+                    // and `ret_len` are valid writable locals.
+                    let status = unsafe {
+                        NtQueryInformationProcess(
+                            proc_handle.as_raw_handle(),
+                            ProcessBasicInformation,
+                            (&raw mut pbi).cast(),
+                            pbi_size,
+                            &mut ret_len,
+                        )
+                    };
+                    if status >= 0 && !pbi.PebBaseAddress.is_null() {
+                        // SAFETY: `PEB` is a plain C struct.
+                        let mut peb: PEB = unsafe { std::mem::zeroed() };
+                        let mut read = 0usize;
+                        // SAFETY: `proc_handle` is open with `PROCESS_VM_READ`; `peb` is a valid
+                        // writable local.
+                        let ok = unsafe {
+                            ReadProcessMemory(
+                                proc_handle.as_raw_handle(),
+                                pbi.PebBaseAddress.cast(),
+                                (&raw mut peb).cast(),
+                                std::mem::size_of::<PEB>(),
+                                &mut read,
+                            )
+                        };
+                        if ok != 0
+                            && read >= std::mem::size_of::<PEB>()
+                            && !peb.ProcessParameters.is_null()
+                        {
+                            // SAFETY: `RtlUserProcessParameters` is a plain `#[repr(C)]` struct.
+                            let mut params: RtlUserProcessParameters =
+                                unsafe { std::mem::zeroed() };
+                            let mut params_read = 0usize;
+                            // SAFETY: `proc_handle` is open with `PROCESS_VM_READ`; `params` is a
+                            // valid writable local.
+                            let params_ok = unsafe {
+                                ReadProcessMemory(
+                                    proc_handle.as_raw_handle(),
+                                    peb.ProcessParameters.cast(),
+                                    (&raw mut params).cast(),
+                                    std::mem::size_of::<RtlUserProcessParameters>(),
+                                    &mut params_read,
+                                )
+                            };
+                            if params_ok != 0
+                                && params_read >= std::mem::size_of::<RtlUserProcessParameters>()
+                            {
+                                let cwd = read_unicode_string(
+                                    proc_handle.as_raw_handle(),
+                                    params.current_directory_dos_path,
+                                )
+                                .map(PathBuf::from);
+                                let cmdline = read_unicode_string(
+                                    proc_handle.as_raw_handle(),
+                                    params.command_line,
+                                );
+                                results.push(WindowsProcessInfo {
+                                    pid,
+                                    name,
+                                    cwd,
+                                    cmdline,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // SAFETY: `snap` is a valid snapshot handle and `entry` is a valid writable local.
+        has_entry = unsafe { Process32NextW(snap.as_raw_handle(), &mut entry) } != 0;
+    }
+
+    Ok(results)
+}
+
 #[cfg(any(windows, test))]
 fn filetime_start(ticks: u64) -> Start {
     const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;

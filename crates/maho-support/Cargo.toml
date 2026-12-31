@@ -36,8 +36,8 @@ nix = { version = "=0.28.0", features = ["feature", "signal", "user"] }
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-# dir_link.rs: junctions (FSCTL_SET_REPARSE_POINT). process_probe.rs: Win32_System_Threading.
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Threading"] }
+# dir_link.rs: junctions (FSCTL_SET_REPARSE_POINT). process_probe.rs: process inspection and PEB reads.
+windows-sys = { version = "=0.61.2", features = ["Wdk_System_Threading", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Kernel", "Win32_System_Threading"] }
 
 [dev-dependencies]
 h2 = "=0.4.19"
