@@ -18,6 +18,17 @@ pub fn first_warning(session: &str, category: &str) -> bool {
         .insert((session.to_owned(), category.to_owned()))
 }
 
+/// Removes every category-warning entry recorded for `session` when it shuts down.
+pub fn forget(session: &str) {
+    if let Some(warned) = WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        warned.retain(|(s, _)| s != session);
+    }
+}
+
 /// The warning text: the category, the models tried in order, the providers without usable
 /// credentials, and the model the task runs on.
 pub fn warning_text(report: &CategoryUnavailable) -> String {

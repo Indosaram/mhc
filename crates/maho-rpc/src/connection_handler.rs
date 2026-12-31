@@ -3357,11 +3357,13 @@ impl RpcConnectionHandler {
     /// would share one total budget; the session hook that arms it is not exposed by `AgentSession` yet.
     pub async fn dispose_with(&self, process_exit: bool) {
         let _ = process_exit;
+        let session_id = self.session.session_id();
         self.release().await;
         self.session
             .emit_session_shutdown(maho_ext_api::SessionReason::Quit)
             .await;
         self.session.dispose().await;
+        crate::ui_answer_ledger::forget_session_ui_answer_ledger(&session_id);
     }
 }
 

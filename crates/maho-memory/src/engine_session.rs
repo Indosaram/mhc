@@ -3,10 +3,10 @@
 //!
 //! Behaviour spec: `docs/cleanroom/specs/memory-engine.md` §0-§2, §4, §6-§9. The store, prompt,
 //! tools, recall and lanes live in their own modules; this one only decides when each runs.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use maho_ext_api::{
@@ -55,11 +55,24 @@ struct SessionState {
     committed: Mutex<Option<CachedCommitted>>,
 }
 
+const SESSION_CLOSED_BIT: u64 = 1 << 63;
+
 impl SessionState {
     /// Counts a new turn and ends the idle timers waiting on an earlier one.
     fn begin_turn(&self) {
-        self.turn_generation.fetch_add(1, Ordering::Relaxed);
+        self.turn_generation.fetch_add(1, Ordering::SeqCst);
         self.turn_started.notify_waiters();
+    }
+
+    /// Marks the session closed and wakes any waiting idle-dream timers or completion watchers.
+    fn shutdown(&self) {
+        self.turn_generation
+            .fetch_or(SESSION_CLOSED_BIT, Ordering::SeqCst);
+        self.turn_started.notify_waiters();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.turn_generation.load(Ordering::SeqCst) & SESSION_CLOSED_BIT != 0
     }
 
     fn tracker(&self) -> std::sync::MutexGuard<'_, crate::cards::CompletionTracker> {
@@ -68,12 +81,16 @@ impl SessionState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Waits `idle`; whether no turn began since the count was `generation`. A turn that begins
-    /// meanwhile ends the wait.
+    /// Waits `idle`; whether no turn began since the count was `generation` and the session did not
+    /// shut down. A turn that begins or a shutdown meanwhile ends the wait immediately.
     async fn stays_idle(&self, generation: u64, idle: Duration) -> bool {
-        // Created before the count is read, so a turn that begins in between still ends the wait.
+        // Register as a waiter before checking `turn_generation` so a concurrent `begin_turn` or
+        // `shutdown` cannot slip in between the check and the first poll.
         let turn_started = self.turn_started.notified();
-        self.turn_generation.load(Ordering::Relaxed) == generation
+        tokio::pin!(turn_started);
+        turn_started.as_mut().enable();
+        !self.is_closed()
+            && self.turn_generation.load(Ordering::SeqCst) == generation
             && tokio::time::timeout(idle, turn_started).await.is_err()
     }
 
@@ -560,13 +577,14 @@ impl LaneLaunch {
 }
 
 /// Start `mhc memory run-lane` in its own process group with null stdio, so the run outlives this
+/// Spawn `mhc memory run-lane` in its own process group with null stdio, so the run outlives this
 /// session (§8.2). On Windows it also gets a hidden console of its own: closing a console ends
 /// every process attached to it, and without any console each program the run starts would open a
 /// window.
-fn launch_detached(launch: &LaneLaunch) {
+fn spawn_detached_child(launch: &LaneLaunch) -> Option<std::process::Child> {
     let Ok(executable) = std::env::current_exe() else {
         crate::engine::warn("memory lane: the current executable is unknown");
-        return;
+        return None;
     };
     let mut command = std::process::Command::new(&executable);
     command
@@ -586,37 +604,247 @@ fn launch_detached(launch: &LaneLaunch) {
         );
     }
     match command.spawn() {
-        Ok(mut child) => {
-            // An exited child that nobody waits for keeps its pid, and the run would look alive.
-            std::thread::spawn(move || {
-                let _status = child.wait();
-            });
+        Ok(child) => Some(child),
+        Err(error) => {
+            crate::engine::warn(&format!(
+                "memory lane launch: {}: {error}",
+                executable.display()
+            ));
+            None
         }
-        Err(error) => crate::engine::warn(&format!(
-            "memory lane launch: {}: {error}",
-            executable.display()
-        )),
     }
 }
 
-/// The newest session-replacement hand-off still running on its own thread. Each one joins the
-/// one before it, so hand-offs stay in order, and quit joins the newest so none is cut off when
-/// the process exits.
-static PENDING_HANDOFF: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+type LaneStoreKey = (String, PathBuf);
 
-fn join_pending_handoff() {
-    let pending = PENDING_HANDOFF
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    if let Some(handle) = pending {
-        join_handoff(handle);
+/// Per-store active `mhc memory run-lane` tracker. At most one detached `run-lane` child and one
+/// reaper thread run per store while the parent process is alive; additional launches for the same
+/// store coalesce into a single `pending_relaunch` slot that runs as soon as the active child exits
+/// (and `run_lane_command` drains all pending snapshots in `facts-queue/pending/`).
+static DETACHED_LANES: OnceLock<Mutex<HashMap<LaneStoreKey, Option<LaneLaunch>>>> = OnceLock::new();
+
+fn detached_lanes() -> &'static Mutex<HashMap<LaneStoreKey, Option<LaneLaunch>>> {
+    DETACHED_LANES.get_or_init(Mutex::default)
+}
+
+fn launch_detached(launch: &LaneLaunch) {
+    let key = (launch.identity.clone(), launch.cwd.clone());
+    {
+        let mut active = detached_lanes()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pending) = active.get_mut(&key) {
+            // A `run-lane` child is already active for this store; coalesce into one follow-up
+            // launch so rapid session churn cannot accumulate unbounded children or reaper threads.
+            *pending = Some(launch.clone());
+            return;
+        }
+        active.insert(key.clone(), None);
+    }
+    let Some(first_child) = spawn_detached_child(launch) else {
+        detached_lanes()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
+        return;
+    };
+    let reaper_key = key.clone();
+    let reaper = std::thread::Builder::new()
+        .name("memory-lane-reaper".to_owned())
+        .spawn(move || {
+            let mut child = first_child;
+            loop {
+                // An exited child that nobody waits for keeps its pid, and the run would look alive.
+                let _status = child.wait();
+                let next = {
+                    let mut active = detached_lanes()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match active.get_mut(&reaper_key).and_then(Option::take) {
+                        Some(next) => Some(next),
+                        None => {
+                            active.remove(&reaper_key);
+                            None
+                        }
+                    }
+                };
+                let Some(next) = next else {
+                    break;
+                };
+                let Some(next_child) = spawn_detached_child(&next) else {
+                    detached_lanes()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&reaper_key);
+                    break;
+                };
+                child = next_child;
+            }
+        });
+    if reaper.is_err() {
+        detached_lanes()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
     }
 }
 
-fn join_handoff(handle: std::thread::JoinHandle<()>) {
-    if handle.join().is_err() {
-        crate::engine::warn("memory hand-off: the background hand-off panicked");
+/// Owned, lightweight payload for one closed session's memory hand-off. Holds no `SessionState`,
+/// `ExtensionContext`, `ExtensionApi`, or recall cache.
+struct ShutdownHandoffJob {
+    root: PathBuf,
+    identity: String,
+    config: EngineConfig,
+    cwd: PathBuf,
+    session: String,
+    entries: Vec<Value>,
+    sessions_dir: Option<PathBuf>,
+    permissions: ChildPermissions,
+}
+
+struct HandoffWorkerState {
+    queue: VecDeque<ShutdownHandoffJob>,
+    in_flight: bool,
+    worker_started: bool,
+}
+
+/// Single bounded background worker for session-replacement shutdown hand-offs.
+///
+/// Guarantees:
+/// - Every closed session's hand-off runs in FIFO order.
+/// - Never two hand-offs at once for one store (strictly serialized by the single worker).
+/// - Process exit (`quit`) drains the worker so every closed session's hand-off is persisted on
+///   disk before exit, while `DETACHED_LANES` caps active `run-lane` children to one per store
+///   (and the active child drains any newly queued snapshots in `facts-queue/pending/`).
+/// - Opening a session never waits on this worker.
+struct HandoffWorker {
+    state: Mutex<HandoffWorkerState>,
+    work_ready: Condvar,
+    idle: Condvar,
+}
+
+impl HandoffWorker {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(HandoffWorkerState {
+                queue: VecDeque::new(),
+                in_flight: false,
+                worker_started: false,
+            }),
+            work_ready: Condvar::new(),
+            idle: Condvar::new(),
+        }
+    }
+
+    fn enqueue(&'static self, job: ShutdownHandoffJob) {
+        let start_worker = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.queue.push_back(job);
+            if state.worker_started {
+                false
+            } else {
+                state.worker_started = true;
+                true
+            }
+        };
+        if start_worker {
+            let spawned = std::thread::Builder::new()
+                .name("memory-handoff".to_owned())
+                .spawn(move || self.run_loop());
+            if spawned.is_err() {
+                // Fallback if OS thread creation fails: drain inline so no hand-off is lost.
+                let fallback = {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.worker_started = false;
+                    std::mem::take(&mut state.queue)
+                };
+                for item in fallback {
+                    run_handoff_job(item);
+                }
+                self.idle.notify_all();
+                return;
+            }
+        }
+        self.work_ready.notify_one();
+    }
+
+    fn drain(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !state.queue.is_empty() || state.in_flight {
+            state = self
+                .idle
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn run_loop(&self) {
+        loop {
+            let job = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while state.queue.is_empty() {
+                    state = self
+                        .work_ready
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                state.in_flight = true;
+                state.queue.pop_front()
+            };
+            if let Some(job) = job
+                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_handoff_job(job)))
+                    .is_err()
+            {
+                crate::engine::warn("memory hand-off: the background hand-off panicked");
+            }
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.in_flight = false;
+            if state.queue.is_empty() {
+                self.idle.notify_all();
+            }
+        }
+    }
+}
+
+static PENDING_HANDOFF: OnceLock<HandoffWorker> = OnceLock::new();
+
+fn handoff_worker() -> &'static HandoffWorker {
+    PENDING_HANDOFF.get_or_init(HandoffWorker::new)
+}
+
+fn run_handoff_job(job: ShutdownHandoffJob) {
+    let store = MemoryStore::new(&job.root, &job.identity);
+    if let Some(launch) = shutdown_handoff(
+        &store,
+        &job.config,
+        &job.cwd,
+        &job.session,
+        &job.entries,
+        job.sessions_dir.as_deref(),
+        job.permissions,
+    ) {
+        launch_detached(&launch);
+    }
+}
+
+fn drain_pending_handoffs() {
+    if let Some(worker) = PENDING_HANDOFF.get() {
+        worker.drain();
     }
 }
 
@@ -1402,56 +1630,52 @@ impl Engine {
     /// `session_shutdown`: one last extraction and, when configured, a detached dream (§7.1, §8.3).
     ///
     /// The hand-off serializes the whole transcript and may reserve a dream over other
-    /// conversations, so on a session replacement (`/new`, `/resume`, fork) it runs on its own
-    /// thread over the owned entries taken here, off the replacement's path. Quit joins that
-    /// thread before its own hand-off, because the process exits next.
+    /// conversations, so on a session replacement (`/new`, `/resume`, fork) it runs on the single
+    /// bounded background hand-off worker over owned data, off the replacement's path. Quit drains
+    /// the worker and flushes any coalesced detached launch before returning, because the process
+    /// exits next.
     pub fn on_shutdown(&self, ctx: &ExtensionContext, quit: bool) {
-        if quit {
-            join_pending_handoff();
-        }
-        if !self.lanes_run_for(ctx.session_manager.as_ref()) {
-            return;
-        }
-        let Some(state) = self.cached(ctx.session_manager.session_id()) else {
-            return;
-        };
-        if ctx.session_manager.is_child_session() {
-            return;
-        }
         let session = ctx.session_manager.session_id().to_owned();
-        let entries = entries_of(ctx);
-        let sessions_dir = ctx.session_manager.get_session_dir();
-        let cwd = self.cwd.clone();
-        let permissions = self.lane_permissions();
-        let handoff = move || {
-            if let Some(launch) = shutdown_handoff(
-                &state.store,
-                &state.config,
-                &cwd,
-                &session,
-                &entries,
-                sessions_dir.as_deref(),
-                permissions,
-            ) {
-                launch_detached(&launch);
+        crate::footer_status::forget(&session);
+        let state = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&session);
+        if let Some(state) = &state {
+            state.shutdown();
+        }
+        if !self.lanes_run_for(ctx.session_manager.as_ref())
+            || ctx.session_manager.is_child_session()
+        {
+            if quit {
+                drain_pending_handoffs();
             }
-        };
-        if quit {
-            handoff();
             return;
         }
-        // PERF-DIVERGENCE(memory-engine.md §7.1): the spec runs the hand-off inside the
-        // shutdown handler; a replacement runs it on a chained thread over the entries above.
-        let mut pending = PENDING_HANDOFF
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = pending.take();
-        *pending = Some(std::thread::spawn(move || {
-            if let Some(previous) = previous {
-                join_handoff(previous);
+        let Some(state) = state else {
+            if quit {
+                drain_pending_handoffs();
             }
-            handoff();
-        }));
+            return;
+        };
+        let job = ShutdownHandoffJob {
+            root: self.root.clone(),
+            identity: state.store.identity.clone(),
+            config: state.config.clone(),
+            cwd: self.cwd.clone(),
+            session,
+            entries: entries_of(ctx),
+            sessions_dir: ctx.session_manager.get_session_dir(),
+            permissions: self.lane_permissions(),
+        };
+        drop(state);
+        // PERF-DIVERGENCE(memory-engine.md §7.1): the spec runs the hand-off inside the
+        // shutdown handler; a replacement queues it onto the single bounded worker over owned data.
+        handoff_worker().enqueue(job);
+        if quit {
+            drain_pending_handoffs();
+        }
     }
 
     /// `/reflect [--recent N | --conversation <ids>] [focus]` and `/dream [--auto | --recent N |
@@ -1878,8 +2102,11 @@ fn watch_runs(
             }
         };
         loop {
+            let wake = state.turn_started.notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
             // A replaced or reloaded session's calls panic; its successor sums the runs up.
-            if !context_live(&ctx) {
+            if state.is_closed() || !context_live(&ctx) {
                 state.tracker().stop_watch();
                 return;
             }
@@ -1889,7 +2116,10 @@ fn watch_runs(
             if !state.tracker().keep_watching() {
                 return;
             }
-            changed.notified().await;
+            tokio::select! {
+                _ = changed.notified() => {}
+                _ = wake => {}
+            }
         }
     });
 }
@@ -2065,7 +2295,7 @@ pub async fn run_lane_command(
     let config = EngineConfig::for_identity(&view, identity);
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let mut lines = Vec::new();
-    if let Some(snapshot) = facts_session {
+    let run_snapshot = |snapshot: &Path| {
         let model = crate::facts_lane::ProcessModel {
             child: Arc::new(ProcessChild {
                 executable: executable.clone(),
@@ -2080,23 +2310,76 @@ pub async fn run_lane_command(
             memory_root: store.memory_root(),
             sandbox: crate::sandbox::SandboxMode::from_config(&config),
         };
-        let outcome = crate::facts_lane::run_detached(&store, &config, snapshot, &model).await?;
-        let _ignored = std::fs::remove_dir_all(&model.work_dir);
+        let store = store.clone();
+        let config = config.clone();
+        let snapshot = snapshot.to_path_buf();
+        async move {
+            let result = crate::facts_lane::run_detached(&store, &config, &snapshot, &model).await;
+            let _ignored = std::fs::remove_dir_all(&model.work_dir);
+            result
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    if let Some(snapshot) = facts_session {
+        seen.insert(snapshot.to_path_buf());
+        let outcome = run_snapshot(snapshot).await?;
         lines.push(outcome.line());
     }
-    let reports = tokio::task::spawn_blocking(move || {
-        crate::reflection_lane::run_lane(
-            &store,
-            &config,
-            &ProcessChild {
-                executable,
-                permissions,
-            },
-        )
-    })
-    .await
-    .map_err(|error| error.to_string())??;
-    lines.extend(reports.iter().map(RunReport::line));
+    let pending_dir = store.paths.facts_queue.join("pending");
+    loop {
+        let mut remaining: Vec<PathBuf> = std::fs::read_dir(&pending_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension().and_then(|ext| ext.to_str()) == Some("jsonl")
+                    && !seen.contains(path)
+            })
+            .collect();
+        remaining.sort();
+        for path in &remaining {
+            seen.insert(path.clone());
+            if !path.is_file() {
+                continue;
+            }
+            if let Ok(outcome) = run_snapshot(path).await {
+                lines.push(outcome.line());
+            }
+        }
+        let store_for_lane = store.clone();
+        let config_for_lane = config.clone();
+        let executable_for_lane = executable.clone();
+        let permissions_for_lane = permissions.clone();
+        let reports = tokio::task::spawn_blocking(move || {
+            crate::reflection_lane::run_lane(
+                &store_for_lane,
+                &config_for_lane,
+                &ProcessChild {
+                    executable: executable_for_lane,
+                    permissions: permissions_for_lane,
+                },
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        lines.extend(reports.iter().map(RunReport::line));
+        // Re-check once for any snapshots queued while the reflection lane ran.
+        let more_pending = std::fs::read_dir(&pending_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .any(|path| {
+                path.extension().and_then(|ext| ext.to_str()) == Some("jsonl")
+                    && !seen.contains(&path)
+            });
+        if !more_pending {
+            break;
+        }
+    }
     Ok(lines)
 }
 
@@ -2838,5 +3121,116 @@ mod tests {
         assert_eq!(history.take(), entries());
         drop(history);
         assert_eq!(reads, 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stays_idle_exits_immediately_on_shutdown_and_releases_state() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path(), "idle-shutdown-1234");
+        let state = Arc::new(SessionState {
+            store,
+            config: EngineConfig::default(),
+            reminders: Mutex::default(),
+            reported_omitted: AtomicBool::new(false),
+            warned_size: AtomicBool::new(false),
+            settles: AtomicU64::new(0),
+            turn_generation: AtomicU64::new(1),
+            turn_started: tokio::sync::Notify::new(),
+            tracker: Mutex::default(),
+            committed: Mutex::default(),
+        });
+        let weak = Arc::downgrade(&state);
+        let worker_state = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            worker_state
+                .stays_idle(1, Duration::from_secs(30 * 60))
+                .await
+        });
+        tokio::task::yield_now().await;
+        state.shutdown();
+        drop(state);
+        let stayed_idle = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("stays_idle exited promptly on shutdown")
+            .expect("task joined");
+        assert!(!stayed_idle);
+        assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn shutdown_handoff_reserves_due_dream_on_early_close() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path(), "early-dream-1234");
+        store.open().expect("open");
+        let config = EngineConfig::for_identity(
+            &serde_json::json!({
+                "memory": {
+                    "facts": { "enabled": false },
+                    "reflection": { "enabled": true },
+                    "dream": {
+                        "enabled": true,
+                        "shutdown_launch": true,
+                        "min_interval_hours": 0
+                    }
+                }
+            }),
+            &store.identity,
+        );
+        let launch = shutdown_handoff(
+            &store,
+            &config,
+            dir.path(),
+            "early-close-session",
+            &entries(),
+            None,
+            ChildPermissions::default(),
+        );
+        let launch = launch.expect("due dream is reserved and scheduled on early close");
+        assert_eq!(launch.identity, store.identity);
+        assert!(launch.facts_session.is_none());
+        assert!(
+            std::fs::read_dir(&store.paths.reflection)
+                .expect("reflection dir")
+                .next()
+                .is_some(),
+            "dream reservation persisted on disk"
+        );
+    }
+
+    #[test]
+    fn handoff_worker_serializes_in_order_and_drains() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path(), "handoff-order-1234");
+        store.open().expect("open");
+        let config = EngineConfig::for_identity(
+            &serde_json::json!({
+                "memory": {
+                    "facts": { "enabled": false },
+                    "reflection": { "enabled": false },
+                    "dream": { "enabled": false }
+                }
+            }),
+            &store.identity,
+        );
+        let worker: &'static HandoffWorker = Box::leak(Box::new(HandoffWorker::new()));
+        for idx in 0..8 {
+            worker.enqueue(ShutdownHandoffJob {
+                root: dir.path().to_path_buf(),
+                identity: store.identity.clone(),
+                config: config.clone(),
+                cwd: dir.path().to_path_buf(),
+                session: format!("sess-{idx}"),
+                entries: Vec::new(),
+                sessions_dir: None,
+                permissions: ChildPermissions::default(),
+            });
+        }
+        worker.drain();
+        let state = worker
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(state.queue.is_empty());
+        assert!(!state.in_flight);
     }
 }

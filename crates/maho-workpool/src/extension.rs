@@ -11,7 +11,7 @@
 //!   calls from workers. Several sessions can run in one process: each has its own runtime,
 //!   engines and call server.
 use crate::bridge::{self, CallRequest, CallResponse};
-use crate::engine::{AGGREGATE_MESSAGE_TYPE, PoolEngine};
+use crate::engine::{AGGREGATE_MESSAGE_TYPE, PoolEngine, WeakPoolEngine};
 use crate::handles::PoolHandles;
 use crate::host::{
     BoxFuture, DeliveryDone, StartedWorker, ToolCatalog, ToolSpec, WorkerEntry, WorkerHost,
@@ -44,15 +44,37 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[derive(Clone)]
 struct ParentRuntime {
     api: Arc<ExtensionApi>,
+    shutdown: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 /// An engine's task state dir and the session whose pools it runs. Sessions can share a state dir
 /// (`task.state_dir`), never an engine.
 type EngineKey = (PathBuf, String);
 
+enum EngineSlot {
+    Strong(PoolEngine),
+    Weak(WeakPoolEngine),
+}
+
+impl EngineSlot {
+    fn upgrade(&self) -> Option<PoolEngine> {
+        match self {
+            Self::Strong(engine) => Some(engine.clone()),
+            Self::Weak(weak) => weak.upgrade(),
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Strong(_) => true,
+            Self::Weak(weak) => weak.is_alive(),
+        }
+    }
+}
+
 /// By session id, from session start to shutdown.
 static RUNTIMES: Mutex<Option<HashMap<String, ParentRuntime>>> = Mutex::new(None);
-static ENGINES: Mutex<Option<HashMap<EngineKey, PoolEngine>>> = Mutex::new(None);
+static ENGINES: Mutex<Option<HashMap<EngineKey, EngineSlot>>> = Mutex::new(None);
 /// One workpool eval handle host per engine, so snapshot revisions persist across calls.
 static HANDLES: Mutex<Option<HashMap<EngineKey, Arc<PoolHandles>>>> = Mutex::new(None);
 
@@ -68,12 +90,23 @@ fn engine_key(scope: &TaskScope) -> EngineKey {
 }
 
 fn engines(session: &str) -> Vec<PoolEngine> {
-    lock(&ENGINES)
-        .iter()
-        .flatten()
-        .filter(|((_, owner), _)| owner == session)
-        .map(|(_, engine)| engine.clone())
-        .collect()
+    let mut guard = lock(&ENGINES);
+    let Some(map) = guard.as_mut() else {
+        return Vec::new();
+    };
+    map.retain(|_, slot| slot.is_alive());
+    let mut found = Vec::new();
+    for ((_, owner), slot) in map.iter_mut() {
+        if owner == session
+            && let Some(engine) = slot.upgrade()
+        {
+            if matches!(slot, EngineSlot::Weak(_)) {
+                *slot = EngineSlot::Strong(engine.clone());
+            }
+            found.push(engine);
+        }
+    }
+    found
 }
 
 fn to_tool_result(outcome: ToolOutcome) -> ToolResult {
@@ -401,12 +434,14 @@ impl WorkpoolAddon {
         let engine = {
             let mut guard = lock(&ENGINES);
             let map = guard.get_or_insert_with(HashMap::new);
-            if let Some(engine) = map.get(&key) {
-                return engine.clone();
+            map.retain(|_, slot| slot.is_alive());
+            if let Some(engine) = map.get(&key).and_then(EngineSlot::upgrade) {
+                map.insert(key, EngineSlot::Strong(engine.clone()));
+                return engine;
             }
             let host = Arc::new(TaskHost::new(scope.clone(), self.index(scope)));
             let engine = PoolEngine::new(PoolStore::in_state_dir(&key.0), host);
-            map.insert(key, engine.clone());
+            map.insert(key, EngineSlot::Strong(engine.clone()));
             engine
         };
         engine.reattach(scope.session_id());
@@ -513,7 +548,11 @@ fn start_call_server(engine: &PoolEngine, session: &str) {
             }
         }) as BoxFuture<CallResponse>
     });
+    let mut shutdown = parent.shutdown.subscribe();
     handle.spawn(async move {
+        if *shutdown.borrow() {
+            return;
+        }
         // PERF-DIVERGENCE(docs/cleanroom/specs/workpool.md §6): the server checks every 100 ms and
         // re-reads every record every 5 s; this port wakes on a change of `calls/` or the store
         // directory (1 s fallback) and re-checks granting pools on a record change or every 5 s.
@@ -534,6 +573,9 @@ fn start_call_server(engine: &PoolEngine, session: &str) {
             })
             .await
         };
+        if *shutdown.borrow() {
+            return;
+        }
         let (calls, records) = match watched {
             Ok(wakes) => wakes,
             Err(error) => {
@@ -551,7 +593,9 @@ fn start_call_server(engine: &PoolEngine, session: &str) {
         let mut records_changed = true;
         let mut scanned_at = std::time::Instant::now();
         loop {
-            if runtime(&session).is_none_or(|live| !Arc::ptr_eq(&live.api, &parent.api)) {
+            if *shutdown.borrow()
+                || runtime(&session).is_none_or(|live| !Arc::ptr_eq(&live.api, &parent.api))
+            {
                 return;
             }
             if records_changed || scanned_at.elapsed() >= bridge::GRANT_RECHECK {
@@ -573,8 +617,14 @@ fn start_call_server(engine: &PoolEngine, session: &str) {
                 calls_seen.mark_unchanged();
                 bridge::serve_once(&store, &session, &execute).await;
             }
-            records_changed =
-                bridge::wait_for_work(&calls, &mut calls_seen, &records, &mut records_seen).await;
+            if *shutdown.borrow() {
+                return;
+            }
+            records_changed = tokio::select! {
+                biased;
+                _ = shutdown.changed() => return,
+                changed = bridge::wait_for_work(&calls, &mut calls_seen, &records, &mut records_seen) => changed,
+            };
         }
     });
 }
@@ -622,6 +672,7 @@ impl Extension for WorkerExtension {
             register_worker_tools(api, entry);
             return;
         }
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let parent = ParentRuntime {
             api: Arc::new(ExtensionApi::new(
                 api.registered.clone(),
@@ -629,6 +680,7 @@ impl Extension for WorkerExtension {
                 api.events.clone(),
                 api.runtime.clone(),
             )),
+            shutdown: Arc::new(shutdown_tx),
         };
         let start = self.clone();
         api.on(
@@ -640,9 +692,12 @@ impl Extension for WorkerExtension {
                 let start = start.clone();
                 let parent = parent.clone();
                 Box::pin(async move {
-                    lock(&RUNTIMES)
+                    if let Some(previous) = lock(&RUNTIMES)
                         .get_or_insert_with(HashMap::new)
-                        .insert(session.clone(), parent);
+                        .insert(session.clone(), parent)
+                    {
+                        let _ = previous.shutdown.send(true);
+                    }
                     // Left by an earlier start of this session in this process: its shutdown
                     // stopped them and their call servers.
                     let earlier = engines(&session);
@@ -709,13 +764,45 @@ impl Extension for WorkerExtension {
         );
         api.on(
             EventKind::SessionShutdown,
-            Arc::new(|_event, ctx| {
+            Arc::new(|event, ctx| {
                 let session = ctx.session_manager.session_id();
-                for engine in engines(session) {
+                let reload = matches!(
+                    event,
+                    ExtensionEvent::SessionShutdown(shutdown)
+                        if shutdown.reason == maho_ext_api::SessionReason::Reload
+                );
+                let entries: Vec<(EngineKey, PoolEngine)> = lock(&ENGINES)
+                    .as_mut()
+                    .map(|map| {
+                        map.retain(|_, slot| slot.is_alive());
+                        map.iter()
+                            .filter(|((_, owner), _)| owner == session)
+                            .filter_map(|(key, slot)| {
+                                slot.upgrade().map(|engine| (key.clone(), engine))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (key, engine) in entries {
                     engine.shutdown();
+                    if !reload && !engine.has_pending_work(session) {
+                        if let Some(handles) = lock(&HANDLES).as_mut() {
+                            handles.remove(&key);
+                        }
+                        if let Some(map) = lock(&ENGINES).as_mut() {
+                            map.remove(&key);
+                            // If an external caller still holds this engine, keep a Weak entry so
+                            // restarting the session reattaches it without pinning idle engines.
+                            if engine.strong_count() > 1 {
+                                map.insert(key, EngineSlot::Weak(engine.downgrade()));
+                            }
+                        }
+                    }
                 }
-                if let Some(runtimes) = lock(&RUNTIMES).as_mut() {
-                    runtimes.remove(session);
+                if let Some(runtimes) = lock(&RUNTIMES).as_mut()
+                    && let Some(runtime) = runtimes.remove(session)
+                {
+                    let _ = runtime.shutdown.send(true);
                 }
                 Box::pin(async { Ok(EventResult::None) })
             }),

@@ -924,6 +924,8 @@ struct AgentSessionState {
     extension_runner_snapshot: Option<ExtensionRunner>,
     extension_event_sender:
         Option<tokio::sync::mpsc::UnboundedSender<maho_ext_api::ExtensionEvent>>,
+    extension_event_task: Option<tokio::task::JoinHandle<()>>,
+    idle_settlement_tasks: Vec<tokio::task::JoinHandle<()>>,
     extension_events: Option<maho_ext_api::EventBus>,
     /// Latest MCP wire-status snapshot published for this session (pinned
     /// `mcpService.getWireStatusSnapshot(threadId)`), type-erased so maho-core needs no dependency
@@ -5602,6 +5604,8 @@ impl AgentSession {
             extension_command_catalog: None,
             extension_runner_snapshot: None,
             extension_event_sender: None,
+            extension_event_task: None,
+            idle_settlement_tasks: Vec::new(),
             extension_events: None,
             mcp_wire_status: None,
             extension_tool_context: None,
@@ -13987,6 +13991,7 @@ impl AgentSession {
         let previous_session_id = self.session_id();
         self.with_session_manager_mut(|manager| manager.new_session(options));
         crate::permission_mode::release_session_permission_decision(&previous_session_id);
+        crate::turn_origin::clear_session_origin(&previous_session_id);
         self.finish_session_replacement(maho_ext_api::SessionReason::New, previous)
             .await?;
         Ok(true)
@@ -14077,6 +14082,7 @@ impl AgentSession {
         self.with_session_manager_mut(|manager| std::mem::replace(manager, target).dispose());
         if self.session_id() != previous_session_id {
             crate::permission_mode::release_session_permission_decision(&previous_session_id);
+            crate::turn_origin::clear_session_origin(&previous_session_id);
         }
         self.state().cwd = self.with_session_manager(|manager| manager.cwd().to_owned());
         let cwd_changed = self.cwd() != previous_cwd;
@@ -19529,6 +19535,15 @@ impl AgentSession {
         let cancelled = lock(&self.settled_delivery).cancel();
         drop(cancelled);
         self.audit_queued_custom_receipts("session invalidated before custom message delivery");
+        {
+            let mut state = self.state();
+            state.extension_event_sender.take();
+            if let Some(task) = state.extension_event_task.take()
+                && tokio::task::try_id() != Some(task.id())
+            {
+                task.abort();
+            }
+        }
         if let Some(runner) = self.extension_runner.lock().await.as_ref() {
             runner.invalidate("This extension ctx is stale after session replacement or reload.");
         }
@@ -19983,7 +19998,7 @@ impl AgentSession {
                     error_message: error.message,
                 });
             }
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 while let Some(event) = receiver.recv().await {
                     let Some(inner) = weak.upgrade() else {
                         break;
@@ -19991,6 +20006,9 @@ impl AgentSession {
                     AgentSession { inner }.dispatch_extension_event(event).await;
                 }
             });
+            if let Some(previous) = self.state().extension_event_task.replace(task) {
+                previous.abort();
+            }
         }
         let tool_runner = runner.clone();
         let context_factory: maho_ext_host::wrapper::ToolContextFactory =
@@ -20523,8 +20541,8 @@ impl AgentSession {
         for action in batch.actions {
             action();
         }
-        let session = self.clone();
-        tokio::spawn(async move {
+        let weak = Arc::downgrade(&self.inner);
+        let task = tokio::spawn(async move {
             for claim in batch.turn_claims {
                 if claim.disposition().await
                     == Some(crate::agent_settled_delivery::DeferredTurnDisposition::Started)
@@ -20532,6 +20550,10 @@ impl AgentSession {
                     return;
                 }
             }
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            let session = AgentSession { inner };
             session.wait_for_idle().await;
             if session.settled_idle(runtime_generation, epoch) {
                 session.audit_queued_custom_receipts(
@@ -20558,6 +20580,11 @@ impl AgentSession {
                 session.deliver_undelivered_wakes().await;
             }
         });
+        let mut state = self.state();
+        state
+            .idle_settlement_tasks
+            .retain(|handle| !handle.is_finished());
+        state.idle_settlement_tasks.push(task);
     }
 
     async fn emit_late_user_abort(&self) {
@@ -23069,7 +23096,30 @@ impl AgentSession {
         if let Some(subscription) = lock(&self.transport_silence_subscription).take() {
             self.agent.off_transport_silence(&subscription);
         }
+        // Drop the sender first so `extension_event_task` exits its recv loop if `dispose()` is
+        // called from inside that task (where we must neither self-abort nor self-await).
         self.state().extension_event_sender.take();
+        let extension_event_task = self.state().extension_event_task.take();
+        let idle_settlement_tasks = std::mem::take(&mut self.state().idle_settlement_tasks);
+        let current_task_id = tokio::task::try_id();
+        let mut to_await = Vec::with_capacity(idle_settlement_tasks.len() + 1);
+        for task in extension_event_task
+            .into_iter()
+            .chain(idle_settlement_tasks)
+        {
+            if current_task_id == Some(task.id()) {
+                continue;
+            }
+            task.abort();
+            to_await.push(task);
+        }
+        if !to_await.is_empty() {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                futures::future::join_all(to_await),
+            )
+            .await;
+        }
         self.state().extension_events = None;
         self.state().mcp_wire_status = None;
         lock(&self.mcp_wire_status_retention).take();
@@ -23078,6 +23128,7 @@ impl AgentSession {
         *lock(&self.control_endpoint_host) = None;
         lock(&self.pending_control_endpoints).clear();
         crate::permission_mode::release_session_permission_decision(&self.session_id());
+        crate::turn_origin::clear_session_origin(&self.session_id());
         {
             let mut guard = self.extension_runner.lock().await;
             if let Some(runner) = guard.as_mut() {
@@ -23125,7 +23176,9 @@ impl AgentSession {
             state.abort_provenance = Default::default();
             state.extension_runner_snapshot = None;
             state.extension_tool_context = None;
+            state.extension_tool_backups.clear();
             state.extension_command_catalog = None;
+            state.extension_ui_context = None;
             state.extension_bound_ui = None;
             state.extension_commands.clear();
         }

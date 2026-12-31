@@ -136,17 +136,18 @@ impl DirWake {
 
 /// The wake of a worker's calls directory, shared by all its calls (one watcher per directory).
 fn answer_wake(dir: &Path) -> Arc<DirWake> {
-    static WAKES: OnceLock<Mutex<HashMap<PathBuf, Arc<DirWake>>>> = OnceLock::new();
+    static WAKES: OnceLock<Mutex<HashMap<PathBuf, std::sync::Weak<DirWake>>>> = OnceLock::new();
     let mut wakes = WAKES
         .get_or_init(Mutex::default)
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if let Some(wake) = wakes.get(dir) {
-        return Arc::clone(wake);
+    if let Some(wake) = wakes.get(dir).and_then(std::sync::Weak::upgrade) {
+        return wake;
     }
+    wakes.retain(|_, weak| weak.strong_count() > 0);
     let wake = Arc::new(DirWake::watch(dir, false));
     if wake.is_watching() {
-        wakes.insert(dir.to_path_buf(), Arc::clone(&wake));
+        wakes.insert(dir.to_path_buf(), Arc::downgrade(&wake));
     }
     wake
 }
@@ -383,5 +384,20 @@ impl GrantScan {
         }
         self.seen = seen;
         any
+    }
+}
+
+#[cfg(test)]
+mod leak_tests {
+    use super::*;
+
+    #[test]
+    fn answer_wake_uses_weak_cache_and_releases_watcher() {
+        let dir = tempfile::tempdir().expect("dir");
+        let wake = answer_wake(dir.path());
+        let weak = Arc::downgrade(&wake);
+        assert_eq!(weak.strong_count(), 1);
+        drop(wake);
+        assert_eq!(weak.strong_count(), 0);
     }
 }

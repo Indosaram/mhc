@@ -22446,3 +22446,56 @@ async fn a_rate_limited_failure_marks_the_run_limited() {
     assert!(run_limit.failure);
     assert!(run_limit.resets.is_empty());
 }
+
+#[tokio::test]
+async fn dispose_from_inside_extension_event_task_does_not_deadlock_or_self_abort() {
+    let session = retry_session(vec![], 0);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let in_task = session.clone();
+    let handle = tokio::spawn(async move {
+        // Yield once so `extension_event_task` is stored before `dispose()` runs from inside it.
+        tokio::task::yield_now().await;
+        in_task.dispose().await;
+        let _ = done_tx.send(in_task.state().disposed);
+    });
+    session.state().extension_event_task = Some(handle);
+    let disposed = tokio::time::timeout(std::time::Duration::from_secs(5), done_rx)
+        .await
+        .expect("dispose inside extension_event_task did not deadlock")
+        .expect("dispose inside extension_event_task did not self-abort");
+    assert!(disposed);
+}
+
+#[tokio::test]
+async fn dispose_from_inside_idle_settlement_task_does_not_deadlock_or_self_abort() {
+    let session = retry_session(vec![], 0);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let in_task = session.clone();
+    let handle = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        in_task.dispose().await;
+        let _ = done_tx.send(in_task.state().disposed);
+    });
+    session.state().idle_settlement_tasks.push(handle);
+    let disposed = tokio::time::timeout(std::time::Duration::from_secs(5), done_rx)
+        .await
+        .expect("dispose inside idle_settlement_task did not deadlock")
+        .expect("dispose inside idle_settlement_task did not self-abort");
+    assert!(disposed);
+}
+
+#[tokio::test]
+async fn dispose_aborts_pending_idle_settlement_task_and_drops_state() {
+    let session = retry_session(vec![], 0);
+    let marker = Arc::new(1u8);
+    let weak = Arc::downgrade(&marker);
+    let handle = tokio::spawn(async move {
+        let _keep = marker;
+        std::future::pending::<()>().await;
+    });
+    session.state().idle_settlement_tasks.push(handle);
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.dispose())
+        .await
+        .expect("dispose completed promptly");
+    assert_eq!(weak.strong_count(), 0);
+}

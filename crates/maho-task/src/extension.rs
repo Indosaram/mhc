@@ -2157,6 +2157,45 @@ fn register_lifecycle(api: &mut ExtensionApi, shared: &Arc<Shared>) {
             })
         }),
     );
+    let shutdown_shared = Arc::clone(shared);
+    api.on(
+        maho_ext_api::EventKind::SessionShutdown,
+        Arc::new(move |event, ctx| {
+            let reload = matches!(
+                event,
+                maho_ext_api::ExtensionEvent::SessionShutdown(shutdown)
+                    if shutdown.reason == maho_ext_api::SessionReason::Reload
+            );
+            let shared = Arc::clone(&shutdown_shared);
+            Box::pin(async move {
+                if !reload {
+                    let session_id = ctx.session_manager.session_id();
+                    let root = shared.state_root(session_id);
+                    crate::usage_hint::forget(session_id);
+                    crate::warnings::forget(session_id);
+                    crate::rpc::unbind_updates(&root);
+                    let manager = lock(&MANAGERS)
+                        .as_ref()
+                        .and_then(|managers| managers.get(&root))
+                        .cloned();
+                    if let Some(manager) = manager {
+                        let updated_key = format!("{UPDATED_LISTENER}:{session_id}");
+                        if manager.unbind_session(session_id, SPEND_LISTENER, &updated_key) {
+                            let mut managers = lock(&MANAGERS);
+                            if let Some(managers) = managers.as_mut()
+                                && managers
+                                    .get(&root)
+                                    .is_some_and(|current| Arc::ptr_eq(current, &manager))
+                            {
+                                managers.remove(&root);
+                            }
+                        }
+                    }
+                }
+                Ok(maho_ext_api::EventResult::None)
+            })
+        }),
+    );
 }
 
 /// Applies a `session_hold_changed` event (`paused`/`resumed` at `sequence`) to the session's

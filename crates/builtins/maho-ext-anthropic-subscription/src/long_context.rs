@@ -1,7 +1,11 @@
 //! Persisted long-context refusal state (senpi `long-context.ts`).
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, PoisonError},
+    sync::{
+        Arc, LazyLock, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 /// How long a refusal holds before the 1M window is tried again.
@@ -87,7 +91,8 @@ type Clock = Box<dyn Fn() -> u64 + Send + Sync>;
 /// The refusal state, its listeners and the timer that offers the 1M window again (senpi `scheduleExpiry`).
 pub struct LongContext {
     state: Mutex<LongContextState>,
-    listeners: Mutex<Vec<Listener>>,
+    next_listener_id: AtomicU64,
+    listeners: Mutex<BTreeMap<u64, Listener>>,
     expiry: Mutex<Option<tokio::task::JoinHandle<()>>>,
     now: Clock,
 }
@@ -96,6 +101,7 @@ impl LongContext {
     pub fn new(path: Option<PathBuf>, now: impl Fn() -> u64 + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(LongContextState::new(path)),
+            next_listener_id: AtomicU64::new(1),
             listeners: Mutex::default(),
             expiry: Mutex::default(),
             now: Box::new(now),
@@ -134,11 +140,25 @@ impl LongContext {
             self.notify(false);
         }
     }
-    pub fn on_change(&self, listener: impl Fn(bool) + Send + Sync + 'static) {
+    pub fn on_change(
+        self: &Arc<Self>,
+        listener: impl Fn(bool) + Send + Sync + 'static,
+    ) -> Box<dyn FnOnce() + Send> {
+        let id = self.next_listener_id.fetch_add(1, Ordering::Relaxed);
         self.listeners
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(Arc::new(listener));
+            .insert(id, Arc::new(listener));
+        let weak = Arc::downgrade(self);
+        Box::new(move || {
+            if let Some(long_context) = weak.upgrade() {
+                long_context
+                    .listeners
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&id);
+            }
+        })
     }
     /// Offers the 1M window again when the refusal expires (the account may have enabled extra usage). Without a
     /// runtime nothing is scheduled; the next `available` call inside one schedules it.
@@ -164,11 +184,13 @@ impl LongContext {
     }
     fn notify(&self, available: bool) {
         // Listeners run outside the lock: one may register again or read the state.
-        let listeners = self
+        let listeners: Vec<Listener> = self
             .listeners
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+            .values()
+            .cloned()
+            .collect();
         for listener in listeners {
             listener(available);
         }
@@ -193,8 +215,10 @@ pub fn mark_long_context_refused() {
 }
 
 /// Called with `false` when the 1M window is refused and with `true` when that refusal expires.
-pub fn on_long_context_availability_change(listener: impl Fn(bool) + Send + Sync + 'static) {
-    LONG_CONTEXT.on_change(listener);
+pub fn on_long_context_availability_change(
+    listener: impl Fn(bool) + Send + Sync + 'static,
+) -> Box<dyn FnOnce() + Send> {
+    LONG_CONTEXT.on_change(listener)
 }
 
 #[cfg(test)]
@@ -257,7 +281,7 @@ mod tests {
             now.load(std::sync::atomic::Ordering::SeqCst)
         });
         let (changes, mut changed) = tokio::sync::mpsc::unbounded_channel();
-        long_context.on_change(move |available| {
+        let _unsub = long_context.on_change(move |available| {
             let _ = changes.send(available);
         });
         let started = tokio::time::Instant::now();
@@ -275,12 +299,30 @@ mod tests {
         // A refusal recorded by another process expires in this one too.
         let reloaded = LongContext::new(Some(dir.path().join(STATE_FILE)), || 1_000);
         let (changes, mut changed) = tokio::sync::mpsc::unbounded_channel();
-        reloaded.on_change(move |available| {
+        let _unsub = reloaded.on_change(move |available| {
             let _ = changes.send(available);
         });
         let started = tokio::time::Instant::now();
         assert!(!reloaded.available());
         assert_eq!(next_change(&mut changed).await, Some(true));
         assert_expired_at_ttl(started);
+    }
+
+    #[test]
+    fn unsubscribe_removes_listener_and_drops_captured_state() {
+        let long_context = LongContext::new(None, || 1_000);
+        let token = Arc::new(42u8);
+        let weak = Arc::downgrade(&token);
+        let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let called_in = Arc::clone(&called);
+        let unsubscribe = long_context.on_change(move |_| {
+            let _keep = &token;
+            called_in.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert_eq!(weak.strong_count(), 1);
+        unsubscribe();
+        assert_eq!(weak.strong_count(), 0);
+        long_context.mark_refused();
+        assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

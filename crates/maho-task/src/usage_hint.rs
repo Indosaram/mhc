@@ -40,6 +40,17 @@ pub fn usage_message(session_id: &str, enabled: bool, preview: bool) -> Option<C
     })
 }
 
+/// Removes `session_id` from the shown set when its session shuts down.
+pub fn forget(session_id: &str) {
+    if let Some(shown) = SHOWN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        shown.remove(session_id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

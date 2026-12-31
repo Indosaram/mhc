@@ -77,16 +77,27 @@ impl UiAnswerLedger {
     }
 }
 
+fn ledgers() -> &'static Mutex<HashMap<String, Arc<Mutex<UiAnswerLedger>>>> {
+    static LEDGERS: OnceLock<Mutex<HashMap<String, Arc<Mutex<UiAnswerLedger>>>>> = OnceLock::new();
+    LEDGERS.get_or_init(Default::default)
+}
+
 /// The ledger of one session (senpi `sessionUiAnswerLedger`, a `WeakMap` keyed by session): keyed by session id.
 pub fn session_ui_answer_ledger(session_id: &str) -> Arc<Mutex<UiAnswerLedger>> {
-    static LEDGERS: OnceLock<Mutex<HashMap<String, Arc<Mutex<UiAnswerLedger>>>>> = OnceLock::new();
-    LEDGERS
-        .get_or_init(Default::default)
+    ledgers()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .entry(session_id.to_owned())
         .or_default()
         .clone()
+}
+
+/// Releases the ledger entry for a closed or replaced session.
+pub fn forget_session_ui_answer_ledger(session_id: &str) {
+    ledgers()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(session_id);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
