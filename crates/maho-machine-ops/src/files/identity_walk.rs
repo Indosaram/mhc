@@ -239,7 +239,10 @@ impl IdentitySnapshot {
     }
 }
 
-fn build_identity_snapshot(dirs: &[PathBuf], base_names: &[PathBuf]) -> IdentitySnapshot {
+fn build_identity_snapshot(
+    dirs: &[PathBuf],
+    base_names: &[PathBuf],
+) -> Result<IdentitySnapshot, MachineOpError> {
     let mut watched_dir_paths = Vec::new();
     let mut watched_file_paths = Vec::new();
     let mut files = Vec::new();
@@ -264,20 +267,26 @@ fn build_identity_snapshot(dirs: &[PathBuf], base_names: &[PathBuf]) -> Identity
             }
 
             protected_base_specs.push((dir_buf.clone(), name_str.clone()));
-            if let Ok(canon_dir) = std::fs::canonicalize(dir)
+            if let Ok(canon_dir) = canonicalize_filesystem_path_sync(dir)
                 && canon_dir != dir_buf
             {
                 protected_base_specs.push((canon_dir, name_str.clone()));
             }
 
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let entry_name = entry.file_name().to_string_lossy().into_owned();
-                    if is_identity_variant(&entry_name, &name_str) {
-                        let variant_path = dir_buf.join(entry_name);
-                        push_unique(&mut files, variant_path.clone());
-                        push_unique(&mut watched_file_paths, variant_path);
+            match std::fs::read_dir(dir) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        let entry_name = entry.file_name().to_string_lossy().into_owned();
+                        if is_identity_variant(&entry_name, &name_str) {
+                            let variant_path = dir_buf.join(entry_name);
+                            push_unique(&mut files, variant_path.clone());
+                            push_unique(&mut watched_file_paths, variant_path);
+                        }
                     }
+                }
+                Err(error) if is_missing_path_error(&error) => {}
+                Err(error) => {
+                    return Err(MachineOpError::from_io(&error, Some("scandir"), Some(dir)));
                 }
             }
         }
@@ -295,23 +304,43 @@ fn build_identity_snapshot(dirs: &[PathBuf], base_names: &[PathBuf]) -> Identity
         #[cfg(windows)]
         protected_paths_lower.insert(normalize_windows_key(file));
         protected_paths.insert(file.clone());
-        if let Ok(canonical) = std::fs::canonicalize(file) {
+        if let Ok(canonical) = canonicalize_filesystem_path_sync(file) {
             #[cfg(windows)]
             protected_paths_lower.insert(normalize_windows_key(&canonical));
             protected_paths.insert(canonical);
         }
         #[cfg(unix)]
-        if let Ok(meta) = std::fs::metadata(file) {
-            use std::os::unix::fs::MetadataExt;
-            protected_inodes.insert((meta.dev(), meta.ino()));
+        match std::fs::metadata(file) {
+            Ok(meta) => {
+                use std::os::unix::fs::MetadataExt;
+                protected_inodes.insert((meta.dev(), meta.ino()));
+            }
+            Err(error) if is_missing_path_error(&error) => {}
+            Err(error) => {
+                return Err(MachineOpError::from_io(
+                    &error,
+                    Some("stat"),
+                    Some(file.as_path()),
+                ));
+            }
         }
     }
 
     #[cfg(unix)]
     for dir in dirs {
-        if let Ok(meta) = std::fs::metadata(dir) {
-            use std::os::unix::fs::MetadataExt;
-            protected_dir_inodes.insert((meta.dev(), meta.ino()));
+        match std::fs::metadata(dir) {
+            Ok(meta) => {
+                use std::os::unix::fs::MetadataExt;
+                protected_dir_inodes.insert((meta.dev(), meta.ino()));
+            }
+            Err(error) if is_missing_path_error(&error) => {}
+            Err(error) => {
+                return Err(MachineOpError::from_io(
+                    &error,
+                    Some("stat"),
+                    Some(dir.as_path()),
+                ));
+            }
         }
     }
 
@@ -334,7 +363,7 @@ fn build_identity_snapshot(dirs: &[PathBuf], base_names: &[PathBuf]) -> Identity
     #[cfg(windows)]
     let identities = maho_grep::Identities::new(&files);
 
-    IdentitySnapshot {
+    Ok(IdentitySnapshot {
         protected_paths,
         #[cfg(windows)]
         protected_paths_lower,
@@ -347,7 +376,7 @@ fn build_identity_snapshot(dirs: &[PathBuf], base_names: &[PathBuf]) -> Identity
         identities,
         watched_dirs,
         watched_files,
-    }
+    })
 }
 
 enum AncestorStatus {
@@ -372,7 +401,7 @@ impl IdentityWalk {
         self.dirs.iter().any(|dir| inside(dir, path))
     }
 
-    fn refresh_snapshot_if_stale(&self) {
+    fn refresh_snapshot_if_stale(&self) -> Result<(), MachineOpError> {
         let stale = {
             let guard = self
                 .snapshot
@@ -381,17 +410,19 @@ impl IdentityWalk {
             guard.is_stale()
         };
         if stale {
-            self.force_refresh_snapshot();
+            self.force_refresh_snapshot()?;
         }
+        Ok(())
     }
 
-    fn force_refresh_snapshot(&self) {
-        let fresh = build_identity_snapshot(&self.dirs, &self.base_names);
+    fn force_refresh_snapshot(&self) -> Result<(), MachineOpError> {
+        let fresh = build_identity_snapshot(&self.dirs, &self.base_names)?;
         let mut guard = self
             .snapshot
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = fresh;
+        Ok(())
     }
 
     fn is_protected_path(&self, path: &Path) -> bool {
@@ -402,10 +433,28 @@ impl IdentityWalk {
         guard.is_protected_path(path)
     }
 
+    fn strip_trailing_separators<'a>(path: Cow<'a, Path>) -> Cow<'a, Path> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bytes = path.as_os_str().as_bytes();
+            if bytes.len() > 1 && bytes.ends_with(b"/") {
+                let trimmed = bytes
+                    .iter()
+                    .rposition(|&b| b != b'/')
+                    .map_or(1, |idx| idx + 1);
+                return Cow::Owned(PathBuf::from(std::ffi::OsStr::from_bytes(
+                    &bytes[..trimmed],
+                )));
+            }
+        }
+        path
+    }
+
     fn rebase_under_start<'a>(&self, path: &'a Path) -> Option<Cow<'a, Path>> {
         if let Ok(rel) = path.strip_prefix(&self.start) {
             if !rel.as_os_str().is_empty() && is_clean_relative(rel) {
-                return Some(Cow::Borrowed(path));
+                return Some(Self::strip_trailing_separators(Cow::Borrowed(path)));
             }
             return None;
         }
@@ -414,7 +463,9 @@ impl IdentityWalk {
             && !rel.as_os_str().is_empty()
             && is_clean_relative(rel)
         {
-            return Some(Cow::Owned(self.start.join(rel)));
+            return Some(Self::strip_trailing_separators(Cow::Owned(
+                self.start.join(rel),
+            )));
         }
         None
     }
@@ -431,7 +482,10 @@ impl IdentityWalk {
             return AncestorStatus::NeedsCanonicalize;
         }
         #[cfg(unix)]
-        if let Some(expected_start_id) = self.start_id {
+        {
+            let Some(expected_start_id) = self.start_id else {
+                return AncestorStatus::NeedsCanonicalize;
+            };
             use std::os::unix::fs::MetadataExt;
             if (start_meta.dev(), start_meta.ino()) != expected_start_id {
                 return AncestorStatus::NeedsCanonicalize;
@@ -511,7 +565,7 @@ impl IdentityWalk {
             // created within the same filesystem timestamp tick as the snapshot. Re-scan
             // protected directories so coarse mtime granularity cannot hide a new variant.
             if meta.file_type().is_file() && meta.nlink() > 1 {
-                self.force_refresh_snapshot();
+                self.force_refresh_snapshot()?;
                 let guard = self
                     .snapshot
                     .read()
@@ -561,7 +615,7 @@ impl IdentityWalk {
         &self,
         path: &Path,
     ) -> Result<Option<(bool, Option<std::fs::Metadata>)>, MachineOpError> {
-        self.refresh_snapshot_if_stale();
+        self.refresh_snapshot_if_stale()?;
         if self.hidden(path) || self.is_protected_path(path) {
             return Ok(Some((true, None)));
         }
@@ -691,13 +745,10 @@ impl IdentityWalk {
                 hook(path);
             }
 
-            #[cfg(target_os = "linux")]
-            const O_NONBLOCK: i32 = 0o4000;
-            #[cfg(not(target_os = "linux"))]
-            const O_NONBLOCK: i32 = 0x0004;
-
             let mut options = std::fs::OpenOptions::new();
-            options.read(true).custom_flags(O_NONBLOCK);
+            options
+                .read(true)
+                .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOFOLLOW);
             let file = options
                 .open(path)
                 .map_err(|err| MachineOpError::from_io(&err, Some("open"), Some(path)))?;
@@ -714,7 +765,7 @@ impl IdentityWalk {
             if fd_id != pre_id {
                 return Err(refused_identity(path));
             }
-            self.refresh_snapshot_if_stale();
+            self.refresh_snapshot_if_stale()?;
             let is_protected = {
                 let guard = self
                     .snapshot
@@ -726,7 +777,7 @@ impl IdentityWalk {
                 return Err(refused_identity(path));
             }
             if meta.nlink() > 1 {
-                self.force_refresh_snapshot();
+                self.force_refresh_snapshot()?;
                 let guard = self
                     .snapshot
                     .read()
@@ -744,7 +795,7 @@ impl IdentityWalk {
             if let Some(hook) = before_open {
                 hook(path);
             }
-            self.refresh_snapshot_if_stale();
+            self.refresh_snapshot_if_stale()?;
             let file = {
                 let guard = self
                     .snapshot
@@ -867,21 +918,21 @@ pub async fn identity_walk(root: &Path) -> Result<IdentityWalk, MachineOpError> 
         let start_for_id = start.clone();
         tokio::task::spawn_blocking(move || {
             use std::os::unix::fs::MetadataExt;
-            let snapshot = build_identity_snapshot(&dirs_for_snap, &base_names_for_snap);
+            let snapshot = build_identity_snapshot(&dirs_for_snap, &base_names_for_snap)?;
             let start_id = std::fs::symlink_metadata(&start_for_id)
                 .ok()
                 .map(|meta| (meta.dev(), meta.ino()));
-            (snapshot, start_id)
+            Ok::<_, MachineOpError>((snapshot, start_id))
         })
         .await
-        .map_err(|error| MachineOpError::new(OpErrorCode::IoError, error.to_string()))?
+        .map_err(|error| MachineOpError::new(OpErrorCode::IoError, error.to_string()))??
     };
     #[cfg(not(unix))]
     let snapshot = tokio::task::spawn_blocking(move || {
         build_identity_snapshot(&dirs_for_snap, &base_names_for_snap)
     })
     .await
-    .map_err(|error| MachineOpError::new(OpErrorCode::IoError, error.to_string()))?;
+    .map_err(|error| MachineOpError::new(OpErrorCode::IoError, error.to_string()))??;
 
     Ok(IdentityWalk {
         start,
@@ -1357,6 +1408,132 @@ mod tests {
                 )
                 .expect_err("FIFO swapped in before open must be refused without blocking");
             assert_eq!(err.code, OpErrorCode::IoError);
+        })
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn snapshot_fails_closed_when_protected_dir_loses_permissions_mid_walk() {
+        use crate::files::identity_access::{is_identity, with_device_identity_directory};
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = tokio::fs::canonicalize(temp.path())
+            .await
+            .expect("canonicalize");
+        let svc = root.join("svc");
+        let tree = root.join("tree");
+        std::fs::create_dir_all(&svc).expect("mkdir svc");
+        std::fs::create_dir_all(&tree).expect("mkdir tree");
+        let _restore = RestoreMode(svc.clone());
+
+        let id_file = svc.join("device-identity.json");
+        let id_bak = svc.join("device-identity.json.bak");
+        std::fs::write(&id_file, "secret-main\n").expect("write id");
+        std::fs::write(&id_bak, "secret-bak\n").expect("write bak");
+
+        let alias_main = tree.join("alias_main.txt");
+        let alias_bak = tree.join("alias_bak.txt");
+        std::fs::hard_link(&id_file, &alias_main).expect("hardlink main");
+        std::fs::hard_link(&id_bak, &alias_bak).expect("hardlink bak");
+
+        with_device_identity_directory(Some(svc.clone()), async {
+            let walk = identity_walk(&tree).await.expect("identity_walk");
+            assert!(walk.hides(&alias_main).await.expect("initially hidden"));
+            assert!(walk.hides(&alias_bak).await.expect("bak initially hidden"));
+
+            // Skip permission-denial assertions if running as root (CAP_DAC_OVERRIDE).
+            std::fs::set_permissions(&svc, std::fs::Permissions::from_mode(0o100))
+                .expect("chmod 0100");
+            if is_identity(&alias_bak).await.is_err() {
+                let err = walk
+                    .hides(&alias_bak)
+                    .await
+                    .expect_err("hides must fail closed on EACCES scandir");
+                assert_eq!(err.code, OpErrorCode::PermissionDenied);
+                let open_err = walk
+                    .open_walked_read_file_sync(&alias_bak)
+                    .expect_err("open must fail closed on EACCES scandir");
+                assert_eq!(open_err.code, OpErrorCode::PermissionDenied);
+            }
+
+            std::fs::set_permissions(&svc, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 0000");
+            if is_identity(&alias_main).await.is_err() {
+                let err = walk
+                    .hides(&alias_main)
+                    .await
+                    .expect_err("hides must fail closed on EACCES stat");
+                assert_eq!(err.code, OpErrorCode::PermissionDenied);
+                let open_err = walk
+                    .open_walked_read_file_sync(&alias_main)
+                    .expect_err("open must fail closed on EACCES stat");
+                assert_eq!(open_err.code, OpErrorCode::PermissionDenied);
+            }
+        })
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn snapshot_hides_trailing_slash_symlink_to_protected_subdir_and_broken_identity_link() {
+        use crate::files::identity_access::{is_identity, with_device_identity_directory};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = tokio::fs::canonicalize(temp.path())
+            .await
+            .expect("canonicalize");
+        let svc = root.join("svc");
+        let svc_sub = svc.join("nested_sub");
+        let tree = root.join("tree");
+        std::fs::create_dir_all(&svc_sub).expect("mkdir svc_sub");
+        std::fs::create_dir_all(&tree).expect("mkdir tree");
+        std::fs::write(svc_sub.join("secret.txt"), "top-secret\n").expect("write secret");
+
+        // Symlink to a subdirectory inside a protected directory, queried with a trailing slash.
+        let sym_sub = tree.join("sym_to_sub");
+        std::os::unix::fs::symlink(&svc_sub, &sym_sub).expect("symlink to subdir");
+        let sym_sub_trailing = sym_sub.join("");
+
+        // Broken symlink identity file pointing to a future path inside the walked tree.
+        let future_target = tree.join("future_target.txt");
+        std::os::unix::fs::symlink(&future_target, svc.join("device-identity.json"))
+            .expect("broken identity symlink");
+
+        with_device_identity_directory(Some(svc), async {
+            let walk = identity_walk(&tree).await.expect("identity_walk");
+
+            let actual_sub = walk.hides(&sym_sub_trailing).await.expect("hides trailing");
+            let canon_sub = canonicalize_filesystem_path(&sym_sub_trailing)
+                .await
+                .expect("canonicalize trailing");
+            let legacy_sub =
+                walk.hidden(&canon_sub) || is_identity(&canon_sub).await.expect("legacy trailing");
+            assert!(
+                actual_sub,
+                "trailing-slash symlink to protected subdir must be hidden"
+            );
+            assert_eq!(actual_sub, legacy_sub);
+
+            let actual_future = walk.hides(&future_target).await.expect("hides future");
+            let canon_future = canonicalize_filesystem_path(&future_target)
+                .await
+                .expect("canonicalize future");
+            let legacy_future = walk.hidden(&canon_future)
+                || is_identity(&canon_future).await.expect("legacy future");
+            assert!(
+                actual_future,
+                "target of broken identity symlink must be hidden"
+            );
+            assert_eq!(actual_future, legacy_future);
         })
         .await;
     }
