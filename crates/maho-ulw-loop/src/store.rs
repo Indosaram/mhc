@@ -77,43 +77,80 @@ pub struct State {
     pub ledger: Vec<LedgerEntry>,
 }
 
-fn is_plan_value(value: &Value) -> bool {
-    value.get("version").and_then(Value::as_u64) == Some(1)
-        && value.get("goals").is_some_and(Value::is_array)
+/// Minimal projection used only when `Plan.goals` deserializes empty, to distinguish an explicit
+/// `"goals": []` array from a missing `"goals"` key (which `#[serde(default)]` would otherwise
+/// accept, whereas the original `Value` check required `"goals"` to be present as an array).
+#[derive(serde::Deserialize)]
+struct PlanGoalsPresent {
+    #[allow(dead_code)]
+    goals: serde::de::IgnoredAny,
+}
+
+#[derive(serde::Deserialize)]
+struct RecordPlanGoalsPresent {
+    #[allow(dead_code)]
+    plan: PlanGoalsPresent,
+}
+
+// PERF-DIVERGENCE(ulw-loop store revision parse): upstream parses every revision file twice
+// (`serde_json::Value` then `serde_json::from_value::<RevisionRecord>`). Single-pass
+// `from_slice::<RevisionRecord>` plus version checks avoids building an intermediate `Value` tree;
+// when `plan.goals` is empty, a zero-allocation presence probe still rejects plans that omitted
+// `"goals"` so validation semantics match 100%.
+fn parse_revision_record(path: &Path) -> Option<RevisionRecord> {
+    let bytes = fs::read(path).ok()?;
+    let record: RevisionRecord = serde_json::from_slice(&bytes).ok()?;
+    if record.version != 1 || record.plan.version != 1 {
+        return None;
+    }
+    if record.plan.goals.is_empty()
+        && serde_json::from_slice::<RecordPlanGoalsPresent>(&bytes).is_err()
+    {
+        return None;
+    }
+    Some(record)
+}
+
+fn collect_revision_paths(paths: &SessionPaths) -> Vec<(u64, PathBuf)> {
+    let Ok(entries) = fs::read_dir(paths.revisions()) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let stem = name.strip_suffix(".json")?;
+            if stem.len() < 8 || !stem.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some((stem.parse().ok()?, entry.path()))
+        })
+        .collect()
 }
 
 /// Valid revision records, oldest first.
 fn read_records(paths: &SessionPaths) -> Vec<RevisionRecord> {
-    let Ok(entries) = fs::read_dir(paths.revisions()) else {
-        return Vec::new();
-    };
-    let mut numbered: Vec<(u64, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                return None;
-            }
-            let stem = path.file_stem()?.to_str()?.to_owned();
-            if stem.len() < 8 || !stem.chars().all(|ch| ch.is_ascii_digit()) {
-                return None;
-            }
-            Some((stem.parse().ok()?, path))
-        })
-        .collect();
+    let mut numbered = collect_revision_paths(paths);
     numbered.sort_by_key(|(number, _)| *number);
     numbered
         .into_iter()
-        .filter_map(|(_, path)| {
-            let value: Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
-            if value.get("version").and_then(Value::as_u64) != Some(1)
-                || !value.get("plan").is_some_and(is_plan_value)
-            {
-                return None;
-            }
-            serde_json::from_value::<RevisionRecord>(value).ok()
-        })
+        .filter_map(|(_, path)| parse_revision_record(&path))
         .collect()
+}
+
+// PERF-DIVERGENCE(ulw-loop store peek_plan): upstream `peek_plan` calls `read_records`, reading
+// and parsing every historical revision file in `revisions/` only to take `.last()`. Scanning
+// filenames, sorting descending by revision number, and returning the first valid v1 record turns
+// O(R) file reads and JSON parses into O(1) in the normal case while preserving identical fallback
+// to the highest valid older revision when the newest file(s) are corrupt or wrong version.
+/// Highest-numbered valid v1 revision record, skipping corrupt or incompatible newest files.
+fn read_latest_record(paths: &SessionPaths) -> Option<RevisionRecord> {
+    let mut numbered = collect_revision_paths(paths);
+    numbered.sort_by_key(|(number, _)| std::cmp::Reverse(*number));
+    numbered
+        .into_iter()
+        .find_map(|(_, path)| parse_revision_record(&path))
 }
 
 /// Highest revision number published so far, valid or not.
@@ -322,15 +359,11 @@ pub fn load(paths: &SessionPaths) -> UlwResult<Option<State>> {
 /// The plan [`load`] would use, read without the lock and without refreshing the materialized
 /// views or merging the ledger. Session hooks use it: they observe the plan and never write.
 pub fn peek_plan(paths: &SessionPaths) -> UlwResult<Option<Plan>> {
-    let records = read_records(paths);
-    Ok(select_plan(paths, records.last())?.map(|(plan, _)| plan))
+    let latest = read_latest_record(paths);
+    Ok(select_plan(paths, latest.as_ref())?.map(|(plan, _)| plan))
 }
 
-/// Like [`load`], but a missing plan is `ULW_LOOP_PLAN_MISSING` with recovery advice.
-pub fn require(paths: &SessionPaths) -> UlwResult<State> {
-    if let Some(state) = load(paths)? {
-        return Ok(state);
-    }
+fn missing_plan_error(paths: &SessionPaths) -> UlwError {
     let existing: Vec<String> = existing_session_ids(&paths.repo_root)
         .into_iter()
         .filter(|id| *id != paths.sid)
@@ -351,7 +384,15 @@ pub fn require(paths: &SessionPaths) -> UlwResult<State> {
     if !existing.is_empty() {
         error = error.with_details(json!({ "existingSessionIds": existing }));
     }
-    Err(error)
+    error
+}
+
+/// Like [`load`], but a missing plan is `ULW_LOOP_PLAN_MISSING` with recovery advice.
+pub fn require(paths: &SessionPaths) -> UlwResult<State> {
+    if let Some(state) = load(paths)? {
+        return Ok(state);
+    }
+    Err(missing_plan_error(paths))
 }
 
 /// Publishes one revision: the plan (stamped with the next revision) and the new ledger entries.
@@ -545,7 +586,12 @@ pub fn mutate<T>(
     wait: Duration,
     edit: impl FnOnce(&mut Plan, &[LedgerEntry]) -> UlwResult<(T, Vec<LedgerEntry>)>,
 ) -> UlwResult<Mutation<T>> {
-    require(paths)?;
+    // PERF-DIVERGENCE(ulw-loop store mutate): pre-lock existence check only needs to confirm a
+    // valid plan exists before creating the session directory or taking the lock; using
+    // `peek_plan` avoids reading and merging all R revisions twice on every mutation.
+    if peek_plan(paths)?.is_none() {
+        return Err(missing_plan_error(paths));
+    }
     let _lock = acquire_lock(paths, wait)?;
     let state = require(paths)?;
     let mut plan = state.plan.clone();
@@ -563,4 +609,312 @@ pub fn mutate<T>(
         entries,
         value,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Criterion, Story};
+    use tempfile::TempDir;
+
+    fn sample_plan(revision: u64, story_count: usize) -> Plan {
+        let goals = (0..story_count)
+            .map(|idx| Story {
+                id: format!("story-{idx}"),
+                title: format!("Story {idx} at revision {revision}"),
+                objective: format!("Complete objective {idx} for revision {revision}"),
+                status: if idx == 0 { "in_progress" } else { "pending" }.to_owned(),
+                success_criteria: vec![
+                    Criterion {
+                        id: format!("c-{idx}-1"),
+                        scenario: "happy path verification".to_owned(),
+                        user_model: "happy".to_owned(),
+                        expected_evidence: "cargo test output".to_owned(),
+                        status: "pending".to_owned(),
+                        ..Criterion::default()
+                    },
+                    Criterion {
+                        id: format!("c-{idx}-2"),
+                        scenario: "edge case handling".to_owned(),
+                        user_model: "edge".to_owned(),
+                        expected_evidence: "unit test log".to_owned(),
+                        status: "pending".to_owned(),
+                        ..Criterion::default()
+                    },
+                ],
+                ..Story::default()
+            })
+            .collect();
+        Plan {
+            version: 1,
+            revision: Some(revision),
+            brief: format!("Brief for revision {revision}"),
+            created_at: "2026-01-01T00:00:00.000Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00.000Z".to_owned(),
+            goals,
+            ..Plan::default()
+        }
+    }
+
+    fn write_revision(paths: &SessionPaths, revision: u64, story_count: usize) -> UlwResult<()> {
+        fs::create_dir_all(paths.revisions()).map_err(|e| UlwError::io(&paths.revisions(), &e))?;
+        let record = RevisionRecord {
+            version: 1,
+            revision,
+            plan: sample_plan(revision, story_count),
+            ledger: vec![
+                LedgerEntry::new("checkpoint", "2026-01-01T00:00:00.000Z")
+                    .goal("story-0")
+                    .message(format!("rev {revision}")),
+            ],
+        };
+        let target = paths.revisions().join(format!("{revision:08}.json"));
+        let bytes = serde_json::to_vec(&record).map_err(|e| UlwError::serialize(&e))?;
+        fs::write(&target, bytes).map_err(|e| UlwError::io(&target, &e))
+    }
+
+    fn write_raw_revision(paths: &SessionPaths, filename: &str, body: &str) -> UlwResult<()> {
+        fs::create_dir_all(paths.revisions()).map_err(|e| UlwError::io(&paths.revisions(), &e))?;
+        let target = paths.revisions().join(filename);
+        fs::write(&target, body).map_err(|e| UlwError::io(&target, &e))
+    }
+
+    #[test]
+    fn read_latest_record_empty_and_missing_dir() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let paths = SessionPaths::new(dir.path(), "sess-empty");
+
+        // Missing revisions directory
+        assert_eq!(read_latest_record(&paths), None);
+        assert_eq!(read_records(&paths).last().cloned(), None);
+        assert_eq!(peek_plan(&paths)?, None);
+
+        // Existing but empty revisions directory
+        fs::create_dir_all(paths.revisions())?;
+        assert_eq!(read_latest_record(&paths), None);
+        assert_eq!(read_records(&paths).last().cloned(), None);
+        assert_eq!(peek_plan(&paths)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn read_latest_record_single_revision() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let paths = SessionPaths::new(dir.path(), "sess-single");
+        write_revision(&paths, 1, 2)?;
+
+        let expected = read_records(&paths).last().cloned();
+        let actual = read_latest_record(&paths);
+        assert!(actual.is_some());
+        assert_eq!(actual, expected);
+        assert_eq!(actual.as_ref().map(|r| r.revision), Some(1));
+
+        let peeked = peek_plan(&paths)?;
+        assert_eq!(peeked.as_ref().and_then(|p| p.revision), Some(1));
+        assert_eq!(peeked, expected.map(|r| r.plan));
+        Ok(())
+    }
+
+    #[test]
+    fn read_latest_record_thousand_revisions() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let paths = SessionPaths::new(dir.path(), "sess-1k");
+        for rev in 1..=1_000 {
+            write_revision(&paths, rev, 1)?;
+        }
+
+        let expected = read_records(&paths).last().cloned();
+        let actual = read_latest_record(&paths);
+        assert_eq!(actual, expected);
+        assert_eq!(actual.as_ref().map(|r| r.revision), Some(1_000));
+
+        let peeked = peek_plan(&paths)?;
+        assert_eq!(peeked.as_ref().and_then(|p| p.revision), Some(1_000));
+        assert_eq!(peeked, expected.map(|r| r.plan));
+        Ok(())
+    }
+
+    #[test]
+    fn read_latest_record_falls_back_past_corrupt_wrong_version_and_non_plan_newest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let paths = SessionPaths::new(dir.path(), "sess-fallback");
+        for rev in 1..=5 {
+            write_revision(&paths, rev, 2)?;
+        }
+        // Newest 5 revisions are all invalid in distinct ways:
+        // rev 6: truncated/corrupt JSON
+        write_raw_revision(
+            &paths,
+            "00000006.json",
+            "{\"version\":1,\"revision\":6,\"plan\":",
+        )?;
+        // rev 7: wrong top-level version=2
+        write_raw_revision(
+            &paths,
+            "00000007.json",
+            r#"{"version":2,"revision":7,"plan":{"version":1,"goals":[]},"ledger":[]}"#,
+        )?;
+        // rev 8: valid JSON but non-plan object
+        write_raw_revision(&paths, "00000008.json", r#"{"hello":"world","count":42}"#)?;
+        // rev 9: plan missing `goals` key (must be rejected despite #[serde(default)])
+        write_raw_revision(
+            &paths,
+            "00000009.json",
+            r#"{"version":1,"revision":9,"plan":{"version":1,"brief":"no goals"},"ledger":[]}"#,
+        )?;
+        // rev 10: plan.version=2
+        write_raw_revision(
+            &paths,
+            "00000010.json",
+            r#"{"version":1,"revision":10,"plan":{"version":2,"goals":[]},"ledger":[]}"#,
+        )?;
+
+        let expected = read_records(&paths).last().cloned();
+        let actual = read_latest_record(&paths);
+        assert_eq!(actual, expected);
+        assert_eq!(actual.as_ref().map(|r| r.revision), Some(5));
+
+        let peeked = peek_plan(&paths)?;
+        assert_eq!(peeked.as_ref().and_then(|p| p.revision), Some(5));
+        assert_eq!(peeked, expected.map(|r| r.plan));
+        Ok(())
+    }
+
+    #[test]
+    fn read_latest_record_ignores_junk_and_short_stem_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let paths = SessionPaths::new(dir.path(), "sess-junk");
+        write_revision(&paths, 1, 1)?;
+        write_revision(&paths, 2, 1)?;
+
+        let valid_v99 = serde_json::to_string(&RevisionRecord {
+            version: 1,
+            revision: 99,
+            plan: sample_plan(99, 1),
+            ledger: Vec::new(),
+        })?;
+        // Short stem (7 digits)
+        write_raw_revision(&paths, "0000099.json", &valid_v99)?;
+        // Non-numeric stem
+        write_raw_revision(&paths, "latest99.json", &valid_v99)?;
+        write_raw_revision(&paths, "notes.json", &valid_v99)?;
+        write_raw_revision(&paths, "00000099.tar.json", &valid_v99)?;
+        // Wrong extension / case
+        write_raw_revision(&paths, "00000099.txt", &valid_v99)?;
+        write_raw_revision(&paths, "00000099.JSON", &valid_v99)?;
+        write_raw_revision(&paths, ".json", &valid_v99)?;
+        // Subdirectory with valid revision filename
+        fs::create_dir_all(paths.revisions().join("00000100.json"))?;
+
+        let expected = read_records(&paths).last().cloned();
+        let actual = read_latest_record(&paths);
+        assert_eq!(actual, expected);
+        assert_eq!(actual.as_ref().map(|r| r.revision), Some(2));
+
+        let peeked = peek_plan(&paths)?;
+        assert_eq!(peeked.as_ref().and_then(|p| p.revision), Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn read_latest_record_accepts_empty_goals_array_but_rejects_missing_goals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let paths = SessionPaths::new(dir.path(), "sess-empty-goals");
+        write_raw_revision(
+            &paths,
+            "00000001.json",
+            r#"{"version":1,"revision":1,"plan":{"version":1,"brief":"ok","goals":[]},"ledger":[]}"#,
+        )?;
+        write_raw_revision(
+            &paths,
+            "00000002.json",
+            r#"{"version":1,"revision":2,"plan":{"version":1,"brief":"missing goals"},"ledger":[]}"#,
+        )?;
+
+        let expected = read_records(&paths).last().cloned();
+        let actual = read_latest_record(&paths);
+        assert_eq!(actual, expected);
+        assert_eq!(actual.as_ref().map(|r| r.revision), Some(1));
+        Ok(())
+    }
+
+    /// Exact pre-optimization `read_records` (reads all files + double-parses `Value` -> `RevisionRecord`)
+    /// used strictly by the ignored release benchmark for apples-to-apples Before vs After timing.
+    fn legacy_read_records(paths: &SessionPaths) -> Vec<RevisionRecord> {
+        let Ok(entries) = fs::read_dir(paths.revisions()) else {
+            return Vec::new();
+        };
+        let mut numbered: Vec<(u64, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                    return None;
+                }
+                let stem = path.file_stem()?.to_str()?.to_owned();
+                if stem.len() < 8 || !stem.chars().all(|ch| ch.is_ascii_digit()) {
+                    return None;
+                }
+                Some((stem.parse().ok()?, path))
+            })
+            .collect();
+        numbered.sort_by_key(|(number, _)| *number);
+        numbered
+            .into_iter()
+            .filter_map(|(_, path)| {
+                let value: Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+                let is_plan = value.get("plan").is_some_and(|p| {
+                    p.get("version").and_then(Value::as_u64) == Some(1)
+                        && p.get("goals").is_some_and(Value::is_array)
+                });
+                if value.get("version").and_then(Value::as_u64) != Some(1) || !is_plan {
+                    return None;
+                }
+                serde_json::from_value::<RevisionRecord>(value).ok()
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_peek_plan_before_vs_after() -> Result<(), Box<dyn std::error::Error>> {
+        println!("| R | Before (legacy read_records().last()) | After (peek_plan) | Speedup |");
+        println!("|---:|---:|---:|---:|");
+        for &(revs, iters) in &[(20_u64, 50_u32), (200_u64, 20_u32), (1_000_u64, 10_u32)] {
+            let dir = TempDir::new()?;
+            let paths = SessionPaths::new(dir.path(), &format!("bench-{revs}"));
+            for rev in 1..=revs {
+                write_revision(&paths, rev, 6)?;
+            }
+            // Also materialize goals.json to match real session hook calls
+            let latest_plan = sample_plan(revs, 6);
+            materialize(&paths, &latest_plan, &[])?;
+
+            // Warmup
+            let _ = legacy_read_records(&paths).last().cloned();
+            let _ = peek_plan(&paths)?;
+
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let records = legacy_read_records(&paths);
+                let plan = select_plan(&paths, records.last())?.map(|(p, _)| p);
+                std::hint::black_box(plan);
+            }
+            let before_ms = t0.elapsed().as_secs_f64() * 1_000.0 / f64::from(iters);
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                let plan = peek_plan(&paths)?;
+                std::hint::black_box(plan);
+            }
+            let after_ms = t1.elapsed().as_secs_f64() * 1_000.0 / f64::from(iters);
+
+            let speedup = before_ms / after_ms;
+            println!("| {revs} | {before_ms:.3} ms | {after_ms:.3} ms | {speedup:.1}x |");
+        }
+        Ok(())
+    }
 }
