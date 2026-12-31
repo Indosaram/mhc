@@ -49,6 +49,47 @@ struct Registry {
     factory: WatcherFactory,
     offloaded: bool,
 }
+#[cfg(any(not(target_os = "linux"), test))]
+fn legacy_watcher_factory() -> WatcherFactory {
+    Arc::new(|path, recursive, callback| {
+        let mut watcher = notify::recommended_watcher(callback)?;
+        watcher.watch(
+            path,
+            if recursive {
+                RecursiveMode::Recursive
+            } else {
+                RecursiveMode::NonRecursive
+            },
+        )?;
+        Ok(Box::new(watcher))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn default_watcher_factory() -> WatcherFactory {
+    // PERF-DIVERGENCE: Exclude IN_OPEN on Linux via notify 9's EventKindMask so directory
+    // reads in watched ancestor directories do not wake the config watcher thread.
+    Arc::new(|path, recursive, callback| {
+        let config = notify::Config::default()
+            .with_event_kinds(notify::EventKindMask::CORE | notify::EventKindMask::ACCESS_CLOSE);
+        let mut watcher = notify::RecommendedWatcher::new(callback, config)?;
+        watcher.watch(
+            path,
+            if recursive {
+                RecursiveMode::Recursive
+            } else {
+                RecursiveMode::NonRecursive
+            },
+        )?;
+        Ok(Box::new(watcher))
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn default_watcher_factory() -> WatcherFactory {
+    legacy_watcher_factory()
+}
+
 impl Default for Registry {
     fn default() -> Self {
         Self {
@@ -56,18 +97,7 @@ impl Default for Registry {
             count: 0,
             next_id: 0,
             offloaded: cfg!(any(target_os = "linux", target_os = "macos")),
-            factory: Arc::new(|path, recursive, callback| {
-                let mut watcher = notify::recommended_watcher(callback)?;
-                watcher.watch(
-                    path,
-                    if recursive {
-                        RecursiveMode::Recursive
-                    } else {
-                        RecursiveMode::NonRecursive
-                    },
-                )?;
-                Ok(Box::new(watcher))
-            }),
+            factory: default_watcher_factory(),
         }
     }
 }
@@ -262,6 +292,10 @@ fn subscribe_in(
                         (subscription.on_error)(error.to_string(), subscription.path.clone())
                     }
                     Ok(event) => {
+                        if event.need_rescan() {
+                            (subscription.listener)("change", None);
+                            return;
+                        }
                         let event_type = if matches!(
                             event.kind,
                             notify::EventKind::Create(_)
@@ -389,6 +423,10 @@ fn run_worker_with_factory(
                             (subscription.on_error)(error.to_string(), subscription.path.clone())
                         }
                         Ok(event) => {
+                            if event.need_rescan() {
+                                (subscription.listener)("change", None);
+                                return;
+                            }
                             let event_type = if matches!(
                                 event.kind,
                                 notify::EventKind::Create(_)
@@ -495,5 +533,69 @@ mod tests {
         );
         sender.send(Command::Shutdown).unwrap();
         worker.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn benchmark_linux_notify_event_mask_under_open_storm() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{Duration, Instant};
+
+        const OPENS: usize = 4_000;
+
+        let measure_factory = |factory: WatcherFactory| -> (usize, Duration) {
+            let root = tempfile::tempdir().unwrap();
+            let probe = root.path().join("probe.txt");
+            let sentinel = root.path().join("sentinel.json");
+            std::fs::write(&probe, "x").unwrap();
+
+            let probe_events = Arc::new(AtomicUsize::new(0));
+            let probe_events_cb = Arc::clone(&probe_events);
+            let (done_tx, done_rx) = mpsc::channel();
+            let watcher = factory(
+                root.path(),
+                false,
+                Box::new(move |result| {
+                    if let Ok(event) = result {
+                        for path in &event.paths {
+                            if path.file_name().is_some_and(|n| n == "sentinel.json") {
+                                let _ = done_tx.send(());
+                            } else if path.file_name().is_some_and(|n| n == "probe.txt") {
+                                probe_events_cb.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+
+            let start = Instant::now();
+            for _ in 0..OPENS {
+                let _file = std::fs::File::open(&probe).unwrap();
+            }
+            std::fs::write(&sentinel, "{}").unwrap();
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("sentinel event must arrive");
+            let elapsed = start.elapsed();
+            drop(watcher);
+            (probe_events.load(Ordering::Relaxed), elapsed)
+        };
+
+        let (legacy_events, legacy_elapsed) = measure_factory(legacy_watcher_factory());
+        let (new_events, new_elapsed) = measure_factory(default_watcher_factory());
+
+        eprintln!(
+            "open_storm_bench ({OPENS} opens): legacy_default={legacy_events} events ({legacy_elapsed:?}), new_masked={new_events} events ({new_elapsed:?})"
+        );
+
+        assert!(
+            legacy_events >= 100,
+            "legacy default watcher must observe open storm (got {legacy_events})"
+        );
+        assert_eq!(
+            new_events, 0,
+            "masked Linux watcher must emit zero events for read-only opens"
+        );
     }
 }
