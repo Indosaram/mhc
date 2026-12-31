@@ -1,5 +1,5 @@
 use crate::{
-    patch_diff::create_patch_diff,
+    patch_diff::{create_patch_diff, create_patch_diff_from_rows},
     patch_replace::replace_chunks,
     types::{ApplyPatchOperation, ApplyPatchPreview, ApplyPatchPreviewFile, ParsedPatch},
     workspace::resolve_patch_path,
@@ -125,18 +125,43 @@ pub fn build_patch_preview_file(
     let unified = |old_path: &str, new_path: &str, old: &str, new: &str| {
         maho_tools::unified_diff::create_unified_patch(old_path, new_path, old, new, 4)
     };
-    let patch = match hunk {
-        ParsedPatch::Add { .. } => unified(
-            if operation == ApplyPatchOperation::Add {
-                "/dev/null"
+    // PERF-DIVERGENCE(senpi gpt-apply-patch/preview.ts): upstream runs diff_lines twice on the
+    // same `(source.content, new_content)` pair (once for the unified patch and once for the
+    // numbered preview diff); this port computes `diff_lines` once and shares the rows across
+    // both renderers whenever the unified patch and preview diff share the same input pair.
+    let (patch, diff) = match hunk {
+        ParsedPatch::Add { .. } => {
+            let rows = maho_tools::edit_diff::diff_lines(&source.content, new_content);
+            let patch = maho_tools::unified_diff::create_unified_patch_from_rows(
+                if operation == ApplyPatchOperation::Add {
+                    "/dev/null"
+                } else {
+                    path
+                },
+                path,
+                &rows,
+                4,
+            );
+            let diff = create_patch_diff_from_rows(&rows, &source.content, new_content);
+            (patch, diff)
+        }
+        ParsedPatch::Delete { .. } => {
+            if new_content.is_empty() {
+                let rows = maho_tools::edit_diff::diff_lines(&source.content, "");
+                let patch = maho_tools::unified_diff::create_unified_patch_from_rows(
+                    path,
+                    "/dev/null",
+                    &rows,
+                    4,
+                );
+                let diff = create_patch_diff_from_rows(&rows, &source.content, "");
+                (patch, diff)
             } else {
-                path
-            },
-            path,
-            &source.content,
-            new_content,
-        ),
-        ParsedPatch::Delete { .. } => unified(path, "/dev/null", &source.content, ""),
+                let patch = unified(path, "/dev/null", &source.content, "");
+                let diff = create_patch_diff(&source.content, new_content);
+                (patch, diff)
+            }
+        }
         ParsedPatch::Update { .. } => match move_path
             .as_deref()
             .filter(|destination| !destination.is_empty() && *destination != path)
@@ -159,17 +184,23 @@ pub fn build_patch_preview_file(
                 } else {
                     unified("/dev/null", &format!("b/{move_path}"), "", new_content)
                 };
-                format!("{source_patch}{destination_patch}")
+                let patch = format!("{source_patch}{destination_patch}");
+                let diff = create_patch_diff(&source.content, new_content);
+                (patch, diff)
             }
-            None => unified(
-                path,
-                move_path.as_deref().unwrap_or(path),
-                &source.content,
-                new_content,
-            ),
+            None => {
+                let rows = maho_tools::edit_diff::diff_lines(&source.content, new_content);
+                let patch = maho_tools::unified_diff::create_unified_patch_from_rows(
+                    path,
+                    move_path.as_deref().unwrap_or(path),
+                    &rows,
+                    4,
+                );
+                let diff = create_patch_diff_from_rows(&rows, &source.content, new_content);
+                (patch, diff)
+            }
         },
     };
-    let diff = create_patch_diff(&source.content, new_content);
     ApplyPatchPreviewFile {
         file_path: path.clone(),
         move_path,
@@ -418,5 +449,137 @@ mod tests {
         let patch = file.patch.unwrap();
         assert!(patch.contains("--- a/a\n+++ /dev/null"));
         assert!(!patch.contains("b/b"));
+    }
+
+    #[test]
+    fn single_diff_preview_matches_two_pass_for_add_delete_update() {
+        let cases = [
+            (
+                ParsedPatch::Add {
+                    file_path: "new.rs".into(),
+                    content: "line 1\nline 2\n".into(),
+                },
+                PatchFileSnapshot::default(),
+                "line 1\nline 2\n",
+                "/dev/null",
+                "new.rs",
+            ),
+            (
+                ParsedPatch::Delete {
+                    file_path: "old.rs".into(),
+                },
+                PatchFileSnapshot {
+                    exists: true,
+                    content: "a\r\nb\r\n".into(),
+                    ..Default::default()
+                },
+                "",
+                "old.rs",
+                "/dev/null",
+            ),
+            (
+                ParsedPatch::Update {
+                    file_path: "mod.rs".into(),
+                    move_path: None,
+                    chunks: vec![],
+                },
+                PatchFileSnapshot {
+                    exists: true,
+                    content: "a\nb\nc\n".into(),
+                    ..Default::default()
+                },
+                "a\nB\nc\n",
+                "mod.rs",
+                "mod.rs",
+            ),
+            (
+                ParsedPatch::Update {
+                    file_path: "same.rs".into(),
+                    move_path: None,
+                    chunks: vec![],
+                },
+                PatchFileSnapshot {
+                    exists: true,
+                    content: "a\nb".into(),
+                    ..Default::default()
+                },
+                "a\nb",
+                "same.rs",
+                "same.rs",
+            ),
+        ];
+        for (hunk, source, new_content, old_hdr, new_hdr) in cases {
+            let preview = build_patch_preview_file(&hunk, &source, new_content, None);
+            let expected_patch = maho_tools::unified_diff::create_unified_patch(
+                old_hdr,
+                new_hdr,
+                &source.content,
+                new_content,
+                4,
+            );
+            let expected_diff = create_patch_diff(&source.content, new_content);
+            assert_eq!(preview.patch.as_deref(), Some(expected_patch.as_str()));
+            assert_eq!(preview.diff, expected_diff.diff);
+            assert_eq!(preview.added, expected_diff.added);
+            assert_eq!(preview.removed, expected_diff.removed);
+        }
+    }
+
+    #[test]
+    #[ignore = "10WH release microbenchmark"]
+    fn bench_10wh_apply_patch_preview_after() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let lines_20k: String = (0..20_000)
+            .map(|i| format!("let value_{i:05} = {i};\n"))
+            .collect();
+        let add_hunk = ParsedPatch::Add {
+            file_path: "big.rs".into(),
+            content: lines_20k.clone(),
+        };
+        let empty = PatchFileSnapshot::default();
+        let iters = 10;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            black_box(build_patch_preview_file(
+                &add_hunk, &empty, &lines_20k, None,
+            ));
+        }
+        let after_add_20k = t0.elapsed() / iters;
+
+        let prefix: String = (0..10_000)
+            .map(|i| format!("let value_{i:05} = {i};\n"))
+            .collect();
+        let middle: String = (0..2_000)
+            .map(|i| format!("let inserted_{i:04} = {i};\n"))
+            .collect();
+        let suffix: String = (10_000..20_000)
+            .map(|i| format!("let value_{i:05} = {i};\n"))
+            .collect();
+        let with_insert = format!("{prefix}{middle}{suffix}");
+        let update_hunk = ParsedPatch::Update {
+            file_path: "big.rs".into(),
+            move_path: None,
+            chunks: vec![],
+        };
+        let existing = PatchFileSnapshot {
+            exists: true,
+            content: lines_20k,
+            ..Default::default()
+        };
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            black_box(build_patch_preview_file(
+                &update_hunk,
+                &existing,
+                &with_insert,
+                None,
+            ));
+        }
+        let after_update_2k_in_20k = t1.elapsed() / iters;
+        println!("=== 10WH maho-apply-patch preview AFTER (--release) ===");
+        println!("preview_add_20k:            after={after_add_20k:?}");
+        println!("preview_insert_2k_in_20k:   after={after_update_2k_in_20k:?}");
     }
 }
