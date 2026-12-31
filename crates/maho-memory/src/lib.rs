@@ -138,10 +138,10 @@ pub use bm25::{
 };
 pub use cursor::{
     CursorError, REFLECTION_SNAPSHOT_MAX_BYTES, REFLECTION_STATE_SCHEMA_VERSION,
-    ReflectionSnapshot, ReflectionTranscriptState, TranscriptEntry, capture_cursor_snapshot,
-    capture_cursor_snapshot_with_max_bytes, count_completed_steps, derive_state,
-    derive_state_with_total, finalize_cursor, initial_reflection_state, journal_byte_offset,
-    parse_state, reflected_through_byte_offset,
+    ReflectionSnapshot, ReflectionTranscriptState, SessionFileStamp, TranscriptEntry,
+    capture_cursor_snapshot, capture_cursor_snapshot_with_max_bytes, count_completed_steps,
+    derive_state, derive_state_with_total, finalize_cursor, initial_reflection_state,
+    journal_byte_offset, parse_state, reflected_through_byte_offset,
 };
 pub use description_preflight::{
     TrimmedDescription, description_length, description_spacing_end, is_oversized,

@@ -6,6 +6,7 @@
 //! no card, so the host falls back to its default rendering.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use maho_ext_api::{EntryRendererOptions, ExtensionApi};
 use maho_ext_host::notice::{NoticeLine, NoticeSpec, NoticeTone, notice_entry_renderer};
@@ -418,16 +419,52 @@ pub fn completion_data(record: &RunRecord) -> Value {
     serde_json::to_value(record).unwrap_or(Value::Null)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static RUN_RECORDS_FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+const AWAY_SUMMARY_SKEW_BUFFER_MS: i64 = 60_000;
+
 /// Every run record of the identity, oldest first.
 pub fn run_records(store: &MemoryStore) -> Vec<RunRecord> {
+    run_records_since(store, None)
+}
+
+/// Run records whose file modification time is at or after `cutoff` (plus any file whose `mtime`
+/// cannot be read), oldest first.
+fn run_records_since(store: &MemoryStore, cutoff: Option<SystemTime>) -> Vec<RunRecord> {
     let mut records: Vec<RunRecord> = std::fs::read_dir(store.paths.reflection.join("completions"))
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|entry| RunRecord::parse(&std::fs::read_to_string(entry.path()).ok()?).ok())
+        .filter(|entry| match cutoff {
+            Some(cutoff) => entry
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .is_none_or(|modified| modified >= cutoff),
+            None => true,
+        })
+        .filter_map(|entry| {
+            #[cfg(test)]
+            RUN_RECORDS_FILE_READS.with(|reads| reads.set(reads.get() + 1));
+            RunRecord::parse(&std::fs::read_to_string(entry.path()).ok()?).ok()
+        })
         .collect();
     records.sort_by(|left, right| left.finished_at.cmp(&right.finished_at));
     records
+}
+
+fn away_cutoff(last_start: &str) -> Option<SystemTime> {
+    let millis = crate::time_format::parse_millis(last_start)?;
+    let buffered = millis.saturating_sub(AWAY_SUMMARY_SKEW_BUFFER_MS);
+    if buffered <= 0 {
+        return Some(UNIX_EPOCH);
+    }
+    u64::try_from(buffered)
+        .ok()
+        .map(|ms| UNIX_EPOCH + Duration::from_millis(ms))
 }
 
 fn completion_record(store: &MemoryStore, run_id: &str) -> Option<RunRecord> {
@@ -576,7 +613,7 @@ pub fn mark_shown(store: &MemoryStore, run_id: &str) {
 pub fn away_summary(store: &MemoryStore, now: &str) -> Option<Value> {
     let (last_start, shown) = read_seen(store);
     let unseen: Vec<RunRecord> = match &last_start {
-        Some(last) => run_records(store)
+        Some(last) => run_records_since(store, away_cutoff(last))
             .into_iter()
             .filter(|record| record.finished_at.as_str() > last.as_str())
             .filter(|record| !shown.contains(&record.run_id))
@@ -584,6 +621,10 @@ pub fn away_summary(store: &MemoryStore, now: &str) -> Option<Value> {
         None => Vec::new(),
     };
     write_seen(store, Some(now), &shown);
+    format_away_summary(&unseen)
+}
+
+fn format_away_summary(unseen: &[RunRecord]) -> Option<Value> {
     if unseen.len() < 2 {
         return None;
     }
@@ -592,7 +633,7 @@ pub fn away_summary(store: &MemoryStore, now: &str) -> Option<Value> {
         .filter(|record| record.outcome.is_failure())
         .count();
     let mut tally: BTreeMap<String, usize> = BTreeMap::new();
-    for record in &unseen {
+    for record in unseen {
         *tally.entry(record.outcome.to_string()).or_default() += 1;
     }
     let dominant = tally
@@ -606,6 +647,21 @@ pub fn away_summary(store: &MemoryStore, now: &str) -> Option<Value> {
         "newestISO": unseen.last().map(|record| record.finished_at.clone()),
         "dominantFingerprint": dominant,
     }))
+}
+
+#[cfg(test)]
+fn away_summary_full_scan(store: &MemoryStore, now: &str) -> Option<Value> {
+    let (last_start, shown) = read_seen(store);
+    let unseen: Vec<RunRecord> = match &last_start {
+        Some(last) => run_records(store)
+            .into_iter()
+            .filter(|record| record.finished_at.as_str() > last.as_str())
+            .filter(|record| !shown.contains(&record.run_id))
+            .collect(),
+        None => Vec::new(),
+    };
+    write_seen(store, Some(now), &shown);
+    format_away_summary(&unseen)
 }
 
 #[cfg(test)]
@@ -872,6 +928,124 @@ mod tests {
         assert!(
             away_summary(&store, "2026-12-01T14:00:00.000Z").is_none(),
             "the same runs are not summarised twice"
+        );
+    }
+
+    fn set_mtime(path: &std::path::Path, secs: u64) {
+        let when = UNIX_EPOCH + Duration::from_secs(secs);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open")
+            .set_modified(when)
+            .expect("set_modified");
+    }
+
+    #[test]
+    fn away_summary_skips_old_completions_and_handles_skew_sync_and_bad_timestamp() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        // Establish lastStart = 2026-12-01T10:00:00.000Z (epoch 1796119200).
+        assert!(away_summary(&store, "2026-12-01T10:00:00.000Z").is_none());
+
+        let completions = store.paths.reflection.join("completions");
+        for i in 0..40 {
+            let rec = record(
+                &format!("old-{i:04}"),
+                ReflectionOutcome::Merged,
+                0,
+                "2025-01-01T00:00:00.000Z",
+            );
+            write_record(&store, &rec);
+            set_mtime(
+                &completions.join(format!("{}.json", rec.run_id)),
+                1_735_689_600 + i,
+            );
+        }
+
+        // Skew case: mtime is 30s before lastStart (inside 60s buffer), finished_at > lastStart.
+        let skew_rec = record(
+            "skew-new",
+            ReflectionOutcome::Merged,
+            0,
+            "2026-12-01T10:00:05.000Z",
+        );
+        write_record(&store, &skew_rec);
+        set_mtime(&completions.join("skew-new.json"), 1_796_119_170);
+
+        // Normal new completion.
+        let fresh_rec = record(
+            "fresh-new",
+            ReflectionOutcome::Failed,
+            1,
+            "2026-12-01T10:05:00.000Z",
+        );
+        write_record(&store, &fresh_rec);
+        set_mtime(&completions.join("fresh-new.json"), 1_796_119_500);
+
+        // Sync-copied old completion: mtime is newer than lastStart, finished_at is old -> filtered out.
+        let sync_old = record(
+            "sync-old",
+            ReflectionOutcome::Merged,
+            0,
+            "2025-06-01T00:00:00.000Z",
+        );
+        write_record(&store, &sync_old);
+        set_mtime(&completions.join("sync-old.json"), 1_796_119_600);
+
+        RUN_RECORDS_FILE_READS.with(|c| c.set(0));
+        let summary = away_summary(&store, "2026-12-01T11:00:00.000Z").expect("summary");
+        let reads = RUN_RECORDS_FILE_READS.with(|c| c.get());
+        assert_eq!(summary["count"], 2);
+        assert_eq!(summary["failedCount"], 1);
+        assert_eq!(
+            reads, 3,
+            "only completions within/after cutoff should be read, not the 40 old files"
+        );
+
+        // Unparseable lastStart falls back to reading all completions instead of skipping.
+        write_seen(&store, Some("not-a-timestamp"), &[]);
+        RUN_RECORDS_FILE_READS.with(|c| c.set(0));
+        let _ = away_summary(&store, "2026-12-01T12:00:00.000Z");
+        assert_eq!(RUN_RECORDS_FILE_READS.with(|c| c.get()), 43);
+    }
+
+    #[test]
+    fn benchmark_away_summary_before_and_after() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let completions = store.paths.reflection.join("completions");
+        for i in 0..300 {
+            let rec = record(
+                &format!("hist-{i:04}"),
+                ReflectionOutcome::Merged,
+                0,
+                "2025-01-01T00:00:00.000Z",
+            );
+            write_record(&store, &rec);
+            set_mtime(
+                &completions.join(format!("{}.json", rec.run_id)),
+                1_735_689_600 + i,
+            );
+        }
+
+        write_seen(&store, Some("2026-12-01T10:00:00.000Z"), &[]);
+        let t0 = std::time::Instant::now();
+        let before = away_summary_full_scan(&store, "2026-12-01T11:00:00.000Z");
+        let before_elapsed = t0.elapsed();
+
+        write_seen(&store, Some("2026-12-01T10:00:00.000Z"), &[]);
+        RUN_RECORDS_FILE_READS.with(|c| c.set(0));
+        let t1 = std::time::Instant::now();
+        let after = away_summary(&store, "2026-12-01T11:00:00.000Z");
+        let after_elapsed = t1.elapsed();
+        let reads = RUN_RECORDS_FILE_READS.with(|c| c.get());
+
+        assert_eq!(before, after);
+        assert_eq!(reads, 0);
+        assert!(
+            after_elapsed < before_elapsed,
+            "mtime-filtered away_summary ({after_elapsed:?}) should beat full scan ({before_elapsed:?})"
         );
     }
 }

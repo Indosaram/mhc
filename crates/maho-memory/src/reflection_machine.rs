@@ -654,6 +654,7 @@ mod tests {
             pending_compaction: None,
             consecutive_failures: None,
             next_eligible_at: None,
+            session_file_stamp: None,
         }
     }
 

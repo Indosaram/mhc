@@ -207,10 +207,12 @@ impl SaveReminder {
             return None;
         }
         let every = config.number("/nudge/every_user_turns", 10).max(1);
-        let scan = self.with(session, Some(entries), |counter| !counter.save_scanned);
+        let scan = self.with(session, Some(entries), |counter| {
+            !counter.save_scanned && counter.turns >= every
+        });
         let scanned = scan.then(|| last_save_turn(store, session)).flatten();
         self.with(session, Some(entries), |counter| {
-            if !counter.save_scanned {
+            if scan && !counter.save_scanned {
                 counter.save_scanned = true;
                 counter.last_save = scanned;
             }
