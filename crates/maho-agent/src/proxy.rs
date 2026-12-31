@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::assistant_terminal_state::now_ms;
-use crate::proxy_event_reducer::process_proxy_event;
+use crate::proxy_event_reducer::{
+    PartialToolJson, flush_partial_tool_arguments, process_proxy_event,
+};
 
 /// Proxy event types - server sends these with partial field stripped to reduce bandwidth.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -232,7 +234,7 @@ async fn run_proxy_stream(
         timing: None,
         timestamp: now_ms(),
     };
-    let mut partial_json: BTreeMap<usize, String> = BTreeMap::new();
+    let mut partial_json: BTreeMap<usize, PartialToolJson> = BTreeMap::new();
     let mut saw_terminal_event = false;
 
     match read_proxy_body(
@@ -248,6 +250,7 @@ async fn run_proxy_stream(
     {
         Ok(()) => {
             if !saw_terminal_event {
+                flush_partial_tool_arguments(&mut partial, &mut partial_json);
                 // A clean EOF without a done/error event means the server dropped the
                 // response mid-stream. Surface it as an error instead of leaving
                 // consumers waiting on a result that never arrives.
@@ -262,6 +265,7 @@ async fn run_proxy_stream(
             }
         }
         Err(error) => {
+            flush_partial_tool_arguments(&mut partial, &mut partial_json);
             let aborted = options.signal.as_ref().is_some_and(AbortSignal::aborted);
             partial.stop_reason = if aborted {
                 StopReason::Aborted
@@ -290,7 +294,7 @@ struct ProxyError {
 async fn read_proxy_body(
     stream: &AssistantMessageEventStream,
     partial: &mut AssistantMessage,
-    partial_json: &mut BTreeMap<usize, String>,
+    partial_json: &mut BTreeMap<usize, PartialToolJson>,
     saw_terminal_event: &mut bool,
     model: &Model,
     context: &Context,
@@ -435,7 +439,7 @@ async fn read_proxy_body(
 fn process_line(
     line: &str,
     partial: &mut AssistantMessage,
-    partial_json: &mut BTreeMap<usize, String>,
+    partial_json: &mut BTreeMap<usize, PartialToolJson>,
 ) -> Result<Option<AssistantMessageEvent>, ProxyError> {
     let Some(data) = line.strip_prefix("data: ") else {
         return Ok(None);
