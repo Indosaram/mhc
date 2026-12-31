@@ -1287,6 +1287,30 @@ impl ProcessTerminal {
         self.was_raw = was_raw;
     }
 
+    /// Previous unconditional drain implementation, kept for before/after benchmarking in tests.
+    #[cfg(test)]
+    pub(crate) fn drain_input_unconditional_for_test(&mut self, max_ms: u64, idle_ms: u64) {
+        self.disable_keyboard_protocols();
+        let previous_handler = self.input_handler.take();
+        let mut last_data_time = self.now();
+        let end_time = self.now() + max_ms;
+        loop {
+            let now = self.now();
+            if end_time <= now || now.saturating_sub(last_data_time) >= idle_ms {
+                break;
+            }
+            match self.io.read_input(idle_ms.min(end_time - now)) {
+                Ok(Some(bytes)) => {
+                    last_data_time = self.now();
+                    self.feed(bytes.as_slice());
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+        self.input_handler = previous_handler;
+    }
+
     /// Feeds stdin data (the \`process.stdin\` "data" event).
     pub fn feed<'a>(&mut self, data: impl Into<StdinInput<'a>>) {
         if !self.stdin_data_listening {
@@ -1767,23 +1791,36 @@ impl Terminal for ProcessTerminal {
     }
 
     fn drain_input(&mut self, max_ms: u64, idle_ms: u64) {
+        let had_enhanced_keys = self.kitty_protocol_active || self.modify_other_keys_active;
         self.disable_keyboard_protocols();
         let previous_handler = self.input_handler.take();
-        let mut last_data_time = self.now();
         let end_time = self.now() + max_ms;
-        loop {
-            let now = self.now();
-            if end_time <= now || now.saturating_sub(last_data_time) >= idle_ms {
-                break;
-            }
-            match self.io.read_input(idle_ms.min(end_time - now)) {
-                Ok(Some(bytes)) => {
-                    last_data_time = self.now();
-                    self.feed(bytes.as_slice());
+        if had_enhanced_keys {
+            let mut last_data_time = self.now();
+            loop {
+                let now = self.now();
+                if end_time <= now || now.saturating_sub(last_data_time) >= idle_ms {
+                    break;
                 }
-                Ok(None) => {}
-                // A detached terminal has nothing left to drain.
-                Err(_) => break,
+                match self.io.read_input(idle_ms.min(end_time - now)) {
+                    Ok(Some(bytes)) => {
+                        last_data_time = self.now();
+                        self.feed(bytes.as_slice());
+                    }
+                    Ok(None) => {}
+                    // A detached terminal has nothing left to drain.
+                    Err(_) => break,
+                }
+            }
+        } else {
+            // Without an active enhanced keyboard protocol, the terminal cannot emit late
+            // key-release escape sequences after disable; drain any already-buffered bytes
+            // non-blockingly so pending input does not leak to the parent shell.
+            while self.now() < end_time {
+                match self.io.read_input(0) {
+                    Ok(Some(bytes)) => self.feed(bytes.as_slice()),
+                    Ok(None) | Err(_) => break,
+                }
             }
         }
         self.input_handler = previous_handler;
