@@ -35,11 +35,11 @@ pub const LOW_SIGNAL_PROMPTS: [&str; 13] = [
 
 pub const MAX_TITLE_RETRIES: u32 = 1;
 pub const MAX_TITLE_RETRY_DELAY_MS: u64 = 2_000;
-/// Budget for a reasoning-free title request.
-pub const TITLE_MAX_TOKENS: u64 = 64;
-/// A model that cannot turn reasoning off spends part of the budget thinking, so the title request
-/// needs room for both. Too small a budget truncated the reply mid-`<title>` and lost the title.
-pub const REASONING_TITLE_MAX_TOKENS: u64 = 1024;
+/// Ceiling for one title reply, thinking included.
+// DIVERGENCE(senpi session-title-generator.ts): upstream allows 64 tokens unless the request asks for
+// reasoning. A model whose catalog entry says reasoning can be off may still think when no level is
+// sent (Claude behind an OpenAI-compatible proxy does), and 64 tokens ran out before the `<title>`.
+pub const TITLE_MAX_TOKENS: u64 = 1024;
 
 /// Narrow the user's retry budget to what a cosmetic background title may spend, keeping the
 /// ceiling tied to the narrowed base delay so a title never waits longer than it needs to.
@@ -119,11 +119,7 @@ pub fn build_title_options(
             CacheRetention::Short
         },
     );
-    title_options.stream.max_tokens = Some(if reasoning.is_none() {
-        TITLE_MAX_TOKENS
-    } else {
-        REASONING_TITLE_MAX_TOKENS
-    });
+    title_options.stream.max_tokens = Some(TITLE_MAX_TOKENS);
     if let Some(level) = reasoning {
         title_options.reasoning = Some(level);
     }
@@ -539,7 +535,9 @@ mod tests {
             title_options.stream.session_id.as_deref(),
             Some("session-1")
         );
-        assert_eq!(title_options.stream.max_tokens, Some(TITLE_MAX_TOKENS));
+        // No level is sent for a model that lists `off`, yet it may still think: it needs the room.
+        assert_eq!(initial_title_reasoning(&model), None);
+        assert_eq!(title_options.stream.max_tokens, Some(1024));
         assert_eq!(title_options.reasoning, None);
         assert_eq!(title_options.stream.request.api_key.as_deref(), Some("key"));
         assert_eq!(
@@ -547,12 +545,8 @@ mod tests {
             Some(CacheRetention::Short)
         );
 
-        // A model that cannot turn reasoning off needs room for thinking and the title both.
         let reasoning_options = build_title_options(&options, Some(ThinkingLevel::Low));
-        assert_eq!(
-            reasoning_options.stream.max_tokens,
-            Some(REASONING_TITLE_MAX_TOKENS)
-        );
+        assert_eq!(reasoning_options.stream.max_tokens, Some(1024));
         assert_eq!(reasoning_options.reasoning, Some(ThinkingLevel::Low));
     }
 
