@@ -96,10 +96,14 @@ fn is_rgi_emoji(segment: &str) -> bool {
 const ZERO_WIDTH: u16 = DI | CC | MARK | CS;
 const NON_PRINTING: u16 = DI | CC | CF | MARK | CS;
 
-fn is_terminal_spacing_mark(c: char) -> bool {
+fn is_terminal_spacing_mark_with_flags(c: char, f: u16) -> bool {
     let cp = u32::from(c);
-    (has(c, MC) && !matches!(cp, 0x1734 | 0x302e | 0x302f))
+    (f & MC != 0 && !matches!(cp, 0x1734 | 0x302e | 0x302f))
         || matches!(cp, 0x065f | 0x0f7f | 0x102b | 0x102c | 0x1031 | 0x1033..=0x1035 | 0x1038 | 0x103a..=0x103e)
+}
+
+fn is_terminal_spacing_mark(c: char) -> bool {
+    is_terminal_spacing_mark_with_flags(c, flags(c))
 }
 
 const WIDTH_CACHE_GENERATION_SIZE: usize = 2048;
@@ -193,14 +197,43 @@ pub(crate) fn grapheme_width(segment: &str) -> usize {
     if segment == "\t" {
         return 3;
     }
-    // PERF-DIVERGENCE(senpi utils.ts): upstream runs the full width pipeline per grapheme; we return 1 immediately for a single printable ASCII byte, which the pipeline always resolves to width 1.
+    // PERF-DIVERGENCE(senpi utils.ts): upstream runs the full width pipeline per grapheme; we return 1 immediately for a single printable ASCII byte, and resolve single-scalar non-ASCII graphemes with one CODEPOINT_FLAGS lookup instead of four. Widths match senpi for every scalar value.
     if matches!(segment.as_bytes(), [0x20..=0x7e]) {
         return 1;
     }
-    if !segment.is_empty() && segment.chars().all(is_terminal_spacing_mark) {
+    let mut chars = segment.chars();
+    let Some(first) = chars.next() else {
+        return 0;
+    };
+    if chars.next().is_none() {
+        let f = flags(first);
+        if is_terminal_spacing_mark_with_flags(first, f) {
+            return 1;
+        }
+        if f & ZERO_WIDTH != 0 {
+            return 0;
+        }
+        let cp = u32::from(first);
+        if ((0x1f000..=0x1fbff).contains(&cp)
+            || (0x2300..=0x23ff).contains(&cp)
+            || (0x2600..=0x27bf).contains(&cp)
+            || (0x2b50..=0x2b55).contains(&cp))
+            && is_rgi_emoji(segment)
+        {
+            return 2;
+        }
+        if f & NON_PRINTING != 0 {
+            return 0;
+        }
+        if ('\u{1f1e6}'..='\u{1f1ff}').contains(&first) {
+            return 2;
+        }
+        return if f & WIDE != 0 { 2 } else { 1 };
+    }
+    if segment.chars().all(is_terminal_spacing_mark) {
         return segment.chars().count();
     }
-    if !segment.is_empty() && segment.chars().all(|c| has(c, ZERO_WIDTH)) {
+    if segment.chars().all(|c| has(c, ZERO_WIDTH)) {
         return 0;
     }
     if could_be_emoji(segment) && is_rgi_emoji(segment) {
@@ -238,32 +271,111 @@ pub(crate) fn grapheme_width(segment: &str) -> usize {
     width
 }
 
-/// Visible width of a string in terminal columns (tabs are 3, escape sequences are 0).
-pub fn visible_width(s: &str) -> usize {
-    if s.is_empty() {
-        return 0;
-    }
-    if is_printable_ascii(s) {
-        return s.len();
-    }
-    let cached = WIDTH_CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if let Some(&w) = c.current.get(s) {
-            c.hits += 1;
-            return Some(w);
+/// Zero-allocation single-pass width for ASCII-only strings (including ANSI/OSC/DCS/APC
+/// sequences, tabs, and control characters).
+#[inline]
+fn visible_width_ascii(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut width = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b.wrapping_sub(0x20) < 0x5f {
+            let mut j = i + 1;
+            while j < len && bytes[j].wrapping_sub(0x20) < 0x5f {
+                j += 1;
+            }
+            width += j - i;
+            i = j;
+        } else if b == 0x1b {
+            if let Some(code_len) = extract_ansi_code_len(bytes, i) {
+                i += code_len;
+            } else {
+                i += 1;
+            }
+        } else if b == b'\t' {
+            width += 3;
+            i += 1;
+        } else {
+            i += 1;
         }
-        if let Some(&w) = c.previous.get(s) {
-            c.hits += 1;
-            c.set(s, w);
-            return Some(w);
-        }
-        c.misses += 1;
-        None
-    });
-    if let Some(w) = cached {
-        return w;
     }
+    width
+}
 
+/// Returns true when a codepoint is guaranteed by UAX #29 (GB999) to neither join with a
+/// preceding nor a following safe codepoint across a stripped escape sequence.
+#[inline]
+fn is_safe_grapheme_boundary_char(c: char) -> bool {
+    matches!(
+        c,
+        '\x20'..='\x7e'
+            | '\t'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{3041}'..='\u{3096}'
+            | '\u{30a1}'..='\u{30fa}'
+            | '\u{ac00}'..='\u{d7a3}'
+    )
+}
+
+/// Width of an ASCII-only slice with no ANSI escape sequences.
+#[inline]
+fn ascii_plain_width(bytes: &[u8]) -> usize {
+    let mut width = 0usize;
+    for &b in bytes {
+        if (0x20..=0x7e).contains(&b) {
+            width += 1;
+        } else if b == b'\t' {
+            width += 3;
+        }
+    }
+    width
+}
+
+/// Width of a plain-text run (no ANSI escape sequences) containing at least one non-ASCII byte.
+fn plain_unicode_run_width(run: &str) -> usize {
+    let bytes = run.as_bytes();
+    let Some(first_non_ascii) = bytes.iter().position(|&b| b >= 0x80) else {
+        return ascii_plain_width(bytes);
+    };
+    let last_non_ascii = bytes
+        .iter()
+        .rposition(|&b| b >= 0x80)
+        .unwrap_or(first_non_ascii);
+
+    // Keep 1 preceding printable ASCII byte (e.g. keycap base `1` before U+FE0F U+20E3, or `e`
+    // before U+0301) and 1 following ASCII byte (e.g. after a UAX #29 Prepend char) inside the
+    // grapheme-segmented slice so grapheme boundaries match the full string exactly.
+    let prefix_end = if first_non_ascii > 0 && (0x20..=0x7e).contains(&bytes[first_non_ascii - 1]) {
+        first_non_ascii - 1
+    } else {
+        first_non_ascii
+    };
+    let mid_end = (last_non_ascii + 2).min(bytes.len());
+
+    let mut width = ascii_plain_width(&bytes[..prefix_end]);
+    let mid = &run[prefix_end..mid_end];
+    if mid.contains('\t') {
+        for (idx, part) in mid.split('\t').enumerate() {
+            if idx > 0 {
+                width += 3;
+            }
+            if !part.is_empty() {
+                width += graphemes(part).map(grapheme_width).sum::<usize>();
+            }
+        }
+    } else {
+        width += graphemes(mid).map(grapheme_width).sum::<usize>();
+    }
+    width += ascii_plain_width(&bytes[mid_end..]);
+    width
+}
+
+/// Reference width pipeline (`replace('\t', "   ")` + `strip_terminal_sequences` + `graphemes`),
+/// used as fallback only when a stripped ANSI sequence could merge adjacent grapheme clusters
+/// (e.g. combining marks, ZWJ, or regional indicators split by an SGR escape).
+pub(crate) fn visible_width_reference(s: &str) -> usize {
     let mut clean = if s.contains('\t') {
         s.replace('\t', "   ")
     } else {
@@ -272,9 +384,101 @@ pub fn visible_width(s: &str) -> usize {
     if clean.contains('\x1b') {
         clean = strip_terminal_sequences(&clean);
     }
-    let width = graphemes(&clean).map(grapheme_width).sum();
-    WIDTH_CACHE.with(|c| c.borrow_mut().set(s, width));
+    graphemes(&clean).map(grapheme_width).sum()
+}
+
+/// Zero-allocation single-pass width for strings containing non-ASCII bytes, falling back to
+/// `visible_width_reference` only when an ANSI sequence separates potentially-joining characters.
+fn visible_width_unicode_direct(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut width = 0usize;
+    let mut prev_last_char: Option<char> = None;
+    let mut saw_ansi_since_visible = false;
+
+    while i < bytes.len() {
+        if let Some(code_len) = extract_ansi_code_len(bytes, i) {
+            if prev_last_char.is_some() {
+                saw_ansi_since_visible = true;
+            }
+            i += code_len;
+            continue;
+        }
+        let end = text_run_end(s, i);
+        let run = &s[i..end];
+        if saw_ansi_since_visible {
+            let first_char = run.chars().next();
+            if !prev_last_char.is_some_and(is_safe_grapheme_boundary_char)
+                || !first_char.is_some_and(is_safe_grapheme_boundary_char)
+            {
+                return visible_width_reference(s);
+            }
+            saw_ansi_since_visible = false;
+        }
+        if run.is_ascii() {
+            width += ascii_plain_width(run.as_bytes());
+        } else {
+            width += plain_unicode_run_width(run);
+        }
+        prev_last_char = run.chars().next_back();
+        i = end;
+    }
     width
+}
+
+/// Direct uncached single-pass visible width calculation.
+#[cfg(test)]
+pub(crate) fn visible_width_direct(s: &str) -> usize {
+    if s.is_empty() {
+        return 0;
+    }
+    if s.is_ascii() {
+        return visible_width_ascii(s);
+    }
+    visible_width_unicode_direct(s)
+}
+
+/// Minimum byte length at which an ASCII+ANSI string benefits from `WIDTH_CACHE` lookup
+/// over a direct zero-allocation byte scan.
+const ANSI_ASCII_CACHE_MIN_LEN: usize = 64;
+
+/// Visible width of a string in terminal columns (tabs are 3, escape sequences are 0).
+pub fn visible_width(s: &str) -> usize {
+    if s.is_empty() {
+        return 0;
+    }
+    // Check pure printable ASCII first in one vectorized pass (matches upstream fast path).
+    if is_printable_ascii(s) {
+        return s.len();
+    }
+    // PERF-DIVERGENCE(senpi utils.ts): upstream routes every non-printable-ASCII string through
+    // the width cache and strips ANSI/tabs into owned Strings on every miss; we bypass the cache
+    // for short ASCII+ANSI strings where a direct zero-alloc byte scan beats a hash lookup, and
+    // keep the cache for longer repeated ANSI lines and non-ASCII strings while computing misses
+    // directly in a single pass without stripping allocations.
+    if s.len() < ANSI_ASCII_CACHE_MIN_LEN && s.is_ascii() {
+        return visible_width_ascii(s);
+    }
+    WIDTH_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(&w) = c.current.get(s) {
+            c.hits += 1;
+            return w;
+        }
+        if let Some(&w) = c.previous.get(s) {
+            c.hits += 1;
+            c.set(s, w);
+            return w;
+        }
+        c.misses += 1;
+        let width = if s.is_ascii() {
+            visible_width_ascii(s)
+        } else {
+            visible_width_unicode_direct(s)
+        };
+        c.set(s, width);
+        width
+    })
 }
 
 /// Remove ANSI, OSC, DCS and APC control sequences while preserving visible text.
@@ -282,16 +486,16 @@ pub fn strip_terminal_sequences(s: &str) -> String {
     if !s.contains('\x1b') {
         return s.to_string();
     }
+    let bytes = s.as_bytes();
     let mut result = String::with_capacity(s.len());
     let mut i = 0;
-    while i < s.len() {
-        if let Some(code) = extract_ansi_code(s, i) {
-            i += code.len();
-            continue;
+    while i < bytes.len() {
+        let run_end = text_run_end(s, i);
+        result.push_str(&s[i..run_end]);
+        i = run_end;
+        if let Some(len) = extract_ansi_code_len(bytes, i) {
+            i += len;
         }
-        let ch = next_char_len(s, i);
-        result.push_str(&s[i..i + ch]);
-        i += ch;
     }
     result
 }
@@ -302,11 +506,17 @@ fn next_char_len(s: &str, i: usize) -> usize {
 
 /// End of the plain-text run starting at `i` (next escape sequence or end of string).
 fn text_run_end(s: &str, i: usize) -> usize {
-    let mut end = i;
-    while end < s.len() && extract_ansi_code(s, end).is_none() {
-        end += next_char_len(s, end);
+    // PERF-DIVERGENCE(senpi utils.ts): upstream scans character-by-character; we jump directly between ESC bytes (0x1b cannot appear inside multi-byte UTF-8).
+    let bytes = s.as_bytes();
+    let mut pos = i;
+    while let Some(rel) = bytes[pos..].iter().position(|&b| b == 0x1b) {
+        let esc = pos + rel;
+        if extract_ansi_code_len(bytes, esc).is_some() {
+            return esc;
+        }
+        pos = esc + 1;
     }
-    end
+    bytes.len()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -422,29 +632,25 @@ pub fn coalesce_adjacent_sgr(line: &str) -> String {
         .into_owned()
 }
 
-/// Extract the escape sequence starting at byte `pos` (CSI ending in m/G/K/H/J, OSC, DCS, APC).
-pub fn extract_ansi_code(s: &str, pos: usize) -> Option<&str> {
-    let bytes = s.as_bytes();
+/// Byte length of the escape sequence starting at byte `pos` (CSI ending in m/G/K/H/J, OSC, DCS, APC).
+#[inline]
+fn extract_ansi_code_len(bytes: &[u8], pos: usize) -> Option<usize> {
     if pos >= bytes.len() || bytes[pos] != 0x1b {
         return None;
     }
-    let next = bytes.get(pos + 1).copied();
-    match next {
-        Some(b'[') => {
-            let mut j = pos + 2;
-            while j < bytes.len() && !matches!(bytes[j], b'm' | b'G' | b'K' | b'H' | b'J') {
-                j += 1;
-            }
-            (j < bytes.len()).then(|| &s[pos..=j])
-        }
-        Some(b']') => {
+    match bytes.get(pos + 1).copied() {
+        Some(b'[') => bytes[pos + 2..]
+            .iter()
+            .position(|&b| matches!(b, b'm' | b'G' | b'K' | b'H' | b'J'))
+            .map(|rel| rel + 3),
+        Some(b']' | b'_') => {
             let mut j = pos + 2;
             while j < bytes.len() {
                 if bytes[j] == 0x07 {
-                    return Some(&s[pos..=j]);
+                    return Some(j + 1 - pos);
                 }
                 if bytes[j] == 0x1b && bytes.get(j + 1) == Some(&b'\\') {
-                    return Some(&s[pos..j + 2]);
+                    return Some(j + 2 - pos);
                 }
                 j += 1;
             }
@@ -456,7 +662,7 @@ pub fn extract_ansi_code(s: &str, pos: usize) -> Option<&str> {
             while j < bytes.len() {
                 if bytes[j] == 0x1b {
                     if bytes.get(j + 1) == Some(&b'\\') {
-                        return Some(&s[pos..j + 2]);
+                        return Some(j + 2 - pos);
                     }
                     if bytes.get(j + 1) == Some(&0x1b) {
                         j += 2;
@@ -467,21 +673,13 @@ pub fn extract_ansi_code(s: &str, pos: usize) -> Option<&str> {
             }
             None
         }
-        Some(b'_') => {
-            let mut j = pos + 2;
-            while j < bytes.len() {
-                if bytes[j] == 0x07 {
-                    return Some(&s[pos..=j]);
-                }
-                if bytes[j] == 0x1b && bytes.get(j + 1) == Some(&b'\\') {
-                    return Some(&s[pos..j + 2]);
-                }
-                j += 1;
-            }
-            None
-        }
         _ => None,
     }
+}
+
+/// Extract the escape sequence starting at byte `pos` (CSI ending in m/G/K/H/J, OSC, DCS, APC).
+pub fn extract_ansi_code(s: &str, pos: usize) -> Option<&str> {
+    extract_ansi_code_len(s.as_bytes(), pos).map(|len| &s[pos..pos + len])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -544,16 +742,18 @@ fn get_active_osc8_close(prefix: &str) -> String {
     if !prefix.contains("\x1b]8;") {
         return String::new();
     }
+    let bytes = prefix.as_bytes();
     let mut active: Option<ActiveHyperlink> = None;
-    let mut i = 0;
-    while i < prefix.len() {
-        if let Some(code) = extract_ansi_code(prefix, i) {
-            if let Some(h) = parse_osc8_hyperlink(code) {
+    let mut pos = 0;
+    while let Some(rel) = bytes[pos..].iter().position(|&b| b == 0x1b) {
+        let esc = pos + rel;
+        if let Some(len) = extract_ansi_code_len(bytes, esc) {
+            if let Some(h) = parse_osc8_hyperlink(&prefix[esc..esc + len]) {
                 active = h;
             }
-            i += code.len();
+            pos = esc + len;
         } else {
-            i += next_char_len(prefix, i);
+            pos = esc + 1;
         }
     }
     active
@@ -617,28 +817,31 @@ impl AnsiCodeTracker {
             self.reset();
             return;
         }
-        let parts: Vec<&str> = params.split(';').collect();
-        let mut i = 0;
-        while i < parts.len() {
-            let code = parse_code(parts[i]);
+        let mut parts = params.split(';');
+        while let Some(part) = parts.next() {
+            let code = parse_code(part);
             if matches!(code, Some(38 | 48)) {
-                if parts.get(i + 1) == Some(&"5") && i + 2 < parts.len() {
-                    let color = format!("{};{};{}", parts[i], parts[i + 1], parts[i + 2]);
-                    self.set_color(code == Some(38), color);
-                    i += 3;
-                    continue;
-                } else if parts.get(i + 1) == Some(&"2") && i + 4 < parts.len() {
-                    let color = format!(
-                        "{};{};{};{};{}",
-                        parts[i],
-                        parts[i + 1],
-                        parts[i + 2],
-                        parts[i + 3],
-                        parts[i + 4]
-                    );
-                    self.set_color(code == Some(38), color);
-                    i += 5;
-                    continue;
+                let mut lookahead = parts.clone();
+                match lookahead.next() {
+                    Some("5") => {
+                        if let Some(p2) = lookahead.next() {
+                            let color = format!("{part};5;{p2}");
+                            self.set_color(code == Some(38), color);
+                            parts = lookahead;
+                            continue;
+                        }
+                    }
+                    Some("2") => {
+                        if let (Some(r), Some(g), Some(b)) =
+                            (lookahead.next(), lookahead.next(), lookahead.next())
+                        {
+                            let color = format!("{part};2;{r};{g};{b}");
+                            self.set_color(code == Some(38), color);
+                            parts = lookahead;
+                            continue;
+                        }
+                    }
+                    _ => {}
                 }
             }
             match code {
@@ -672,7 +875,6 @@ impl AnsiCodeTracker {
                 }
                 _ => {}
             }
-            i += 1;
         }
     }
 
@@ -762,13 +964,15 @@ impl AnsiCodeTracker {
 }
 
 fn update_tracker_from_text(text: &str, tracker: &mut AnsiCodeTracker) {
-    let mut i = 0;
-    while i < text.len() {
-        if let Some(code) = extract_ansi_code(text, i) {
-            tracker.process(code);
-            i += code.len();
+    let bytes = text.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = bytes[pos..].iter().position(|&b| b == 0x1b) {
+        let esc = pos + rel;
+        if let Some(len) = extract_ansi_code_len(bytes, esc) {
+            tracker.process(&text[esc..esc + len]);
+            pos = esc + len;
         } else {
-            i += next_char_len(text, i);
+            pos = esc + 1;
         }
     }
 }
@@ -802,7 +1006,42 @@ fn split_into_tokens_with_ansi(text: &str) -> Vec<String> {
             continue;
         }
         let end = text_run_end(text, i);
-        for segment in graphemes(&text[i..end]) {
+        let run = &text[i..end];
+        // PERF-DIVERGENCE(senpi utils.ts): upstream runs grapheme segmentation and CJK checks on every byte; ASCII runs cannot contain CJK or multi-byte graphemes across spaces, so we slice contiguous space/non-space runs directly.
+        if run.is_ascii() {
+            let bytes = run.as_bytes();
+            let mut j = 0;
+            while j < bytes.len() {
+                let is_space = bytes[j] == b' ';
+                let start = j;
+                j += 1;
+                if is_space {
+                    while j < bytes.len() && bytes[j] == b' ' {
+                        j += 1;
+                    }
+                } else {
+                    while j < bytes.len() && bytes[j] != b' ' {
+                        j += 1;
+                    }
+                }
+                let kind = if is_space {
+                    TokenKind::Space
+                } else {
+                    TokenKind::Word
+                };
+                if !current.is_empty() && current_kind != Some(kind) {
+                    tokens.push(std::mem::take(&mut current));
+                }
+                if !pending_ansi.is_empty() {
+                    current.push_str(&std::mem::take(&mut pending_ansi));
+                }
+                current_kind = Some(kind);
+                current.push_str(&run[start..j]);
+            }
+            i = end;
+            continue;
+        }
+        for segment in graphemes(run) {
             let is_space = segment == " ";
             if !is_space && is_cjk_break(segment) {
                 if !current.is_empty() {
@@ -844,24 +1083,58 @@ fn split_into_tokens_with_ansi(text: &str) -> Vec<String> {
     tokens
 }
 
-static LINE_BREAK_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\r\n|\r|\n").expect("valid regex"));
+struct LineBreakSplit<'a> {
+    rest: Option<&'a str>,
+}
+
+impl<'a> LineBreakSplit<'a> {
+    fn new(s: &'a str) -> Self {
+        Self { rest: Some(s) }
+    }
+}
+
+impl<'a> Iterator for LineBreakSplit<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let s = self.rest?;
+        let bytes = s.as_bytes();
+        if let Some(pos) = bytes.iter().position(|&b| b == b'\n' || b == b'\r') {
+            let line = &s[..pos];
+            let next_start = if bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
+                pos + 2
+            } else {
+                pos + 1
+            };
+            self.rest = Some(&s[next_start..]);
+            Some(line)
+        } else {
+            self.rest = None;
+            Some(s)
+        }
+    }
+}
 
 /// Word-wrap text preserving ANSI codes across line breaks. Lines are not padded.
 pub fn wrap_text_with_ansi(text: &str, width: usize) -> Vec<String> {
     if text.is_empty() {
         return vec![String::new()];
     }
+    // PERF-DIVERGENCE(senpi utils.ts): upstream splits with a regex and allocates a temporary `prefix + input_line` String and per-line Vec on every line; we split CRLF/CR/LF directly on bytes, borrow `input_line` when no prefix is active, and append wrapped lines directly into `result`.
+    let has_ansi = text.contains('\x1b');
     let mut result: Vec<String> = Vec::new();
     let mut tracker = AnsiCodeTracker::default();
-    for input_line in LINE_BREAK_REGEX.split(text) {
-        let prefix = if result.is_empty() {
-            String::new()
+    for input_line in LineBreakSplit::new(text) {
+        if result.is_empty() || !has_ansi || !tracker.has_active_codes() {
+            wrap_single_line_into(input_line, width, &mut result);
         } else {
-            tracker.get_active_codes()
-        };
-        result.extend(wrap_single_line(&(prefix + input_line), width));
-        update_tracker_from_text(input_line, &mut tracker);
+            let mut prefixed = tracker.get_active_codes();
+            prefixed.push_str(input_line);
+            wrap_single_line_into(&prefixed, width, &mut result);
+        }
+        if has_ansi {
+            update_tracker_from_text(input_line, &mut tracker);
+        }
     }
     if result.is_empty() {
         vec![String::new()]
@@ -870,15 +1143,17 @@ pub fn wrap_text_with_ansi(text: &str, width: usize) -> Vec<String> {
     }
 }
 
-fn wrap_single_line(line: &str, width: usize) -> Vec<String> {
+fn wrap_single_line_into(line: &str, width: usize, out: &mut Vec<String>) {
     if line.is_empty() {
-        return vec![String::new()];
+        out.push(String::new());
+        return;
     }
     if visible_width(line) <= width {
-        return vec![line.to_string()];
+        out.push(line.to_string());
+        return;
     }
 
-    let mut wrapped: Vec<String> = Vec::new();
+    let start_len = out.len();
     let mut tracker = AnsiCodeTracker::default();
     let tokens = split_into_tokens_with_ansi(line);
     let mut current_line = String::new();
@@ -891,25 +1166,27 @@ fn wrap_single_line(line: &str, width: usize) -> Vec<String> {
         if token_visible > width && !is_whitespace {
             if !current_line.is_empty() {
                 current_line.push_str(&tracker.get_line_end_reset());
-                wrapped.push(std::mem::take(&mut current_line));
+                out.push(std::mem::take(&mut current_line));
             }
             let mut broken = break_long_word(token, width, &mut tracker);
             let last = broken.pop().unwrap_or_default();
-            wrapped.extend(broken);
+            out.extend(broken);
             current_visible = visible_width(&last);
             current_line = last;
             continue;
         }
 
         if current_visible + token_visible > width && current_visible > 0 {
-            let mut line_to_wrap = trim_end_js(&current_line).to_string();
-            line_to_wrap.push_str(&tracker.get_line_end_reset());
-            wrapped.push(line_to_wrap);
+            let trimmed_len = trim_end_js(&current_line).len();
+            current_line.truncate(trimmed_len);
+            current_line.push_str(&tracker.get_line_end_reset());
+            out.push(std::mem::take(&mut current_line));
             if is_whitespace {
                 current_line = tracker.get_active_codes();
                 current_visible = 0;
             } else {
-                current_line = tracker.get_active_codes() + token;
+                current_line = tracker.get_active_codes();
+                current_line.push_str(token);
                 current_visible = token_visible;
             }
         } else {
@@ -920,17 +1197,17 @@ fn wrap_single_line(line: &str, width: usize) -> Vec<String> {
     }
 
     if !current_line.is_empty() {
-        wrapped.push(current_line);
+        out.push(current_line);
     }
-    if wrapped.is_empty() {
-        return vec![String::new()];
+    if out.len() == start_len {
+        out.push(String::new());
+        return;
     }
     // PERF-DIVERGENCE(senpi utils.ts): upstream maps every wrapped line to a new trimmed string; we trim each owned line in place. Output lines are identical.
-    for line in &mut wrapped {
-        let trimmed_len = trim_end_js(line).len();
-        line.truncate(trimmed_len);
+    for wrapped_line in &mut out[start_len..] {
+        let trimmed_len = trim_end_js(wrapped_line).len();
+        wrapped_line.truncate(trimmed_len);
     }
-    wrapped
 }
 
 /// `PUNCTUATION_REGEX` membership for one character.
@@ -973,7 +1250,8 @@ fn break_long_word(word: &str, width: usize, tracker: &mut AnsiCodeTracker) -> V
         if grapheme.is_empty() {
             continue;
         }
-        let gw = visible_width(grapheme);
+        // PERF-DIVERGENCE(senpi utils.ts): `grapheme` is already a single ANSI-free grapheme cluster, so `grapheme_width` computes its exact width without width-cache or ANSI-stripping overhead.
+        let gw = grapheme_width(grapheme);
         if current_width + gw > width {
             current_line.push_str(&tracker.get_line_end_reset());
             lines.push(std::mem::take(&mut current_line));
@@ -998,11 +1276,9 @@ fn sgr_leaves_default_background(params: &str) -> bool {
     if params.is_empty() {
         return true;
     }
-    let parts: Vec<&str> = params.split(';').collect();
+    let mut parts = params.split(';');
     let mut background_is_default = false;
-    let mut index = 0;
-    while index < parts.len() {
-        let part = parts[index];
+    while let Some(part) = parts.next() {
         let code = if part.is_empty() {
             0
         } else {
@@ -1010,35 +1286,48 @@ fn sgr_leaves_default_background(params: &str) -> bool {
         };
         if code == 0 || code == 49 {
             background_is_default = true;
-            index += 1;
             continue;
         }
-        if (code == 38 || code == 48)
-            && parts.get(index + 1) == Some(&"5")
-            && index + 2 < parts.len()
-        {
-            if code == 48 {
-                background_is_default = false;
+        if code == 38 || code == 48 {
+            let mut lookahead = parts.clone();
+            match lookahead.next() {
+                Some("5") if lookahead.next().is_some() => {
+                    if code == 48 {
+                        background_is_default = false;
+                    }
+                    parts = lookahead;
+                    continue;
+                }
+                Some("2")
+                    if lookahead.next().is_some()
+                        && lookahead.next().is_some()
+                        && lookahead.next().is_some() =>
+                {
+                    if code == 48 {
+                        background_is_default = false;
+                    }
+                    parts = lookahead;
+                    continue;
+                }
+                _ => {}
             }
-            index += 3;
-            continue;
-        }
-        if (code == 38 || code == 48)
-            && parts.get(index + 1) == Some(&"2")
-            && index + 4 < parts.len()
-        {
-            if code == 48 {
-                background_is_default = false;
-            }
-            index += 5;
-            continue;
         }
         if (40..=47).contains(&code) || (100..=107).contains(&code) {
             background_is_default = false;
         }
-        index += 1;
     }
     background_is_default
+}
+
+fn push_spaces(out: &mut String, mut count: usize) {
+    const SPACES: &str = "                                                                ";
+    while count >= SPACES.len() {
+        out.push_str(SPACES);
+        count -= SPACES.len();
+    }
+    if count > 0 {
+        out.push_str(&SPACES[..count]);
+    }
 }
 
 /// Apply a background color to a line, padding it to `width`.
@@ -1048,35 +1337,71 @@ pub fn apply_background_to_line(
     bg_fn: &dyn Fn(&str) -> String,
 ) -> String {
     let visible_len = visible_width(line);
-    let padding = " ".repeat(width.saturating_sub(visible_len));
-    let with_padding = format!("{line}{padding}");
+    let pad_len = width.saturating_sub(visible_len);
     let marker = "\x1fpi-bg-marker\x1f";
     let wrapped_marker = bg_fn(marker);
     let Some(marker_index) = wrapped_marker.find(marker) else {
+        if pad_len == 0 {
+            return bg_fn(line);
+        }
+        let mut with_padding = String::with_capacity(line.len() + pad_len);
+        with_padding.push_str(line);
+        push_spaces(&mut with_padding, pad_len);
         return bg_fn(&with_padding);
     };
     let bg_start = &wrapped_marker[..marker_index];
     let bg_end = &wrapped_marker[marker_index + marker.len()..];
-    let restored_line = SGR_PARAMS_REGEX.replace_all(line, |caps: &regex::Captures<'_>| {
-        let sequence = &caps[0];
-        let params = caps.get(1).map_or("", |g| g.as_str());
-        if sgr_leaves_default_background(params) {
-            format!("{sequence}{bg_start}")
-        } else {
-            sequence.to_string()
+
+    // PERF-DIVERGENCE(senpi utils.ts): upstream allocates padding and intermediate strings and runs an SGR regex replacement on every line; we write directly into one pre-sized buffer using a single-pass byte scanner for SGR sequences and skip ANSI tracking when there are no escapes or no padding. Output is byte-identical.
+    if !line.contains('\x1b') {
+        let mut out = String::with_capacity(bg_start.len() + line.len() + pad_len + bg_end.len());
+        out.push_str(bg_start);
+        out.push_str(line);
+        push_spaces(&mut out, pad_len);
+        out.push_str(bg_end);
+        return out;
+    }
+
+    let mut out = String::with_capacity(bg_start.len() + line.len() + pad_len + bg_end.len() + 32);
+    out.push_str(bg_start);
+
+    let bytes = line.as_bytes();
+    let mut pos = 0;
+    let mut last_copied = 0;
+    while let Some(rel) = bytes[pos..].iter().position(|&b| b == 0x1b) {
+        let esc = pos + rel;
+        if bytes.get(esc + 1) == Some(&b'[') {
+            let mut j = esc + 2;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'm' {
+                let params = &line[esc + 2..j];
+                if sgr_leaves_default_background(params) {
+                    out.push_str(&line[last_copied..=j]);
+                    out.push_str(bg_start);
+                    last_copied = j + 1;
+                }
+                pos = j + 1;
+                continue;
+            }
         }
-    });
-    let mut tracker = AnsiCodeTracker::default();
-    update_tracker_from_text(line, &mut tracker);
-    let restored = if !padding.is_empty() && tracker.has_active_codes() {
-        format!(
-            "{restored_line}\x1b[0m{}{bg_start}{padding}",
-            tracker.get_line_end_reset()
-        )
-    } else {
-        format!("{restored_line}{padding}")
-    };
-    format!("{bg_start}{restored}{bg_end}")
+        pos = esc + 1;
+    }
+    out.push_str(&line[last_copied..]);
+
+    if pad_len > 0 {
+        let mut tracker = AnsiCodeTracker::default();
+        update_tracker_from_text(line, &mut tracker);
+        if tracker.has_active_codes() {
+            out.push_str("\x1b[0m");
+            out.push_str(&tracker.get_line_end_reset());
+            out.push_str(bg_start);
+        }
+        push_spaces(&mut out, pad_len);
+    }
+    out.push_str(bg_end);
+    out
 }
 
 struct Fragment {
@@ -1157,14 +1482,16 @@ fn truncate_fragment_to_width(text: &str, max_width: usize) -> Fragment {
 }
 
 fn tab_or_ansi_run_end(text: &str, i: usize) -> usize {
-    let mut end = i;
-    while end < text.len()
-        && text.as_bytes()[end] != b'\t'
-        && extract_ansi_code(text, end).is_none()
-    {
-        end += next_char_len(text, end);
+    let bytes = text.as_bytes();
+    let mut pos = i;
+    while let Some(rel) = bytes[pos..].iter().position(|&b| b == b'\t' || b == 0x1b) {
+        let idx = pos + rel;
+        if bytes[idx] == b'\t' || extract_ansi_code_len(bytes, idx).is_some() {
+            return idx;
+        }
+        pos = idx + 1;
     }
-    end
+    bytes.len()
 }
 
 fn finalize_truncated_result(
@@ -1178,16 +1505,26 @@ fn finalize_truncated_result(
     let reset = "\x1b[0m";
     let hyperlink_close = get_active_osc8_close(prefix);
     let visible = prefix_width + ellipsis_width;
-    let result = if ellipsis.is_empty() {
-        format!("{prefix}{hyperlink_close}{reset}")
+    let pad_len = if pad {
+        max_width.saturating_sub(visible)
     } else {
-        format!("{prefix}{hyperlink_close}{reset}{ellipsis}{reset}")
+        0
     };
-    if pad {
-        result + &" ".repeat(max_width.saturating_sub(visible))
+    let extra = if ellipsis.is_empty() {
+        reset.len()
     } else {
-        result
+        reset.len() + ellipsis.len() + reset.len()
+    };
+    let mut result = String::with_capacity(prefix.len() + hyperlink_close.len() + extra + pad_len);
+    result.push_str(prefix);
+    result.push_str(&hyperlink_close);
+    result.push_str(reset);
+    if !ellipsis.is_empty() {
+        result.push_str(ellipsis);
+        result.push_str(reset);
     }
+    push_spaces(&mut result, pad_len);
+    result
 }
 
 /// Truncate text to `max_width` columns, appending `ellipsis` when cut; `pad` fills to width.
@@ -1296,7 +1633,31 @@ pub fn truncate_to_width(text: &str, max_width: usize, ellipsis: &str, pad: bool
                 continue;
             }
             let end = tab_or_ansi_run_end(text, i);
-            for segment in graphemes(&text[i..end]) {
+            let run = &text[i..end];
+            // PERF-DIVERGENCE(senpi utils.ts): upstream runs grapheme segmentation per byte on ANSI-mixed lines; printable ASCII runs have width 1 per byte and can be sliced directly.
+            if is_printable_ascii(run) {
+                let run_len = run.len();
+                if keep_contiguous_prefix {
+                    let keep = target_width.saturating_sub(kept_width).min(run_len);
+                    if keep > 0 {
+                        result.push_str(&std::mem::take(&mut pending_ansi));
+                        result.push_str(&run[..keep]);
+                        kept_width += keep;
+                    }
+                    if keep < run_len {
+                        keep_contiguous_prefix = false;
+                        pending_ansi.clear();
+                    }
+                }
+                visible_so_far += run_len;
+                if visible_so_far > max_width {
+                    overflowed = true;
+                    break 'outer;
+                }
+                i = end;
+                continue;
+            }
+            for segment in graphemes(run) {
                 let w = grapheme_width(segment);
                 if keep_contiguous_prefix && kept_width + w <= target_width {
                     result.push_str(&std::mem::take(&mut pending_ansi));
@@ -1371,7 +1732,29 @@ pub fn slice_with_width(
             continue;
         }
         let text_end = text_run_end(line, i);
-        for segment in graphemes(&line[i..text_end]) {
+        let run = &line[i..text_end];
+        // PERF-DIVERGENCE(senpi utils.ts): upstream iterates graphemes per byte; printable ASCII runs have width 1 per byte so we slice the overlapping column range directly.
+        if is_printable_ascii(run) {
+            let run_len = run.len();
+            if current_col + run_len <= start_col {
+                current_col += run_len;
+            } else if current_col < end_col {
+                let skip = start_col.saturating_sub(current_col);
+                let take = (end_col - (current_col + skip)).min(run_len - skip);
+                if take > 0 {
+                    result.push_str(&std::mem::take(&mut pending_ansi));
+                    result.push_str(&run[skip..skip + take]);
+                    result_width += take;
+                }
+                current_col += skip + take;
+            }
+            i = text_end;
+            if current_col >= end_col {
+                break;
+            }
+            continue;
+        }
+        for segment in graphemes(run) {
             let w = grapheme_width(segment);
             let in_range = current_col >= start_col && current_col < end_col;
             let fits = !strict || current_col + w <= end_col;

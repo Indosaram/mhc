@@ -712,3 +712,342 @@ mod segmenter_exports {
         assert_eq!(words, [("hello", true), (" ", false), ("world", true)]);
     }
 }
+
+mod single_pass_equivalence_and_bad_conditions {
+    use super::*;
+
+    fn assert_width_matches_reference(input: &str, label: &str) {
+        let expected = visible_width_reference(input);
+        assert_eq!(
+            visible_width_direct(input),
+            expected,
+            "visible_width_direct mismatch for {label}: {input:?}"
+        );
+        assert_eq!(
+            visible_width(input),
+            expected,
+            "visible_width mismatch for {label}: {input:?}"
+        );
+    }
+
+    #[test]
+    fn exhaustive_equivalence_against_reference_pipeline() {
+        let cases: &[(&str, &str)] = &[
+            ("empty", ""),
+            ("pure_ascii", "hello, world! 0123456789 ~!@#$%^&*()_+-="),
+            ("sgr_basic", "\x1b[1;31merror\x1b[0m: \x1b[32mok\x1b[0m"),
+            (
+                "sgr_24bit_rgb",
+                "\x1b[38;2;255;128;0;48;2;10;20;30mtruecolor\x1b[0m",
+            ),
+            (
+                "csi_cursor_codes",
+                "\x1b[2K\x1b[1G\x1b[H\x1b[2Jvisible\x1b[0K",
+            ),
+            (
+                "osc8_bel",
+                "\x1b]8;;https://example.com/path?a=1\x07click here\x1b]8;;\x07",
+            ),
+            (
+                "osc8_st",
+                "\x1b]8;id=1;https://example.com/日本語\x1b\\link\x1b]8;;\x1b\\",
+            ),
+            (
+                "osc_with_tab_inside",
+                "\x1b]0;title\twith\ttab\x07body\ttext",
+            ),
+            (
+                "apc_bel_and_st",
+                "\x1b_Ga=T,f=100;AAAA\x07img\x1b_payload\x1b\\end",
+            ),
+            (
+                "dcs_tmux_passthrough",
+                "\x1bPtmux;\x1b\x1b[31mhi\x1b\\after",
+            ),
+            ("tabs_only", "\t\t\t"),
+            ("tabs_mixed", "a\tb\t\x1b[31mc\x1b[0m\td"),
+            (
+                "control_chars",
+                "\x00\x01\x07\x08\x0a\x0b\x0c\x0d\x0d\x0a\x1f\x7fabc",
+            ),
+            ("cjk_plain", "中文汉字日本語テスト한국어"),
+            (
+                "cjk_with_ansi",
+                "\x1b[31m你好\x1b[0m \x1b[32m世界\x1b[0m \x1b[36m한국어\x1b[0m!",
+            ),
+            ("emoji_zwj", "a 👨‍💻 b 🏳️‍🌈 c 👨‍👩‍👧‍👦 d 👍🏽 e"),
+            ("emoji_keycaps", "1️⃣ #️⃣ *️⃣ 0️⃣ 9️⃣"),
+            ("emoji_flags", "🇨🇳🇺🇸🇰🇷 partial: 🇨"),
+            (
+                "combining_marks_plain",
+                "e\u{0301} a\u{0300}\u{0323} क\u{0903} ข\u{0e33}",
+            ),
+            (
+                "combining_mark_split_by_sgr",
+                "e\x1b[31m\u{0301}\x1b[0m and a\x1b[1m\u{0308}\x1b[0m",
+            ),
+            (
+                "zwj_split_by_sgr",
+                "👨\x1b[31m\u{200d}\x1b[0m💻 and 🏳\x1b[32m\u{fe0f}\u{200d}🌈\x1b[0m",
+            ),
+            (
+                "keycap_split_by_sgr",
+                "#\x1b[31m\u{fe0f}\u{20e3}\x1b[0m 1\x1b[32m\u{fe0f}\u{20e3}\x1b[0m",
+            ),
+            ("flag_split_by_sgr", "🇨\x1b[31m🇳\x1b[0m"),
+            (
+                "tab_before_combining_and_marks",
+                "\t\u{0301}\t\u{0903}\t\u{0e33}\t\u{200d}😀",
+            ),
+            ("prepend_before_ascii", "\u{0600}a \u{0600}\x1b[31ma\x1b[0m"),
+            (
+                "hangul_jamo_split_by_sgr",
+                "\u{1100}\x1b[31m\u{1161}\x1b[0m\u{11a8}",
+            ),
+            ("malformed_trailing_esc", "hello\x1b"),
+            ("malformed_unterminated_csi", "hello\x1b[31;1"),
+            ("malformed_unterminated_osc", "hello\x1b]8;;https://a.test"),
+            ("malformed_unterminated_apc", "hello\x1b_unterminated"),
+            ("malformed_unterminated_dcs", "hello\x1bPunterminated"),
+            ("unrecognized_ss3_and_charset", "\x1bOA\x1b(Bhello"),
+            ("malformed_csi_then_cjk", "ab\x1b[31你好"),
+        ];
+        for &(label, input) in cases {
+            assert_width_matches_reference(input, label);
+        }
+    }
+
+    #[test]
+    fn wide_300_col_and_100kb_single_lines_match_reference() {
+        let line_300_ascii = format!(
+            "\x1b[38;2;120;180;255m{}\x1b[0m\t\x1b[32m{}\x1b[0m",
+            "a".repeat(150),
+            "b".repeat(147)
+        );
+        assert_width_matches_reference(&line_300_ascii, "300_col_ascii_ansi");
+        assert_eq!(visible_width(&line_300_ascii), 300);
+
+        let line_300_cjk = format!(
+            "\x1b[35m{}\x1b[0m \x1b[36m{}\x1b[0m",
+            "汉".repeat(75),
+            "字".repeat(74)
+        );
+        assert_width_matches_reference(&line_300_cjk, "300_col_cjk_ansi");
+        assert_eq!(visible_width(&line_300_cjk), 299);
+
+        let chunk = "\x1b[38;2;10;20;30mabcdefghij\x1b[0m";
+        let huge_ascii = chunk.repeat(4_000); // > 100 KB
+        assert!(huge_ascii.len() > 100_000);
+        assert_width_matches_reference(&huge_ascii, "100kb_ascii_ansi");
+        assert_eq!(visible_width(&huge_ascii), 40_000);
+
+        let cjk_chunk = "\x1b[31m中文ab\x1b[0m";
+        let huge_cjk = cjk_chunk.repeat(6_000); // > 100 KB
+        assert!(huge_cjk.len() > 100_000);
+        assert_width_matches_reference(&huge_cjk, "100kb_cjk_ansi");
+        assert_eq!(visible_width(&huge_cjk), 36_000);
+    }
+
+    #[test]
+    fn apply_background_to_line_handles_plain_full_width_and_unclosed_ansi() {
+        let bg = |s: &str| format!("\x1b[48;2;10;20;30m{s}\x1b[49m");
+
+        // Plain line with padding
+        assert_eq!(
+            apply_background_to_line("hello", 8, &bg),
+            "\x1b[48;2;10;20;30mhello   \x1b[49m"
+        );
+        // Plain line at exact width (no padding)
+        assert_eq!(
+            apply_background_to_line("hello", 5, &bg),
+            "\x1b[48;2;10;20;30mhello\x1b[49m"
+        );
+        // Styled line at exact width (no padding, skips reset-before-padding)
+        assert_eq!(
+            apply_background_to_line("\x1b[31mhello", 5, &bg),
+            "\x1b[48;2;10;20;30m\x1b[31mhello\x1b[49m"
+        );
+        // Styled line with inner reset + padding
+        assert_eq!(
+            apply_background_to_line("\x1b[31mhi\x1b[0m!", 5, &bg),
+            "\x1b[48;2;10;20;30m\x1b[31mhi\x1b[0m\x1b[48;2;10;20;30m!  \x1b[49m"
+        );
+        // Fallback when bg_fn does not preserve marker
+        assert_eq!(
+            apply_background_to_line("hi", 4, &|s| s.to_uppercase()),
+            "HI  "
+        );
+        assert_eq!(
+            apply_background_to_line("hi", 2, &|s| s.to_uppercase()),
+            "HI"
+        );
+    }
+
+    #[test]
+    fn ascii_fast_paths_in_slice_and_truncate_preserve_ansi_boundaries() {
+        let styled = "\x1b[31mhello \x1b[1mworld\x1b[0m tail";
+        assert_eq!(slice_by_column(styled, 3, 6, true), "\x1b[31mlo \x1b[1mwor");
+        assert_eq!(
+            truncate_to_width(styled, 10, "...", false),
+            "\x1b[31mhello \x1b[1mw\x1b[0m...\x1b[0m"
+        );
+        assert_eq!(
+            truncate_to_width(styled, 20, "...", true),
+            format!("{styled}    ")
+        );
+    }
+
+    #[test]
+    fn long_ascii_ansi_uses_width_cache_while_short_bypasses_it() {
+        use crate::process_env::with_overrides;
+
+        let stats = || {
+            with_overrides(&[("PI_TUI_TEST_SEAMS", Some("1"))], __width_cache_stats)
+                .expect("width cache stats seam must be enabled")
+        };
+
+        let short_ansi = "\x1b[31mshort-ansi-token\x1b[0m";
+        assert!(short_ansi.len() < 64);
+        let before_short = stats();
+        assert_eq!(visible_width(short_ansi), 16);
+        assert_eq!(visible_width(short_ansi), 16);
+        let after_short = stats();
+        assert_eq!(after_short.hits, before_short.hits);
+        assert_eq!(after_short.misses, before_short.misses);
+
+        let long_ansi = format!(
+            "\x1b[38;2;120;180;255m{}\x1b[0m",
+            "cached-ansi-segment-".repeat(6)
+        );
+        assert!(long_ansi.len() >= 64);
+        let before_long = stats();
+        assert_eq!(visible_width(&long_ansi), 120);
+        let after_first = stats();
+        assert_eq!(visible_width(&long_ansi), 120);
+        let after_second = stats();
+        assert_eq!(after_first.misses, before_long.misses + 1);
+        assert_eq!(after_second.hits, after_first.hits + 1);
+    }
+
+    #[test]
+    fn randomized_fixed_seed_parity_against_reference_pipeline() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+            fn pick<'a>(&mut self, items: &'a [&'a str]) -> &'a str {
+                let idx = (self.next_u64() as usize) % items.len();
+                items[idx]
+            }
+        }
+
+        const TOKENS: &[&str] = &[
+            // Printable ASCII & spaces
+            "a",
+            "Z",
+            " ",
+            "hello",
+            "world123",
+            "0123456789abcdef",
+            "---",
+            "#",
+            "1",
+            // Tabs & control chars
+            "\t",
+            "\x00",
+            "\x07",
+            "\x08",
+            "\x0a",
+            "\x0d",
+            "\x7f",
+            // ANSI SGR & CSI
+            "\x1b[0m",
+            "\x1b[1;31m",
+            "\x1b[32m",
+            "\x1b[38;5;208m",
+            "\x1b[38;2;120;180;255;48;2;10;20;30m",
+            "\x1b[2K",
+            "\x1b[1G",
+            "\x1b[H",
+            // OSC (BEL and ST, with ASCII, tabs, CJK)
+            "\x1b]8;;https://example.com/a?x=1\x07",
+            "\x1b]8;;\x07",
+            "\x1b]8;id=7;https://example.com/日本語\x1b\\",
+            "\x1b]8;;\x1b\\",
+            "\x1b]133;A\x07",
+            "\x1b]0;title\twith\ttab\x07",
+            // APC & DCS passthrough
+            "\x1b_Ga=T,f=100;AAAA\x07",
+            "\x1b_payload\x1b\\",
+            "\x1bPtmux;\x1b\x1b[31mhi\x1b\\",
+            // Malformed / partial escapes
+            "\x1b",
+            "\x1b[31",
+            "\x1b]8;;unterm",
+            "\x1bOA",
+            // CJK & Hangul (syllables and Jamo)
+            "汉",
+            "日本語",
+            "テスト",
+            "한국어",
+            "\u{1100}",
+            "\u{1161}",
+            "\u{11a8}",
+            // Emoji, ZWJ, modifiers, flags, keycaps
+            "🚀",
+            "👍",
+            "👍🏽",
+            "👨‍💻",
+            "🏳️‍🌈",
+            "👨‍👩‍👧‍👦",
+            "1️⃣",
+            "#️⃣",
+            "🇨",
+            "🇳",
+            "🇨🇳",
+            "🇺🇸",
+            "\u{200d}",
+            "\u{fe0f}",
+            "\u{20e3}",
+            // Combining marks, spacing marks, Thai/Lao AM, Prepend
+            "\u{0301}",
+            "\u{0308}",
+            "\u{0903}",
+            "\u{0e33}",
+            "\u{0eb3}",
+            "\u{0600}",
+        ];
+
+        for seed in [0x5eed_0001u64, 0x5eed_0002, 0x5eed_0003, 0x5eed_0004] {
+            let mut rng = SplitMix64(seed);
+            for case_idx in 0..1_000 {
+                let count = 1 + ((rng.next_u64() as usize) % 24);
+                let mut s = String::new();
+                for _ in 0..count {
+                    s.push_str(rng.pick(TOKENS));
+                }
+                let expected = visible_width_reference(&s);
+                let direct = visible_width_direct(&s);
+                let first = visible_width(&s);
+                let second = visible_width(&s);
+                assert_eq!(
+                    direct, expected,
+                    "direct mismatch seed={seed:#x} case={case_idx} input={s:?}"
+                );
+                assert_eq!(
+                    first, expected,
+                    "visible_width(miss) mismatch seed={seed:#x} case={case_idx} input={s:?}"
+                );
+                assert_eq!(
+                    second, expected,
+                    "visible_width(hit) mismatch seed={seed:#x} case={case_idx} input={s:?}"
+                );
+            }
+        }
+    }
+}
