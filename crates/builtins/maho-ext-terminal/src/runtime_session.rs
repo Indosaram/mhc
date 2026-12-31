@@ -203,7 +203,9 @@ fn deliver(
     if text.is_empty() {
         return;
     }
-    let mut decoded = crate::screen_text::sanitize_string(&text);
+    // PERF-DIVERGENCE(pi-pty runtime-session.ts): `text` is already an owned decoded UTF-8 String,
+    // so reuse it directly instead of cloning via `sanitize_string(&text)` on every PTY chunk.
+    let mut decoded = text;
     if let Ok(mut screen) = screen.lock()
         && let Some(screen) = screen.as_mut()
     {
