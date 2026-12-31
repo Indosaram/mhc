@@ -629,6 +629,77 @@ fn prepared_repos() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Vec<u8>>
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Whether a local `.git/config` already carries every key [`MemoryStore::prepare`] checks.
+/// Falls back (`false`) on includes, bare/worktree repos, or any missing/ambiguous key.
+fn git_config_is_prepared(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut section = String::new();
+    let mut has_user_name = false;
+    let mut has_user_email = false;
+    let mut has_commit_gpgsign = false;
+    let mut autocrlf_false = false;
+    let mut eol_lf = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[')
+            && let Some(header) = rest.strip_suffix(']')
+        {
+            let name = header
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if name == "include" || name == "includeif" {
+                return false;
+            }
+            section = if header.contains('"') {
+                String::new()
+            } else {
+                name
+            };
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let value = value.split(['#', ';']).next().unwrap_or("").trim();
+        match (section.as_str(), key.as_str()) {
+            ("core", "bare") if value.eq_ignore_ascii_case("true") => return false,
+            ("core", "worktree") => return false,
+            ("core", "autocrlf") => autocrlf_false = value == "false",
+            ("core", "eol") => eol_lf = value == "lf",
+            ("user", "name") => has_user_name = !value.is_empty(),
+            ("user", "email") => has_user_email = !value.is_empty(),
+            ("commit", "gpgsign") => has_commit_gpgsign = !value.is_empty(),
+            _ => {}
+        }
+    }
+    has_user_name && has_user_email && has_commit_gpgsign && autocrlf_false && eol_lf
+}
+
+fn git_config_may_have_upstream(text: &str) -> bool {
+    text.lines().any(|raw| {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix('[') {
+            let name = rest
+                .trim_end_matches(']')
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            name == "branch" || name == "include" || name == "includeif"
+        } else {
+            false
+        }
+    })
+}
+
 /// A file on disk that differs from `HEAD` only by line endings.
 pub(crate) struct LineEndingChange {
     target: PathBuf,
@@ -729,13 +800,21 @@ impl MemoryStore {
         std::fs::create_dir_all(self.hooks_dir()).map_err(|error| error.to_string())?;
         // PERF-DIVERGENCE(memory store open): every open re-checks the repository and its local
         // identity with five git calls; this port skips them while `.git/config` still holds the
-        // bytes it had when this process last finished preparing the same repository.
+        // bytes it had when this process last finished preparing the same repository, or when
+        // `.git/HEAD` and `.git/config` already carry every required local key on cold start.
         let config = self.paths.repo.join(".git").join("config");
         let config_bytes = std::fs::read(&config).ok();
         if prepared_repos()
             .get(&self.paths.repo)
             .is_some_and(|prepared| Some(prepared) == config_bytes.as_ref())
         {
+            return Ok(());
+        }
+        if let Some(bytes) = config_bytes.as_deref()
+            && self.paths.repo.join(".git").join("HEAD").is_file()
+            && git_config_is_prepared(bytes)
+        {
+            prepared_repos().insert(self.paths.repo.clone(), bytes.to_vec());
             return Ok(());
         }
         let inside = self
@@ -1149,6 +1228,11 @@ impl MemoryStore {
 
     /// Commits on the current branch the upstream does not have; 0 without an upstream.
     pub fn ahead_count(&self) -> usize {
+        if let Ok(config) = std::fs::read_to_string(self.paths.repo.join(".git").join("config"))
+            && !git_config_may_have_upstream(&config)
+        {
+            return 0;
+        }
         self.git(&["rev-list", "--count", "@{upstream}..HEAD"])
             .ok()
             .filter(|output| output.success)
@@ -2254,5 +2338,26 @@ mod tests {
                 .expect("noop"),
             None
         );
+    }
+
+    #[test]
+    fn git_config_fast_paths_handle_normal_and_fallback_cases() {
+        let prepared = b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tautocrlf = false\n\teol = lf\n[user]\n\tname = mhc memory\n\temail = id@mhc.local\n[commit]\n\tgpgsign = false\n";
+        assert!(git_config_is_prepared(prepared));
+        assert!(!git_config_may_have_upstream(
+            std::str::from_utf8(prepared).expect("utf8")
+        ));
+
+        let with_include = b"[include]\n\tpath = extra\n[core]\n\tautocrlf = false\n\teol = lf\n[user]\n\tname = a\n\temail = b\n[commit]\n\tgpgsign = false\n";
+        assert!(!git_config_is_prepared(with_include));
+        assert!(git_config_may_have_upstream(
+            std::str::from_utf8(with_include).expect("utf8")
+        ));
+
+        let with_branch = "[branch \"main\"]\n\tremote = origin\n";
+        assert!(git_config_may_have_upstream(with_branch));
+
+        let wrong_autocrlf = b"[core]\n\tautocrlf = true\n\teol = lf\n[user]\n\tname = a\n\temail = b\n[commit]\n\tgpgsign = false\n";
+        assert!(!git_config_is_prepared(wrong_autocrlf));
     }
 }

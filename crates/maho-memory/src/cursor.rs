@@ -78,6 +78,41 @@ pub fn count_completed_steps(entries: &[TranscriptEntry]) -> usize {
     entries.iter().filter(|entry| entry.is_canonical()).count()
 }
 
+/// Recorded length and modification time of the session `.jsonl` file when a journal confirmed it
+/// had no unreflected turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct SessionFileStamp {
+    pub len: u64,
+    pub mtime_secs: i64,
+    pub mtime_nanos: u32,
+}
+
+impl SessionFileStamp {
+    pub fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        let modified = meta.modified().ok()?;
+        let (mtime_secs, mtime_nanos) = match modified.duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => (
+                i64::try_from(duration.as_secs()).ok()?,
+                duration.subsec_nanos(),
+            ),
+            Err(error) => {
+                let before = error.duration();
+                let secs = i64::try_from(before.as_secs()).ok()?;
+                if before.subsec_nanos() == 0 {
+                    (-secs, 0)
+                } else {
+                    (-secs.checked_add(1)?, 1_000_000_000 - before.subsec_nanos())
+                }
+            }
+        };
+        Some(Self {
+            len: meta.len(),
+            mtime_secs,
+            mtime_nanos,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct ReflectionTranscriptState {
     pub schema_version: String,
@@ -100,6 +135,8 @@ pub struct ReflectionTranscriptState {
     pub consecutive_failures: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_eligible_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_file_stamp: Option<SessionFileStamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
@@ -152,6 +189,7 @@ pub fn derive_state_with_total(
         pending_compaction: state.pending_compaction,
         consecutive_failures: state.consecutive_failures,
         next_eligible_at: state.next_eligible_at.clone(),
+        session_file_stamp: None,
     }
 }
 
@@ -318,6 +356,7 @@ pub fn initial_reflection_state() -> ReflectionTranscriptState {
         pending_compaction: None,
         consecutive_failures: None,
         next_eligible_at: None,
+        session_file_stamp: None,
     }
 }
 
@@ -384,6 +423,16 @@ pub fn parse_state(raw: &str) -> Result<ReflectionTranscriptState, CursorError> 
             .and_then(serde_json::Value::as_u64)
             .and_then(|value| u32::try_from(value).ok()),
         next_eligible_at: text("next_eligible_at"),
+        session_file_stamp: object
+            .get("session_file_stamp")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|stamp| {
+                Some(SessionFileStamp {
+                    len: stamp.get("len")?.as_u64()?,
+                    mtime_secs: stamp.get("mtime_secs")?.as_i64()?,
+                    mtime_nanos: u32::try_from(stamp.get("mtime_nanos")?.as_u64()?).ok()?,
+                })
+            }),
     })
 }
 
