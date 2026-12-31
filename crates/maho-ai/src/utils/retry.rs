@@ -127,6 +127,7 @@ static RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         "getaddrinfo",
         "ENOTFOUND",
         "EAI_AGAIN",
+        "ETIMEDOUT",
         "upstream.?connect",
         "upstream.?unavailable",
         "reset before headers",
@@ -1132,6 +1133,36 @@ mod tests {
                 "a refused connection is not a stream stall: {message}"
             );
         }
+    }
+
+    #[test]
+    fn classifies_connect_timeouts_as_retryable_and_leaves_ambiguous_send_errors_unclassified() {
+        for message in [
+            "error sending request for url (https://api.example.com/v1/messages): connection timed out",
+            "error sending request for url (https://api.example.com/v1/messages) through the proxy http://127.0.0.1:8080: operation timed out",
+            "ETIMEDOUT",
+        ] {
+            let assistant = error_message(message);
+            assert!(
+                is_retryable_error_message(message),
+                "connect timeout must be retryable: {message}"
+            );
+            assert!(
+                is_retryable_assistant_error(&assistant),
+                "assistant connect timeout must be retryable: {message}"
+            );
+            assert!(
+                !is_provider_stream_stall_error(&assistant),
+                "connect timeout is not a stream stall: {message}"
+            );
+        }
+        assert_eq!(
+            classify_error_message(
+                "error sending request for url (https://api.example.com/v1/messages)"
+            ),
+            ErrorMessageClass::Unknown,
+            "bare send error (which may happen after the body went out) must not be blindly retried"
+        );
     }
 
     /// "matches Claude Agent SDK session lock contention"

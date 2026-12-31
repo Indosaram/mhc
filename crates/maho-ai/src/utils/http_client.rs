@@ -18,13 +18,33 @@ mod inner {
     /// only reclaimed then, and live ones are rebuilt on their next request).
     const MAX_RUNTIMES: usize = 64;
 
-    fn build() -> reqwest::Client {
+    /// Connect timeout covering DNS, TCP handshake, proxy CONNECT tunnel, and TLS handshake.
+    /// 25 s avoids false aborts on slow working links (e.g. 2 s RTT with 5% packet loss and an
+    /// HTTP proxy) while bounding dead handshakes well below the 60 s / 300 s stream guards.
+    pub(crate) const PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
+
+    /// Kernel TCP keepalive probes detect silently dropped HTTP/1.1 or post-sleep sockets without
+    /// disturbing slow reasoning models (the peer OS TCP stack answers probes automatically).
+    pub(crate) const PROVIDER_TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+    pub(crate) const PROVIDER_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+    pub(crate) const PROVIDER_TCP_KEEPALIVE_RETRIES: u32 = 3;
+
+    /// Shared pool, connect-timeout, and keepalive defaults for provider HTTP clients.
+    pub(crate) fn pool_client_builder() -> reqwest::ClientBuilder {
         super::client_builder()
             .tcp_nodelay(true)
+            .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
+            .tcp_keepalive(PROVIDER_TCP_KEEPALIVE_IDLE)
+            .tcp_keepalive_interval(PROVIDER_TCP_KEEPALIVE_INTERVAL)
+            .tcp_keepalive_retries(PROVIDER_TCP_KEEPALIVE_RETRIES)
             .pool_idle_timeout(Duration::from_secs(90))
             .http2_keep_alive_interval(Duration::from_secs(30))
             .http2_keep_alive_timeout(Duration::from_secs(10))
             .http2_keep_alive_while_idle(true)
+    }
+
+    fn build() -> reqwest::Client {
+        pool_client_builder()
             .build()
             .expect("the pool settings are valid")
     }
@@ -66,9 +86,176 @@ mod inner {
             assert!(clients.contains_key(&first_id));
             assert!(clients.contains_key(&second_id));
         }
+
+        /// Previous implementation without connect timeout or TCP keepalive, kept callable for
+        /// regression tests and before/after benchmarks.
+        fn build_legacy_without_timeouts() -> reqwest::Client {
+            super::super::client_builder()
+                .tcp_nodelay(true)
+                .pool_idle_timeout(Duration::from_secs(90))
+                .http2_keep_alive_interval(Duration::from_secs(30))
+                .http2_keep_alive_timeout(Duration::from_secs(10))
+                .http2_keep_alive_while_idle(true)
+                .build()
+                .expect("the legacy pool settings are valid")
+        }
+
+        async fn spawn_blackhole_listener() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind blackhole");
+            let addr = listener.local_addr().expect("addr");
+            let handle = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        use tokio::io::AsyncReadExt;
+                        let mut buf = [0u8; 4096];
+                        let _ = socket.read(&mut buf).await;
+                        // Hold the socket open silently until the peer closes.
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    });
+                }
+            });
+            (addr, handle)
+        }
+
+        #[tokio::test]
+        async fn connect_timeout_aborts_blackholed_handshake_and_classifies_retryable() {
+            let (addr, server) = spawn_blackhole_listener().await;
+            let url = format!("https://{addr}/v1/messages");
+
+            // Legacy client without connect_timeout stalls past the connect budget.
+            let legacy = build_legacy_without_timeouts();
+            let legacy_result =
+                tokio::time::timeout(Duration::from_millis(250), legacy.post(&url).send()).await;
+            assert!(
+                legacy_result.is_err(),
+                "legacy client without connect_timeout should hang past 250 ms"
+            );
+
+            // Configured client aborts near the connect timeout and formats a retryable error.
+            let client = pool_client_builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_millis(120))
+                .build()
+                .expect("client");
+            let error = client
+                .post(&url)
+                .send()
+                .await
+                .expect_err("blackholed TLS handshake must time out");
+            assert!(error.is_connect(), "expected connect error: {error:?}");
+            assert!(error.is_timeout(), "expected timeout error: {error:?}");
+
+            let described = super::super::describe_request_error(&error);
+            assert!(
+                described.ends_with(": connection timed out"),
+                "unexpected description: {described}"
+            );
+            assert!(
+                crate::utils::retry::is_retryable_error_message(&described),
+                "connect timeout must be classified retryable: {described}"
+            );
+
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn post_body_already_sent_is_never_sent_twice_and_not_classified_retryable() {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use tokio::io::AsyncReadExt;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let received = Arc::new(AtomicUsize::new(0));
+            let received_srv = Arc::clone(&received);
+            let server = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let counter = Arc::clone(&received_srv);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        while let Ok(n) = socket.read(&mut tmp).await {
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(12).any(|w| w == b"UNIQUE_TOKEN") {
+                                counter.fetch_add(1, Ordering::SeqCst);
+                                // Drop connection after body was received, before sending headers.
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let client = pool_client_builder().no_proxy().build().expect("client");
+            let error = client
+                .post(format!("http://{addr}/v1/messages"))
+                .body("{\"payload\":\"UNIQUE_TOKEN\"}")
+                .send()
+                .await
+                .expect_err("server closed before headers");
+
+            assert!(
+                !error.is_connect(),
+                "error after sending body must not look like a connect failure: {error:?}"
+            );
+            assert_eq!(
+                received.load(Ordering::SeqCst),
+                1,
+                "request body must never be transmitted twice"
+            );
+            let described = super::super::describe_request_error(&error);
+            assert!(
+                !crate::utils::retry::is_retryable_error_message(&described),
+                "post-body-sent error must not be auto-classified as retryable: {described}"
+            );
+
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn bench_connect_timeout_before_and_after() {
+            let (addr, server) = spawn_blackhole_listener().await;
+            let url = format!("https://{addr}/v1/messages");
+
+            let outer_guard = Duration::from_millis(400);
+            let legacy = build_legacy_without_timeouts();
+            let t0 = std::time::Instant::now();
+            let legacy_res = tokio::time::timeout(outer_guard, legacy.post(&url).send()).await;
+            let before_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert!(legacy_res.is_err(), "legacy hits outer guard");
+
+            let configured = pool_client_builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_millis(100))
+                .build()
+                .expect("client");
+            let t1 = std::time::Instant::now();
+            let new_err = configured
+                .post(&url)
+                .send()
+                .await
+                .expect_err("configured aborts at connect_timeout");
+            let after_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+            assert!(new_err.is_connect() && new_err.is_timeout());
+            assert!(
+                after_ms < before_ms,
+                "expected connect_timeout ({after_ms:.1} ms) < legacy outer guard ({before_ms:.1} ms)"
+            );
+            server.abort();
+        }
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use inner::pool_client_builder;
 #[cfg(not(target_arch = "wasm32"))]
 pub use inner::shared_http_client;
 #[cfg(not(target_arch = "wasm32"))]
@@ -150,6 +337,9 @@ pub fn describe_request_error_with(
 ) -> String {
     match failed_proxy(error, env) {
         Some(proxy) => format!("{error} through the proxy {proxy}"),
+        None if error.is_connect() && error.is_timeout() => {
+            format!("{error}: connection timed out")
+        }
         None => error.to_string(),
     }
 }
@@ -176,6 +366,7 @@ fn failed_proxy(error: &reqwest::Error, env: Option<&crate::types::ProviderEnv>)
         .is_some_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused);
     let reason = match cause.to_string() {
         _ if refused => PROXY_NOT_LISTENING.to_owned(),
+        _ if error.is_timeout() => "connection timed out".to_owned(),
         // All hyper-util says for any answer other than 200 and 407.
         reason if reason == "tunnel error: unsuccessful" => {
             "the proxy did not open the connection to the server".to_owned()

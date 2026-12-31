@@ -45,6 +45,60 @@ const BEDROCK_DATA_RETENTION_DOCS_URL: &str =
 const MAX_BEDROCK_DIAGNOSTIC_VALUE_CHARS: usize = 200;
 const DEFAULT_REGION: &str = "us-east-1";
 
+/// Bound on cached Bedrock HTTP clients (mirrors `http_client::MAX_RUNTIMES`).
+const MAX_BEDROCK_CLIENTS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BedrockClientKey {
+    runtime: tokio::runtime::Id,
+    proxy: Option<String>,
+    force_http1: bool,
+}
+
+static BEDROCK_CLIENTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<BedrockClientKey, reqwest::Client>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn build_bedrock_client(proxy: Option<&str>, force_http1: bool) -> Result<reqwest::Client, String> {
+    let mut builder = crate::utils::http_client::pool_client_builder().no_proxy();
+    if let Some(proxy) = proxy {
+        builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(|error| error.to_string())?);
+    }
+    if force_http1 {
+        builder = builder
+            .http1_only()
+            .use_preconfigured_tls(crate::utils::http_client::tls_config(&[b"http/1.1"]));
+    }
+    builder.build().map_err(|error| error.to_string())
+}
+
+/// Pooled Bedrock client keyed by `(runtime, proxy, force_http1)`.
+///
+/// Credentials are signed per request into headers (never stored on the client), and region or
+/// endpoint changes target a different URL host so hyper's pool never crosses endpoints.
+fn bedrock_http_client(proxy: Option<&str>, force_http1: bool) -> Result<reqwest::Client, String> {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return build_bedrock_client(proxy, force_http1);
+    };
+    let key = BedrockClientKey {
+        runtime: handle.id(),
+        proxy: proxy.map(str::to_owned),
+        force_http1,
+    };
+    let mut clients = BEDROCK_CLIENTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(existing) = clients.get(&key) {
+        return Ok(existing.clone());
+    }
+    let client = build_bedrock_client(proxy, force_http1)?;
+    if clients.len() >= MAX_BEDROCK_CLIENTS {
+        clients.clear();
+    }
+    clients.insert(key, client.clone());
+    Ok(client)
+}
+
 fn bedrock_error_prefix(name: &str) -> Option<&'static str> {
     match name {
         "InternalServerException" => Some("Internal server error"),
@@ -1315,11 +1369,8 @@ async fn drive(
     let client = match &options.request.fetch {
         Some(client) => client.clone(),
         None => {
-            let proxy = crate::utils::node_http_proxy::resolve_http_proxy_url_for_target(
-                &model.base_url,
-                env,
-            )
-            .map_err(|error| failure_from(error.to_string()))?;
+            let proxy = crate::utils::node_http_proxy::resolve_http_proxy_url_for_target(&url, env)
+                .map_err(|error| failure_from(error.to_string()))?;
             let force_http1 = proxy.is_some()
                 || crate::utils::provider_env::get_provider_env_value(
                     "AWS_BEDROCK_FORCE_HTTP1",
@@ -1327,21 +1378,8 @@ async fn drive(
                 )
                 .as_deref()
                     == Some("1");
-            let mut builder = crate::utils::http_client::client_builder().no_proxy();
-            if let Some(proxy) = proxy {
-                builder = builder.proxy(
-                    reqwest::Proxy::all(proxy.as_str())
-                        .map_err(|error| failure_from(error.to_string()))?,
-                );
-            }
-            if force_http1 {
-                builder = builder
-                    .http1_only()
-                    .use_preconfigured_tls(crate::utils::http_client::tls_config(&[b"http/1.1"]));
-            }
-            builder
-                .build()
-                .map_err(|error| failure_from(error.to_string()))?
+            bedrock_http_client(proxy.as_ref().map(reqwest::Url::as_str), force_http1)
+                .map_err(failure_from)?
         }
     };
     let response = client
@@ -2498,5 +2536,244 @@ mod tests {
             thinking.thinking_signature.as_deref(),
             Some(encoded.as_str())
         );
+    }
+
+    /// Previous per-request client construction (no pool reuse), kept callable for regression
+    /// tests and before/after benchmarks.
+    fn build_bedrock_client_uncached(
+        proxy: Option<&str>,
+        force_http1: bool,
+    ) -> Result<reqwest::Client, String> {
+        let mut builder = crate::utils::http_client::client_builder().no_proxy();
+        if let Some(proxy) = proxy {
+            builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(|error| error.to_string())?);
+        }
+        if force_http1 {
+            builder = builder
+                .http1_only()
+                .use_preconfigured_tls(crate::utils::http_client::tls_config(&[b"http/1.1"]));
+        }
+        builder.build().map_err(|error| error.to_string())
+    }
+
+    async fn spawn_keepalive_header_recorder() -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let conns = Arc::new(AtomicUsize::new(0));
+        let auth_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+        let conns_srv = Arc::clone(&conns);
+        let auth_srv = Arc::clone(&auth_headers);
+        let handle = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                conns_srv.fetch_add(1, Ordering::SeqCst);
+                let auth_conn = Arc::clone(&auth_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    while let Ok(n) = socket.read(&mut tmp).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        while let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                            let content_len = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            let total = header_end + 4 + content_len;
+                            if buf.len() < total {
+                                break;
+                            }
+                            let auth = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.eq_ignore_ascii_case("authorization")
+                                        .then(|| v.trim().to_owned())
+                                })
+                                .unwrap_or_default();
+                            let token = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.eq_ignore_ascii_case("x-amz-security-token")
+                                        .then(|| v.trim().to_owned())
+                                })
+                                .unwrap_or_default();
+                            auth_conn
+                                .lock()
+                                .expect("lock")
+                                .push(format!("{auth}|{token}"));
+                            buf.drain(..total);
+                            if socket
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                                )
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (addr, conns, auth_headers, handle)
+    }
+
+    #[tokio::test]
+    async fn bedrock_reuses_connection_across_turns_and_rotates_credentials() {
+        use std::sync::atomic::Ordering;
+
+        let (addr, conns, seen, server) = spawn_keepalive_header_recorder().await;
+        let url = format!("http://{addr}/model/test/converse-stream");
+
+        for (i, (auth, tok)) in [
+            ("Bearer token-v1", "sec-1"),
+            ("Bearer token-v2", "sec-2"),
+            ("Bearer token-v3", "sec-3"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let client = bedrock_http_client(None, false).expect("pooled bedrock client");
+            let resp = client
+                .post(&url)
+                .header(reqwest::header::AUTHORIZATION, auth)
+                .header("x-amz-security-token", tok)
+                .body(format!("{{\"turn\":{i}}}"))
+                .send()
+                .await
+                .expect("response");
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let _ = resp.bytes().await.expect("body");
+        }
+
+        assert_eq!(
+            conns.load(Ordering::SeqCst),
+            1,
+            "pooled Bedrock client must reuse one TCP connection across turns"
+        );
+        let recorded = seen.lock().expect("seen").clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "Bearer token-v1|sec-1",
+                "Bearer token-v2|sec-2",
+                "Bearer token-v3|sec-3",
+            ],
+            "rotated credentials must be sent on each turn over the reused connection"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bedrock_client_isolation_on_proxy_force_http1_and_region_change() {
+        use std::sync::atomic::Ordering;
+
+        let (addr_a, conns_a, _, server_a) = spawn_keepalive_header_recorder().await;
+        let (addr_b, conns_b, _, server_b) = spawn_keepalive_header_recorder().await;
+
+        // Region / endpoint change: same cached client routes to the new host without reusing old socket.
+        let client_direct = bedrock_http_client(None, false).expect("direct client");
+        let r1 = client_direct
+            .post(format!("http://{addr_a}/model/test/converse-stream"))
+            .body("{}")
+            .send()
+            .await
+            .expect("region A");
+        let _ = r1.bytes().await.expect("body A");
+        let r2 = client_direct
+            .post(format!("http://{addr_b}/model/test/converse-stream"))
+            .body("{}")
+            .send()
+            .await
+            .expect("region B");
+        let _ = r2.bytes().await.expect("body B");
+        assert_eq!(conns_a.load(Ordering::SeqCst), 1);
+        assert_eq!(conns_b.load(Ordering::SeqCst), 1);
+
+        // Proxy and force_http1 changes produce distinct cache keys (never reusing the wrong client).
+        let _c_http1 = bedrock_http_client(None, true).expect("http1 client");
+        let _c_proxy1 =
+            bedrock_http_client(Some("http://127.0.0.1:18111"), true).expect("proxy 1 client");
+        let _c_proxy2 =
+            bedrock_http_client(Some("http://127.0.0.1:18112"), true).expect("proxy 2 client");
+
+        let runtime = tokio::runtime::Handle::current().id();
+        let map = BEDROCK_CLIENTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        assert!(map.contains_key(&BedrockClientKey {
+            runtime,
+            proxy: None,
+            force_http1: false,
+        }));
+        assert!(map.contains_key(&BedrockClientKey {
+            runtime,
+            proxy: None,
+            force_http1: true,
+        }));
+        assert!(map.contains_key(&BedrockClientKey {
+            runtime,
+            proxy: Some("http://127.0.0.1:18111".to_owned()),
+            force_http1: true,
+        }));
+        assert!(map.contains_key(&BedrockClientKey {
+            runtime,
+            proxy: Some("http://127.0.0.1:18112".to_owned()),
+            force_http1: true,
+        }));
+
+        server_a.abort();
+        server_b.abort();
+    }
+
+    #[tokio::test]
+    async fn bench_bedrock_connection_reuse_before_and_after() {
+        use std::sync::atomic::Ordering;
+
+        let (addr_old, conns_old, _, server_old) = spawn_keepalive_header_recorder().await;
+        let url_old = format!("http://{addr_old}/model/test/converse-stream");
+        let t0 = std::time::Instant::now();
+        for _ in 0..4 {
+            let client = build_bedrock_client_uncached(None, false).expect("uncached");
+            let resp = client.post(&url_old).body("{}").send().await.expect("resp");
+            let _ = resp.bytes().await.expect("body");
+        }
+        let _before = t0.elapsed();
+
+        let (addr_new, conns_new, _, server_new) = spawn_keepalive_header_recorder().await;
+        let url_new = format!("http://{addr_new}/model/test/converse-stream");
+        let t1 = std::time::Instant::now();
+        for _ in 0..4 {
+            let client = bedrock_http_client(None, false).expect("pooled");
+            let resp = client.post(&url_new).body("{}").send().await.expect("resp");
+            let _ = resp.bytes().await.expect("body");
+        }
+        let _after = t1.elapsed();
+
+        assert_eq!(conns_old.load(Ordering::SeqCst), 4);
+        assert_eq!(conns_new.load(Ordering::SeqCst), 1);
+        server_old.abort();
+        server_new.abort();
     }
 }
