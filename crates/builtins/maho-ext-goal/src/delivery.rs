@@ -552,8 +552,8 @@ impl GoalDelivery {
                 return Ok(());
             }
             ExtensionEvent::SessionStart(start) => {
-                let mode = crate::goal_wake::read_goal_wake_mode(
-                    &ctx.session_manager.get_entries(),
+                let mode = crate::goal_wake::read_goal_wake_mode_from_session(
+                    ctx.session_manager.as_ref(),
                     ctx.session_manager.session_id(),
                 );
                 self.runtime

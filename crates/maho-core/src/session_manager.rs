@@ -329,11 +329,11 @@ fn session_path_refs<'a>(entries: &'a [Value], leaf_id: Option<&str>) -> Vec<&'a
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct ContextSettings {
-    thinking_level: String,
-    thinking_selection: Option<Value>,
-    configuration_update: Option<Value>,
-    model: Option<(String, String)>,
+pub(crate) struct ContextSettings {
+    pub(crate) thinking_level: String,
+    pub(crate) thinking_selection: Option<Value>,
+    pub(crate) configuration_update: Option<Value>,
+    pub(crate) model: Option<(String, String)>,
 }
 
 fn normalize_provider(provider: &str) -> String {
@@ -4908,6 +4908,44 @@ impl SessionManager {
         }
     }
 
+    pub(crate) fn current_branch_unmaterialized(&self) -> Vec<Value> {
+        let Some(leaf_id) = self.leaf_id.as_deref() else {
+            return Vec::new();
+        };
+        if self.mirror_trimmed && !self.by_id.contains_key(leaf_id) {
+            return self.current_branch();
+        }
+        self.resident_path_refs(Some(leaf_id))
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn current_context_settings(&self) -> ContextSettings {
+        get_session_context_settings(
+            &self.resident_path_refs(Some(self.leaf_id.as_deref().unwrap_or_default())),
+        )
+    }
+
+    pub(crate) fn estimate_current_context_tokens(&self) -> u64 {
+        if let Some(messages) = self.current_context_messages_unmaterialized() {
+            return messages
+                .iter()
+                .map(|message| {
+                    crate::compaction::compaction::estimate_tokens_resident(
+                        message,
+                        &self.resident_store,
+                    )
+                })
+                .sum();
+        }
+        self.current_context()
+            .messages
+            .iter()
+            .map(crate::compaction::compaction::estimate_tokens)
+            .sum()
+    }
+
     /// The context entries a transcript replay renders, visited unmaterialized in order, each with
     /// a materializer that returns that entry exactly as the materialized selection holds it.
     /// While the resident mirror holds every entry (`entries_after(0)` is `Some`) the selection is
@@ -5626,6 +5664,10 @@ impl crate::session_history_reduce::HistorySource for ManagerHistory<'_> {
 
     fn visit_all(&self, visit: &mut dyn FnMut(Value)) {
         self.0.for_each_entry(&|_| true, visit);
+    }
+
+    fn visit_kept(&self, keep: &dyn Fn(&Value) -> bool, visit: &mut dyn FnMut(Value)) {
+        self.0.for_each_entry(keep, visit);
     }
 }
 
@@ -9051,6 +9093,7 @@ mod tests {
             add: |state, entry| {
                 *state += usize::from(entry.get("type").and_then(Value::as_str) == Some("message"))
             },
+            keep: None,
         };
 
     #[test]
@@ -9062,6 +9105,338 @@ mod tests {
         assert_eq!(manager.reduce_history(&COUNT_MESSAGES), 2);
         manager.new_session(None);
         assert_eq!(manager.reduce_history(&COUNT_MESSAGES), 0);
+    }
+
+    #[test]
+    fn filtered_history_reducers_match_unfiltered_and_skip_spilled_messages() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut writer = SessionManager::create(&dir, Some(&dir), None);
+        for i in 0..8 {
+            writer.append_message(json!({
+                "role": "assistant",
+                "content": [{ "type": "text", "text": format!("msg-{i}-{}", "x".repeat(4096)) }],
+                "timestamp": i + 1,
+            }));
+        }
+        writer.append_custom(
+            crate::engine_turn_hold::SESSION_HOLD_ENTRY_TYPE,
+            Some(json!({ "id": "h1", "active": true })),
+        );
+        writer.append_custom(
+            "child-lifecycle",
+            Some(json!({ "childId": "c1", "state": "done" })),
+        );
+        writer.append_custom(
+            crate::permission_mode::PERMISSION_MODE_ENTRY,
+            Some(json!({ "preset": "default" })),
+        );
+        writer.append_custom_message(
+            crate::extensions::session_control_types::SESSION_CONTROL_DELIVERY_TYPE,
+            Value::from("delivered"),
+            true,
+            Some(json!({
+                "delivery_id": "deliv-1",
+                "source": "session_control",
+                "deliverAs": "steer",
+            })),
+        );
+        let path = writer.session_file().expect("session file").to_owned();
+        drop(writer);
+
+        let reopened = SessionManager::open(&path, Some(&dir), None, None).expect("reopen");
+        reopened.resident_store.spill_resident();
+
+        let hold_filtered =
+            reopened.reduce_history(&crate::engine_turn_hold::ENGINE_TURN_HOLD_HISTORY);
+        let hold_unfiltered = reopened.history_reductions.reduce_unfiltered(
+            &crate::engine_turn_hold::ENGINE_TURN_HOLD_HISTORY,
+            &ManagerHistory(&reopened),
+        );
+        assert_eq!(hold_filtered.entries, hold_unfiltered.entries);
+        assert_eq!(hold_filtered.entries.len(), 1);
+
+        let lc_filtered = reopened.reduce_history(&crate::lifecycle_history::LIFECYCLE_HISTORY);
+        let lc_unfiltered = reopened.history_reductions.reduce_unfiltered(
+            &crate::lifecycle_history::LIFECYCLE_HISTORY,
+            &ManagerHistory(&reopened),
+        );
+        assert_eq!(lc_filtered, lc_unfiltered);
+        assert_eq!(lc_filtered.len(), 1);
+
+        let deliv_filtered =
+            reopened.reduce_history(&crate::external_admission::WRITTEN_DELIVERY_IDS);
+        let deliv_unfiltered = reopened.history_reductions.reduce_unfiltered(
+            &crate::external_admission::WRITTEN_DELIVERY_IDS,
+            &ManagerHistory(&reopened),
+        );
+        assert_eq!(deliv_filtered, deliv_unfiltered);
+        assert!(deliv_filtered.contains("deliv-1"));
+
+        let run_end_filtered = reopened.reduce_history(&crate::lifecycle_history::LAST_RUN_END);
+        let run_end_unfiltered = reopened.history_reductions.reduce_unfiltered(
+            &crate::lifecycle_history::LAST_RUN_END,
+            &ManagerHistory(&reopened),
+        );
+        assert_eq!(run_end_filtered, run_end_unfiltered);
+
+        let turn_filtered = reopened.reduce_history(&crate::engine_turn_limit::ENGINE_TURN_HISTORY);
+        let turn_unfiltered = reopened.history_reductions.reduce_unfiltered(
+            &crate::engine_turn_limit::ENGINE_TURN_HISTORY,
+            &ManagerHistory(&reopened),
+        );
+        assert_eq!(turn_filtered, turn_unfiltered);
+
+        assert_eq!(
+            crate::permission_mode::persisted_client_preset(
+                &reopened.entries_of_types(&["custom"])
+            ),
+            crate::permission_mode::persisted_client_preset(&reopened.entries())
+        );
+
+        // Verify v1/v2 legacy format (version 1 + hookMessage role) migrates and matches unfiltered.
+        let v1_path = tmp.path().join("legacy-v1.jsonl");
+        let v1_lines = [
+            json!({
+                "type": "session",
+                "id": "legacy-v1",
+                "timestamp": "2025-01-01T00:00:00.000Z",
+                "cwd": dir,
+            })
+            .to_string(),
+            json!({
+                "type": "message",
+                "timestamp": "2025-01-01T00:00:01.000Z",
+                "message": { "role": "hookMessage", "content": "x".repeat(4096), "timestamp": 1 },
+            })
+            .to_string(),
+            json!({
+                "type": "custom",
+                "customType": "child-lifecycle",
+                "timestamp": "2025-01-01T00:00:02.000Z",
+                "data": { "childId": "legacy-c1", "state": "done" },
+            })
+            .to_string(),
+            json!({
+                "type": "custom",
+                "customType": crate::engine_turn_hold::SESSION_HOLD_ENTRY_TYPE,
+                "timestamp": "2025-01-01T00:00:03.000Z",
+                "data": { "id": "legacy-h1", "active": true },
+            })
+            .to_string(),
+            json!({
+                "type": "custom_message",
+                "customType": crate::extensions::session_control_types::SESSION_CONTROL_DELIVERY_TYPE,
+                "content": "legacy-delivered",
+                "display": true,
+                "timestamp": "2025-01-01T00:00:04.000Z",
+                "details": {
+                    "delivery_id": "legacy-deliv-1",
+                    "source": "session_control",
+                    "deliverAs": "steer",
+                },
+            })
+            .to_string(),
+        ];
+        std::fs::write(&v1_path, format!("{}\n", v1_lines.join("\n"))).expect("write v1");
+        let legacy = SessionManager::open(&v1_path.to_string_lossy(), Some(&dir), None, None)
+            .expect("open v1");
+        legacy.resident_store.spill_resident();
+        assert_eq!(
+            legacy
+                .reduce_history(&crate::engine_turn_hold::ENGINE_TURN_HOLD_HISTORY)
+                .entries,
+            legacy
+                .history_reductions
+                .reduce_unfiltered(
+                    &crate::engine_turn_hold::ENGINE_TURN_HOLD_HISTORY,
+                    &ManagerHistory(&legacy),
+                )
+                .entries
+        );
+        assert_eq!(
+            legacy.reduce_history(&crate::lifecycle_history::LIFECYCLE_HISTORY),
+            legacy.history_reductions.reduce_unfiltered(
+                &crate::lifecycle_history::LIFECYCLE_HISTORY,
+                &ManagerHistory(&legacy),
+            )
+        );
+        assert_eq!(
+            legacy.reduce_history(&crate::external_admission::WRITTEN_DELIVERY_IDS),
+            legacy.history_reductions.reduce_unfiltered(
+                &crate::external_admission::WRITTEN_DELIVERY_IDS,
+                &ManagerHistory(&legacy),
+            )
+        );
+    }
+
+    #[test]
+    fn writer_safety_preserves_text_under_truncate_delete_rename_append_rewrite_and_corrupt_blob() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut writer = SessionManager::create(&dir, Some(&dir), None);
+        let big_a = format!("A-{}", "a".repeat(40 * 1024));
+        let big_b = format!("B-{}", "b".repeat(8 * 1024));
+        let big_c = format!("C-{}", "c".repeat(2 * 1024));
+        let first = writer.append_message(json!({
+            "role": "user",
+            "content": big_a,
+            "timestamp": 1,
+        }));
+        writer.append_message(json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": big_b }],
+            "provider": "p",
+            "model": "m",
+            "timestamp": 2,
+        }));
+        writer.append_message(json!({
+            "role": "user",
+            "content": big_c,
+            "timestamp": 3,
+        }));
+        let path = writer.session_file().expect("session file").to_owned();
+        let expected_entries = writer.entries();
+        let expected_context = writer.current_context();
+        let expected_disk = std::fs::read(&path).expect("disk bytes");
+        drop(writer);
+
+        // 1. In-place truncation (editor / sync tool / export_to_jsonl / upstream writeFileSync):
+        // spilled blobs + resident store preserve 100% of text and rewrite_file restores it.
+        let mut opened = SessionManager::open(&path, Some(&dir), None, None).expect("open");
+        opened.resident_store.spill_resident();
+        assert_eq!(opened.resident_store_stats().blob_count, 0);
+        {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("open for truncate");
+            file.set_len(0).expect("truncate in place");
+        }
+        assert_eq!(opened.entries(), expected_entries);
+        assert_eq!(opened.current_context().messages, expected_context.messages);
+        opened.rewrite_file();
+        assert_eq!(opened.last_persistence_error(), None);
+        let restored = std::fs::read_to_string(&path).expect("read restored");
+        assert!(
+            !restored.contains(crate::session_resident_store::RESIDENT_STRING_PREFIX),
+            "rewrite_file must never write raw resident tokens"
+        );
+        assert!(
+            !restored.contains(LOST_RESIDENT_TEXT),
+            "rewrite_file must not drop text when blobs are intact"
+        );
+        assert_eq!(restored.as_bytes(), expected_disk.as_slice());
+
+        // 2. Delete then keep working: entries stay intact and next append recreates the file
+        // with 100% of prior history + the new entry.
+        std::fs::remove_file(&path).expect("delete session file");
+        assert_eq!(opened.entries(), expected_entries);
+        opened.append_message(json!({
+            "role": "user",
+            "content": "after-delete",
+            "timestamp": 4,
+        }));
+        let after_delete_disk = std::fs::read_to_string(&path).expect("recreated file");
+        assert!(!after_delete_disk.contains(crate::session_resident_store::RESIDENT_STRING_PREFIX));
+        assert!(!after_delete_disk.contains(LOST_RESIDENT_TEXT));
+        assert!(after_delete_disk.contains("after-delete"));
+        let expected_after_delete = opened.entries();
+
+        // 3. Atomic rename over by an external writer: open manager still preserves all text.
+        crate::session_file_replace::replace_file_atomically(
+            Path::new(&path),
+            &[b"{\"type\":\"session\",\"version\":3,\"id\":\"other\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"/tmp\"}\n"],
+            None,
+        )
+        .expect("atomic rename over");
+        assert_eq!(opened.entries(), expected_after_delete);
+        opened.rewrite_file();
+        assert_eq!(opened.last_persistence_error(), None);
+
+        // 4. Corrupt / deleted .blob while session.jsonl is intact: rewrite_file recovers from
+        // JSONL and never writes a raw resident token.
+        if let Some(blobs_dir) = opened.blobs_dir() {
+            for entry in std::fs::read_dir(&blobs_dir).expect("read blobs").flatten() {
+                std::fs::write(entry.path(), b"corrupt").expect("corrupt blob");
+            }
+        }
+        opened.rewrite_file();
+        assert_eq!(opened.last_persistence_error(), None);
+        let after_corrupt_blob = std::fs::read_to_string(&path).expect("after corrupt blob");
+        assert!(
+            !after_corrupt_blob.contains(crate::session_resident_store::RESIDENT_STRING_PREFIX)
+        );
+        assert!(!after_corrupt_blob.contains(LOST_RESIDENT_TEXT));
+
+        // 5. Fork, compaction, session rename (append_session_info), and second reader.
+        let fork_dir = tmp.path().join("fork");
+        std::fs::create_dir_all(&fork_dir).expect("fork dir");
+        let forked =
+            SessionManager::fork_from(&path, &dir, Some(&fork_dir.to_string_lossy()), None)
+                .expect("fork");
+        assert_eq!(forked.entries(), expected_after_delete);
+        drop(forked);
+
+        opened.append_session_info(Some("renamed-session"));
+        opened.append_compaction(
+            "summary",
+            first["id"].as_str().expect("first id"),
+            500,
+            None,
+            None,
+            None,
+        );
+        let post_entries = opened.entries();
+        let post_context = opened.current_context();
+        let second_reader = SessionManager::open(&path, Some(&dir), None, None).expect("open 2");
+        assert_eq!(second_reader.entries(), post_entries);
+        assert_eq!(
+            second_reader.current_context().messages,
+            post_context.messages
+        );
+    }
+
+    #[test]
+    fn bench_history_reduce_before_vs_after() {
+        use std::time::Instant;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut writer = SessionManager::create(&dir, Some(&dir), None);
+        for i in 0..400 {
+            writer.append_message(json!({
+                "role": "assistant",
+                "content": [{ "type": "text", "text": format!("row-{i}-{}", "z".repeat(4096)) }],
+                "timestamp": i + 1,
+            }));
+        }
+        writer.append_custom(
+            "child-lifecycle",
+            Some(json!({ "childId": "c1", "state": "ok" })),
+        );
+        let path = writer.session_file().expect("session file").to_owned();
+        drop(writer);
+
+        let opened = SessionManager::open(&path, Some(&dir), None, None).expect("open");
+        opened.resident_store.spill_resident();
+
+        let t_before_reduce = Instant::now();
+        let unfiltered = opened.history_reductions.reduce_unfiltered(
+            &crate::lifecycle_history::LIFECYCLE_HISTORY,
+            &ManagerHistory(&opened),
+        );
+        let before_reduce_us = t_before_reduce.elapsed().as_micros();
+
+        let t_after_reduce = Instant::now();
+        let filtered = opened.reduce_history(&crate::lifecycle_history::LIFECYCLE_HISTORY);
+        let after_reduce_us = t_after_reduce.elapsed().as_micros();
+
+        assert_eq!(filtered, unfiltered);
+        assert_eq!(filtered.len(), 1);
+        eprintln!(
+            "BENCH_HISTORY_REDUCE reduce_before_us={before_reduce_us} reduce_after_us={after_reduce_us}"
+        );
     }
 }
 
@@ -9515,5 +9890,544 @@ mod discard_header_only_file_tests {
         }
         manager.resident_store.spill_resident();
         assert_parity(&manager);
+    }
+}
+
+#[cfg(test)]
+mod session_open_shortcut_differential_tests {
+    use super::*;
+    use crate::compaction::compaction::{estimate_tokens, find_cut_point, find_cut_point_resident};
+    use crate::compaction::resume_slice::{
+        charge_context_tokens, charge_context_tokens_resident, context_token_parts,
+        context_token_parts_resident, plan_resume_slice_resident_with, plan_resume_slice_with,
+    };
+    use crate::compaction_reply_language::{
+        compaction_reply_language_fields, compaction_reply_language_fields_resident,
+    };
+    use crate::user_language::{
+        reply_language_of, reply_language_of_forward, reply_language_of_resident,
+    };
+    use serde_json::json;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn gen_range(&mut self, upper: usize) -> usize {
+            (self.next_u64() as usize) % upper
+        }
+
+        fn gen_bool(&mut self, num: usize, den: usize) -> bool {
+            self.gen_range(den) < num
+        }
+    }
+
+    fn assert_all_shortcuts_match_full(manager: &SessionManager, label: &str) {
+        let full_ctx = manager.current_context();
+        let full_branch = manager.current_branch();
+        let unmat_branch = manager.current_branch_unmaterialized();
+        let store = manager.resident_store();
+
+        // 1. has_context_messages_for_switch == !current_context().messages.is_empty()
+        assert_eq!(
+            manager.has_context_messages_for_switch(),
+            !full_ctx.messages.is_empty(),
+            "{label}: has_context_messages_for_switch mismatch"
+        );
+
+        // 2. current_context_settings == current_context() settings
+        let settings = manager.current_context_settings();
+        assert_eq!(settings.model, full_ctx.model, "{label}: model mismatch");
+        assert_eq!(
+            settings.thinking_level, full_ctx.thinking_level,
+            "{label}: thinking_level mismatch"
+        );
+        assert_eq!(
+            settings.thinking_selection, full_ctx.thinking_selection,
+            "{label}: thinking_selection mismatch"
+        );
+
+        // 3. estimate_current_context_tokens == sum(estimate_tokens(current_context().messages))
+        let expected_tokens: u64 = full_ctx.messages.iter().map(estimate_tokens).sum();
+        assert_eq!(
+            manager.estimate_current_context_tokens(),
+            expected_tokens,
+            "{label}: estimate_current_context_tokens mismatch"
+        );
+
+        // 4. Resident token parts, charged tokens, and reply language vs materialized full computation
+        let unmat_msgs = manager
+            .current_context_messages_unmaterialized()
+            .unwrap_or_else(|| full_ctx.messages.clone());
+        assert_eq!(
+            context_token_parts_resident(&unmat_msgs, store),
+            context_token_parts(&full_ctx.messages),
+            "{label}: context_token_parts mismatch"
+        );
+        for scale in [1.0, 1.35, 2.5] {
+            assert_eq!(
+                charge_context_tokens_resident(&unmat_msgs, scale, store),
+                charge_context_tokens(&full_ctx.messages, scale),
+                "{label}: charge_context_tokens(scale={scale}) mismatch"
+            );
+        }
+
+        // 5. Reverse and resident reply language vs legacy forward scan
+        let expected_lang = reply_language_of_forward(&full_ctx.messages);
+        assert_eq!(
+            reply_language_of(&full_ctx.messages),
+            expected_lang,
+            "{label}: reply_language_of mismatch"
+        );
+        assert_eq!(
+            reply_language_of_resident(&unmat_msgs, store),
+            expected_lang,
+            "{label}: reply_language_of_resident mismatch"
+        );
+        assert_eq!(
+            compaction_reply_language_fields_resident(&unmat_msgs, store),
+            compaction_reply_language_fields(&full_ctx.messages),
+            "{label}: compaction_reply_language_fields mismatch"
+        );
+
+        // 6. find_cut_point_resident and plan_resume_slice_resident_with vs full computation
+        let start = full_branch
+            .iter()
+            .rposition(|entry| entry_type(entry) == "compaction")
+            .map_or(0, |index| {
+                full_branch[index]["firstKeptEntryId"]
+                    .as_str()
+                    .and_then(|id| {
+                        full_branch
+                            .iter()
+                            .position(|entry| entry["id"].as_str() == Some(id))
+                    })
+                    .unwrap_or(index + 1)
+            });
+        for keep in [50_i64, 500, 4_000, 20_000] {
+            assert_eq!(
+                find_cut_point_resident(&unmat_branch, start, unmat_branch.len(), keep, store),
+                find_cut_point(&full_branch, start, full_branch.len(), keep),
+                "{label}: find_cut_point(keep={keep}) mismatch"
+            );
+        }
+
+        let token_scale = 1.25_f64;
+        for budget in [1_500.0_f64, 5_000.0, 20_000.0] {
+            let mut full_clone = full_branch.clone();
+            let mut unmat_clone = unmat_branch.clone();
+            let expected_plan = plan_resume_slice_with(
+                &mut full_clone,
+                start,
+                budget,
+                token_scale,
+                |branch, cut| {
+                    let id = branch.get(cut)?.get("id")?.as_str()?.to_owned();
+                    let preview = json!({
+                        "type": "compaction",
+                        "id": "__preview__",
+                        "parentId": branch.last().and_then(|e| e.get("id")).cloned().unwrap_or(Value::Null),
+                        "summary": "checkpoint",
+                        "firstKeptEntryId": id,
+                        "tokensBefore": expected_tokens,
+                        "timestamp": "2026-01-01T00:00:00.000Z",
+                    });
+                    branch.push(preview);
+                    let after = charge_context_tokens(
+                        &build_session_context(branch, Some("__preview__")).messages,
+                        token_scale,
+                    );
+                    branch.pop();
+                    (after <= budget as u64).then_some((cut, id, after))
+                },
+            );
+            let actual_plan = plan_resume_slice_resident_with(
+                &mut unmat_clone,
+                start,
+                budget,
+                token_scale,
+                store,
+                |branch, cut| {
+                    let id = branch.get(cut)?.get("id")?.as_str()?.to_owned();
+                    let preview = json!({
+                        "type": "compaction",
+                        "id": "__preview__",
+                        "parentId": branch.last().and_then(|e| e.get("id")).cloned().unwrap_or(Value::Null),
+                        "summary": "checkpoint",
+                        "firstKeptEntryId": id,
+                        "tokensBefore": expected_tokens,
+                        "timestamp": "2026-01-01T00:00:00.000Z",
+                    });
+                    branch.push(preview);
+                    let after = charge_context_tokens_resident(
+                        &build_session_context(branch, Some("__preview__")).messages,
+                        token_scale,
+                        store,
+                    );
+                    branch.pop();
+                    (after <= budget as u64).then_some((cut, id, after))
+                },
+            );
+            assert_eq!(
+                actual_plan, expected_plan,
+                "{label}: plan_resume_slice(budget={budget}) mismatch"
+            );
+        }
+    }
+
+    fn random_user_content(rng: &mut Rng, turn: usize) -> Value {
+        let pad_en = "Detailed engineering discussion without directives. ".repeat(30);
+        let pad_ko = "이것은 세션 재개 테스트를 위한 긴 한국어 문장입니다. ".repeat(24);
+        let img = "QUFBQUFBQUFBQUFB".repeat(120);
+        match rng.gen_range(9) {
+            0 => json!(format!("Turn {turn}: {pad_en}")),
+            1 => json!(format!("Turn {turn}: {pad_ko}")),
+            2 => json!("Please reply in Japanese"),
+            3 => json!(format!(
+                "{}Please reply in Korean{}",
+                " ".repeat(1100),
+                " ".repeat(100)
+            )),
+            4 => json!("Reply language: Korean (explicitly requested by the user)."),
+            5 => json!("Reply language: Japanese (the language of the user's messages)."),
+            6 => json!(format!(
+                "```txt\nPlease reply in French\n```\nTurn {turn}: {pad_en}"
+            )),
+            7 => json!([
+                {"type": "text", "text": format!("Inspect image {turn}: {pad_en}")},
+                {"type": "image", "mimeType": "image/png", "data": img}
+            ]),
+            _ => json!([
+                {"type": "image", "mimeType": "image/png", "data": img},
+                {"type": "text", "text": "Please reply in Spanish"}
+            ]),
+        }
+    }
+
+    fn append_random_step(
+        manager: &mut SessionManager,
+        rng: &mut Rng,
+        known_ids: &mut Vec<String>,
+        step: usize,
+    ) {
+        let big = "assistant payload text for resident blob spill and packing ".repeat(28);
+        match rng.gen_range(12) {
+            0..=2 => {
+                let entry = manager.append_message(json!({
+                    "role": "user",
+                    "content": random_user_content(rng, step),
+                    "timestamp": step as i64 * 10,
+                }));
+                if let Some(id) = entry["id"].as_str() {
+                    known_ids.push(id.to_owned());
+                }
+            }
+            3..=5 => {
+                let failed = rng.gen_bool(1, 4);
+                let call_id = format!("call_{step}");
+                let mut blocks = vec![json!({
+                    "type": "text",
+                    "text": format!("reply {step}: {big}"),
+                })];
+                if rng.gen_bool(1, 2) {
+                    blocks.push(json!({
+                        "type": "thinking",
+                        "thinking": format!("thought {step}: {big}"),
+                    }));
+                }
+                let has_call = rng.gen_bool(1, 2);
+                if has_call {
+                    blocks.push(json!({
+                        "type": "toolCall",
+                        "id": call_id,
+                        "name": "read_file",
+                        "arguments": {"path": format!("file_{step}.rs"), "note": big},
+                    }));
+                }
+                let entry = manager.append_message(json!({
+                    "role": "assistant",
+                    "content": blocks,
+                    "stopReason": if failed { "error" } else { "stop" },
+                    "usage": {
+                        "input": 100 + step,
+                        "output": 40,
+                        "cacheRead": 10,
+                        "cacheWrite": 5,
+                        "cost": {"total": 0.005}
+                    },
+                    "timestamp": step as i64 * 10 + 1,
+                }));
+                if let Some(id) = entry["id"].as_str() {
+                    known_ids.push(id.to_owned());
+                }
+                if has_call {
+                    let tr_content = if rng.gen_bool(1, 3) {
+                        json!([
+                            {"type": "text", "text": format!("tool output {step}: {big}")},
+                            {"type": "image", "mimeType": "image/png", "data": "QkJCQkJCQkJC".repeat(120)}
+                        ])
+                    } else {
+                        json!([{"type": "text", "text": format!("tool output {step}: {big}")}])
+                    };
+                    let tr = manager.append_message(json!({
+                        "role": "toolResult",
+                        "toolCallId": format!("call_{step}"),
+                        "toolName": "read_file",
+                        "content": tr_content,
+                        "isError": false,
+                        "timestamp": step as i64 * 10 + 2,
+                    }));
+                    if let Some(id) = tr["id"].as_str() {
+                        known_ids.push(id.to_owned());
+                    }
+                }
+            }
+            6 => {
+                let entry = manager.append_message(json!({
+                    "role": "bashExecution",
+                    "command": format!("echo step-{step}"),
+                    "output": format!("stdout {step}: {big}"),
+                    "exitCode": 0,
+                    "timestamp": step as i64 * 10 + 3,
+                }));
+                if let Some(id) = entry["id"].as_str() {
+                    known_ids.push(id.to_owned());
+                }
+            }
+            7 => {
+                manager.append_custom(
+                    "test-custom-entry",
+                    Some(json!({"step": step, "blob": big})),
+                );
+                if rng.gen_bool(1, 2) {
+                    manager.append_custom_message(
+                        "test-custom-msg",
+                        json!(format!("custom msg {step}: {big}")),
+                        true,
+                        None,
+                    );
+                }
+            }
+            8 => {
+                manager.append_session_info(Some(&format!("renamed-session-{step}")));
+                if rng.gen_bool(1, 2) {
+                    manager.append_model_change("openai", "gpt-4o-mini", None, None);
+                    manager.append_thinking_level_change("medium", None);
+                }
+            }
+            9 => {
+                if !known_ids.is_empty() {
+                    let target = known_ids[rng.gen_range(known_ids.len())].clone();
+                    let _ = manager.set_leaf(Some(&target));
+                    if rng.gen_bool(1, 2) {
+                        manager.append_branch_summary(
+                            &target,
+                            &format!("branch summary {step}: {big}"),
+                            None,
+                            Some(json!({"input": 25, "output": 10})),
+                            None,
+                        );
+                    }
+                }
+            }
+            10 => {
+                let branch = manager.current_branch();
+                if branch.len() >= 4 {
+                    let keep_idx = branch.len() - 2;
+                    if let Some(kept_id) = branch[keep_idx]["id"].as_str() {
+                        let kept_id = kept_id.to_owned();
+                        let reply_lang =
+                            compaction_reply_language_fields(&manager.current_context().messages);
+                        manager.append_compaction_with_reply_language(
+                            &format!("compaction summary {step}: {big}"),
+                            &kept_id,
+                            1_000,
+                            None,
+                            Some(json!({"input": 50, "output": 20})),
+                            None,
+                            reply_lang,
+                        );
+                    }
+                }
+            }
+            _ => {
+                if rng.gen_bool(1, 3) {
+                    manager.reset_leaf();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn differential_seeded_random_sessions_match_full_computation() {
+        for seed in 1_u64..=24 {
+            let mut rng = Rng(seed * 0x1000_0000_01b3);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let directory = dir.path().to_string_lossy().into_owned();
+            let mut manager = SessionManager::create(&directory, Some(&directory), None);
+            let mut known_ids = Vec::new();
+
+            for step in 0..24 {
+                append_random_step(&mut manager, &mut rng, &mut known_ids, step);
+            }
+            manager.resident_store().spill_resident();
+            assert_all_shortcuts_match_full(&manager, &format!("seed={seed}/live"));
+
+            // Reopen from disk (triggers externalize + pack_entry on non-user messages)
+            if let Some(file) = manager.session_file().map(str::to_owned) {
+                let mut reopened =
+                    SessionManager::open(&file, Some(&directory), None, None).expect("reopen");
+                reopened.resident_store().spill_resident();
+                assert_all_shortcuts_match_full(&reopened, &format!("seed={seed}/reopened"));
+
+                // Mutate entries after load (append, branch, rename, compact)
+                for step in 24..30 {
+                    append_random_step(&mut reopened, &mut rng, &mut known_ids, step);
+                }
+                reopened.resident_store().spill_resident();
+                assert_all_shortcuts_match_full(&reopened, &format!("seed={seed}/mutated"));
+
+                // Fork from an interior node when available
+                let branch = reopened.current_branch();
+                if let Some(fork_id) = branch
+                    .get(branch.len() / 2)
+                    .and_then(|e| e["id"].as_str())
+                    .map(str::to_owned)
+                    && let Ok(Some(fork_file)) = reopened.create_branched_session(&fork_id)
+                {
+                    let forked = SessionManager::open(&fork_file, Some(&directory), None, None)
+                        .expect("open fork");
+                    forked.resident_store().spill_resident();
+                    assert_all_shortcuts_match_full(&forked, &format!("seed={seed}/forked"));
+                }
+
+                // Reset via new_session and verify empty + post-reset parity
+                reopened.new_session(None);
+                assert_all_shortcuts_match_full(&reopened, &format!("seed={seed}/reset_empty"));
+                reopened.append_message(json!({
+                    "role": "user",
+                    "content": "post-reset message",
+                    "timestamp": 999,
+                }));
+                assert_all_shortcuts_match_full(&reopened, &format!("seed={seed}/post_reset"));
+            }
+        }
+    }
+
+    #[test]
+    fn differential_torn_v1_v2_and_packed_sessions_match_full_computation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let directory = dir.path().to_string_lossy().into_owned();
+        let big = "payload text for resident store spill ".repeat(40);
+
+        // 1. Torn file (truncated trailing JSON line)
+        let torn = dir.path().join("torn.jsonl");
+        std::fs::write(
+            &torn,
+            format!(
+                "{}\n{}\n{}\n{{\"type\":\"message\",\"id\":\"m3\",\"message\":{{\"role\":\"user\",\"content\":\"trunc",
+                json!({"type": "session", "version": 3, "id": "torn-1", "timestamp": "2026-01-01T00:00:00.000Z", "cwd": "."}),
+                json!({"type": "message", "id": "m1", "parentId": null, "timestamp": "2026-01-01T00:00:01.000Z", "message": {"role": "user", "content": format!("u1 {big}"), "timestamp": 1}}),
+                json!({"type": "message", "id": "m2", "parentId": "m1", "timestamp": "2026-01-01T00:00:02.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": format!("a1 {big}")}], "timestamp": 2}}),
+            ),
+        )
+        .expect("write torn");
+        let torn_mgr = SessionManager::open(&torn.to_string_lossy(), Some(&directory), None, None)
+            .expect("open torn");
+        torn_mgr.resident_store().spill_resident();
+        assert_all_shortcuts_match_full(&torn_mgr, "torn");
+
+        // 2. v1 file (no id/parentId, migrated on open)
+        let v1 = dir.path().join("v1.jsonl");
+        std::fs::write(
+            &v1,
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"type": "session", "id": "v1-1", "timestamp": "2026-01-01T00:00:00.000Z", "cwd": "."}),
+                json!({"type": "message", "timestamp": "2026-01-01T00:00:01.000Z", "message": {"role": "user", "content": format!("Please reply in Korean"), "timestamp": 1}}),
+                json!({"type": "message", "timestamp": "2026-01-01T00:00:02.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": format!("a1 {big}")}], "timestamp": 2}}),
+            ),
+        )
+        .expect("write v1");
+        let v1_mgr = SessionManager::open(&v1.to_string_lossy(), Some(&directory), None, None)
+            .expect("open v1");
+        v1_mgr.resident_store().spill_resident();
+        assert_all_shortcuts_match_full(&v1_mgr, "v1");
+
+        // 3. v2 file (compaction with firstKeptEntryIndex, migrated to v3 on open)
+        let v2 = dir.path().join("v2.jsonl");
+        std::fs::write(
+            &v2,
+            format!(
+                "{}\n{}\n{}\n{}\n",
+                json!({"type": "session", "version": 2, "id": "v2-1", "timestamp": "2026-01-01T00:00:00.000Z", "cwd": "."}),
+                json!({"type": "message", "id": "a1", "parentId": null, "timestamp": "2026-01-01T00:00:01.000Z", "message": {"role": "user", "content": format!("u1 {big}"), "timestamp": 1}}),
+                json!({"type": "message", "id": "a2", "parentId": "a1", "timestamp": "2026-01-01T00:00:02.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": format!("r1 {big}")}], "timestamp": 2}}),
+                json!({"type": "compaction", "id": "c1", "parentId": "a2", "timestamp": "2026-01-01T00:00:03.000Z", "summary": "v2 summary", "firstKeptEntryIndex": 2, "tokensBefore": 500}),
+            ),
+        )
+        .expect("write v2");
+        let v2_mgr = SessionManager::open(&v2.to_string_lossy(), Some(&directory), None, None)
+            .expect("open v2");
+        v2_mgr.resident_store().spill_resident();
+        assert_all_shortcuts_match_full(&v2_mgr, "v2");
+    }
+
+    #[test]
+    fn benchmark_resume_shortcuts_before_vs_after() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let directory = dir.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&directory, Some(&directory), None);
+        let body = "benchmark message payload for resident metadata estimation ".repeat(120);
+        for i in 0..80 {
+            manager.append_message(json!({
+                "role": "user",
+                "content": format!("u-{i}: {body}"),
+                "timestamp": i * 2,
+            }));
+            manager.append_message(json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": format!("a-{i}: {body}")}],
+                "timestamp": i * 2 + 1,
+            }));
+        }
+        let file = manager.session_file().expect("file").to_owned();
+        let reopened = SessionManager::open(&file, Some(&directory), None, None).expect("open");
+        reopened.resident_store().spill_resident();
+
+        // Before: full current_context() + estimate_tokens + full current_branch() + find_cut_point
+        let t0 = std::time::Instant::now();
+        let full_ctx = reopened.current_context();
+        let before_tokens: u64 = full_ctx.messages.iter().map(estimate_tokens).sum();
+        let full_branch = reopened.current_branch();
+        let before_cut = find_cut_point(&full_branch, 0, full_branch.len(), 20_000);
+        let before_us = t0.elapsed().as_micros();
+
+        // After: resident metadata estimate_current_context_tokens + find_cut_point_resident
+        let t1 = std::time::Instant::now();
+        let after_tokens = reopened.estimate_current_context_tokens();
+        let unmat_branch = reopened.current_branch_unmaterialized();
+        let after_cut = find_cut_point_resident(
+            &unmat_branch,
+            0,
+            unmat_branch.len(),
+            20_000,
+            reopened.resident_store(),
+        );
+        let after_us = t1.elapsed().as_micros();
+
+        assert_eq!(before_tokens, after_tokens);
+        assert_eq!(before_cut, after_cut);
+        assert!(
+            after_us <= before_us + 50_000,
+            "before={before_us}us after={after_us}us"
+        );
     }
 }

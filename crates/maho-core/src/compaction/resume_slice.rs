@@ -5,7 +5,10 @@
 //! this search, each previewing a slice its own way, and the token charging both use.
 use serde_json::Value;
 
-use crate::compaction::compaction::{estimate_tokens, find_cut_point};
+use crate::compaction::compaction::{
+    estimate_tokens, estimate_tokens_resident, find_cut_point, find_cut_point_resident,
+};
+use crate::session_resident_store::ResidentStringStore;
 
 /// The least a resume slice keeps, in charged tokens: a window with less than this left after its
 /// fixed overhead gets no slice (senpi `MIN_KEEP_TOKENS`).
@@ -16,6 +19,15 @@ const MIN_KEEP_TOKENS: f64 = 1_024.0;
 /// right, so only the other messages take the reported ratio.
 pub fn charge_context_tokens(messages: &[Value], token_scale: f64) -> u64 {
     let parts = context_token_parts(messages);
+    (parts.summary_tokens as f64 + parts.other_tokens as f64 * token_scale).ceil() as u64
+}
+
+pub(crate) fn charge_context_tokens_resident(
+    messages: &[Value],
+    token_scale: f64,
+    store: &ResidentStringStore,
+) -> u64 {
+    let parts = context_token_parts_resident(messages, store);
     (parts.summary_tokens as f64 + parts.other_tokens as f64 * token_scale).ceil() as u64
 }
 
@@ -46,6 +58,28 @@ pub fn context_token_parts(messages: &[Value]) -> ContextTokenParts {
     parts
 }
 
+pub(crate) fn context_token_parts_resident(
+    messages: &[Value],
+    store: &ResidentStringStore,
+) -> ContextTokenParts {
+    let mut parts = ContextTokenParts {
+        summary_tokens: 0,
+        other_tokens: 0,
+    };
+    for message in messages {
+        let tokens = estimate_tokens_resident(message, store);
+        if matches!(
+            message["role"].as_str(),
+            Some("compactionSummary" | "branchSummary")
+        ) {
+            parts.summary_tokens += tokens;
+        } else {
+            parts.other_tokens += tokens;
+        }
+    }
+    parts
+}
+
 /// senpi `planResumeSlice`'s search with its preview step injected: the smallest reduction of
 /// `entries` (from `boundary` on) whose slice fits. `plan_at` makes the plan for the slice that
 /// starts at an entry index, `None` when that slice does not fit; it may push a preview entry onto
@@ -62,6 +96,35 @@ pub fn plan_resume_slice_with<T>(
     boundary: usize,
     keep_budget: f64,
     token_scale: f64,
+    plan_at: impl FnMut(&mut Vec<Value>, usize) -> Option<T>,
+) -> Option<T> {
+    plan_resume_slice_impl(entries, boundary, keep_budget, token_scale, None, plan_at)
+}
+
+pub(crate) fn plan_resume_slice_resident_with<T>(
+    entries: &mut Vec<Value>,
+    boundary: usize,
+    keep_budget: f64,
+    token_scale: f64,
+    store: &ResidentStringStore,
+    plan_at: impl FnMut(&mut Vec<Value>, usize) -> Option<T>,
+) -> Option<T> {
+    plan_resume_slice_impl(
+        entries,
+        boundary,
+        keep_budget,
+        token_scale,
+        Some(store),
+        plan_at,
+    )
+}
+
+fn plan_resume_slice_impl<T>(
+    entries: &mut Vec<Value>,
+    boundary: usize,
+    keep_budget: f64,
+    token_scale: f64,
+    store: Option<&ResidentStringStore>,
     mut plan_at: impl FnMut(&mut Vec<Value>, usize) -> Option<T>,
 ) -> Option<T> {
     if keep_budget < MIN_KEEP_TOKENS {
@@ -72,8 +135,17 @@ pub fn plan_resume_slice_with<T>(
     let mut target = to_estimate(keep_budget);
     let mut last_cut = None;
     while target >= min_target {
-        let cut = find_cut_point(entries.as_slice(), boundary, entries.len(), target as i64)
-            .first_kept_entry_index;
+        let cut = match store {
+            Some(store) => find_cut_point_resident(
+                entries.as_slice(),
+                boundary,
+                entries.len(),
+                target as i64,
+                store,
+            ),
+            None => find_cut_point(entries.as_slice(), boundary, entries.len(), target as i64),
+        }
+        .first_kept_entry_index;
         if last_cut != Some(cut) {
             last_cut = Some(cut);
             if let Some(plan) = plan_at(entries, cut) {

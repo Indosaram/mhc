@@ -172,6 +172,7 @@ pub static ENGINE_TURN_HISTORY: crate::session_history_reduce::HistoryReducer<En
     crate::session_history_reduce::HistoryReducer {
         initial: EngineTurnHistory::default,
         add: |history, entry| history.add(entry),
+        keep: None,
     };
 
 /// Whether one more engine-started turn may begin. Only turns since the user's last message count, so any

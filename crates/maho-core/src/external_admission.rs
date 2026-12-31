@@ -164,6 +164,13 @@ pub static WRITTEN_DELIVERY_IDS: crate::session_history_reduce::HistoryReducer<
             ids.insert(id.to_owned());
         }
     },
+    // PERF-DIVERGENCE(senpi external-admission.ts): pre-filter on unmaterialized `type` and
+    // `customType` so delivery-id recovery does not hydrate spilled transcript blobs.
+    keep: Some(|entry| {
+        entry.get("type").and_then(Value::as_str) == Some("custom_message")
+            && entry.get("customType").and_then(Value::as_str)
+                == Some(SESSION_CONTROL_DELIVERY_TYPE)
+    }),
 };
 
 impl ExternalAdmission {

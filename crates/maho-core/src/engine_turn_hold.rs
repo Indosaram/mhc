@@ -146,6 +146,19 @@ pub static ENGINE_TURN_HOLD_HISTORY: crate::session_history_reduce::HistoryReduc
 > = crate::session_history_reduce::HistoryReducer {
     initial: EngineTurnHoldHistory::default,
     add: |history, entry| history.add(entry),
+    // PERF-DIVERGENCE(senpi engine-turn-hold.ts): pre-filter on unmaterialized `type`/`customType`
+    // so startup ledger scans do not hydrate spilled transcript blobs.
+    keep: Some(|entry| {
+        entry.get("type").and_then(Value::as_str) == Some("custom")
+            && matches!(
+                entry.get("customType").and_then(Value::as_str),
+                Some(
+                    SESSION_HOLD_ENTRY_TYPE
+                        | SESSION_NOTICE_ENTRY_TYPE
+                        | SESSION_NOTICES_CONSUMED_ENTRY_TYPE
+                )
+            )
+    }),
 };
 
 /// A hold shared between a session and an in-flight release: every call locks only for its own duration, so
