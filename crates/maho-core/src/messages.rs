@@ -605,6 +605,29 @@ pub fn round_trip_messages_through_json(messages: Vec<Message>) -> Option<Vec<Me
     normalize_as_json_round_trips(messages).ok()
 }
 
+/// Returns `true` when `messages` consists solely of provider `User`, non-failed `Assistant`, and
+/// `ToolResult` messages that `convert_to_llm` plus a JSON round trip would return unchanged
+/// (no dropped failed turns, no custom/unknown messages, no reply-language edits, no non-finite
+/// costs, and no JSON-lossy null/non-finite fields).
+pub fn is_unchanged_llm_transcript(messages: &[AgentMessage]) -> bool {
+    let all_plain_llm = messages.iter().all(|message| match message {
+        AgentMessage::Llm(Message::User(user)) => !matches!(user.details, Some(Value::Null)),
+        AgentMessage::Llm(Message::Assistant(assistant)) => {
+            !matches!(
+                assistant.stop_reason,
+                maho_ai::types::StopReason::Error | maho_ai::types::StopReason::Aborted
+            ) && usage_cost_is_finite(&assistant.usage)
+                && !assistant_has_json_lossy_fields(assistant)
+        }
+        AgentMessage::Llm(Message::ToolResult(result)) => {
+            !matches!(result.details, Some(Value::Null))
+                && result.usage.as_ref().is_none_or(usage_cost_is_finite)
+        }
+        _ => false,
+    });
+    all_plain_llm && crate::user_language::reply_language_edits(messages).is_none()
+}
+
 /// `Ok` with what a JSON round trip reads back for each message, or `Err` with the messages
 /// untouched when one has a non-finite cost (the round trip fails to deserialize it).
 fn normalize_as_json_round_trips(mut messages: Vec<Message>) -> Result<Vec<Message>, Vec<Message>> {
