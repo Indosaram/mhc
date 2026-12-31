@@ -1631,6 +1631,15 @@ impl HostCore {
         connection: Option<&str>,
         line: &str,
     ) -> Result<(), String> {
+        let fut: futures::future::BoxFuture<'_, Result<(), String>> =
+            Box::pin(self.handle_inner(connection, line));
+        fut.await
+    }
+    async fn handle_inner(
+        self: &std::sync::Arc<Self>,
+        connection: Option<&str>,
+        line: &str,
+    ) -> Result<(), String> {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             // With presenters enabled a parse error never echoes the (possibly private) body.
             let message = if self.presenters.enabled() {
@@ -1682,11 +1691,10 @@ impl HostCore {
             .is_delegated(connection);
         let value =
             crate::open_retention::with_open_retention(value, delegated, self.machine_owned);
-        if crate::multi_session_host_p9::handle_extended_host_command(self, connection, &value)
-            .await
-            .map_err(|e| e.to_string())?
-            .is_some()
-        {
+        let extended: futures::future::BoxFuture<'_, std::io::Result<Option<()>>> = Box::pin(
+            crate::multi_session_host_p9::handle_extended_host_command(self, connection, &value),
+        );
+        if extended.await.map_err(|e| e.to_string())?.is_some() {
             return Ok(());
         }
         let command = match serde_json::from_value::<crate::rpc_types::RpcCommand>(value.clone()) {
@@ -2075,10 +2083,11 @@ impl HostCore {
                 }
                 // Settles once the open answered (dropped at the end of this arm).
                 let _barrier = self.open_barrier(connection, command.id.as_deref());
-                match self
-                    .open_session_inner(connection, &command.body, None)
-                    .await
-                {
+                let open_fut: futures::future::BoxFuture<
+                    '_,
+                    Result<serde_json::Value, OpenRefusal>,
+                > = Box::pin(self.open_session_inner(connection, &command.body, None));
+                match open_fut.await {
                     Ok(data) => {
                         self.success(
                             connection,
@@ -2405,8 +2414,11 @@ impl HostCore {
                                 tool: None,
                                 job: None,
                             },
-                            CURRENT_CONNECTION
-                                .scope(connection.map(str::to_owned), binding.handle(&value)),
+                            CURRENT_CONNECTION.scope(
+                                connection.map(str::to_owned),
+                                Box::pin(binding.handle(&value))
+                                    as futures::future::BoxFuture<'_, Result<(), String>>,
+                            ),
                         )
                         .await?;
                         // senpi `createEntrySwitchSession` -> `syncRuntimeMetadata`: a replacement in place moves

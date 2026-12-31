@@ -46,21 +46,13 @@ pub enum FlockClass {
 /// and `ENOSYS` mean no lock is possible here and the run falls back to the pre-lock behaviour;
 /// anything else is a typed failure, never idle.
 pub fn classify_flock_errno(errno: i32) -> FlockClass {
-    #[cfg(unix)]
-    {
-        if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
-            return FlockClass::Busy;
-        }
-        if errno == libc::ENOLCK || errno == libc::EOPNOTSUPP || errno == libc::ENOSYS {
-            return FlockClass::NoLock;
-        }
-        FlockClass::Failed
+    if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
+        return FlockClass::Busy;
     }
-    #[cfg(not(unix))]
-    {
-        let _ = errno;
-        FlockClass::NoLock
+    if errno == libc::ENOLCK || errno == libc::EOPNOTSUPP || errno == libc::ENOSYS {
+        return FlockClass::NoLock;
     }
+    FlockClass::Failed
 }
 
 /// `<root>/agents/<id>/repo` -> `<root>/agents/<id>/runtime/locks`; any other directory has no

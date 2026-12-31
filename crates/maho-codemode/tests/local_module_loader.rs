@@ -225,7 +225,7 @@ async fn file_url_imports_and_unsupported_scheme_refusal() {
     let fixture = dir.path().join("answer.mjs");
     std::fs::write(&fixture, "export const answer = 42;\n").expect("write fixture");
     let canonical = std::fs::canonicalize(&fixture).expect("canonical fixture");
-    let fixture_url = format!("file://{}", canonical.display());
+    let fixture_url = url::Url::from_file_path(&canonical).expect("file url");
 
     let kernel = JavaScriptKernel::start(dir.path(), "file-url-import", 4, None)
         .await

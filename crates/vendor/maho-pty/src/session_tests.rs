@@ -946,6 +946,15 @@ fn windows_what_a_finished_command_started_lives_on() {
 #[cfg(windows)]
 #[test]
 fn windows_interrupt_is_typed_as_ctrl_c() {
+    // Test runners that spawn binaries with CREATE_NEW_PROCESS_GROUP set the inherited
+    // IgnoreCtrlC flag; re-enable Ctrl+C so ping.exe observes ConPTY's CTRL_C_EVENT.
+    extern "system" {
+        fn SetConsoleCtrlHandler(handler_routine: *const std::ffi::c_void, add: i32) -> i32;
+    }
+    unsafe {
+        let _ = SetConsoleCtrlHandler(std::ptr::null(), 0);
+    }
+
     let (mut session, output) = start_observed(
         PtySessionOptions::new("ping.exe")
             .arg("-t")

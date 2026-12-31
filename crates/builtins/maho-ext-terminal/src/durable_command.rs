@@ -559,7 +559,7 @@ mod tests {
     #[test]
     fn default_kill_guard_refuses_protected_command_on_restore() {
         let mut saved = monitor();
-        saved.command = Some("kill -9 1".to_owned());
+        saved.command = Some("kill -9 -1".to_owned());
         let mut manager = TerminalManager::default();
         let deps = RestartableCommandDeps {
             kill_guard_on: Some(Arc::new(|| true)),

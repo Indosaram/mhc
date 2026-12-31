@@ -281,6 +281,17 @@ pub fn parse_owned_op_lookup(record: &Args) -> Result<OwnedOpLookup, String> {
     })
 }
 
+fn is_absolute_wire_path(path: &str) -> bool {
+    if path.starts_with('/') || path.starts_with("\\\\") {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
 /// The `machine_op` record's fields, or the first problem with them.
 pub fn parse_machine_op(record: &Args) -> Result<MachineOpRequest, String> {
     let op =
@@ -306,7 +317,7 @@ pub fn parse_machine_op(record: &Args) -> Result<MachineOpRequest, String> {
     let root = scope_obj
         .get("root")
         .and_then(Value::as_str)
-        .filter(|s| s.starts_with('/'))
+        .filter(|s| is_absolute_wire_path(s))
         .ok_or_else(|| "scope must be { root: <absolute path>, confined: <boolean> }".to_owned())?;
     let confined = scope_obj
         .get("confined")

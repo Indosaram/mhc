@@ -9,7 +9,7 @@ use crate::file_tool_host::{
     posix_dirname, refuse_special_file, run_in_process_file_mutation_queue,
 };
 use crate::filesystem_policy::{
-    FilesystemOperation, FilesystemPolicyChecker, check_filesystem_policy,
+    FilesystemOperation, FilesystemPolicyChecker, check_canonical_filesystem_policy,
 };
 use crate::fs_error_code::{machine_error_fs_code, tool_error_from_machine};
 use crate::text_encoding::{TextEncoding, decode_text};
@@ -275,18 +275,18 @@ pub fn create_core_write_tool_definition(
                         call.signal.check()?;
                         let may_read = if let Some(checker) = policy.as_ref() {
                             let canonical = canonicalize_path(fut_path.clone()).await?;
-                            check_filesystem_policy(
+                            check_canonical_filesystem_policy(
                                 Some(checker),
-                                &canonical,
+                                canonical.clone(),
                                 FilesystemOperation::Write,
                                 "write",
                             )
                             .await?;
                             call.signal.check()?;
                             read_baseline.is_some()
-                                && check_filesystem_policy(
+                                && check_canonical_filesystem_policy(
                                     Some(checker),
-                                    &canonical,
+                                    canonical,
                                     FilesystemOperation::Read,
                                     "write",
                                 )

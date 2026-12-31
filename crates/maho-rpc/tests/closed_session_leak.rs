@@ -451,6 +451,11 @@ async fn close_during_running_turn_tool_and_compaction_releases_session() {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), turn_task)
         .await
         .expect("turn task finished");
+    // Drain any already-ready detached idle-settlement tasks spawned as the turn ended before
+    // waking `bg_job` via the LIFO slot.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
     after_close.notify_one();
     let bg_saw_dropped = tokio::time::timeout(std::time::Duration::from_secs(5), bg_job)
         .await
@@ -549,6 +554,9 @@ async fn close_during_running_turn_tool_and_compaction_releases_session() {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), turn_task)
         .await
         .expect("tool turn finished");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
     assert!(session_weak().is_none());
     assert!(runner_weak.upgrade().is_none());
     assert!(!runtime_alive());

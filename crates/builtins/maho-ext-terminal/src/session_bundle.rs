@@ -772,6 +772,7 @@ mod tests {
             manager.track_detached_child(
                 &id,
                 crate::manager::TrackedDetachedChild {
+                    pid: Some(12345),
                     process_group_id: Some(12345),
                     ..Default::default()
                 },

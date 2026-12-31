@@ -579,10 +579,11 @@ mod tests {
             .await
             .expect("open scope");
 
+        let other_root = dir.path().join("other").to_string_lossy().into_owned();
         let mismatch = hand
             .open_scope(ExecutionScope {
                 id: "s1".into(),
-                root: "/other".into(),
+                root: other_root,
             })
             .await
             .err()

@@ -485,7 +485,11 @@ mod tests {
             parse_move_request(copy.as_object().expect("obj")),
             Ok(MoveRequest::Copy { .. })
         ));
-        let identity = json!({"op":"identity","cwd":"/repo"});
+        #[cfg(windows)]
+        let repo_cwd = r"C:\repo";
+        #[cfg(not(windows))]
+        let repo_cwd = "/repo";
+        let identity = json!({"op":"identity","cwd":repo_cwd});
         assert!(matches!(
             parse_move_request(identity.as_object().expect("obj")),
             Ok(MoveRequest::IdentityCwd { .. })
