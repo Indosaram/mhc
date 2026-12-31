@@ -766,12 +766,18 @@ pub fn prepare_detached(
     config: &EngineConfig,
     session: &str,
     entries: &[Value],
+    permissions: &maho_ext_api::ChildPermissions,
 ) -> Result<Option<std::path::PathBuf>, String> {
     if !config.flag("/facts/enabled", true) || pending_transcript(store, session, entries).is_none()
     {
         return Ok(None);
     }
-    let mut text = serde_json::json!({"type": "session", "id": session}).to_string();
+    let mut text = serde_json::json!({
+        "type": "session",
+        "id": session,
+        "permissions": permissions,
+    })
+    .to_string();
     text.push('\n');
     for entry in entries {
         text.push_str(&entry.to_string());
@@ -825,6 +831,14 @@ impl FactsOutcome {
             Self::Failed(error) => format!("facts failed: {error}"),
         }
     }
+}
+
+/// The permissions of the session that left `snapshot`, which a lane of another session must keep
+/// when it runs it. `None` for a snapshot without them.
+pub fn snapshot_permissions(snapshot: &std::path::Path) -> Option<maho_ext_api::ChildPermissions> {
+    let text = std::fs::read_to_string(snapshot).ok()?;
+    let mut header: Value = serde_json::from_str(text.lines().next()?).ok()?;
+    serde_json::from_value(header.get_mut("permissions")?.take()).ok()
 }
 
 /// What an extraction read before its model call. `_running` is the facts-runs lock, held from
@@ -1319,9 +1333,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let store = store(dir.path());
         let config = EngineConfig::default();
-        let snapshot = prepare_detached(&store, &config, "session-detached", &conversation())
-            .expect("prepare")
-            .expect("pending conversation");
+        let snapshot = prepare_detached(
+            &store,
+            &config,
+            "session-detached",
+            &conversation(),
+            &maho_ext_api::ChildPermissions::default(),
+        )
+        .expect("prepare")
+        .expect("pending conversation");
         let model = ProcessModel {
             child: std::sync::Arc::new(ReplyChild(
                 "{\"scope\":\"project\",\"text\":\"Builds use zig cc\",\"date\":\"2026-11-03\"}\n",
@@ -1342,8 +1362,14 @@ mod tests {
         assert!(store.paths.repo.join("notes/facts/2026-11.md").is_file());
         assert!(!snapshot.exists());
         assert_eq!(
-            prepare_detached(&store, &config, "session-detached", &conversation())
-                .expect("prepare"),
+            prepare_detached(
+                &store,
+                &config,
+                "session-detached",
+                &conversation(),
+                &maho_ext_api::ChildPermissions::default()
+            )
+            .expect("prepare"),
             None
         );
     }

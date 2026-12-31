@@ -576,7 +576,6 @@ impl LaneLaunch {
     }
 }
 
-/// Start `mhc memory run-lane` in its own process group with null stdio, so the run outlives this
 /// Spawn `mhc memory run-lane` in its own process group with null stdio, so the run outlives this
 /// session (§8.2). On Windows it also gets a hidden console of its own: closing a console ends
 /// every process attached to it, and without any console each program the run starts would open a
@@ -859,13 +858,14 @@ pub fn shutdown_handoff(
     sessions_dir: Option<&Path>,
     permissions: ChildPermissions,
 ) -> Option<LaneLaunch> {
-    let facts_session = match crate::facts_lane::prepare_detached(store, config, session, entries) {
-        Ok(path) => path,
-        Err(error) => {
-            crate::engine::warn(&format!("memory facts hand-off: {error}"));
-            None
-        }
-    };
+    let facts_session =
+        match crate::facts_lane::prepare_detached(store, config, session, entries, &permissions) {
+            Ok(path) => path,
+            Err(error) => {
+                crate::engine::warn(&format!("memory facts hand-off: {error}"));
+                None
+            }
+        };
     let dream = config.flag("/reflection/enabled", true)
         && config.flag("/dream/enabled", true)
         && config.flag("/dream/shutdown_launch", true)
@@ -1632,8 +1632,8 @@ impl Engine {
     /// The hand-off serializes the whole transcript and may reserve a dream over other
     /// conversations, so on a session replacement (`/new`, `/resume`, fork) it runs on the single
     /// bounded background hand-off worker over owned data, off the replacement's path. Quit drains
-    /// the worker and flushes any coalesced detached launch before returning, because the process
-    /// exits next.
+    /// the worker before returning, because the process exits next; a launch still coalesced then
+    /// has its snapshot on disk, where the active lane finds it.
     pub fn on_shutdown(&self, ctx: &ExtensionContext, quit: bool) {
         let session = ctx.session_manager.session_id().to_owned();
         crate::footer_status::forget(&session);
@@ -2299,7 +2299,7 @@ pub async fn run_lane_command(
     let config = EngineConfig::for_identity(&view, identity);
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let mut lines = Vec::new();
-    let run_snapshot = |snapshot: &Path| {
+    let run_snapshot = |snapshot: &Path, permissions: ChildPermissions| {
         let model = crate::facts_lane::ProcessModel {
             child: Arc::new(ProcessChild {
                 executable: executable.clone(),
@@ -2324,12 +2324,15 @@ pub async fn run_lane_command(
         }
     };
     let mut seen = std::collections::HashSet::new();
-    if let Some(snapshot) = facts_session {
+    let pending_dir = store.paths.facts_queue.join("pending");
+    // An earlier lane of this store may have run the queued snapshot of this launch already.
+    if let Some(snapshot) =
+        facts_session.filter(|path| path.exists() || !path.starts_with(&pending_dir))
+    {
         seen.insert(snapshot.to_path_buf());
-        let outcome = run_snapshot(snapshot).await?;
+        let outcome = run_snapshot(snapshot, permissions.clone()).await?;
         lines.push(outcome.line());
     }
-    let pending_dir = store.paths.facts_queue.join("pending");
     loop {
         let mut remaining: Vec<PathBuf> = std::fs::read_dir(&pending_dir)
             .ok()
@@ -2345,11 +2348,13 @@ pub async fn run_lane_command(
         remaining.sort();
         for path in &remaining {
             seen.insert(path.clone());
-            if !path.is_file() {
+            // Another session left it: its own restrictions apply, never those of this lane.
+            let Some(permissions) = crate::facts_lane::snapshot_permissions(path) else {
                 continue;
-            }
-            if let Ok(outcome) = run_snapshot(path).await {
-                lines.push(outcome.line());
+            };
+            match run_snapshot(path, permissions).await {
+                Ok(outcome) => lines.push(outcome.line()),
+                Err(error) => lines.push(format!("facts {}: {error}", path.display())),
             }
         }
         let store_for_lane = store.clone();
@@ -3159,6 +3164,44 @@ mod tests {
             .expect("task joined");
         assert!(!stayed_idle);
         assert_eq!(weak.strong_count(), 0);
+    }
+
+    /// The lane that finds a queued snapshot is not the one its session launched.
+    #[test]
+    fn a_queued_snapshot_keeps_the_permissions_of_its_session() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let store = MemoryStore::new(dir.path(), "permissions");
+        let permissions = ChildPermissions {
+            preset: Some("read-only".to_owned()),
+            exclude_tools: vec!["bash".to_owned()],
+            no_mcp: true,
+            ..ChildPermissions::default()
+        };
+        let entries: Vec<Value> = [("user", "u1"), ("assistant", "a1")]
+            .into_iter()
+            .map(|(role, id)| {
+                serde_json::json!({
+                    "type": "message",
+                    "id": id,
+                    "message": {"role": role, "content": "the build host is quiet at night"},
+                })
+            })
+            .collect();
+        let snapshot = crate::facts_lane::prepare_detached(
+            &store,
+            &EngineConfig::default(),
+            "restricted",
+            &entries,
+            &permissions,
+        )
+        .expect("snapshot")
+        .expect("pending turns");
+        assert_eq!(
+            crate::facts_lane::snapshot_permissions(&snapshot),
+            Some(permissions)
+        );
+        std::fs::write(&snapshot, "{\"type\":\"session\",\"id\":\"old\"}\n").expect("old");
+        assert_eq!(crate::facts_lane::snapshot_permissions(&snapshot), None);
     }
 
     #[test]
