@@ -5312,6 +5312,10 @@ impl crate::session_history_reduce::HistorySource for ManagerHistory<'_> {
     fn visit_all(&self, visit: &mut dyn FnMut(Value)) {
         self.0.for_each_entry(&|_| true, visit);
     }
+
+    fn visit_kept(&self, keep: &dyn Fn(&Value) -> bool, visit: &mut dyn FnMut(Value)) {
+        self.0.for_each_entry(keep, visit);
+    }
 }
 
 #[cfg(test)]
@@ -8736,6 +8740,7 @@ mod tests {
             add: |state, entry| {
                 *state += usize::from(entry.get("type").and_then(Value::as_str) == Some("message"))
             },
+            keep: None,
         };
 
     #[test]
@@ -8747,6 +8752,338 @@ mod tests {
         assert_eq!(manager.reduce_history(&COUNT_MESSAGES), 2);
         manager.new_session(None);
         assert_eq!(manager.reduce_history(&COUNT_MESSAGES), 0);
+    }
+
+    #[test]
+    fn filtered_history_reducers_match_unfiltered_and_skip_spilled_messages() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut writer = SessionManager::create(&dir, Some(&dir), None);
+        for i in 0..8 {
+            writer.append_message(json!({
+                "role": "assistant",
+                "content": [{ "type": "text", "text": format!("msg-{i}-{}", "x".repeat(4096)) }],
+                "timestamp": i + 1,
+            }));
+        }
+        writer.append_custom(
+            crate::engine_turn_hold::SESSION_HOLD_ENTRY_TYPE,
+            Some(json!({ "id": "h1", "active": true })),
+        );
+        writer.append_custom(
+            "child-lifecycle",
+            Some(json!({ "childId": "c1", "state": "done" })),
+        );
+        writer.append_custom(
+            crate::permission_mode::PERMISSION_MODE_ENTRY,
+            Some(json!({ "preset": "default" })),
+        );
+        writer.append_custom_message(
+            crate::extensions::session_control_types::SESSION_CONTROL_DELIVERY_TYPE,
+            Value::from("delivered"),
+            true,
+            Some(json!({
+                "delivery_id": "deliv-1",
+                "source": "session_control",
+                "deliverAs": "steer",
+            })),
+        );
+        let path = writer.session_file().expect("session file").to_owned();
+        drop(writer);
+
+        let reopened = SessionManager::open(&path, Some(&dir), None, None).expect("reopen");
+        reopened.resident_store.spill_resident();
+
+        let hold_filtered =
+            reopened.reduce_history(&crate::engine_turn_hold::ENGINE_TURN_HOLD_HISTORY);
+        let hold_unfiltered = reopened.history_reductions.reduce_unfiltered(
+            &crate::engine_turn_hold::ENGINE_TURN_HOLD_HISTORY,
+            &ManagerHistory(&reopened),
+        );
+        assert_eq!(hold_filtered.entries, hold_unfiltered.entries);
+        assert_eq!(hold_filtered.entries.len(), 1);
+
+        let lc_filtered = reopened.reduce_history(&crate::lifecycle_history::LIFECYCLE_HISTORY);
+        let lc_unfiltered = reopened.history_reductions.reduce_unfiltered(
+            &crate::lifecycle_history::LIFECYCLE_HISTORY,
+            &ManagerHistory(&reopened),
+        );
+        assert_eq!(lc_filtered, lc_unfiltered);
+        assert_eq!(lc_filtered.len(), 1);
+
+        let deliv_filtered =
+            reopened.reduce_history(&crate::external_admission::WRITTEN_DELIVERY_IDS);
+        let deliv_unfiltered = reopened.history_reductions.reduce_unfiltered(
+            &crate::external_admission::WRITTEN_DELIVERY_IDS,
+            &ManagerHistory(&reopened),
+        );
+        assert_eq!(deliv_filtered, deliv_unfiltered);
+        assert!(deliv_filtered.contains("deliv-1"));
+
+        let run_end_filtered = reopened.reduce_history(&crate::lifecycle_history::LAST_RUN_END);
+        let run_end_unfiltered = reopened.history_reductions.reduce_unfiltered(
+            &crate::lifecycle_history::LAST_RUN_END,
+            &ManagerHistory(&reopened),
+        );
+        assert_eq!(run_end_filtered, run_end_unfiltered);
+
+        let turn_filtered = reopened.reduce_history(&crate::engine_turn_limit::ENGINE_TURN_HISTORY);
+        let turn_unfiltered = reopened.history_reductions.reduce_unfiltered(
+            &crate::engine_turn_limit::ENGINE_TURN_HISTORY,
+            &ManagerHistory(&reopened),
+        );
+        assert_eq!(turn_filtered, turn_unfiltered);
+
+        assert_eq!(
+            crate::permission_mode::persisted_client_preset(
+                &reopened.entries_of_types(&["custom"])
+            ),
+            crate::permission_mode::persisted_client_preset(&reopened.entries())
+        );
+
+        // Verify v1/v2 legacy format (version 1 + hookMessage role) migrates and matches unfiltered.
+        let v1_path = tmp.path().join("legacy-v1.jsonl");
+        let v1_lines = [
+            json!({
+                "type": "session",
+                "id": "legacy-v1",
+                "timestamp": "2025-01-01T00:00:00.000Z",
+                "cwd": dir,
+            })
+            .to_string(),
+            json!({
+                "type": "message",
+                "timestamp": "2025-01-01T00:00:01.000Z",
+                "message": { "role": "hookMessage", "content": "x".repeat(4096), "timestamp": 1 },
+            })
+            .to_string(),
+            json!({
+                "type": "custom",
+                "customType": "child-lifecycle",
+                "timestamp": "2025-01-01T00:00:02.000Z",
+                "data": { "childId": "legacy-c1", "state": "done" },
+            })
+            .to_string(),
+            json!({
+                "type": "custom",
+                "customType": crate::engine_turn_hold::SESSION_HOLD_ENTRY_TYPE,
+                "timestamp": "2025-01-01T00:00:03.000Z",
+                "data": { "id": "legacy-h1", "active": true },
+            })
+            .to_string(),
+            json!({
+                "type": "custom_message",
+                "customType": crate::extensions::session_control_types::SESSION_CONTROL_DELIVERY_TYPE,
+                "content": "legacy-delivered",
+                "display": true,
+                "timestamp": "2025-01-01T00:00:04.000Z",
+                "details": {
+                    "delivery_id": "legacy-deliv-1",
+                    "source": "session_control",
+                    "deliverAs": "steer",
+                },
+            })
+            .to_string(),
+        ];
+        std::fs::write(&v1_path, format!("{}\n", v1_lines.join("\n"))).expect("write v1");
+        let legacy = SessionManager::open(&v1_path.to_string_lossy(), Some(&dir), None, None)
+            .expect("open v1");
+        legacy.resident_store.spill_resident();
+        assert_eq!(
+            legacy
+                .reduce_history(&crate::engine_turn_hold::ENGINE_TURN_HOLD_HISTORY)
+                .entries,
+            legacy
+                .history_reductions
+                .reduce_unfiltered(
+                    &crate::engine_turn_hold::ENGINE_TURN_HOLD_HISTORY,
+                    &ManagerHistory(&legacy),
+                )
+                .entries
+        );
+        assert_eq!(
+            legacy.reduce_history(&crate::lifecycle_history::LIFECYCLE_HISTORY),
+            legacy.history_reductions.reduce_unfiltered(
+                &crate::lifecycle_history::LIFECYCLE_HISTORY,
+                &ManagerHistory(&legacy),
+            )
+        );
+        assert_eq!(
+            legacy.reduce_history(&crate::external_admission::WRITTEN_DELIVERY_IDS),
+            legacy.history_reductions.reduce_unfiltered(
+                &crate::external_admission::WRITTEN_DELIVERY_IDS,
+                &ManagerHistory(&legacy),
+            )
+        );
+    }
+
+    #[test]
+    fn writer_safety_preserves_text_under_truncate_delete_rename_append_rewrite_and_corrupt_blob() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut writer = SessionManager::create(&dir, Some(&dir), None);
+        let big_a = format!("A-{}", "a".repeat(40 * 1024));
+        let big_b = format!("B-{}", "b".repeat(8 * 1024));
+        let big_c = format!("C-{}", "c".repeat(2 * 1024));
+        let first = writer.append_message(json!({
+            "role": "user",
+            "content": big_a,
+            "timestamp": 1,
+        }));
+        writer.append_message(json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": big_b }],
+            "provider": "p",
+            "model": "m",
+            "timestamp": 2,
+        }));
+        writer.append_message(json!({
+            "role": "user",
+            "content": big_c,
+            "timestamp": 3,
+        }));
+        let path = writer.session_file().expect("session file").to_owned();
+        let expected_entries = writer.entries();
+        let expected_context = writer.current_context();
+        let expected_disk = std::fs::read(&path).expect("disk bytes");
+        drop(writer);
+
+        // 1. In-place truncation (editor / sync tool / export_to_jsonl / upstream writeFileSync):
+        // spilled blobs + resident store preserve 100% of text and rewrite_file restores it.
+        let mut opened = SessionManager::open(&path, Some(&dir), None, None).expect("open");
+        opened.resident_store.spill_resident();
+        assert_eq!(opened.resident_store_stats().blob_count, 0);
+        {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("open for truncate");
+            file.set_len(0).expect("truncate in place");
+        }
+        assert_eq!(opened.entries(), expected_entries);
+        assert_eq!(opened.current_context().messages, expected_context.messages);
+        opened.rewrite_file();
+        assert_eq!(opened.last_persistence_error(), None);
+        let restored = std::fs::read_to_string(&path).expect("read restored");
+        assert!(
+            !restored.contains(crate::session_resident_store::RESIDENT_STRING_PREFIX),
+            "rewrite_file must never write raw resident tokens"
+        );
+        assert!(
+            !restored.contains(LOST_RESIDENT_TEXT),
+            "rewrite_file must not drop text when blobs are intact"
+        );
+        assert_eq!(restored.as_bytes(), expected_disk.as_slice());
+
+        // 2. Delete then keep working: entries stay intact and next append recreates the file
+        // with 100% of prior history + the new entry.
+        std::fs::remove_file(&path).expect("delete session file");
+        assert_eq!(opened.entries(), expected_entries);
+        opened.append_message(json!({
+            "role": "user",
+            "content": "after-delete",
+            "timestamp": 4,
+        }));
+        let after_delete_disk = std::fs::read_to_string(&path).expect("recreated file");
+        assert!(!after_delete_disk.contains(crate::session_resident_store::RESIDENT_STRING_PREFIX));
+        assert!(!after_delete_disk.contains(LOST_RESIDENT_TEXT));
+        assert!(after_delete_disk.contains("after-delete"));
+        let expected_after_delete = opened.entries();
+
+        // 3. Atomic rename over by an external writer: open manager still preserves all text.
+        crate::session_file_replace::replace_file_atomically(
+            Path::new(&path),
+            &[b"{\"type\":\"session\",\"version\":3,\"id\":\"other\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"/tmp\"}\n"],
+            None,
+        )
+        .expect("atomic rename over");
+        assert_eq!(opened.entries(), expected_after_delete);
+        opened.rewrite_file();
+        assert_eq!(opened.last_persistence_error(), None);
+
+        // 4. Corrupt / deleted .blob while session.jsonl is intact: rewrite_file recovers from
+        // JSONL and never writes a raw resident token.
+        if let Some(blobs_dir) = opened.blobs_dir() {
+            for entry in std::fs::read_dir(&blobs_dir).expect("read blobs").flatten() {
+                std::fs::write(entry.path(), b"corrupt").expect("corrupt blob");
+            }
+        }
+        opened.rewrite_file();
+        assert_eq!(opened.last_persistence_error(), None);
+        let after_corrupt_blob = std::fs::read_to_string(&path).expect("after corrupt blob");
+        assert!(
+            !after_corrupt_blob.contains(crate::session_resident_store::RESIDENT_STRING_PREFIX)
+        );
+        assert!(!after_corrupt_blob.contains(LOST_RESIDENT_TEXT));
+
+        // 5. Fork, compaction, session rename (append_session_info), and second reader.
+        let fork_dir = tmp.path().join("fork");
+        std::fs::create_dir_all(&fork_dir).expect("fork dir");
+        let forked =
+            SessionManager::fork_from(&path, &dir, Some(&fork_dir.to_string_lossy()), None)
+                .expect("fork");
+        assert_eq!(forked.entries(), expected_after_delete);
+        drop(forked);
+
+        opened.append_session_info(Some("renamed-session"));
+        opened.append_compaction(
+            "summary",
+            first["id"].as_str().expect("first id"),
+            500,
+            None,
+            None,
+            None,
+        );
+        let post_entries = opened.entries();
+        let post_context = opened.current_context();
+        let second_reader = SessionManager::open(&path, Some(&dir), None, None).expect("open 2");
+        assert_eq!(second_reader.entries(), post_entries);
+        assert_eq!(
+            second_reader.current_context().messages,
+            post_context.messages
+        );
+    }
+
+    #[test]
+    fn bench_history_reduce_before_vs_after() {
+        use std::time::Instant;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut writer = SessionManager::create(&dir, Some(&dir), None);
+        for i in 0..400 {
+            writer.append_message(json!({
+                "role": "assistant",
+                "content": [{ "type": "text", "text": format!("row-{i}-{}", "z".repeat(4096)) }],
+                "timestamp": i + 1,
+            }));
+        }
+        writer.append_custom(
+            "child-lifecycle",
+            Some(json!({ "childId": "c1", "state": "ok" })),
+        );
+        let path = writer.session_file().expect("session file").to_owned();
+        drop(writer);
+
+        let opened = SessionManager::open(&path, Some(&dir), None, None).expect("open");
+        opened.resident_store.spill_resident();
+
+        let t_before_reduce = Instant::now();
+        let unfiltered = opened.history_reductions.reduce_unfiltered(
+            &crate::lifecycle_history::LIFECYCLE_HISTORY,
+            &ManagerHistory(&opened),
+        );
+        let before_reduce_us = t_before_reduce.elapsed().as_micros();
+
+        let t_after_reduce = Instant::now();
+        let filtered = opened.reduce_history(&crate::lifecycle_history::LIFECYCLE_HISTORY);
+        let after_reduce_us = t_after_reduce.elapsed().as_micros();
+
+        assert_eq!(filtered, unfiltered);
+        assert_eq!(filtered.len(), 1);
+        eprintln!(
+            "BENCH_HISTORY_REDUCE reduce_before_us={before_reduce_us} reduce_after_us={after_reduce_us}"
+        );
     }
 }
 

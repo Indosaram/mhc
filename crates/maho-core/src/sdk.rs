@@ -817,7 +817,10 @@ pub async fn create_agent_session(
             }),
             Arc::new(move || {
                 entries_session().map_or_else(Vec::new, |session| {
-                    session.with_session_manager(|sm| sm.entries())
+                    // PERF-DIVERGENCE(senpi sdk.ts): `persisted_client_preset` only inspects
+                    // `custom` entries; reading only `custom` avoids materializing spilled
+                    // transcript blobs when resolving the session permission preset.
+                    session.with_session_manager(|sm| sm.entries_of_types(&["custom"]))
                 })
             }),
         );

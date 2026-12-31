@@ -16,6 +16,10 @@ pub struct HistoryReducer<S> {
     pub initial: fn() -> S,
     /// May update the state in place; callers treat the returned state as read-only.
     pub add: fn(&mut S, &Value),
+    // PERF-DIVERGENCE(senpi session-history-reduce.ts): upstream folds in-memory objects directly;
+    // here a pre-materialization filter on short identifying fields (`type`, `customType`) lets
+    // ledger-only reducers skip rehydrating spilled entries that `add` would discard. Same fold.
+    pub keep: Option<fn(&Value) -> bool>,
 }
 
 pub trait HistorySource {
@@ -27,6 +31,14 @@ pub trait HistorySource {
     fn appended_since(&self, count: usize) -> Option<Vec<Value>>;
     /// Visits the whole history in order, each entry materialized only for its own visit.
     fn visit_all(&self, visit: &mut dyn FnMut(Value));
+    /// Visits only entries accepted by `keep` (evaluated on the unmaterialized resident form), in order.
+    fn visit_kept(&self, keep: &dyn Fn(&Value) -> bool, visit: &mut dyn FnMut(Value)) {
+        self.visit_all(&mut |entry| {
+            if keep(&entry) {
+                visit(entry);
+            }
+        });
+    }
 }
 
 struct Reduction {
@@ -91,8 +103,22 @@ impl HistoryReductions {
             }
         }
         let mut state = (reducer.initial)();
-        source.visit_all(&mut |entry| (reducer.add)(&mut state, &entry));
+        match reducer.keep {
+            Some(keep) => source.visit_kept(&keep, &mut |entry| (reducer.add)(&mut state, &entry)),
+            None => source.visit_all(&mut |entry| (reducer.add)(&mut state, &entry)),
+        }
         self.store(key, generation, count, &state);
+        state
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reduce_unfiltered<S: Clone + Send + 'static>(
+        &self,
+        reducer: &'static HistoryReducer<S>,
+        source: &dyn HistorySource,
+    ) -> S {
+        let mut state = (reducer.initial)();
+        source.visit_all(&mut |entry| (reducer.add)(&mut state, &entry));
         state
     }
 
@@ -151,6 +177,18 @@ mod tests {
     static SUM: HistoryReducer<i64> = HistoryReducer {
         initial: || 0,
         add: |state, entry| *state += entry.get("n").and_then(Value::as_i64).unwrap_or(0),
+        keep: None,
+    };
+
+    static SUM_KEEP_EVEN: HistoryReducer<i64> = HistoryReducer {
+        initial: || 0,
+        add: |state, entry| {
+            let n = entry.get("n").and_then(Value::as_i64).unwrap_or(0);
+            if n % 2 == 0 {
+                *state += n;
+            }
+        },
+        keep: Some(|entry| entry.get("n").and_then(Value::as_i64).unwrap_or(0) % 2 == 0),
     };
 
     fn fake(values: &[i64]) -> Fake {
@@ -183,5 +221,51 @@ mod tests {
         source.appended_available.set(false);
         assert_eq!(reductions.reduce(&SUM, &source), 8);
         assert_eq!(source.read_all_calls.get(), 3);
+    }
+
+    #[test]
+    fn keep_filter_skips_unwanted_entries_and_matches_unfiltered_fold() {
+        struct CountingSource {
+            entries: Vec<Value>,
+            visited_all: Cell<usize>,
+            visited_kept: Cell<usize>,
+        }
+        impl HistorySource for CountingSource {
+            fn generation(&self) -> u64 {
+                0
+            }
+            fn count(&self) -> usize {
+                self.entries.len()
+            }
+            fn appended_since(&self, _count: usize) -> Option<Vec<Value>> {
+                None
+            }
+            fn visit_all(&self, visit: &mut dyn FnMut(Value)) {
+                for entry in &self.entries {
+                    self.visited_all.set(self.visited_all.get() + 1);
+                    visit(entry.clone());
+                }
+            }
+            fn visit_kept(&self, keep: &dyn Fn(&Value) -> bool, visit: &mut dyn FnMut(Value)) {
+                for entry in &self.entries {
+                    if keep(entry) {
+                        self.visited_kept.set(self.visited_kept.get() + 1);
+                        visit(entry.clone());
+                    }
+                }
+            }
+        }
+        let source = CountingSource {
+            entries: (1..=10).map(|n| json!({ "n": n })).collect(),
+            visited_all: Cell::new(0),
+            visited_kept: Cell::new(0),
+        };
+        let reductions = HistoryReductions::new();
+        let filtered = reductions.reduce(&SUM_KEEP_EVEN, &source);
+        let unfiltered = reductions.reduce_unfiltered(&SUM_KEEP_EVEN, &source);
+        assert_eq!(filtered, 30);
+        assert_eq!(filtered, unfiltered);
+        assert_eq!(source.visited_kept.get(), 5);
+        assert_eq!(source.visited_all.get(), 10);
     }
 }

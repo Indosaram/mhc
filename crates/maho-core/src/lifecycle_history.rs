@@ -11,6 +11,12 @@ pub static LIFECYCLE_HISTORY: crate::session_history_reduce::HistoryReducer<Vec<
                 state.push(entry.clone());
             }
         },
+        // PERF-DIVERGENCE(senpi lifecycle-history.ts): pre-filter on unmaterialized `type` and
+        // `customType` so startup scans do not hydrate spilled transcript blobs.
+        keep: Some(|entry| {
+            entry.get("type").and_then(Value::as_str) == Some("custom")
+                && entry.get("customType").and_then(Value::as_str) == Some("child-lifecycle")
+        }),
     };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -47,6 +53,7 @@ pub static LAST_RUN_END: crate::session_history_reduce::HistoryReducer<RunEndSta
             }
             _ => {}
         },
+        keep: None,
     };
 pub fn lifecycle_history(entries: &[Value]) -> Vec<Value> {
     entries
