@@ -12,7 +12,7 @@ crate-type = ["rlib"]
 atspi = { version = "=0.30.0", features = ["tokio", "zbus"] }
 senpi-desktop-core = { package = "maho-senpi-desktop-core", path = "../senpi-desktop-core" }
 tokio = { workspace = true, features = ["time"] }
-zbus = { version = "=5.19.2", default-features = false, features = [
+zbus = { version = "=5.19.3", default-features = false, features = [
     "async-io",
     "blocking-api",
 ] }

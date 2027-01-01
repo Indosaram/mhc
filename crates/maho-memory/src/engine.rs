@@ -2626,8 +2626,11 @@ mod tests {
             !counts.lines().any(|line| line == "packs: 0")
         };
 
-        store.commit_paths(&notes, "many notes").expect("commit");
-        assert!(!packed(), "the commit collected garbage");
+        // In parts: git writes this many objects slower than its time limit on a slow Windows disk.
+        for part in notes.chunks(500) {
+            store.commit_paths(part, "many notes").expect("commit");
+            assert!(!packed(), "the commit collected garbage");
+        }
 
         store.collect_garbage();
         assert!(packed(), "nothing was packed");
