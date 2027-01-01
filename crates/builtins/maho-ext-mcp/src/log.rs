@@ -213,7 +213,7 @@ impl McpLogger {
             .transpose()?;
         let (level, severity) = map_mcp_log_level(level);
         let message = redact_text(message, &mut secrets)?;
-        let mut entry = json!({"timestamp":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"server":self.server,"level":level,"severity":severity,"channel":channel,"message":message});
+        let mut entry = json!({"timestamp":format!("{:.3}", jiff::Timestamp::now()),"server":self.server,"level":level,"severity":severity,"channel":channel,"message":message});
         if let Some(data) = data {
             entry["data"] = data;
         }

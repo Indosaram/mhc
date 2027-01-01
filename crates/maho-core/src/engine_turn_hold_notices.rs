@@ -182,7 +182,11 @@ impl EngineTurnHoldNotices {
         data.insert("pauseSeq".into(), json!(pause_seq));
         data.insert(
             "at".into(),
-            json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+            json!(
+                jiff::Timestamp::now()
+                    .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+                    .to_string()
+            ),
         );
         data.insert("heldCount".into(), json!(count));
         data.insert(
@@ -215,7 +219,9 @@ impl EngineTurnHoldNotices {
         stopped: bool,
         append: impl FnOnce(Value) -> Result<String, String>,
     ) -> Result<Vec<HeldItemReceipt>, String> {
-        let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let at = jiff::Timestamp::now()
+            .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
         let notices: Vec<Value> = items.iter().enumerate().map(|(index, item)| {
             let count = self.notice_count() + index + 1;
             let mut notice = json!({"noticeId": uuid::Uuid::new_v4().to_string(), "producer": item.source, "pauseSeq": pause_seq, "at": at, "heldCount": count, "text": if stopped { Self::stopped_notice_text(count) } else { self.notice_text_for(count, Some(&item.source)) }, "action": "resume_session", "message": item.message, "itemId": item.item_id});

@@ -2174,7 +2174,8 @@ impl TerminalExtension {
                 })
             }),
         );
-        api.on(EventKind::SessionShutdown,Arc::new(move |event,ctx| {let bundle=shutdown_bundle.clone();let notifier=notifier.clone();let sender=shutdown_sender.clone();Box::pin(async move {
+        let shutdown_state = terminal_state.clone();
+        api.on(EventKind::SessionShutdown,Arc::new(move |event,ctx| {let bundle=shutdown_bundle.clone();let notifier=notifier.clone();let sender=shutdown_sender.clone();let state=shutdown_state.clone();Box::pin(async move {
             let session_id=ctx.session_manager.session_id().to_owned();
             if matches!(event,maho_ext_api::types::ExtensionEvent::SessionShutdown(event) if event.reason==maho_ext_api::types::SessionReason::Reload) {
                 // Detached first: events from here on wait in the registry, and what the notifier had
@@ -2207,6 +2208,13 @@ impl TerminalExtension {
                 if let Some(manager)=manager {crate::manager::teardown_shared(&manager).await.map_err(|error|ExtensionFailure::new(error.to_string()))?;}
                 crate::session_bundle::teardown_parked_bundle_async(&session_id).await.map_err(|error|ExtensionFailure::new(error.to_string()))?;
             }
+            // Break strong reference cycles back into the retired session's ExtensionContext/bundle.
+            *state.ctx.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            *state.bundle.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            *state.delivery.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            *state.register_run_job.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            *state.ensure_persistence.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            state.lifecycle.lock().await.take();
             Ok(EventResult::None)
         })}));
         first_sync

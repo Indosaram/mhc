@@ -112,9 +112,9 @@ pub fn next_recurring_due_at(due_at: u64, every_ms: u64, now: u64) -> u64 {
 
 pub fn iso_time(ms: u64) -> Result<String> {
     let timestamp = i64::try_from(ms).map_err(|error| ScheduleError::Invalid(error.to_string()))?;
-    chrono::DateTime::from_timestamp_millis(timestamp)
-        .map(|date| date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-        .ok_or_else(|| ScheduleError::Invalid("timestamp outside date range".into()))
+    jiff::Timestamp::from_millisecond(timestamp)
+        .map(|date| date.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+        .map_err(|_| ScheduleError::Invalid("timestamp outside date range".into()))
 }
 
 pub fn format_scheduled_message(job: &ScheduledJob, fired_at: u64) -> Result<String> {

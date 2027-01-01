@@ -1857,13 +1857,23 @@ pub fn escape_link_destination(destination: &str) -> String {
         escaped
     }
 }
-pub fn join_markdown(output: &str, replacement: &str) -> String {
-    let left = output.trim_end_matches('\n');
+pub fn push_markdown(output: &mut String, replacement: &str) {
+    let left_len = output.trim_end_matches('\n').len();
     let right = replacement.trim_start_matches('\n');
-    let newlines = (output.len() - left.len())
+    let newlines = (output.len() - left_len)
         .max(replacement.len() - right.len())
         .min(2);
-    format!("{left}{}{right}", "\n".repeat(newlines))
+    output.truncate(left_len);
+    for _ in 0..newlines {
+        output.push('\n');
+    }
+    output.push_str(right);
+}
+pub fn join_markdown(output: &str, replacement: &str) -> String {
+    let mut joined = String::with_capacity(output.len() + replacement.len());
+    joined.push_str(output);
+    push_markdown(&mut joined, replacement);
+    joined
 }
 pub fn html_fragment_to_markdown(root: &dom_query::NodeRef<'_>) -> String {
     fn ordered_start(value: &str) -> f64 {
@@ -1901,6 +1911,8 @@ pub fn html_fragment_to_markdown(root: &dom_query::NodeRef<'_>) -> String {
     }
     fn process(parent: &dom_query::NodeRef<'_>, is_code: bool) -> String {
         let mut output = String::new();
+        let is_ol = parent.node_name().as_deref() == Some("ol");
+        let mut elem_idx: usize = 0;
         for node in parent.children() {
             let name = node.node_name();
             let name = name.as_deref().unwrap_or("");
@@ -1912,11 +1924,13 @@ pub fn html_fragment_to_markdown(root: &dom_query::NodeRef<'_>) -> String {
                     escape_markdown(&node.text())
                 }
             } else if node.is_element() {
-                replace(&node, code)
+                let ol_index = is_ol.then_some(elem_idx);
+                elem_idx += 1;
+                replace(&node, code, ol_index)
             } else {
                 String::new()
             };
-            output = join_markdown(&output, &replacement);
+            push_markdown(&mut output, &replacement);
         }
         output
     }
@@ -1926,7 +1940,7 @@ pub fn html_fragment_to_markdown(root: &dom_query::NodeRef<'_>) -> String {
         });
         BREAKS.replace_all(value, "\n").into_owned()
     }
-    fn replace(node: &dom_query::NodeRef<'_>, is_code: bool) -> String {
+    fn replace(node: &dom_query::NodeRef<'_>, is_code: bool, ol_index: Option<usize>) -> String {
         let name = node.node_name();
         let name = name.as_deref().unwrap_or("");
         let block = markdown_block(name);
@@ -1974,11 +1988,7 @@ pub fn html_fragment_to_markdown(root: &dom_query::NodeRef<'_>) -> String {
                         .parent()
                         .filter(|parent| parent.node_name().as_deref() == Some("ol"))
                     {
-                        let index = parent
-                            .element_children()
-                            .iter()
-                            .position(|child| child.id == node.id)
-                            .unwrap_or(0);
+                        let index = ol_index.unwrap_or(0);
                         let start = parent
                             .attr("start")
                             .filter(|value| !value.is_empty())
@@ -3401,5 +3411,220 @@ mod tests {
             normalize_plain_text("\u{0085}x\u{0085}"),
             "\u{0085}x\u{0085}"
         );
+    }
+    #[test]
+    fn push_markdown_matches_legacy_join_markdown_on_edge_cases() {
+        fn legacy_join_markdown(output: &str, replacement: &str) -> String {
+            let left = output.trim_end_matches('\n');
+            let right = replacement.trim_start_matches('\n');
+            let newlines = (output.len() - left.len())
+                .max(replacement.len() - right.len())
+                .min(2);
+            format!("{left}{}{right}", "\n".repeat(newlines))
+        }
+
+        let fragments = [
+            "",
+            " ",
+            "   ",
+            "\t",
+            "\n",
+            "\n\n",
+            "\n\n\n",
+            "\n\n\n\n",
+            "alpha",
+            "alpha\n",
+            "alpha\n\n\n",
+            "\nbeta",
+            "\n\n\nbeta",
+            "\n\n  spaced  \n\n\n",
+            "한글😀\n\n\n",
+            "\n\n\n🚀끝",
+        ];
+
+        for &left in &fragments {
+            for &right in &fragments {
+                let expected = legacy_join_markdown(left, right);
+                let mut in_place = left.to_owned();
+                push_markdown(&mut in_place, right);
+                assert_eq!(in_place, expected, "push_markdown({left:?}, {right:?})");
+                assert_eq!(
+                    join_markdown(left, right),
+                    expected,
+                    "join_markdown({left:?}, {right:?})"
+                );
+            }
+        }
+
+        let mut folded_legacy = String::new();
+        let mut folded_push = String::new();
+        for &chunk in &fragments {
+            folded_legacy = legacy_join_markdown(&folded_legacy, chunk);
+            push_markdown(&mut folded_push, chunk);
+            assert_eq!(folded_push, folded_legacy);
+        }
+    }
+    #[test]
+    fn html_fragment_to_markdown_parity_10000_paragraphs() {
+        use std::fmt::Write as _;
+
+        let count = 10_000usize;
+        let mut html = String::with_capacity(count * 36 + 32);
+        html.push_str("<div id=\"root\">");
+        for i in 0..count {
+            let _ = write!(html, "<p>Paragraph {i} body.</p>");
+        }
+        html.push_str("</div>");
+
+        let doc = dom_query::Document::from(html.as_str());
+        let root = doc.select("#root").nodes()[0];
+        let actual = html_fragment_to_markdown(&root);
+
+        let mut expected = String::with_capacity(count * 24);
+        for i in 0..count {
+            if i > 0 {
+                expected.push_str("\n\n");
+            }
+            let _ = write!(expected, "Paragraph {i} body.");
+        }
+        assert_eq!(actual, expected);
+    }
+    #[test]
+    fn html_fragment_to_markdown_parity_5000_ol_with_start_and_interleaved_nodes() {
+        use std::fmt::Write as _;
+
+        let count = 5_000usize;
+        let mut html = String::with_capacity(count * 48 + 64);
+        html.push_str("<div id=\"root\"><ol start=\"42\">");
+        for i in 0..count {
+            if i % 3 == 0 {
+                html.push_str("   \n  ");
+            }
+            if i % 5 == 0 {
+                let _ = write!(html, "<!-- comment {i} -->");
+            }
+            let _ = write!(html, "<li>Item {i}</li>");
+        }
+        html.push_str("<!-- trailing --></ol></div>");
+
+        let doc = dom_query::Document::from(html.as_str());
+        let root = doc.select("#root").nodes()[0];
+        let actual = html_fragment_to_markdown(&root);
+
+        let mut expected = String::with_capacity(count * 20);
+        for i in 0..count {
+            if i > 0 {
+                expected.push('\n');
+            }
+            let num = 42 + i;
+            let _ = write!(expected, "{num}.  Item {i}");
+        }
+        assert_eq!(actual, expected);
+
+        // Verify non-<li> element children inside <ol> still advance the element index
+        // identically to parent.element_children().iter().position(...).
+        let mixed_doc = dom_query::Document::from(
+            "<div id=\"root\"><ol start=\"10\"><!-- c --><li>First</li><span>mid</span><li>Second</li></ol></div>",
+        );
+        let mixed_md = html_fragment_to_markdown(&mixed_doc.select("#root").nodes()[0]);
+        assert!(mixed_md.contains("10.  First"), "got: {mixed_md:?}");
+        assert!(mixed_md.contains("12.  Second"), "got: {mixed_md:?}");
+    }
+    #[test]
+    fn html_fragment_to_markdown_parity_nested_lists_blockquotes_code_blocks() {
+        let html = concat!(
+            "<div id=\"root\">",
+            "<p></p><p>   \n\n  </p>",
+            "<h2>Section</h2>",
+            "<blockquote><p>Quoted <em>line</em> one.</p><p>Quoted <strong>line</strong> two.</p></blockquote>",
+            "<ol start=\"3\">",
+            "  <!-- leading comment -->",
+            "  <li>Outer item 1<ul><li>Nested bullet A</li><li>Nested bullet B</li></ul></li>",
+            "  <li>Outer item 2<ol start=\"7\"><li>Deep <code>inline `code`</code></li><li>Deep two</li></ol></li>",
+            "</ol>",
+            "<pre><code class=\"language-rust\">fn main() {\n    println!(\"hi\");\n}\n</code></pre>",
+            "<p>After   \n\n\n   code.</p>",
+            "</div>",
+        );
+        let doc = dom_query::Document::from(html);
+        let root = doc.select("#root").nodes()[0];
+        let actual = html_fragment_to_markdown(&root);
+
+        let expected = concat!(
+            "## Section\n\n",
+            "> Quoted *line* one.\n",
+            "> \n",
+            "> Quoted **line** two.\n\n",
+            "3.  Outer item 1\n",
+            "    -   Nested bullet A\n",
+            "    -   Nested bullet B\n",
+            "4.  Outer item 2\n",
+            "    7.  Deep `` inline `code` ``\n",
+            "    8.  Deep two\n\n",
+            "```rust\n",
+            "fn main() {\n",
+            "    println!(\"hi\");\n",
+            "}\n",
+            "```\n\n",
+            "After code.",
+        );
+        assert_eq!(actual, expected);
+    }
+    #[test]
+    #[ignore = "release performance benchmark"]
+    fn bench_html_fragment_to_markdown_e2e() {
+        use std::fmt::Write as _;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn build_paragraphs(count: usize) -> String {
+            let mut html = String::with_capacity(count * 72 + 32);
+            html.push_str("<div id=\"root\">");
+            for i in 0..count {
+                let _ = write!(
+                    html,
+                    "<p>Paragraph {i} with sample body text for markdown conversion.</p>"
+                );
+            }
+            html.push_str("</div>");
+            html
+        }
+
+        fn build_ordered_list(count: usize) -> String {
+            let mut html = String::with_capacity(count * 48 + 48);
+            html.push_str("<div id=\"root\"><ol start=\"1\">");
+            for i in 0..count {
+                let _ = write!(html, "<li>Ordered list item {i} content.</li>");
+            }
+            html.push_str("</ol></div>");
+            html
+        }
+
+        let cases: [(&str, String, usize); 4] = [
+            ("200 <p>", build_paragraphs(200), 10),
+            ("2,000 <p>", build_paragraphs(2_000), 3),
+            ("10,000 <p>", build_paragraphs(10_000), 3),
+            ("5,000 <ol><li>", build_ordered_list(5_000), 3),
+        ];
+
+        for (label, html, iters) in cases {
+            let doc = dom_query::Document::from(html.as_str());
+            let root = doc.select("#root").nodes()[0];
+            let warmup = html_fragment_to_markdown(&root);
+            let out_len = black_box(warmup.len());
+            let mut samples_ms = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let start = Instant::now();
+                let md = html_fragment_to_markdown(&root);
+                let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                black_box(md.len());
+                samples_ms.push(elapsed_ms);
+            }
+            samples_ms.sort_by(f64::total_cmp);
+            let median_ms = samples_ms[samples_ms.len() / 2];
+            eprintln!(
+                "BENCH {label}: median={median_ms:.3} ms (samples={samples_ms:.3?}, out_bytes={out_len})"
+            );
+        }
     }
 }

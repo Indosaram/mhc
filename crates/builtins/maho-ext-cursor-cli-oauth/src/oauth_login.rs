@@ -169,9 +169,11 @@ impl maho_ai::auth::types::OAuthAuth for CursorCliOAuth {
             })
             .await?;
         if ["yes", "y"].contains(&answer.trim().to_lowercase().as_str()) {
-            let at = chrono::DateTime::from_timestamp_millis((self.now)())
-                .ok_or_else(|| anyhow::anyhow!("invalid acknowledgement timestamp"))?
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let at = format!(
+                "{:.3}",
+                jiff::Timestamp::from_millisecond((self.now)())
+                    .map_err(|_| anyhow::anyhow!("invalid acknowledgement timestamp"))?
+            );
             (self.persist_acknowledgement)(&at)?;
         }
         let credential = add_account(

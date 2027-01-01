@@ -653,11 +653,11 @@ impl TerminalSessionBundle {
             routing.sink = None;
             routing.parked.clear();
         }
-        self.ended_routing
-            .lock()
-            .expect("terminal ended routing")
-            .parked
-            .clear();
+        {
+            let mut ended = self.ended_routing.lock().expect("terminal ended routing");
+            ended.sink = None;
+            ended.parked.clear();
+        }
         self.ages.dispose();
         {
             let mut ar = self.age_routing.lock().expect("terminal age routing");
@@ -772,6 +772,7 @@ mod tests {
             manager.track_detached_child(
                 &id,
                 crate::manager::TrackedDetachedChild {
+                    pid: Some(12345),
                     process_group_id: Some(12345),
                     ..Default::default()
                 },

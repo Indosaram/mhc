@@ -498,8 +498,12 @@ enum MergeKind {
 
 impl Lexer {
     pub fn new() -> Self {
+        Self::with_links(HashMap::new())
+    }
+
+    pub(crate) fn with_links(links: HashMap<String, Link>) -> Self {
         Self {
-            links: HashMap::new(),
+            links,
             inline_slots: Vec::new(),
             state: State {
                 in_link: false,
@@ -527,8 +531,43 @@ impl Lexer {
         }
 
         let mut tokens = Vec::new();
-        self.block_tokens(&src, &mut tokens, false);
+        self.block_tokens_inner(&src, &mut tokens, None, None, false, false);
+        self.finish_inline(&mut tokens);
+        tokens
+    }
 
+    /// Lexes an already `\r\n`/`\r`-normalized slice and returns
+    /// `(tokens, end_offsets, unsafe_commit_limit)` where `end_offsets[i]` is the exact byte
+    /// offset in `src` immediately after `tokens[i]` (including any single trailing `\n` folded
+    /// into `tokens[i]` by `tokenizer_space`), and `unsafe_commit_limit` (when `Some(idx)`) caps
+    /// incremental prefix commits to at most `idx` tokens because a title-less `Token::Def`
+    /// (including a skipped duplicate) could still absorb a following multi-line title once more
+    /// text arrives.
+    ///
+    /// `has_prior_tokens` must be `true` when `src` is a suffix after already-committed top-level
+    /// tokens so that a single `\n` following a skipped duplicate `Token::Def` at the start of
+    /// `src` does not emit a spurious `Token::Space`.
+    pub(crate) fn lex_normalized_with_offsets(
+        &mut self,
+        src: &str,
+        has_prior_tokens: bool,
+    ) -> (Vec<Token>, Vec<usize>, Option<usize>) {
+        let mut tokens = Vec::new();
+        let mut end_offsets = Vec::new();
+        let mut unsafe_commit_limit: Option<usize> = None;
+        self.block_tokens_inner(
+            src,
+            &mut tokens,
+            Some(&mut end_offsets),
+            Some(&mut unsafe_commit_limit),
+            false,
+            has_prior_tokens,
+        );
+        self.finish_inline(&mut tokens);
+        (tokens, end_offsets, unsafe_commit_limit)
+    }
+
+    fn finish_inline(&mut self, tokens: &mut [Token]) {
         let mut index = 0;
         while index < self.inline_queue.len() {
             let entry = self.inline_queue[index].clone();
@@ -539,8 +578,7 @@ impl Lexer {
         }
         let slots = std::mem::take(&mut self.inline_slots);
         self.inline_queue.clear();
-        resolve_inline_tokens(&mut tokens, &slots);
-        tokens
+        resolve_inline_tokens(tokens, &slots);
     }
 
     pub fn inline(&mut self, src: &str) -> InlineSlot {
@@ -565,9 +603,35 @@ impl Lexer {
         tokens: &mut Vec<Token>,
         last_paragraph_clipped_in: bool,
     ) {
+        self.block_tokens_inner(source, tokens, None, None, last_paragraph_clipped_in, false);
+    }
+
+    fn block_tokens_inner(
+        &mut self,
+        source: &str,
+        tokens: &mut Vec<Token>,
+        mut end_offsets: Option<&mut Vec<usize>>,
+        mut unsafe_commit_limit: Option<&mut Option<usize>>,
+        last_paragraph_clipped_in: bool,
+        has_prior_tokens: bool,
+    ) {
+        let base_len = source.len();
         let mut src: &str = source;
         let mut last_paragraph_clipped = last_paragraph_clipped_in;
         let mut src_length = usize::MAX;
+
+        let record_push = |offsets: &mut Option<&mut Vec<usize>>, remaining: &str| {
+            if let Some(offsets) = offsets.as_deref_mut() {
+                offsets.push(base_len - remaining.len());
+            }
+        };
+        let record_merge = |offsets: &mut Option<&mut Vec<usize>>, remaining: &str| {
+            if let Some(offsets) = offsets.as_deref_mut()
+                && let Some(last) = offsets.last_mut()
+            {
+                *last = base_len - remaining.len();
+            }
+        };
 
         while !src.is_empty() {
             let length = src.len();
@@ -580,20 +644,23 @@ impl Lexer {
             if let Some(token) = block_math_tokenizer(src) {
                 src = advance(src, token.raw());
                 tokens.push(token);
+                record_push(&mut end_offsets, src);
                 continue;
             }
 
             if let Some(token) = self.tokenizer_space(src) {
                 let raw_len = utf16_len(token.raw());
                 src = advance(src, token.raw());
-                if raw_len == 1 && !tokens.is_empty() {
+                if raw_len == 1 && (!tokens.is_empty() || has_prior_tokens) {
                     if let Some(last) = tokens.last_mut() {
                         let mut raw = last.raw().to_string();
                         raw.push('\n');
                         last.set_raw(raw);
                     }
+                    record_merge(&mut end_offsets, src);
                 } else {
                     tokens.push(token);
+                    record_push(&mut end_offsets, src);
                 }
                 continue;
             }
@@ -616,8 +683,10 @@ impl Lexer {
                         .map(|t| t.raw().to_string())
                         .unwrap_or_default();
                     self.last_paragraph_source(&merged);
+                    record_merge(&mut end_offsets, src);
                 } else {
                     tokens.push(token);
+                    record_push(&mut end_offsets, src);
                 }
                 continue;
             }
@@ -625,36 +694,42 @@ impl Lexer {
             if let Some(token) = self.tokenizer_fences(src) {
                 src = advance(src, token.raw());
                 tokens.push(token);
+                record_push(&mut end_offsets, src);
                 continue;
             }
 
             if let Some(token) = self.tokenizer_heading(src) {
                 src = advance(src, token.raw());
                 tokens.push(token);
+                record_push(&mut end_offsets, src);
                 continue;
             }
 
             if let Some(token) = self.tokenizer_hr(src) {
                 src = advance(src, token.raw());
                 tokens.push(token);
+                record_push(&mut end_offsets, src);
                 continue;
             }
 
             if let Some(token) = self.tokenizer_blockquote(src) {
                 src = advance(src, token.raw());
                 tokens.push(token);
+                record_push(&mut end_offsets, src);
                 continue;
             }
 
             if let Some(token) = self.tokenizer_list(src) {
                 src = advance(src, token.raw());
                 tokens.push(token);
+                record_push(&mut end_offsets, src);
                 continue;
             }
 
             if let Some(token) = self.tokenizer_html(src) {
                 src = advance(src, token.raw());
                 tokens.push(token);
+                record_push(&mut end_offsets, src);
                 continue;
             }
 
@@ -673,19 +748,39 @@ impl Lexer {
                         .map(|t| t.raw().to_string())
                         .unwrap_or_default();
                     self.last_paragraph_source(&merged);
+                    record_merge(&mut end_offsets, src);
                 } else if let Token::Def {
                     tag, href, title, ..
                 } = &token
-                    && !self.links.contains_key(tag)
                 {
-                    self.links.insert(
-                        tag.clone(),
-                        Link {
-                            href: href.clone(),
-                            title: title.clone(),
-                        },
-                    );
-                    tokens.push(token);
+                    let after_line = src.trim_start_matches([' ', '\t']);
+                    let next_line = after_line.strip_prefix('\n').unwrap_or(after_line);
+                    let may_absorb_next_line_title = title.is_none()
+                        && matches!(
+                            next_line.trim_start_matches([' ', '\t']).as_bytes().first(),
+                            None | Some(b'"' | b'\'' | b'(')
+                        );
+                    if may_absorb_next_line_title
+                        && let Some(limit) = unsafe_commit_limit.as_deref_mut()
+                    {
+                        let cap = tokens.len().saturating_sub(1);
+                        *limit = Some(limit.map_or(cap, |prev| prev.min(cap)));
+                    }
+                    if !self.links.contains_key(tag) {
+                        self.links.insert(
+                            tag.clone(),
+                            Link {
+                                href: href.clone(),
+                                title: title.clone(),
+                            },
+                        );
+                        tokens.push(token);
+                        record_push(&mut end_offsets, src);
+                    } else {
+                        record_merge(&mut end_offsets, src);
+                    }
+                } else {
+                    record_merge(&mut end_offsets, src);
                 }
                 continue;
             }
@@ -693,12 +788,14 @@ impl Lexer {
             if let Some(token) = self.tokenizer_table(src) {
                 src = advance(src, token.raw());
                 tokens.push(token);
+                record_push(&mut end_offsets, src);
                 continue;
             }
 
             if let Some(token) = self.tokenizer_lheading(src) {
                 src = advance(src, token.raw());
                 tokens.push(token);
+                record_push(&mut end_offsets, src);
                 continue;
             }
 
@@ -722,11 +819,14 @@ impl Lexer {
                         .map(|t| t.raw().to_string())
                         .unwrap_or_default();
                     self.last_paragraph_source(&merged);
+                    src = advance(src, &raw);
+                    record_merge(&mut end_offsets, src);
                 } else {
                     tokens.push(token);
+                    src = advance(src, &raw);
+                    record_push(&mut end_offsets, src);
                 }
                 last_paragraph_clipped = false;
-                src = advance(src, &raw);
                 continue;
             }
 
@@ -747,10 +847,13 @@ impl Lexer {
                         .map(|t| t.raw().to_string())
                         .unwrap_or_default();
                     self.last_paragraph_source(&merged);
+                    src = advance(src, &raw);
+                    record_merge(&mut end_offsets, src);
                 } else {
                     tokens.push(token);
+                    src = advance(src, &raw);
+                    record_push(&mut end_offsets, src);
                 }
-                src = advance(src, &raw);
                 continue;
             }
 

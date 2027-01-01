@@ -40,8 +40,8 @@ fn window_limits(value: &Value) -> Vec<(String, f64, f64, Option<String>)> {
                     let reset = limit
                         .get("resetAt")
                         .and_then(Value::as_f64)
-                        .and_then(|ms| chrono::DateTime::from_timestamp_millis(ms as i64))
-                        .map(|instant| instant.format("%Y-%m-%d %H:%M UTC").to_string());
+                        .and_then(|ms| jiff::Timestamp::from_millisecond(ms as i64).ok())
+                        .map(|instant| instant.strftime("%Y-%m-%d %H:%M UTC").to_string());
                     Some((window, used, cap, reset))
                 })
                 .collect()

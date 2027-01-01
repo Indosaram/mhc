@@ -233,7 +233,7 @@ pub fn ensure_endpoint_identity(
             "registry_version": ENDPOINT_REGISTRY_VERSION,
             "endpoint_kind": kind.unwrap_or(crate::host_endpoints::EndpointKind::RpcHost).as_str(),
             "socket": socket,
-            "created_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "created_at": format!("{:.3}", jiff::Timestamp::now()),
         })
     );
     let exclusive = |path: &Path| -> io::Result<bool> {

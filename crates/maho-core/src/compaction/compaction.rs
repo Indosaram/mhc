@@ -246,12 +246,15 @@ fn counted_message_mask(messages: &[Value]) -> Vec<bool> {
         } else {
             &mut kept_call_ids
         };
-        if let Some(blocks) = message.get("content").and_then(Value::as_array) {
-            for block in blocks {
-                if block.get("type").and_then(Value::as_str) == Some("toolCall")
-                    && let Some(id) = block.get("id").and_then(Value::as_str)
-                {
-                    declared.insert(id.to_string());
+        if let Some(content) = message.get("content") {
+            let unpacked = crate::session_resident_store::unpack_value_if_packed(content);
+            if let Some(blocks) = unpacked.as_array() {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) == Some("toolCall")
+                        && let Some(id) = block.get("id").and_then(Value::as_str)
+                    {
+                        declared.insert(id.to_string());
+                    }
                 }
             }
         }
@@ -484,6 +487,145 @@ pub fn weighted_chars(text: &str) -> usize {
     chars
 }
 
+fn utf16_len_resident(
+    text: &str,
+    store: &crate::session_resident_store::ResidentStringStore,
+) -> usize {
+    if let Some(id) = text.strip_prefix(crate::session_resident_store::RESIDENT_STRING_PREFIX) {
+        if let Some(meta) = store.string_meta(id) {
+            return meta.utf16_len;
+        }
+        let hydrated = store.materialize_string(text, None);
+        return if hydrated.is_ascii() {
+            hydrated.len()
+        } else {
+            hydrated.encode_utf16().count()
+        };
+    }
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.encode_utf16().count()
+    }
+}
+
+fn weighted_chars_resident(
+    text: &str,
+    store: &crate::session_resident_store::ResidentStringStore,
+) -> usize {
+    if let Some(id) = text.strip_prefix(crate::session_resident_store::RESIDENT_STRING_PREFIX) {
+        if let Some(meta) = store.string_meta(id) {
+            return meta.weighted_chars;
+        }
+        let hydrated = store.materialize_string(text, None);
+        return weighted_chars(&hydrated);
+    }
+    weighted_chars(text)
+}
+
+fn estimate_text_and_image_content_chars_resident(
+    content: &Value,
+    store: &crate::session_resident_store::ResidentStringStore,
+) -> usize {
+    let unpacked = crate::session_resident_store::unpack_value_if_packed(content);
+    match unpacked.as_ref() {
+        Value::String(text) => weighted_chars_resident(text, store),
+        Value::Array(blocks) => blocks
+            .iter()
+            .map(|block| match block.get("type").and_then(Value::as_str) {
+                Some("text") => block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(|text| weighted_chars_resident(text, store))
+                    .unwrap_or(0),
+                Some("image") => ESTIMATED_IMAGE_CHARS,
+                _ => 0,
+            })
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// Exact equivalent of [`estimate_tokens`] over a resident (unmaterialized) message using cached
+/// string metadata from `store` so spilled blobs do not have to be read from disk.
+pub(crate) fn estimate_tokens_resident(
+    message: &Value,
+    store: &crate::session_resident_store::ResidentStringStore,
+) -> u64 {
+    let chars = match message_role(message) {
+        Some("user") => estimate_text_and_image_content_chars_resident(
+            message.get("content").unwrap_or(&Value::Null),
+            store,
+        ),
+        Some("assistant") => {
+            let mut chars = 0usize;
+            if let Some(content) = message.get("content") {
+                let unpacked = crate::session_resident_store::unpack_value_if_packed(content);
+                if let Some(blocks) = unpacked.as_array() {
+                    for block in blocks {
+                        match block.get("type").and_then(Value::as_str) {
+                            Some("text") => {
+                                chars += block
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .map(|text| utf16_len_resident(text, store))
+                                    .unwrap_or(0);
+                            }
+                            Some("thinking") => {
+                                chars += block
+                                    .get("thinking")
+                                    .and_then(Value::as_str)
+                                    .map(|text| utf16_len_resident(text, store))
+                                    .unwrap_or(0);
+                            }
+                            Some("toolCall") => {
+                                let name = block
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                let arguments = block
+                                    .get("arguments")
+                                    .map(|arguments| {
+                                        let materialized = store.materialize_cow(arguments);
+                                        serde_json::to_string(materialized.as_ref())
+                                            .unwrap_or_default()
+                                    })
+                                    .unwrap_or_default();
+                                chars +=
+                                    utf16_len_resident(name, store) + weighted_chars(&arguments);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            chars
+        }
+        Some("custom") | Some("toolResult") => estimate_text_and_image_content_chars_resident(
+            message.get("content").unwrap_or(&Value::Null),
+            store,
+        ),
+        Some("bashExecution") => {
+            let command = message
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let output = message
+                .get("output")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            utf16_len_resident(command, store) + weighted_chars_resident(output, store)
+        }
+        Some("branchSummary") | Some("compactionSummary") => message
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(|summary| utf16_len_resident(summary, store))
+            .unwrap_or(0),
+        _ => 0,
+    };
+    chars.div_ceil(4) as u64
+}
+
 fn estimate_text_and_image_content_chars(content: &Value) -> usize {
     match content {
         Value::String(text) => weighted_chars(text),
@@ -699,6 +841,34 @@ pub fn find_cut_point(
     end_index: usize,
     keep_recent_tokens: i64,
 ) -> CutPointResult {
+    find_cut_point_impl(entries, start_index, end_index, keep_recent_tokens, None)
+}
+
+/// Exact equivalent of [`find_cut_point`] over resident (unmaterialized) entries: only materializes
+/// the trailing messages walked before `keep_recent_tokens` is reached.
+pub(crate) fn find_cut_point_resident(
+    entries: &[Value],
+    start_index: usize,
+    end_index: usize,
+    keep_recent_tokens: i64,
+    store: &crate::session_resident_store::ResidentStringStore,
+) -> CutPointResult {
+    find_cut_point_impl(
+        entries,
+        start_index,
+        end_index,
+        keep_recent_tokens,
+        Some(store),
+    )
+}
+
+fn find_cut_point_impl(
+    entries: &[Value],
+    start_index: usize,
+    end_index: usize,
+    keep_recent_tokens: i64,
+    store: Option<&crate::session_resident_store::ResidentStringStore>,
+) -> CutPointResult {
     let cut_points = find_valid_cut_points(entries, start_index, end_index);
 
     if cut_points.is_empty() {
@@ -731,7 +901,13 @@ pub fn find_cut_point(
             .iter()
             .enumerate()
             .filter(|(position, _)| weighted[entry_offsets[local] + position])
-            .map(|(_, message)| estimate_cut_point_tokens(message) as i64)
+            .map(|(_, message)| match store {
+                Some(store) => {
+                    let materialized = store.materialize_cow(message);
+                    estimate_cut_point_tokens(materialized.as_ref()) as i64
+                }
+                None => estimate_cut_point_tokens(message) as i64,
+            })
             .sum();
         if message_tokens != 0 {
             accumulated_tokens += message_tokens;
@@ -1294,7 +1470,7 @@ pub fn build_summarization_context(prompt_text: &str, source_context: Option<&Co
             text: prompt_text.to_owned(),
             ..Default::default()
         })]),
-        timestamp: chrono::Utc::now().timestamp_millis(),
+        timestamp: jiff::Timestamp::now().as_millisecond(),
     });
     match source_context {
         Some(source_context) => {

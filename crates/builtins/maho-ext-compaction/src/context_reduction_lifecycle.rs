@@ -1,6 +1,9 @@
 //! Port of senpi's compaction `context-reduction-lifecycle.ts`.
 use crate::{
-    context_pipeline::{CompactionContextInput, build_compaction_context},
+    context_pipeline::{
+        CompactionContextInput, PassthroughCheck, build_compaction_context,
+        can_passthrough_unchanged_context,
+    },
     context_reduction_handoff::{ReductionHandoff, create_reduction_handoff},
     context_reduction_state::{
         CONTEXT_REDUCTION_ENTRY_TYPE, ContextReductionRequest, ContextReductionState,
@@ -253,13 +256,6 @@ fn context_handler(
             json!({"route":"context-event","tokens":tokens.unwrap_or(0.)}),
         );
     }
-    let raw = messages
-        .iter()
-        .map(serde_json::to_value)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| ExtensionFailure::new(error.to_string()))?;
-    // The same provider messages as converting `raw`, without the JSON round trip, where proven.
-    let typed = maho_core::messages::convert_agent_messages_to_llm(messages);
     let native = openai_remote_model::is_openai_remote_compaction_model(context.model.as_ref());
     // Only the provider-native replay boundary reads the branch, and only once its newest compaction
     // is a remote checkpoint: without one it marks nothing and never reads the request tools.
@@ -272,6 +268,13 @@ fn context_handler(
         } else {
             (Vec::new(), Vec::new())
         };
+    let tool_admission_enabled = settings.ideal.tool_admission_enabled != Some(false);
+    let reduction_ceiling_tokens = Some(
+        prompt_window
+            .min(window as f64 - geometry.reserve_tokens)
+            .min(geometry.threshold_tokens)
+            .max(0.) as u64,
+    );
     let mut live_latch = options
         .emergency_prune_latch
         .lock()
@@ -282,38 +285,73 @@ fn context_handler(
     } else {
         &mut scratch_latch
     };
-    let output = build_compaction_context(CompactionContextInput {
-        messages: Cow::Owned(raw),
-        typed_messages: typed,
-        entry_ids: &|| entry_ids.get(messages).to_vec(),
-        model: context.model.as_ref(),
-        branch_entries: &branch_entries,
-        tools: &request_tools,
-        context_window: window,
-        prompt_context_window: prompt_window as u64,
-        usage_tokens: tokens,
-        provider_native_path: native,
-        tool_admission_enabled: settings.ideal.tool_admission_enabled != Some(false),
-        breaker_fallback,
-        lane_owns_compaction: policy.lane_owns_compaction,
-        context_reduction_state: Some(working),
-        unreduced_messages: None,
-        context_overhead_tokens: overhead_tokens,
-        reduction_ceiling_tokens: Some(
-            prompt_window
-                .min(window as f64 - geometry.reserve_tokens)
-                .min(geometry.threshold_tokens)
-                .max(0.) as u64,
-        ),
-        reduction_block_budget_ratio: None,
-        append_only_transcript: policy.append_only_transcript,
-        emergency_prune_latch: latch,
-        reminder: None,
-        now: chrono::Utc::now().timestamp_millis(),
-    })
-    .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+    let (result, emergency_prune_tokens, replay_boundary) =
+        if can_passthrough_unchanged_context(PassthroughCheck {
+            messages,
+            branch_entries: &branch_entries,
+            context_window: window,
+            prompt_context_window: prompt_window as u64,
+            provider_native_path: native,
+            tool_admission_enabled,
+            breaker_fallback,
+            lane_owns_compaction: policy.lane_owns_compaction,
+            context_reduction_state: Some(working),
+            context_overhead_tokens: overhead_tokens,
+            reduction_ceiling_tokens,
+            append_only_transcript: policy.append_only_transcript,
+            emergency_prune_latch: latch,
+            reminder: None,
+        }) {
+            (EventResult::Context { messages: None }, None, None)
+        } else {
+            let raw = messages
+                .iter()
+                .map(serde_json::to_value)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+            // The same provider messages as converting `raw`, without the JSON round trip, where proven.
+            let typed = maho_core::messages::convert_agent_messages_to_llm(messages);
+            let output = build_compaction_context(CompactionContextInput {
+                messages: Cow::Owned(raw),
+                typed_messages: typed,
+                entry_ids: &|| entry_ids.get(messages).to_vec(),
+                model: context.model.as_ref(),
+                branch_entries: &branch_entries,
+                tools: &request_tools,
+                context_window: window,
+                prompt_context_window: prompt_window as u64,
+                usage_tokens: tokens,
+                provider_native_path: native,
+                tool_admission_enabled,
+                breaker_fallback,
+                lane_owns_compaction: policy.lane_owns_compaction,
+                context_reduction_state: Some(working),
+                unreduced_messages: None,
+                context_overhead_tokens: overhead_tokens,
+                reduction_ceiling_tokens,
+                reduction_block_budget_ratio: None,
+                append_only_transcript: policy.append_only_transcript,
+                emergency_prune_latch: latch,
+                reminder: None,
+                now: jiff::Timestamp::now().as_millisecond(),
+            })
+            .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+            (
+                EventResult::Context {
+                    messages: Some(
+                        output
+                            .messages
+                            .into_iter()
+                            .map(AgentMessage::from)
+                            .collect(),
+                    ),
+                },
+                output.emergency_prune_tokens,
+                output.replay_boundary,
+            )
+        };
     drop(live_latch);
-    if let Some((tokens_before, tokens)) = output.emergency_prune_tokens {
+    if let Some((tokens_before, tokens)) = emergency_prune_tokens {
         (options.log)(
             context,
             "emergency_prune",
@@ -324,17 +362,8 @@ fn context_handler(
         *options
             .replay_boundary
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = output.replay_boundary;
+            .unwrap_or_else(PoisonError::into_inner) = replay_boundary;
     }
-    let result = EventResult::Context {
-        messages: Some(
-            output
-                .messages
-                .into_iter()
-                .map(AgentMessage::from)
-                .collect(),
-        ),
-    };
     if !live {
         return Ok(result);
     }

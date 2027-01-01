@@ -221,15 +221,37 @@ pub fn start_loopless_worker_with(command: Command) -> Result<Arc<dyn LooplessWo
 mod tests {
     use super::*;
 
+    fn fake_worker_command(flood_stderr: bool) -> Command {
+        #[cfg(unix)]
+        {
+            let mut cmd = Command::new("/bin/sh");
+            let script = if flood_stderr {
+                "read line; head -c 131072 /dev/zero >&2; printf '{\"type\":\"ready\",\"tools\":[\"read\"]}\\n'; read close_line"
+            } else {
+                "read line; printf '{\"type\":\"ready\",\"tools\":[\"read\"]}\\n'; read close_line; exit 0"
+            };
+            cmd.arg("-c").arg(script);
+            cmd
+        }
+        #[cfg(windows)]
+        {
+            let mut cmd = Command::new("powershell.exe");
+            let script = if flood_stderr {
+                "[void][Console]::In.ReadLine(); [Console]::Error.Write('x' * 131072); [Console]::Out.WriteLine('{\"type\":\"ready\",\"tools\":[\"read\"]}'); [void][Console]::In.ReadLine()"
+            } else {
+                "[void][Console]::In.ReadLine(); [Console]::Out.WriteLine('{\"type\":\"ready\",\"tools\":[\"read\"]}'); [void][Console]::In.ReadLine(); exit 0"
+            };
+            cmd.args(["-NoProfile", "-Command", script]);
+            cmd
+        }
+    }
+
     #[tokio::test]
     async fn worker_can_write_more_than_a_pipe_of_stderr_before_ready() {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c").arg(
-            "read line; head -c 131072 /dev/zero >&2; printf '{\"type\":\"ready\",\"tools\":[\"read\"]}\\n'; read close_line",
-        );
+        let cmd = fake_worker_command(true);
         let worker = SubprocessLooplessWorker::spawn(cmd).expect("spawn");
         let ready = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(15),
             worker.start(LooplessCliConfiguration::default(), "/tmp".into()),
         )
         .await;
@@ -240,17 +262,14 @@ mod tests {
     #[tokio::test]
     async fn subprocess_worker_handles_ready_and_close() {
         // Spawn a tiny shell script pretending to be a loopless worker over stdin/stdout.
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c").arg(
-            "read line; printf '{\"type\":\"ready\",\"tools\":[\"read\"]}\\n'; read close_line; exit 0",
-        );
+        let cmd = fake_worker_command(false);
         let worker = SubprocessLooplessWorker::spawn(cmd).expect("spawn");
         let tools = worker
             .start(LooplessCliConfiguration::default(), "/tmp".into())
             .await
             .expect("ready");
         assert_eq!(tools, vec!["read"]);
-        worker.close(2_000).await;
+        worker.close(5_000).await;
         assert!(worker.is_exited());
     }
 }

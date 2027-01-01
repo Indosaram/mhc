@@ -138,9 +138,34 @@ impl Sink for Collector<'_> {
     }
 }
 
+/// Builds a reusable line-buffered searcher configured for `options`.
+pub(super) fn build_searcher(options: &GrepOptions) -> Searcher {
+    #[cfg(test)]
+    crate::test_stats::SEARCHER_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let content = options.mode() == GrepMode::Content;
+    SearcherBuilder::new()
+        .line_number(true)
+        .before_context(if content {
+            options.context_before.unwrap_or(0) as usize
+        } else {
+            0
+        })
+        .after_context(if content {
+            options.context_after.unwrap_or(0) as usize
+        } else {
+            0
+        })
+        .multi_line(options.multiline.unwrap_or(false))
+        .binary_detection(BinaryDetection::none())
+        .memory_map(MmapChoice::never())
+        .bom_sniffing(false)
+        .build()
+}
+
 /// Streams the file through grep-searcher's fixed line buffer, so memory stays
 /// bounded by the longest line. Only multiline mode reads the whole file to the heap.
 pub(super) fn search_reader(
+    searcher: &mut Searcher,
     candidate: &Candidate,
     options: &GrepOptions,
     regex: &RegexMatcher,
@@ -167,26 +192,7 @@ pub(super) fn search_reader(
         budget,
         overflow: false,
     };
-    let content = options.mode() == GrepMode::Content;
-    SearcherBuilder::new()
-        .line_number(true)
-        .before_context(if content {
-            options.context_before.unwrap_or(0) as usize
-        } else {
-            0
-        })
-        .after_context(if content {
-            options.context_after.unwrap_or(0) as usize
-        } else {
-            0
-        })
-        .multi_line(options.multiline.unwrap_or(false))
-        .binary_detection(BinaryDetection::none())
-        .memory_map(MmapChoice::never())
-        .bom_sniffing(false)
-        .build()
-        .search_reader(CheckedMatcher { inner: regex, cancel }, reader, &mut collector)?;
-    cancel.check(Checkpoint::Finish)?;
+    searcher.search_reader(CheckedMatcher { inner: regex, cancel }, reader, &mut collector)?;
     collector.rows.retain(|&line, row| {
         !row.is_context
             || in_context(

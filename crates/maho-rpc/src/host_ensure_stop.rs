@@ -55,7 +55,7 @@ pub fn ensure_sender() -> HostStopSender {
 }
 
 fn now_iso() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    format!("{:.3}", jiff::Timestamp::now())
 }
 
 pub fn announce_stop(target: &StopTarget, target_pid: u32) -> HostStopIntent {
@@ -452,12 +452,14 @@ mod tests {
         .await;
         assert!(!no_report);
         assert_eq!(asked, vec![7]);
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         crate::host_stalled_evidence::write_stop_progress(
             &target.generation,
             &crate::host_stalled_evidence::StopProgress {
-                at: now.to_rfc3339(),
-                until_at: (now + chrono::Duration::seconds(60)).to_rfc3339(),
+                at: maho_support::format_rfc3339_utc(now),
+                until_at: maho_support::format_rfc3339_utc(
+                    now + jiff::SignedDuration::from_secs(60),
+                ),
             },
         )
         .unwrap();

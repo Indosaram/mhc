@@ -1548,6 +1548,29 @@ impl InteractiveMode {
         self.frame_animating()
     }
 
+    pub fn is_transcript_hydrating(&self) -> bool {
+        !self.chat.is_fully_hydrated()
+    }
+
+    pub fn can_warm_transcript(&self) -> bool {
+        self.chat.can_warm()
+    }
+
+    /// Advances background transcript hydration by one bounded chunk without rebuilding the
+    /// visible frame. Returns `true` when hydration just completed so the host can publish the
+    /// full transcript once.
+    pub fn warm_transcript_chunk(&mut self) -> bool {
+        self.chat.warm_next_chunk_completed()
+    }
+
+    pub fn publish_all_transcript(&mut self) -> bool {
+        self.chat.publish_all()
+    }
+
+    pub fn set_transcript_rearm_on_resize_suppressed(&mut self, suppressed: bool) {
+        self.chat.set_rearm_on_resize_suppressed(suppressed);
+    }
+
     /// Installs the wake callback the extension UI signals after queueing a request, so a
     /// request raised off the render loop (an extension worker thread) cuts the input wait
     /// short instead of trailing to the next frame or idle interval.
@@ -1621,7 +1644,6 @@ impl InteractiveMode {
             || self.reveal.timer_fps.is_some()
             || self.tool_args_reveal.timer_fps.is_some()
             || self.tool_reveal.timer_fps.is_some()
-            || !self.chat.is_fully_hydrated()
             || self.keyword_turn_glow
             || crate::components::neon_border::has_glow_keyword(&self.editor.editor.get_text())
             || self
@@ -7377,9 +7399,10 @@ impl InteractiveMode {
             };
             self.park_action(
                 async move {
-                    let native = maho_core::schedule::native_probes::NativeProbes::new(
-                        std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis().max(0) as u64),
-                    );
+                    let native =
+                        maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(
+                            || jiff::Timestamp::now().as_millisecond().max(0) as u64,
+                        ));
                     let target = match native {
                         Ok(native) => {
                             let probes =
@@ -7846,7 +7869,7 @@ impl InteractiveMode {
     ) -> Vec<maho_core::session_holder_records::SessionHolder> {
         let native =
             maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
-                chrono::Utc::now().timestamp_millis().max(0) as u64
+                jiff::Timestamp::now().as_millisecond().max(0) as u64
             }));
         let Ok(native) = native else {
             return Vec::new();
@@ -10196,7 +10219,7 @@ impl InteractiveMode {
                     cwd: info.cwd,
                     name: info.name,
                     parent_session_path: info.parent_session_path,
-                    modified_ms: info.modified.timestamp_millis(),
+                    modified_ms: info.modified.as_millisecond(),
                     message_count: info.message_count,
                     first_message: info.first_message,
                     all_messages_text: info.all_messages_text,
@@ -11848,7 +11871,7 @@ impl InteractiveMode {
             .iter()
             .map(|message| serde_json::to_string(message).unwrap_or_default())
             .collect::<Vec<_>>();
-        let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let timestamp = format!("{:.3}", jiff::Timestamp::now());
         let path = self
             .debug_log_path
             .clone()
@@ -13483,7 +13506,7 @@ impl InteractiveMode {
                     ..maho_agent::harness::messages::create_compaction_summary_message(
                         maho_tui::terminal_text::sanitize_terminal_label(&result.summary),
                         i64::try_from(result.tokens_before).unwrap_or(i64::MAX),
-                        chrono::Utc::now().timestamp_millis(),
+                        jiff::Timestamp::now().as_millisecond(),
                     )
                 };
                 self.add_history_message(&maho_agent::types::AgentMessage::Custom(
@@ -15665,7 +15688,7 @@ impl InteractiveMode {
         let provider_wait = self.provider_wait_since.map(|silent_since| {
             crate::provider_wait_status::provider_wait_message(
                 silent_since,
-                chrono::Utc::now().timestamp_millis(),
+                jiff::Timestamp::now().as_millisecond(),
             )
         });
         Some(crate::working_status::format_working_status_message_frame(

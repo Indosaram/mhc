@@ -106,7 +106,8 @@ CREATE TABLE IF NOT EXISTS branch_entries (
 CREATE INDEX IF NOT EXISTS ix_be_seq ON branch_entries(session_id, branch_id, entry_seq, entry_id, entry_type);
 -- Type-filtered scans.
 CREATE INDEX IF NOT EXISTS ix_be_type ON branch_entries(session_id, branch_id, entry_type, entry_seq, entry_id);
-CREATE INDEX IF NOT EXISTS ix_be_entry ON branch_entries(session_id, entry_id);
+-- PERF-DIVERGENCE(senpi): upstream defines ix_be_entry(session_id, entry_id) without entry_seq, so SQLite rejects it for start-branch lookups and scans the full session via ix_be_type. Including entry_seq makes the index covering on this WITHOUT ROWID table.
+CREATE INDEX IF NOT EXISTS ix_be_entry ON branch_entries(session_id, entry_id, entry_seq);
 
 CREATE TABLE IF NOT EXISTS branch_meta (
 	session_id TEXT NOT NULL,

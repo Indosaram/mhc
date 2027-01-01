@@ -40,7 +40,11 @@ runs:
           Windows) asset=win64 ;;
         esac
         curl -sSLo "$RUNNER_TEMP/protoc.zip" "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-${asset}.zip"
-        unzip -q -o "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+        if command -v unzip >/dev/null 2>&1; then
+          unzip -q -o "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+        else
+          7z x -y -o"$RUNNER_TEMP/protoc" "$RUNNER_TEMP/protoc.zip" >/dev/null
+        fi
         echo "PROTOC=$RUNNER_TEMP/protoc/bin/protoc$([ "$RUNNER_OS" = Windows ] && echo .exe)" >> "$GITHUB_ENV"
         "$RUNNER_TEMP/protoc/bin/protoc" --version
 

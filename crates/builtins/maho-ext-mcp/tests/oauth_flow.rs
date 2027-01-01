@@ -69,7 +69,7 @@ async fn real_idp_authorization_persists_tokens_and_rejects_replayed_state() {
         .store
         .update(|record| {
             record.map(|mut record| {
-                record.expires_at = Some(chrono::Utc::now().timestamp_millis() as f64 + 60000.0);
+                record.expires_at = Some(jiff::Timestamp::now().as_millisecond() as f64 + 60000.0);
                 record
             })
         })

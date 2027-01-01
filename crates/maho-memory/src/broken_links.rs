@@ -7,6 +7,7 @@
 //! live at the boundary, because they need I/O and this module must be testable without a filesystem.
 
 use std::collections::BTreeSet;
+use std::ops::Bound;
 
 /// A link written in a note body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +143,20 @@ pub struct DanglingLink {
     pub escapes: bool,
 }
 
+/// Returns `true` if `existing` contains at least one path inside the `resolved/` directory.
+///
+/// Uses an $O(\log N)$ `BTreeSet::range` probe instead of scanning all $N$ entries: because UTF-8
+/// strings in `BTreeSet` are ordered lexicographically, any entry starting with `"{resolved}/"`
+/// must be `>= prefix`, and if any such entry exists then the smallest entry `>= prefix` must
+/// itself start with `prefix`.
+fn has_directory_prefix(existing: &BTreeSet<String>, resolved: &str) -> bool {
+    let prefix = format!("{resolved}/");
+    existing
+        .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+        .next()
+        .is_some_and(|candidate| candidate.starts_with(&prefix))
+}
+
 /// Links in `body` that resolve to no known path.
 ///
 /// `existing` holds repository-relative file paths. A link is satisfied by an exact file, by `<path>.md` for
@@ -166,12 +181,11 @@ pub fn dangling_links(path: &str, body: &str, existing: &BTreeSet<String>) -> Ve
         };
         let resolved = normalize_path(&joined);
         let escapes = target.starts_with('/') || resolved == ".." || resolved.starts_with("../");
-        let satisfied = existing.contains(&resolved)
-            || (link.wiki && existing.contains(&format!("{resolved}.md")))
-            || existing
-                .iter()
-                .any(|candidate| candidate.starts_with(&format!("{resolved}/")));
-        if !escapes && satisfied {
+        let satisfied = !escapes
+            && (existing.contains(&resolved)
+                || (link.wiki && existing.contains(&format!("{resolved}.md")))
+                || has_directory_prefix(existing, &resolved));
+        if satisfied {
             continue;
         }
         dangling.push(DanglingLink {
@@ -365,5 +379,267 @@ mod tests {
     fn a_link_to_the_file_itself_resolves() {
         let existing = corpus(&["note.md"]);
         assert!(dangling_links("note.md", "[[note]]", &existing).is_empty());
+    }
+
+    /// Pre-optimization $O(L \times N)$ reference implementation for exact parity checks and benchmarking.
+    fn dangling_links_linear(
+        path: &str,
+        body: &str,
+        existing: &BTreeSet<String>,
+    ) -> Vec<DanglingLink> {
+        let mut dangling = Vec::new();
+        for link in note_links(body) {
+            let target = link.target.split('#').next().unwrap_or("").trim();
+            let lower = target.to_ascii_lowercase();
+            if target.is_empty()
+                || lower.starts_with("https:")
+                || lower.starts_with("http:")
+                || lower.starts_with("mailto:")
+            {
+                continue;
+            }
+            let joined = if link.wiki {
+                target.to_owned()
+            } else {
+                let directory = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+                format!("{directory}/{target}")
+            };
+            let resolved = normalize_path(&joined);
+            let escapes =
+                target.starts_with('/') || resolved == ".." || resolved.starts_with("../");
+            let satisfied = existing.contains(&resolved)
+                || (link.wiki && existing.contains(&format!("{resolved}.md")))
+                || existing
+                    .iter()
+                    .any(|candidate| candidate.starts_with(&format!("{resolved}/")));
+            if !escapes && satisfied {
+                continue;
+            }
+            dangling.push(DanglingLink {
+                target: target.to_owned(),
+                escapes,
+            });
+        }
+        dangling
+    }
+
+    fn build_synthetic_repo(note_count: usize) -> (BTreeSet<String>, Vec<(String, String)>) {
+        let mut existing = BTreeSet::new();
+        let mut notes = Vec::with_capacity(note_count);
+
+        for i in 0..note_count {
+            let bucket = i % 40;
+            let path = format!("notes/topic-{bucket:02}/note-{i:04}.md");
+            existing.insert(path.clone());
+            let next_i = (i + 1) % note_count;
+            let next_bucket = next_i % 40;
+            let body = format!(
+                concat!(
+                    "Exact: [next](../topic-{next_bucket:02}/note-{next_i:04}.md)\n",
+                    "Wiki: [[notes/topic-{next_bucket:02}/note-{next_i:04}]]\n",
+                    "Dir: [[notes/topic-{bucket:02}]]\n",
+                    "DirTrailing: [[notes/topic-{bucket:02}/]]\n",
+                    "Missing1: [[notes/topic-{bucket:02}/missing-{i:04}]]\n",
+                    "Missing2: [gone](../topic-{bucket:02}/gone-{i:04}.md)\n",
+                    "SiblingTrap: [[notes/topic-{bucket:02}-extra]]\n",
+                ),
+                next_bucket = next_bucket,
+                next_i = next_i,
+                bucket = bucket,
+                i = i,
+            );
+            notes.push((path, body));
+        }
+
+        (existing, notes)
+    }
+
+    #[test]
+    fn dangling_links_edge_cases_match_linear_scan() {
+        // Empty existing set.
+        let empty = corpus(&[]);
+        let body = "[[foo]] [bar](bar.md) [[dir/]] [root](/abs.md) [dot](./)";
+        assert_eq!(
+            dangling_links("notes/a.md", body, &empty),
+            dangling_links_linear("notes/a.md", body, &empty),
+        );
+
+        // Sibling-prefix traps: '-' (0x2D) < '/' (0x2F) < '0' (0x30), plus Unicode/CJK paths.
+        let existing = corpus(&[
+            "foo-bar/a.md",
+            "foo0/a.md",
+            "real-dir/card.md",
+            "people/김철수/card.md",
+            "people/김철수-팀/note.md",
+            "notes/日本語/議事録.md",
+            "notes/exact.md",
+        ]);
+        let cases = [
+            // Sibling prefix must NOT satisfy `foo` or `foo/`.
+            ("a.md", "[[foo]] [[foo/]] [f](foo) [fs](foo/)"),
+            // Real directory and trailing slash.
+            (
+                "a.md",
+                "[[real-dir]] [[real-dir/]] [r](real-dir) [rs](real-dir/)",
+            ),
+            // Exact file and .md wiki link.
+            (
+                "notes/caller.md",
+                "[[notes/exact]] [e](exact.md) [noext](exact)",
+            ),
+            // Unicode/CJK directories, exact files, and sibling trap.
+            (
+                "a.md",
+                "[[people/김철수]] [[people/김철수/]] [[people/김철]] [[notes/日本語]] [[notes/日本語/議事録]]",
+            ),
+            // Escaping and trailing slash on root.
+            (
+                "notes/a.md",
+                "[root](/) [[/real-dir]] [up](../../escape.md)",
+            ),
+        ];
+
+        for (path, case_body) in cases {
+            let actual = dangling_links(path, case_body, &existing);
+            let expected = dangling_links_linear(path, case_body, &existing);
+            assert_eq!(actual, expected, "parity mismatch for {path}: {case_body}");
+        }
+
+        // Explicitly confirm sibling-prefix trap is reported as dangling.
+        let trap = dangling_links("a.md", "[[foo]] [[foo/]]", &existing);
+        assert_eq!(
+            trap,
+            vec![
+                DanglingLink {
+                    target: "foo".to_owned(),
+                    escapes: false,
+                },
+                DanglingLink {
+                    target: "foo/".to_owned(),
+                    escapes: false,
+                },
+            ]
+        );
+
+        // Explicitly confirm Unicode/CJK directory resolves while prefix trap does not.
+        let cjk = dangling_links(
+            "a.md",
+            "[[people/김철수]] [[people/김철수/]] [[people/김철]] [[notes/日本語/議事録]]",
+            &existing,
+        );
+        assert_eq!(
+            cjk,
+            vec![DanglingLink {
+                target: "people/김철".to_owned(),
+                escapes: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn dangling_links_parity_on_2000_note_repo() {
+        let (mut existing, notes) = build_synthetic_repo(2_000);
+        // Add sibling-prefix traps and Unicode/CJK paths into the 2,000-note corpus.
+        existing.insert("foo-bar/a.md".to_owned());
+        existing.insert("foo0/a.md".to_owned());
+        existing.insert("people/김철수/card.md".to_owned());
+        existing.insert("notes/日本語/設計.md".to_owned());
+
+        let probe_body = concat!(
+            "[exact](topic-05/note-0005.md) ",
+            "[[notes/topic-12/note-1972]] ",
+            "[[notes/topic-00]] ",
+            "[[notes/topic-00/]] ",
+            "[[foo]] [[foo/]] ",
+            "[[people/김철수]] [[people/김철]] ",
+            "[[notes/日本語]] [[notes/日本語/設計]] ",
+            "[[notes/nonexistent]] [out](../../outside.md)",
+        );
+        let actual = dangling_links("notes/index.md", probe_body, &existing);
+        let expected = dangling_links_linear("notes/index.md", probe_body, &existing);
+        assert_eq!(actual, expected);
+        assert_eq!(
+            actual,
+            vec![
+                DanglingLink {
+                    target: "foo".to_owned(),
+                    escapes: false,
+                },
+                DanglingLink {
+                    target: "foo/".to_owned(),
+                    escapes: false,
+                },
+                DanglingLink {
+                    target: "people/김철".to_owned(),
+                    escapes: false,
+                },
+                DanglingLink {
+                    target: "notes/nonexistent".to_owned(),
+                    escapes: false,
+                },
+                DanglingLink {
+                    target: "../../outside.md".to_owned(),
+                    escapes: true,
+                },
+            ]
+        );
+
+        // Spot-check parity across notes from the 2,000-note corpus.
+        for (path, body) in notes.iter().step_by(20) {
+            assert_eq!(
+                dangling_links(path, body, &existing),
+                dangling_links_linear(path, body, &existing),
+                "parity mismatch on {path}",
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_dangling_links_before_vs_after() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for note_count in [200usize, 2_000usize] {
+            let (existing, notes) = build_synthetic_repo(note_count);
+
+            // Warm up and verify exact parity across the entire corpus.
+            let mut linear_total = 0usize;
+            let mut btree_total = 0usize;
+            for (path, body) in &notes {
+                let before = dangling_links_linear(path, body, &existing);
+                let after = dangling_links(path, body, &existing);
+                assert_eq!(before, after, "parity mismatch on {path}");
+                linear_total += before.len();
+                btree_total += after.len();
+            }
+
+            let iters = if note_count <= 200 { 20 } else { 3 };
+
+            let start_before = Instant::now();
+            let mut before_acc = 0usize;
+            for _ in 0..iters {
+                for (path, body) in &notes {
+                    before_acc += black_box(dangling_links_linear(path, body, &existing)).len();
+                }
+            }
+            let before_ms = start_before.elapsed().as_secs_f64() * 1_000.0 / iters as f64;
+
+            let start_after = Instant::now();
+            let mut after_acc = 0usize;
+            for _ in 0..iters {
+                for (path, body) in &notes {
+                    after_acc += black_box(dangling_links(path, body, &existing)).len();
+                }
+            }
+            let after_ms = start_after.elapsed().as_secs_f64() * 1_000.0 / iters as f64;
+
+            assert_eq!(before_acc, after_acc);
+            assert_eq!(linear_total, btree_total);
+            let speedup = before_ms / after_ms;
+            eprintln!(
+                "BENCH notes={note_count} dangling={btree_total} before_ms={before_ms:.3} after_ms={after_ms:.3} speedup={speedup:.1}x"
+            );
+        }
     }
 }

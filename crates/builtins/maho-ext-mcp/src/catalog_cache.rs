@@ -264,8 +264,8 @@ pub async fn collect_server_catalog_for_cache_in(
         modern: crate::modern::request::is_modern_mcp_client(&client),
         credential_identity,
         config_hash: config_hash.into(),
-        fetched_at: chrono::Utc::now()
-            .timestamp_millis()
+        fetched_at: jiff::Timestamp::now()
+            .as_millisecond()
             .to_string()
             .parse()
             .unwrap_or(0.0),

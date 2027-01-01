@@ -334,17 +334,26 @@ fn plain_submitted_lines_and_command_of_match_ts() {
 #[tokio::test(flavor = "current_thread")]
 async fn kill_guard_extension_blocks_shell_tools_respects_user_off_and_ignores_project_off() {
     let h = ExtHarness::start(None, None).await;
+    // On Windows (C24), kill-guard enforces R3 (`kill -9 -1`) and intentionally allows `pkill`.
+    let blocked_cmd = if cfg!(windows) {
+        "kill -9 -1"
+    } else {
+        REPORTER
+    };
 
     for (tool, params) in [
-        ("bash", json!({ "command": REPORTER })),
+        ("bash", json!({ "command": blocked_cmd })),
         (
             "monitor",
-            json!({ "command": REPORTER, "description": "watch" }),
+            json!({ "command": blocked_cmd, "description": "watch" }),
         ),
-        ("bash_input", json!({ "bash_id": "b1", "input": REPORTER })),
         (
             "bash_input",
-            json!({ "bash_id": "b1", "input": REPORTER, "keys": ["enter"], "submit": false }),
+            json!({ "bash_id": "b1", "input": blocked_cmd }),
+        ),
+        (
+            "bash_input",
+            json!({ "bash_id": "b1", "input": blocked_cmd, "keys": ["enter"], "submit": false }),
         ),
         (
             "bash_input",
@@ -369,7 +378,7 @@ async fn kill_guard_extension_blocks_shell_tools_respects_user_off_and_ignores_p
     assert_eq!(
         h.call(
             "bash_input",
-            json!({ "bash_id": "b1", "input": REPORTER, "submit": false }),
+            json!({ "bash_id": "b1", "input": blocked_cmd, "submit": false }),
         )
         .await
         .expect("call ok"),
@@ -392,7 +401,7 @@ async fn kill_guard_extension_blocks_shell_tools_respects_user_off_and_ignores_p
     // Switching off in another session leaves the first session's runtime layer active
     let off = ExtHarness::start(Some(r#"{"terminal":{"killGuard":"off"}}"#), None).await;
     assert_eq!(
-        off.call("bash", json!({ "command": REPORTER }))
+        off.call("bash", json!({ "command": blocked_cmd }))
             .await
             .expect("call ok"),
         None
@@ -422,7 +431,7 @@ async fn kill_guard_extension_blocks_shell_tools_respects_user_off_and_ignores_p
     // Project setting attempting to switch off is ignored
     let project_off = ExtHarness::start(None, Some(r#"{"terminal":{"killGuard":"off"}}"#)).await;
     let blocked = project_off
-        .call("bash", json!({ "command": REPORTER }))
+        .call("bash", json!({ "command": blocked_cmd }))
         .await
         .expect("call ok");
     assert!(blocked.is_some_and(|r| r.contains(KILL_GUARD_TAG)));

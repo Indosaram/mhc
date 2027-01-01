@@ -326,8 +326,19 @@ fn git_processes_in(dirs: &[PathBuf]) -> Result<Vec<String>, String> {
                 String::from_utf8_lossy(&output.stdout)
                     .lines()
                     .find_map(|line| line.strip_prefix('n').map(PathBuf::from))
-            })
-            .ok_or_else(|| format!("cannot tell where {name} pid {pid} runs"))?;
+            });
+        let Some(cwd) = cwd else {
+            // It may have ended since `ps` listed it; only one that still runs is unknown.
+            let running = std::process::Command::new("ps")
+                .args(["-p", pid, "-o", "stat="])
+                .output()
+                .map_err(|error| format!("cannot list processes: {error}"))?;
+            let state = String::from_utf8_lossy(&running.stdout).trim().to_owned();
+            if state.is_empty() || state.starts_with('Z') {
+                continue;
+            }
+            return Err(format!("cannot tell where {name} pid {pid} runs"));
+        };
         if dirs.iter().any(|dir| cwd.starts_with(dir)) {
             found.push(format!("{name} pid {pid}"));
         }
@@ -335,26 +346,88 @@ fn git_processes_in(dirs: &[PathBuf]) -> Result<Vec<String>, String> {
     Ok(found)
 }
 
-/// Windows offers no safe way to read another process's working directory, so any running git
-/// keeps the lock file.
+/// Windows inspects running `git*` processes via Win32 (`CreateToolhelp32Snapshot` +
+/// `NtQueryInformationProcess` + `ReadProcessMemory` on the PEB) to check each process's working
+/// directory and command line against `dirs`, matching the Linux `/proc` check.
 #[cfg(windows)]
-fn git_processes_in(_dirs: &[PathBuf]) -> Result<Vec<String>, String> {
-    let listing = std::process::Command::new("tasklist")
-        .args(["/FI", "IMAGENAME eq git.exe", "/FO", "CSV", "/NH"])
-        .output()
-        .map_err(|error| format!("cannot list processes: {error}"))?;
-    if !listing.status.success() {
-        return Err("cannot list processes".to_owned());
+fn git_processes_in(dirs: &[PathBuf]) -> Result<Vec<String>, String> {
+    fn normalize_win_path(raw: &str) -> String {
+        let stripped = raw
+            .trim_matches('"')
+            .strip_prefix(r"\\?\")
+            .unwrap_or(raw.trim_matches('"'));
+        stripped
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
     }
-    if String::from_utf8_lossy(&listing.stdout)
-        .to_ascii_lowercase()
-        .contains("git.exe")
-    {
-        return Err(
-            "a git process is running and where it works cannot be checked here".to_owned(),
-        );
+
+    fn path_in_dirs(candidate: &str, dirs: &[String]) -> bool {
+        let norm = normalize_win_path(candidate);
+        if norm.is_empty() {
+            return false;
+        }
+        dirs.iter().any(|dir| {
+            norm == *dir
+                || norm
+                    .strip_prefix(dir.as_str())
+                    .is_some_and(|rest| rest.starts_with('\\'))
+        })
     }
-    Ok(Vec::new())
+
+    fn cmdline_in_dirs(cmdline: &str, dirs: &[String]) -> bool {
+        // Split on whitespace outside double quotes so paths containing spaces stay intact.
+        let mut tokens = Vec::new();
+        let mut current = String::new();
+        let mut in_quotes = false;
+        for ch in cmdline.chars() {
+            match ch {
+                '"' => in_quotes = !in_quotes,
+                c if c.is_whitespace() && !in_quotes => {
+                    if !current.is_empty() {
+                        tokens.push(std::mem::take(&mut current));
+                    }
+                }
+                c => current.push(c),
+            }
+        }
+        if !current.is_empty() {
+            tokens.push(current);
+        }
+        tokens.iter().any(|arg| {
+            let value = arg.split_once('=').map_or(arg.as_str(), |(_, value)| value);
+            path_in_dirs(arg, dirs) || path_in_dirs(value, dirs)
+        })
+    }
+
+    let target_dirs: Vec<String> = dirs
+        .iter()
+        .filter_map(|dir| dir.canonicalize().ok())
+        .map(|dir| normalize_win_path(&dir.to_string_lossy()))
+        .filter(|dir| !dir.is_empty())
+        .collect();
+
+    let processes = maho_support::process_probe::windows_processes_with_prefix("git")?;
+    let mut found = Vec::new();
+    for proc_info in processes {
+        let in_cwd = proc_info.cwd.as_deref().is_some_and(|cwd| {
+            let resolved = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+            path_in_dirs(&resolved.to_string_lossy(), &target_dirs)
+        });
+        let in_args = proc_info
+            .cmdline
+            .as_deref()
+            .is_some_and(|cmdline| cmdline_in_dirs(cmdline, &target_dirs));
+        if in_cwd || in_args {
+            found.push(format!("{} pid {}", proc_info.name, proc_info.pid));
+        } else if proc_info.cwd.is_none() {
+            return Err(format!(
+                "cannot tell where {} pid {} runs",
+                proc_info.name, proc_info.pid
+            ));
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -555,7 +628,7 @@ mod tests {
 
     /// Given a git command running in the store (and none of the engine's locks held), when the
     /// person asks to remove `index.lock`, then the file is kept; once git exits it is removed.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn unlock_keeps_the_lock_while_git_runs_in_the_store() {
         let dir = tempfile::tempdir().expect("dir");

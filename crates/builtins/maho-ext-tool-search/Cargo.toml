@@ -13,7 +13,7 @@ maho-tools = { path = "../../maho-tools" }
 maho-tui = { path = "../../maho-tui" }
 maho-interactive = { path = "../../maho-interactive" }
 serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = "=1.0.149"
+serde_json = "=1.0.157"
 icu_collator = "=2.3.1"
 tokio = { workspace = true, features = ["sync"] }
 
@@ -21,7 +21,7 @@ tokio = { workspace = true, features = ["sync"] }
 workspace = true
 
 [dev-dependencies]
-tokio = { version = "=1.52.3", features = ["macros", "rt", "time"] }
+tokio = { version = "=1.53.3", features = ["macros", "rt", "time"] }
 maho-ext-host = { path = "../../maho-ext-host" }
 maho-test-support = { path = "../../maho-test-support", features = ["sdk"] }
 

@@ -1833,8 +1833,9 @@ pub fn migrate_legacy_provider_keys(data: &AuthStorageData) -> (AuthStorageData,
 pub fn backup_auth_file(auth_path: Option<&str>, content: Option<&str>) -> Option<String> {
     let auth_path = auth_path?;
     let content = content?;
-    let stamp = chrono::Utc::now()
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    let stamp = jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
         .replace([':', '.'], "-");
     let mut backup_path = format!("{auth_path}.backup-{stamp}");
     let mut attempt = 1;

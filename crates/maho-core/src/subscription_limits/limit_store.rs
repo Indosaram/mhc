@@ -12,7 +12,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::Timestamp;
 
 use super::limit_windows::LimitWindow;
 
@@ -77,12 +77,12 @@ pub struct SubscriptionLimitStore {
     state: Mutex<StoreState>,
 }
 
-fn iso(at: DateTime<Utc>) -> String {
-    at.to_rfc3339_opts(SecondsFormat::Millis, true)
+fn iso(at: Timestamp) -> String {
+    at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
 fn iso_ms(ms: i64) -> String {
-    iso(DateTime::from_timestamp_millis(ms).unwrap_or_default())
+    iso(Timestamp::from_millisecond(ms).unwrap_or(Timestamp::UNIX_EPOCH))
 }
 
 impl SubscriptionLimitStore {
@@ -95,13 +95,7 @@ impl SubscriptionLimitStore {
     }
 
     /// Keeps the windows one response reported; a window it did not mention keeps its last value.
-    pub fn record(
-        &self,
-        provider: &str,
-        account: &str,
-        windows: &[LimitWindow],
-        now: DateTime<Utc>,
-    ) {
+    pub fn record(&self, provider: &str, account: &str, windows: &[LimitWindow], now: Timestamp) {
         if windows.is_empty() {
             return;
         }
@@ -519,7 +513,7 @@ pub fn with_limit_capture_in(
             super::limit_windows::claude_windows_from_headers(&headers),
         ]
         .concat();
-        store.record(&provider, &account, &windows, Utc::now());
+        store.record(&provider, &account, &windows, Timestamp::now());
         if let Some(inner) = &inner {
             inner(response, model);
         }
@@ -570,7 +564,7 @@ mod tests {
             "p",
             "a",
             &[window("z", 3.0)],
-            DateTime::from_timestamp(300, 0).unwrap_or_default(),
+            Timestamp::from_second(300).unwrap_or(Timestamp::UNIX_EPOCH),
         );
         let limits = &store.snapshot()[0];
         assert_eq!(limits.plan.as_deref(), Some("max"));
@@ -692,7 +686,7 @@ mod tests {
         worker.subscribe_mirror(Arc::new(move |_| {
             *seen.lock().unwrap_or_else(PoisonError::into_inner) += 1
         }));
-        let now = DateTime::from_timestamp(100, 0).unwrap_or_default();
+        let now = Timestamp::from_second(100).unwrap_or(Timestamp::UNIX_EPOCH);
         host.record("p", "a", &[window("x", 1.0)], now);
         host.record("p", "a", &[window("x", 2.0)], now);
         let held = host.mirror_snapshot().remove(0);
@@ -777,7 +771,7 @@ mod tests {
             "p",
             "a",
             &[window("x", 1.0)],
-            DateTime::from_timestamp(1, 0).unwrap_or_default(),
+            Timestamp::from_second(1).unwrap_or(Timestamp::UNIX_EPOCH),
         );
         assert_eq!(store.snapshot().len(), 1);
     }

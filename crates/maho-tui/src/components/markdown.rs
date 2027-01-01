@@ -1,12 +1,13 @@
 //! Port of senpi `packages/tui/src/components/markdown.ts`.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use indexmap::IndexMap;
 
 use crate::components::latex::latex_to_unicode;
-use crate::components::markdown_lexer::Lexer;
+use crate::components::markdown_lexer::{Lexer, Link};
 use crate::components::markdown_token::Token;
 use crate::terminal_image::{get_capabilities, hyperlink, is_image_line};
 use crate::utils::{apply_background_to_line, visible_width, wrap_text_with_ansi};
@@ -183,6 +184,172 @@ struct InlineStyleContext {
     style_prefix: String,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct StreamingStyleKey {
+    width: usize,
+    padding_x: usize,
+    padding_y: usize,
+    theme_id: u64,
+    style_id: u64,
+    code_block_indent: Option<String>,
+    flags: u8,
+    images_key: &'static str,
+    hyperlinks: bool,
+}
+
+/// Cached wrapped-and-padded lines for the growing trailing code block during streaming.
+/// Each entry in `prev_lines` corresponds to the slice `wrapped_padded[start..end]` defined
+/// by `line_ends`, so unchanged leading highlighted lines skip wrapping and padding.
+struct OpenCodeBlockCache {
+    lang: Option<String>,
+    prev_lines: Vec<String>,
+    wrapped_padded: Vec<String>,
+    line_ends: Vec<usize>,
+}
+
+/// Append-only streaming prefix cache for `Markdown::render` when `self.streaming == true`.
+/// Stores only the uncommitted normalized tail (`tail_normalized`) so memory for intermediate
+/// normalized text stays bounded to the trailing uncommitted blocks even on multi-MB streams.
+struct StreamingPrefixCache {
+    style_key: StreamingStyleKey,
+    prev_raw_text: String,
+    tail_normalized: String,
+    has_committed_prefix: bool,
+    committed_content_lines: Vec<String>,
+    committed_links: HashMap<String, Link>,
+    open_code_cache: Option<OpenCodeBlockCache>,
+}
+
+const MAX_LATEX_BLOCK_LOOKAHEAD_CHARS: usize = 4096;
+
+/// Returns `true` if `token` is a `Paragraph` starting with an unclosed block-math opener
+/// (`$$` or `\[`) that could still be closed by a subsequent chunk into a single `LatexBlock`
+/// spanning blank lines (within `find_block_math`'s 4096-char lookahead window).
+fn may_start_unclosed_block_math(token: &Token, remaining_tail: &str) -> bool {
+    let Token::Paragraph { raw, .. } = token else {
+        return false;
+    };
+    let leading_spaces = raw.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    let rest = &raw[leading_spaces..];
+    let (opener, is_bracket) = if rest.starts_with("$$") {
+        ("$$", false)
+    } else if rest.starts_with("\\[") {
+        ("\\[", true)
+    } else {
+        return false;
+    };
+    let after_opener = remaining_tail
+        .get(leading_spaces + opener.len()..)
+        .unwrap_or("");
+    let mut char_count = 0usize;
+    let mut prev_backslash = false;
+    for ch in after_opener.chars() {
+        if ch == '`' {
+            return false;
+        }
+        if is_bracket && prev_backslash && ch == '[' {
+            return false;
+        }
+        prev_backslash = ch == '\\';
+        char_count += 1;
+        if char_count > MAX_LATEX_BLOCK_LOOKAHEAD_CHARS {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` if `token` is a `Paragraph` starting with `^ {0,3}[` that could still become a
+/// multi-line `Token::Def` spanning blank lines (either an unclosed `[label` or `[label]: ...`
+/// with an unclosed multi-line `"..."` / `(...)` title).
+fn may_start_unclosed_def(token: &Token) -> bool {
+    let Token::Paragraph { raw, .. } = token else {
+        return false;
+    };
+    let leading_spaces = raw.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    let rest = &raw[leading_spaces..];
+    let Some(after_open) = rest.strip_prefix('[') else {
+        return false;
+    };
+    let mut escaped = false;
+    for (idx, ch) in after_open.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == ']' {
+            return after_open[idx + 1..].starts_with(':');
+        }
+    }
+    true
+}
+
+/// Appends `delta` into `dest` with `\t` -> `"   "` and `\r\n`/`\r` -> `\n` normalization,
+/// preserving exact equivalence with full-document normalization across `\r` | `\n` chunk splits.
+fn append_normalized(dest: &mut String, prev_ended_with_cr: bool, delta: &str) {
+    let slice = if prev_ended_with_cr {
+        delta.strip_prefix('\n').unwrap_or(delta)
+    } else {
+        delta
+    };
+    dest.reserve(slice.len());
+    let mut chars = slice.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\t' => dest.push_str("   "),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                dest.push('\n');
+            }
+            other => dest.push(other),
+        }
+    }
+}
+
+fn collect_defs(tokens: &[Token], links: &mut HashMap<String, Link>) {
+    for token in tokens {
+        match token {
+            Token::Def {
+                tag, href, title, ..
+            } => {
+                links.entry(tag.clone()).or_insert_with(|| Link {
+                    href: href.clone(),
+                    title: title.clone(),
+                });
+            }
+            Token::Blockquote { tokens, .. } => collect_defs(tokens, links),
+            Token::List { items, .. } => collect_defs(items, links),
+            Token::ListItem { tokens, .. } => collect_defs(tokens, links),
+            _ => {}
+        }
+    }
+}
+
+fn contains_any_def(tokens: &[Token]) -> bool {
+    for token in tokens {
+        match token {
+            Token::Def { .. } => return true,
+            Token::Blockquote { tokens, .. } if contains_any_def(tokens) => return true,
+            Token::List { items, .. } if contains_any_def(items) => return true,
+            Token::ListItem { tokens, .. } if contains_any_def(tokens) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 pub struct Markdown {
     text: String,
     padding_x: usize,
@@ -196,6 +363,7 @@ pub struct Markdown {
     cached_width: Option<usize>,
     cached_lines: Option<Vec<String>>,
     streaming: bool,
+    streaming_cache: Option<StreamingPrefixCache>,
 }
 
 impl Markdown {
@@ -220,6 +388,7 @@ impl Markdown {
             cached_width: None,
             cached_lines: None,
             streaming: false,
+            streaming_cache: None,
         }
     }
 
@@ -227,17 +396,23 @@ impl Markdown {
     /// render caches, whose entries would never be hit again once the next delta arrives.
     pub fn set_streaming(&mut self, streaming: bool) {
         self.streaming = streaming;
+        if !streaming {
+            self.streaming_cache = None;
+        }
     }
 
     pub fn set_text(&mut self, text: &str) {
         self.text = text.to_string();
-        self.invalidate();
+        self.cached_text = None;
+        self.cached_width = None;
+        self.cached_lines = None;
     }
 
     pub fn invalidate(&mut self) {
         self.cached_text = None;
         self.cached_width = None;
         self.cached_lines = None;
+        self.streaming_cache = None;
     }
 
     fn theme_id(&self) -> u64 {
@@ -249,6 +424,407 @@ impl Markdown {
             Some(_) => self.style_id,
             None => u64::MAX,
         }
+    }
+
+    fn streaming_style_key(&self, width: usize) -> StreamingStyleKey {
+        let capabilities = get_capabilities();
+        let images_key = match capabilities.images {
+            Some(crate::terminal_capabilities::ImageProtocol::Kitty) => "kitty",
+            Some(crate::terminal_capabilities::ImageProtocol::Iterm2) => "iterm2",
+            None => "",
+        };
+        let flags = u8::from(self.options.preserve_ordered_list_markers)
+            | (u8::from(self.options.preserve_backslash_escapes) << 1)
+            | (u8::from(self.options.render_latex == Some(false)) << 2);
+        StreamingStyleKey {
+            width,
+            padding_x: self.padding_x,
+            padding_y: self.padding_y,
+            theme_id: self.theme_id(),
+            style_id: self.style_id(),
+            code_block_indent: self.theme.code_block_indent.clone(),
+            flags,
+            images_key,
+            hyperlinks: capabilities.hyperlinks,
+        }
+    }
+
+    fn wrap_and_pad_line(
+        line: &str,
+        content_width: usize,
+        width: usize,
+        left_margin: &str,
+        right_margin: &str,
+        bg_fn: Option<&ThemeFn>,
+        out: &mut Vec<String>,
+    ) {
+        if is_image_line(line) {
+            out.push(line.to_string());
+            return;
+        }
+        for wrapped in wrap_text_with_ansi(line, content_width) {
+            if is_image_line(&wrapped) {
+                out.push(wrapped);
+                continue;
+            }
+            let line_with_margins = format!("{left_margin}{wrapped}{right_margin}");
+            match bg_fn {
+                Some(bg_fn) => out.push(apply_background_to_line(
+                    &line_with_margins,
+                    width,
+                    &|text: &str| bg_fn(text),
+                )),
+                None => {
+                    let visible_len = visible_width(&line_with_margins);
+                    let padding_needed = width.saturating_sub(visible_len);
+                    out.push(format!("{line_with_margins}{}", " ".repeat(padding_needed)));
+                }
+            }
+        }
+    }
+
+    fn build_padding_lines(&self, width: usize, bg_fn: Option<&ThemeFn>) -> Vec<String> {
+        let empty_line = " ".repeat(width);
+        let mut empty_lines = Vec::with_capacity(self.padding_y);
+        for _ in 0..self.padding_y {
+            let line = match bg_fn {
+                Some(bg_fn) => {
+                    apply_background_to_line(&empty_line, width, &|text: &str| bg_fn(text))
+                }
+                None => empty_line.clone(),
+            };
+            empty_lines.push(line);
+        }
+        empty_lines
+    }
+
+    /// Incremental append-only streaming render path.
+    // PERF-DIVERGENCE(senpi markdown.ts): upstream re-normalizes, re-lexes, re-highlights,
+    // re-wraps, and re-pads the entire document on every streaming frame (O(N^2) per message).
+    // When `self.streaming` and text is strictly appended at unchanged width/style/capabilities,
+    // we commit rendered, wrapped, and padded lines for top-level blocks strictly before the last
+    // 2 tokens (guarding loose-list/indented-code continuations and invalidating cleanly on any
+    // new link reference definition), and reuse wrapped/padded lines for unchanged leading lines
+    // of a growing trailing code block. Rendered output is byte-identical to one-shot `render`.
+    fn render_streaming(&mut self, width: usize, content_width: usize) -> Vec<String> {
+        let style_key = self.streaming_style_key(width);
+        let mut cache = match self.streaming_cache.take() {
+            Some(mut cache)
+                if cache.style_key == style_key
+                    && self.text.len() >= cache.prev_raw_text.len()
+                    && self.text.starts_with(&cache.prev_raw_text) =>
+            {
+                let prev_ended_with_cr = cache.prev_raw_text.ends_with('\r');
+                let delta = &self.text[cache.prev_raw_text.len()..];
+                append_normalized(&mut cache.tail_normalized, prev_ended_with_cr, delta);
+                cache.prev_raw_text.push_str(delta);
+                cache
+            }
+            _ => {
+                let mut tail_normalized = String::with_capacity(self.text.len());
+                append_normalized(&mut tail_normalized, false, &self.text);
+                StreamingPrefixCache {
+                    style_key,
+                    prev_raw_text: self.text.clone(),
+                    tail_normalized,
+                    has_committed_prefix: false,
+                    committed_content_lines: Vec::new(),
+                    committed_links: HashMap::new(),
+                    open_code_cache: None,
+                }
+            }
+        };
+
+        let mut lexer = Lexer::with_links(cache.committed_links.clone());
+        let (mut tail_tokens, mut tail_ends, mut unsafe_commit_limit) =
+            lexer.lex_normalized_with_offsets(&cache.tail_normalized, cache.has_committed_prefix);
+
+        // If a new link reference definition appeared in the tail while we already had a committed
+        // prefix, earlier committed blocks may reference it; invalidate and re-lex from byte 0.
+        if cache.has_committed_prefix && lexer.links.len() > cache.committed_links.len() {
+            cache.has_committed_prefix = false;
+            cache.committed_content_lines.clear();
+            cache.committed_links.clear();
+            cache.open_code_cache = None;
+            cache.tail_normalized.clear();
+            append_normalized(&mut cache.tail_normalized, false, &self.text);
+            let mut full_lexer = Lexer::new();
+            let (full_tokens, full_ends, full_limit) =
+                full_lexer.lex_normalized_with_offsets(&cache.tail_normalized, false);
+            tail_tokens = full_tokens;
+            tail_ends = full_ends;
+            unsafe_commit_limit = full_limit;
+            lexer = full_lexer;
+        }
+
+        trim_partial_closing_fences(&mut tail_tokens);
+
+        // Commit top-level blocks strictly before the last 2 tokens so `next_type` spacing,
+        // setext headings (`---`/`===`), and partial closing fences remain byte-identical.
+        let mut commit_count = tail_tokens.len().saturating_sub(2);
+        if let Some(limit) = unsafe_commit_limit {
+            commit_count = commit_count.min(limit);
+        }
+        // Guard against a tight list or indented code block followed by `Space` + partial next
+        // item/indented line that could later merge into a loose list or extended code block.
+        while commit_count > 0 {
+            let candidate = &tail_tokens[commit_count - 1];
+            let next_tok = &tail_tokens[commit_count];
+            let may_absorb_following_space = matches!(
+                candidate,
+                Token::List { .. }
+                    | Token::Code {
+                        code_block_style: Some("indented"),
+                        ..
+                    }
+            );
+            if may_absorb_following_space
+                && matches!(next_tok, Token::Space { .. })
+                && commit_count + 2 == tail_tokens.len()
+            {
+                commit_count -= 1;
+            } else {
+                break;
+            }
+        }
+        // Guard against unclosed cross-blank-line constructs: block math (`$$`/`\[`) and
+        // multi-line link reference definitions (`[label` or `[label]: ... "title`).
+        // Inspect up to `commit_count` inclusive because if `tail_tokens[commit_count]` later
+        // turns into a skipped duplicate `Def`, `tail_tokens[commit_count - 1]`'s `next_type`
+        // (trailing blank line spacing) could change.
+        let scan_end = (commit_count + 1).min(tail_tokens.len());
+        for (idx, token) in tail_tokens.iter().enumerate().take(scan_end) {
+            let token_start = if idx == 0 {
+                0
+            } else {
+                tail_ends.get(idx - 1).copied().unwrap_or(0)
+            };
+            let remaining_tail = cache.tail_normalized.get(token_start..).unwrap_or("");
+            if may_start_unclosed_block_math(token, remaining_tail) || may_start_unclosed_def(token)
+            {
+                commit_count = commit_count.min(idx.saturating_sub(1));
+                break;
+            }
+            if matches!(token, Token::Paragraph { .. })
+                && !remaining_tail.contains("\n\n")
+                && !tail_tokens[idx + 1..].iter().any(|t| {
+                    matches!(
+                        t,
+                        Token::Space { .. }
+                            | Token::Heading { .. }
+                            | Token::Code { .. }
+                            | Token::List { .. }
+                            | Token::Blockquote { .. }
+                            | Token::Table { .. }
+                    )
+                })
+            {
+                commit_count = commit_count.min(idx);
+                break;
+            }
+        }
+        // If an uncommitted tail token defines a new link reference, defer committing until the
+        // definition itself is in the committed prefix so `committed_links` stays exact.
+        if commit_count > 0
+            && lexer.links.len() > cache.committed_links.len()
+            && contains_any_def(&tail_tokens[commit_count..])
+        {
+            commit_count = 0;
+        }
+
+        let left_margin = " ".repeat(self.padding_x);
+        let right_margin = " ".repeat(self.padding_x);
+        let bg_fn = self
+            .default_text_style
+            .as_ref()
+            .and_then(|style| style.bg_color.clone());
+
+        for index in 0..commit_count {
+            let next_type = tail_tokens.get(index + 1).map(Token::type_name);
+            let token_lines =
+                self.render_token(&tail_tokens[index], content_width, next_type, None);
+            for line in &token_lines {
+                Self::wrap_and_pad_line(
+                    line,
+                    content_width,
+                    width,
+                    &left_margin,
+                    &right_margin,
+                    bg_fn.as_ref(),
+                    &mut cache.committed_content_lines,
+                );
+            }
+        }
+        if commit_count > 0 {
+            if let Some(&end_rel) = tail_ends.get(commit_count - 1)
+                && end_rel <= cache.tail_normalized.len()
+            {
+                cache.tail_normalized.drain(..end_rel);
+                cache.has_committed_prefix = true;
+            }
+            collect_defs(&tail_tokens[..commit_count], &mut cache.committed_links);
+        }
+
+        let mut tail_content_lines: Vec<String> = Vec::new();
+        for index in commit_count..tail_tokens.len() {
+            let is_last = index + 1 == tail_tokens.len();
+            let next_type = tail_tokens.get(index + 1).map(Token::type_name);
+            if is_last
+                && let Token::Code { text, lang, .. } = &tail_tokens[index]
+                && self.render_open_code_block_padded(
+                    text,
+                    lang.as_deref(),
+                    content_width,
+                    width,
+                    &left_margin,
+                    &right_margin,
+                    bg_fn.as_ref(),
+                    &mut cache.open_code_cache,
+                    &mut tail_content_lines,
+                )
+            {
+                continue;
+            }
+            if is_last {
+                cache.open_code_cache = None;
+            }
+            let token_lines =
+                self.render_token(&tail_tokens[index], content_width, next_type, None);
+            for line in &token_lines {
+                Self::wrap_and_pad_line(
+                    line,
+                    content_width,
+                    width,
+                    &left_margin,
+                    &right_margin,
+                    bg_fn.as_ref(),
+                    &mut tail_content_lines,
+                );
+            }
+        }
+
+        let empty_lines = self.build_padding_lines(width, bg_fn.as_ref());
+        let mut result = Vec::with_capacity(
+            empty_lines.len() * 2 + cache.committed_content_lines.len() + tail_content_lines.len(),
+        );
+        result.extend_from_slice(&empty_lines);
+        result.extend_from_slice(&cache.committed_content_lines);
+        result.extend(tail_content_lines);
+        result.extend(empty_lines);
+
+        if result.is_empty() {
+            result.push(String::new());
+        }
+
+        self.streaming_cache = Some(cache);
+        self.cached_text = Some(self.text.clone());
+        self.cached_width = Some(width);
+        self.cached_lines = Some(result.clone());
+
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_open_code_block_padded(
+        &self,
+        code: &str,
+        lang: Option<&str>,
+        content_width: usize,
+        width: usize,
+        left_margin: &str,
+        right_margin: &str,
+        bg_fn: Option<&ThemeFn>,
+        open_cache: &mut Option<OpenCodeBlockCache>,
+        out: &mut Vec<String>,
+    ) -> bool {
+        if self.theme.highlight_code.is_some() && self.exceeds_highlight_cap(code) {
+            *open_cache = None;
+            return false;
+        }
+        let indent = self
+            .theme
+            .code_block_indent
+            .clone()
+            .unwrap_or_else(|| "  ".to_string());
+        let top_border = (self.theme.code_block_border)(&format!("```{}", lang.unwrap_or("")));
+        Self::wrap_and_pad_line(
+            &top_border,
+            content_width,
+            width,
+            left_margin,
+            right_margin,
+            bg_fn,
+            out,
+        );
+
+        let body_lines: Vec<String> = match self.theme.highlight_code.as_ref() {
+            Some(highlight) => {
+                *HIGHLIGHT_CALL_COUNT
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+                highlight(code, lang)
+            }
+            None => code
+                .split('\n')
+                .map(|code_line| (self.theme.code_block)(code_line))
+                .collect(),
+        };
+
+        let mut cache = match open_cache.take() {
+            Some(c) if c.lang.as_deref() == lang => c,
+            _ => OpenCodeBlockCache {
+                lang: lang.map(str::to_owned),
+                prev_lines: Vec::new(),
+                wrapped_padded: Vec::new(),
+                line_ends: Vec::new(),
+            },
+        };
+
+        let common = cache
+            .prev_lines
+            .iter()
+            .zip(body_lines.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+
+        let kept_wrapped_len = if common == 0 {
+            0
+        } else {
+            cache.line_ends.get(common - 1).copied().unwrap_or(0)
+        };
+        cache.wrapped_padded.truncate(kept_wrapped_len);
+        cache.line_ends.truncate(common);
+        cache.prev_lines.truncate(common);
+
+        for line in body_lines.into_iter().skip(common) {
+            let indented = format!("{indent}{line}");
+            Self::wrap_and_pad_line(
+                &indented,
+                content_width,
+                width,
+                left_margin,
+                right_margin,
+                bg_fn,
+                &mut cache.wrapped_padded,
+            );
+            cache.line_ends.push(cache.wrapped_padded.len());
+            cache.prev_lines.push(line);
+        }
+
+        out.extend_from_slice(&cache.wrapped_padded);
+        *open_cache = Some(cache);
+
+        let bottom_border = (self.theme.code_block_border)("```");
+        Self::wrap_and_pad_line(
+            &bottom_border,
+            content_width,
+            width,
+            left_margin,
+            right_margin,
+            bg_fn,
+            out,
+        );
+        true
     }
 
     pub fn render(&mut self, width: usize) -> Vec<String> {
@@ -264,24 +840,22 @@ impl Markdown {
 
         if self.text.trim().is_empty() {
             let result: Vec<String> = Vec::new();
+            self.streaming_cache = None;
             self.cached_text = Some(self.text.clone());
             self.cached_width = Some(width);
             self.cached_lines = Some(result.clone());
             return result;
         }
 
+        if self.streaming {
+            return self.render_streaming(width, content_width);
+        }
+
+        self.streaming_cache = None;
         let normalized_text = self.text.replace('\t', "   ");
-        // PERF-DIVERGENCE(senpi markdown.ts): upstream looks up and inserts every rendered text in
-        // renderCache/parseCache; a streaming intermediate state is never rendered again once the
-        // next delta lands, so it skips the content hash, both lookups and both inserts (and the
-        // source and line copies they hold). The lexed tokens and rendered lines are the same.
-        let cache_keys = if self.streaming {
-            None
-        } else {
-            match self.cached_render(&normalized_text, width, content_width) {
-                Ok(keys) => Some(keys),
-                Err(lines) => return lines,
-            }
+        let cache_keys = match self.cached_render(&normalized_text, width, content_width) {
+            Ok(keys) => Some(keys),
+            Err(lines) => return lines,
         };
 
         let tokens: Arc<Vec<Token>> = match &cache_keys {
@@ -378,6 +952,9 @@ impl Markdown {
         let mut result = empty_lines.clone();
         result.extend(content_lines);
         result.extend(empty_lines);
+        if result.is_empty() {
+            result.push(String::new());
+        }
 
         self.cached_text = Some(self.text.clone());
         self.cached_width = Some(width);
@@ -397,11 +974,7 @@ impl Markdown {
             );
         }
 
-        if result.is_empty() {
-            vec![String::new()]
-        } else {
-            result
-        }
+        result
     }
 
     /// Looks the normalized text up in the shared render cache. A hit fills this component's
@@ -1418,3 +1991,234 @@ fn trim_partial_closing_fences(tokens: &mut [Token]) {
 
 static FENCE_MARKER: LazyLock<crate::components::markdown_helpers::Rule> =
     LazyLock::new(|| crate::components::markdown_helpers::Rule::new(r"^(`{3,}|~{3,})", ""));
+
+#[cfg(test)]
+mod streaming_bench_tests {
+    use super::*;
+    use std::time::Instant;
+
+    impl Markdown {
+        /// Preserved pre-incremental streaming render path (full normalize + lex + render + wrap
+        /// + pad on every frame, skipping shared caches) for in-module before/after benchmarking.
+        fn render_streaming_oneshot_baseline(&mut self, width: usize) -> Vec<String> {
+            let content_width = 1.max(width.saturating_sub(self.padding_x * 2));
+            if self.text.trim().is_empty() {
+                return Vec::new();
+            }
+            let normalized_text = self.text.replace('\t', "   ");
+            let tokens = lex_markdown(&normalized_text);
+
+            let mut rendered_lines: Vec<String> = Vec::new();
+            for index in 0..tokens.len() {
+                let next_type = tokens.get(index + 1).map(Token::type_name);
+                let token_lines = self.render_token(&tokens[index], content_width, next_type, None);
+                rendered_lines.extend(token_lines);
+            }
+
+            let left_margin = " ".repeat(self.padding_x);
+            let right_margin = " ".repeat(self.padding_x);
+            let bg_fn = self
+                .default_text_style
+                .as_ref()
+                .and_then(|style| style.bg_color.clone());
+            let mut content_lines: Vec<String> = Vec::new();
+            for line in &rendered_lines {
+                Self::wrap_and_pad_line(
+                    line,
+                    content_width,
+                    width,
+                    &left_margin,
+                    &right_margin,
+                    bg_fn.as_ref(),
+                    &mut content_lines,
+                );
+            }
+
+            let empty_lines = self.build_padding_lines(width, bg_fn.as_ref());
+            let mut result = Vec::with_capacity(empty_lines.len() * 2 + content_lines.len());
+            result.extend_from_slice(&empty_lines);
+            result.extend(content_lines);
+            result.extend(empty_lines);
+            if result.is_empty() {
+                vec![String::new()]
+            } else {
+                result
+            }
+        }
+    }
+
+    fn bench_theme() -> MarkdownTheme {
+        let wrap = |open: &'static str, close: &'static str| -> ThemeFn {
+            Arc::new(move |text: &str| format!("\u{1b}[{open}m{text}\u{1b}[{close}m"))
+        };
+        let bold = wrap("1", "22");
+        let dim = wrap("2", "22");
+        let italic = wrap("3", "23");
+        let underline = wrap("4", "24");
+        let strikethrough = wrap("9", "29");
+        let cyan = wrap("36", "39");
+        let blue = wrap("34", "39");
+        let yellow = wrap("33", "39");
+        let green = wrap("32", "39");
+        MarkdownTheme {
+            id: 99_001,
+            heading: {
+                let (bold, cyan) = (bold.clone(), cyan.clone());
+                Arc::new(move |text: &str| bold(&cyan(text)))
+            },
+            link: blue,
+            link_url: dim.clone(),
+            code: yellow,
+            code_block: green,
+            code_block_border: dim.clone(),
+            quote: italic.clone(),
+            quote_border: dim.clone(),
+            hr: dim,
+            list_bullet: cyan,
+            bold,
+            italic,
+            strikethrough,
+            underline,
+            strong: None,
+            emphasis: None,
+            deleted: None,
+            highlight_code: None,
+            code_block_indent: None,
+        }
+    }
+
+    fn sample_streaming_doc(sections: usize) -> String {
+        let mut doc = String::with_capacity(sections * 520);
+        for i in 0..sections {
+            doc.push_str(&format!(
+                "## Section {i}\n\n\
+                 Paragraph {i} with **bold**, *italic*, `inline_{i}`, and 한글 🚀 text.\n\n\
+                 - item {i}.1 with details\n\
+                 - item {i}.2 with more details\n\n\
+                 | Key | Value | Status |\n\
+                 | --- | :---: | ---: |\n\
+                 | row_{i}_a | 100 | ok |\n\
+                 | row_{i}_b | 200 | done |\n\n\
+                 ```rust\n\
+                 fn section_{i}(x: usize) -> usize {{\n\
+                     let acc = x + {i};\n\
+                     acc * 2\n\
+                 }}\n\
+                 ```\n\n"
+            ));
+        }
+        doc
+    }
+
+    fn chunk_boundaries(doc: &str, chunk_bytes: usize) -> Vec<usize> {
+        let mut boundaries = Vec::new();
+        let mut pos = 0usize;
+        while pos < doc.len() {
+            let mut next = (pos + chunk_bytes).min(doc.len());
+            while next < doc.len() && !doc.is_char_boundary(next) {
+                next += 1;
+            }
+            pos = next;
+            boundaries.push(pos);
+        }
+        boundaries
+    }
+
+    fn run_streaming_bench_case(
+        label: &str,
+        doc: &str,
+        chunk_bytes: usize,
+        widths: &[usize],
+        iters: usize,
+    ) {
+        let boundaries = chunk_boundaries(doc, chunk_bytes);
+
+        // Parity check across every frame before timing.
+        let mut baseline_md =
+            Markdown::new("", 1, 0, bench_theme(), None, MarkdownOptions::default());
+        let mut incremental_md =
+            Markdown::new("", 1, 0, bench_theme(), None, MarkdownOptions::default());
+        incremental_md.set_streaming(true);
+        for (step, &end) in boundaries.iter().enumerate() {
+            let width = widths[step % widths.len()];
+            let prefix = &doc[..end];
+            baseline_md.set_text(prefix);
+            incremental_md.set_text(prefix);
+            assert_eq!(
+                incremental_md.render(width),
+                baseline_md.render_streaming_oneshot_baseline(width),
+                "benchmark parity mismatch ({label}) at prefix_bytes={end} width={width}"
+            );
+        }
+
+        // Alternate before/after measurements in one run.
+        let mut baseline_ms = Vec::with_capacity(iters);
+        let mut incremental_ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            let mut md = Markdown::new("", 1, 0, bench_theme(), None, MarkdownOptions::default());
+            let mut checksum = 0usize;
+            for (step, &end) in boundaries.iter().enumerate() {
+                let width = widths[step % widths.len()];
+                md.set_text(&doc[..end]);
+                checksum += md.render_streaming_oneshot_baseline(width).len();
+            }
+            baseline_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert!(checksum > 0);
+
+            let t1 = Instant::now();
+            let mut md = Markdown::new("", 1, 0, bench_theme(), None, MarkdownOptions::default());
+            md.set_streaming(true);
+            let mut checksum2 = 0usize;
+            for (step, &end) in boundaries.iter().enumerate() {
+                let width = widths[step % widths.len()];
+                md.set_text(&doc[..end]);
+                checksum2 += md.render(width).len();
+            }
+            incremental_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(checksum, checksum2);
+        }
+
+        let avg_base: f64 = baseline_ms.iter().sum::<f64>() / baseline_ms.len() as f64;
+        let avg_inc: f64 = incremental_ms.iter().sum::<f64>() / incremental_ms.len() as f64;
+        eprintln!(
+            "streaming_markdown bench [{label}] ({} bytes, {} frames): baseline={:.3}ms ({:?}) incremental={:.3}ms ({:?}) speedup={:.2}x",
+            doc.len(),
+            boundaries.len(),
+            avg_base,
+            baseline_ms,
+            avg_inc,
+            incremental_ms,
+            avg_base / avg_inc.max(0.000_001)
+        );
+    }
+
+    #[test]
+    fn bench_streaming_markdown_before_vs_after() {
+        let iters = if cfg!(debug_assertions) { 2 } else { 5 };
+
+        let doc_2kb = sample_streaming_doc(5);
+        run_streaming_bench_case("2kb_answer_32b", &doc_2kb, 32, &[80], iters);
+        run_streaming_bench_case("2kb_answer_64b", &doc_2kb, 64, &[80], iters);
+
+        let doc_12kb = sample_streaming_doc(24);
+        run_streaming_bench_case("12kb_answer_64b", &doc_12kb, 64, &[80], iters);
+
+        // Slower / adversarial cases: tiny reply, late link def invalidation, and frequent resizes.
+        let tiny_doc =
+            "Short answer with **bold** and `code`.\n\n- bullet one\n- bullet two\n\nDone.\n";
+        run_streaming_bench_case("tiny_76b_16b", tiny_doc, 16, &[80], iters);
+
+        let mut doc_2kb_late_def = format!("Lead with [target][late].\n\n{doc_2kb}");
+        doc_2kb_late_def.push_str("[late]: https://example.com/late-definition\n");
+        run_streaming_bench_case("2kb_late_link_def_32b", &doc_2kb_late_def, 32, &[80], iters);
+
+        run_streaming_bench_case(
+            "2kb_width_resize_32b",
+            &doc_2kb,
+            32,
+            &[80, 64, 100, 48],
+            iters,
+        );
+    }
+}

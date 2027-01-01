@@ -164,7 +164,8 @@ async fn search_batch<'a>(
     collect_segment_rows(rows, &output, request, |name| candidates.get(name).copied())
 }
 
-/// One launch per file, its content on rg's stdin: Windows has no `/dev/fd`. The one file's rows carry rg's `<stdin>`
+/// One launch per file, its content on rg's stdin: Windows has no `/dev/fd`. Launches run side by side, since a
+/// process start is slow there, and their rows are collected in candidate order. The one file's rows carry rg's `<stdin>`
 /// for a path, which names no other candidate.
 #[cfg(windows)]
 async fn search_batch<'a>(
@@ -176,21 +177,34 @@ async fn search_batch<'a>(
     deadline: Instant,
     signal: &AbortSignal,
 ) -> Result<(), GrepEngineError> {
+    use futures::{StreamExt, TryStreamExt, future::BoxFuture};
     use std::io::Read;
+    type Search<'s, 'a> = BoxFuture<'s, Result<(&'a Candidate, Vec<u8>), GrepEngineError>>;
+    let launches = std::thread::available_parallelism().map_or(1, usize::from);
+    let mut searches: Vec<Search<'_, 'a>> = Vec::with_capacity(files.len());
     for (candidate, mut file) in files {
-        let content = blocking(
-            move || {
-                let mut content = Vec::new();
-                file.read_to_end(&mut content).map(|_| content)
-            },
-            deadline,
-            signal,
-        )
-        .await?
-        .map_err(|error| {
-            GrepEngineError::EngineUnavailable(format!("{}: {error}", candidate.absolute.display()))
-        })?;
-        let output = run(flags, cwd, Some(content), &[], deadline, signal).await?;
+        searches.push(Box::pin(async move {
+            let content = blocking(
+                move || {
+                    let mut content = Vec::new();
+                    file.read_to_end(&mut content).map(|_| content)
+                },
+                deadline,
+                signal,
+            )
+            .await?
+            .map_err(|error| {
+                GrepEngineError::EngineUnavailable(format!(
+                    "{}: {error}",
+                    candidate.absolute.display()
+                ))
+            })?;
+            let output = run(flags, cwd, Some(content), &[], deadline, signal).await?;
+            Ok((candidate, output))
+        }));
+    }
+    let mut outputs = futures::stream::iter(searches).buffered(launches);
+    while let Some((candidate, output)) = outputs.try_next().await? {
         collect_segment_rows(rows, &output, request, |_| Some(candidate))?;
     }
     Ok(())

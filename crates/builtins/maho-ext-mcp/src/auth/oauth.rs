@@ -442,7 +442,7 @@ async fn begin_authorization_inner(
     .map_err(OAuthRequestError::Flow)?;
     if !force
         && provider
-            .tokens_async(chrono::Utc::now().timestamp_millis() as f64)
+            .tokens_async(jiff::Timestamp::now().as_millisecond() as f64)
             .await?
             .is_some()
     {
@@ -577,7 +577,7 @@ pub async fn finish_authorization(
             provider
                 .save_tokens_with_issuer_async(
                     &tokens,
-                    chrono::Utc::now().timestamp_millis() as f64,
+                    jiff::Timestamp::now().as_millisecond() as f64,
                     Some(issuer.as_str()),
                 )
                 .await?;
@@ -728,7 +728,7 @@ pub async fn client_credentials_grant(
             provider
                 .save_tokens_with_issuer_async(
                     &tokens,
-                    chrono::Utc::now().timestamp_millis() as f64,
+                    jiff::Timestamp::now().as_millisecond() as f64,
                     Some(issuer.as_str()),
                 )
                 .await

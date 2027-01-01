@@ -2276,7 +2276,7 @@ async fn resume_of_a_session_held_by_a_live_process_is_cancelled_and_names_the_h
     let holder_pid = holder.id().expect("holder pid");
 
     let native = maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
-        chrono::Utc::now().timestamp_millis().max(0) as u64
+        jiff::Timestamp::now().as_millisecond().max(0) as u64
     }))
     .expect("native probes");
     let boot_at_ms = native.boot_at_ms();

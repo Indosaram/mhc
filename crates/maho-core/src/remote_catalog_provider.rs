@@ -217,8 +217,8 @@ impl RemoteCatalogProvider {
                     .map(str::to_owned)
             };
             let last_modified = header("last-modified")
-                .and_then(|value| chrono::DateTime::parse_from_rfc2822(&value).ok())
-                .map_or(0, |value| value.timestamp_millis());
+                .and_then(|value| jiff::fmt::rfc2822::parse(&value).ok())
+                .map_or(0, |value| value.timestamp().as_millisecond());
             let etag = header("etag");
             let body: serde_json::Value =
                 response.json().await.map_err(|error| error.to_string())?;

@@ -56,6 +56,12 @@ impl ToolSearchService {
         if self.disposed.is_none() {
             self.disposed = Some((session_id.to_owned(), reason.to_owned()));
         }
+        self.register_tool_search = None;
+        self.feeds.clear();
+        self.extension_docs.clear();
+        self.extension_docs.shrink_to_fit();
+        self.removed_tool_hints = Arc::new(BTreeMap::new);
+        self.native_injection_failure = None;
     }
     fn assert_live(&self) -> Result<(), ExtensionFailure> {
         match &self.disposed {

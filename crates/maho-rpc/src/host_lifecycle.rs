@@ -483,7 +483,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     let child_pid = child
         .id()
         .ok_or_else(|| std::io::Error::other("supervised host has no process identity"))?;
-    let child_started_at = chrono::Utc::now().timestamp_millis();
+    let child_started_at = jiff::Timestamp::now().as_millisecond();
     let generation_files = crate::host_daemon_paths::generation_paths(&paths, &instance_id);
     let child_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let child_pid_task = tokio::spawn({
@@ -979,7 +979,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
                     let signal={use std::os::unix::process::ExitStatusExt;status.signal().map(signal_name)};
                     #[cfg(not(unix))]
                     let signal:Option<String>=None;
-                    crate::host_child_exit::note_child_exit(&paths.dir,status.code(),signal.as_deref(),child_started_at,chrono::Utc::now().timestamp_millis());
+                    crate::host_child_exit::note_child_exit(&paths.dir,status.code(),signal.as_deref(),child_started_at,jiff::Timestamp::now().as_millisecond());
                     // senpi: `if (state.shuttingDown) return;` otherwise `shutdown(verdict.reason,
                     // verdict.exitCode)`. A shutdown already requested keeps its own reason/code; a
                     // child that ended on its own is classified, so a crash is reported as one and

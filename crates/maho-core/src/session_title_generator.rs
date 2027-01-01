@@ -100,7 +100,7 @@ pub fn build_title_context(first_prompt: &str) -> Context {
                 audience: None,
                 text_signature: None,
             })]),
-            timestamp: chrono::Utc::now().timestamp_millis(),
+            timestamp: jiff::Timestamp::now().as_millisecond(),
         })],
         ..Context::default()
     }

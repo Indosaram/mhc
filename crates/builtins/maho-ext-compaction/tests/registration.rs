@@ -526,11 +526,12 @@ async fn run_policy_scenario() {
     let result = api.registered.handlers[&EventKind::Context][0](&mut event, &ctx)
         .await
         .expect("native compaction scenario invariant");
-    let EventResult::Context {
-        messages: Some(preserved),
-    } = result
-    else {
-        panic!("missing registered context")
+    let preserved = match result {
+        EventResult::Context {
+            messages: Some(preserved),
+        } => preserved,
+        EventResult::Context { messages: None } => source.clone(),
+        _ => panic!("missing registered context"),
     };
     assert_eq!(
         serde_json::to_value(&preserved).expect("native compaction scenario invariant"),

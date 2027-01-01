@@ -93,7 +93,7 @@ fn date(value: &str) -> bool {
             .iter()
             .enumerate()
             .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
-        && chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok()
+        && value.parse::<jiff::civil::Date>().is_ok()
 }
 
 fn two_digits(text: &str, max: u32) -> bool {

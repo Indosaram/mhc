@@ -23,9 +23,11 @@ unicode-normalization = { workspace = true }
 vt100 = "=0.16.2"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "=0.28.0", features = ["signal", "process"] }
+nix = { version = "=0.28.0", features = ["signal", "process", "fs", "dir"] }
 
 [target.'cfg(windows)'.dependencies]
+same-file = "=1.0.6"
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 # Windows has no `ps`: info.process reads a process's times, working set and image path through safe Win32 wrappers.
 winsafe = { version = "=0.0.29", default-features = false, features = ["psapi"] }
 
@@ -33,8 +35,14 @@ winsafe = { version = "=0.0.29", default-features = false, features = ["psapi"] 
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 
-[lints]
-workspace = true
+# Mirrors the workspace lints with unsafe_code = "deny": identity_access.rs adopts raw file
+# descriptors returned by `nix::fcntl::openat` on Unix and calls `GetFinalPathNameByHandleW` on Windows.
+[lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[lints.clippy]
+unwrap_used = "deny"
 
 [[test]]
 name = "integration"

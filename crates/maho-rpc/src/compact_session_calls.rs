@@ -59,7 +59,7 @@ fn awaiting_carrier(call: &OutstandingCall) -> bool {
 }
 
 fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    jiff::Timestamp::now().as_millisecond()
 }
 
 /// The outstanding-call phase machine (R3.C3.1-C3.3, RULING-13).

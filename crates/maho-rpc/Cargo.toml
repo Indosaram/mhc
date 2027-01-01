@@ -19,7 +19,7 @@ maho-machine-ops = { path = "../maho-machine-ops" }
 maho-support = { path = "../maho-support" }
 maho-tool-child = { path = "../maho-tool-child" }
 maho-tui = { path = "../maho-tui" }
-chrono = { workspace = true, features = ["std", "clock"] }
+jiff = { workspace = true }
 rustix = { version = "=1.1.6", features = ["process", "pipe", "stdio"] }
 # Private MCP presenter enrollment/proof verification (senpi `crypto.verify(null, ..., ed25519 key)`).
 ed25519-dalek = { version = "=2.2.0", features = ["pkcs8"] }

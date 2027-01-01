@@ -315,7 +315,7 @@ async fn stop_host_locked(options: StopHostOptions) -> std::io::Result<StopHostO
             target_pid: signal_pid,
             reason: "operator_stop".into(),
             signal: "SIGTERM".into(),
-            at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            at: format!("{:.3}", jiff::Timestamp::now()),
         },
         |line| crate::host_supervisor_log::write_stderr_line(&line),
     );

@@ -13,9 +13,10 @@ maho-ext-api = { path = "../../maho-ext-api" }
 tokio = { workspace = true, features = ["rt"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-chrono = "=0.4.45"
+jiff = { workspace = true }
 
 [dev-dependencies]
+maho-support = { path = "../../maho-support" }
 tempfile.workspace = true
 
 [lints]

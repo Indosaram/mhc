@@ -537,8 +537,8 @@ pub fn closed_scope_record_sink(
         if scope.state() == maho_ai::node::provider_scope::ScopeState::Closed {
             if !dropped_after_close.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 eprintln!(
-                    "senpi rpc host: dropped a record for closed session {session_id} at {}",
-                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                    "senpi rpc host: dropped a record for closed session {session_id} at {:.3}",
+                    jiff::Timestamp::now()
                 );
             }
             return;

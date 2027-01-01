@@ -164,6 +164,13 @@ pub static WRITTEN_DELIVERY_IDS: crate::session_history_reduce::HistoryReducer<
             ids.insert(id.to_owned());
         }
     },
+    // PERF-DIVERGENCE(senpi external-admission.ts): pre-filter on unmaterialized `type` and
+    // `customType` so delivery-id recovery does not hydrate spilled transcript blobs.
+    keep: Some(|entry| {
+        entry.get("type").and_then(Value::as_str) == Some("custom_message")
+            && entry.get("customType").and_then(Value::as_str)
+                == Some(SESSION_CONTROL_DELIVERY_TYPE)
+    }),
 };
 
 impl ExternalAdmission {
@@ -512,7 +519,7 @@ pub fn delivery_message_with_stamp(input: &Value, stamp: &DeliveryStamp) -> Valu
     if let Some(chain_count) = stamp.chain_count {
         details["chain_count"] = json!(chain_count);
     }
-    let mut message = json!({"role":"custom","customType":SESSION_CONTROL_DELIVERY_TYPE,"content":input["text"],"display":true,"details":details,"timestamp":chrono::Utc::now().timestamp_millis()});
+    let mut message = json!({"role":"custom","customType":SESSION_CONTROL_DELIVERY_TYPE,"content":input["text"],"display":true,"details":details,"timestamp":jiff::Timestamp::now().as_millisecond()});
     if let Some(turn_mark) = stamp.turn_mark {
         crate::turn_origin::mark_input_turn_origin(&mut message, turn_mark);
     }

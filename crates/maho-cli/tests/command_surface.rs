@@ -301,7 +301,15 @@ fn senpi_install_registers_and_unregisters_the_plugin() {
     assert_eq!(line["ok"], serde_json::json!(true));
     assert_eq!(line["launcher_path"], serde_json::Value::Null);
     let settings = std::fs::read_to_string(sandbox.agent_dir().join("settings.json")).unwrap();
-    assert!(settings.contains(&*plugin.to_string_lossy()), "{settings}");
+    let settings_json: serde_json::Value = serde_json::from_str(&settings).unwrap();
+    assert!(
+        settings_json["packages"]
+            .as_array()
+            .is_some_and(|packages| packages
+                .iter()
+                .any(|entry| entry.as_str() == Some(plugin.to_string_lossy().as_ref()))),
+        "{settings}"
+    );
     // When uninstalling.
     let removed = run("uninstall");
     // Then it reports the removal.

@@ -16,6 +16,7 @@ use super::store::{
 struct MediumState {
     epoch: u64,
     records: Vec<StoreRecord>,
+    ids: HashSet<String>,
     documents: BTreeMap<String, StoreValue>,
 }
 
@@ -104,15 +105,26 @@ fn scan(records: &[StoreRecord], query: &RecordScan) -> Vec<StoreRecord> {
 }
 
 fn documents_of(state: &MediumState, prefix: &str) -> Vec<StoreDocument> {
-    let mut docs: Vec<StoreDocument> = state
-        .documents
-        .iter()
-        .filter(|(key, _)| key.starts_with(prefix))
-        .map(|(key, data)| StoreDocument {
-            key: key.clone(),
-            data: data.clone(),
-        })
-        .collect();
+    let mut docs: Vec<StoreDocument> = if prefix.is_empty() {
+        state
+            .documents
+            .iter()
+            .map(|(key, data)| StoreDocument {
+                key: key.clone(),
+                data: data.clone(),
+            })
+            .collect()
+    } else {
+        state
+            .documents
+            .range(prefix.to_owned()..)
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .map(|(key, data)| StoreDocument {
+                key: key.clone(),
+                data: data.clone(),
+            })
+            .collect()
+    };
     docs.sort_by(|a, b| utf16_cmp(&a.key, &b.key));
     docs
 }
@@ -160,45 +172,108 @@ impl SyncCommit for MemoryStore {
         let result = {
             let mut guard = self.lock_state();
             require_owner(&guard, epoch)?;
-            let mut records = guard.records.clone();
-            let mut ids: HashSet<String> = records.iter().map(|record| record.id.clone()).collect();
-            let mut documents = guard.documents.clone();
-            let mut seqs = Vec::new();
-            for (index, write) in writes.into_iter().enumerate() {
-                self.point(StoreWritePoint::Write {
-                    op: StoreOperation::Commit,
-                    index,
-                })?;
-                match write {
-                    StoreWrite::Append { id, kind, data } => {
-                        if !ids.insert(id.clone()) {
+            if self.on_write_point.is_none() {
+                let mut append_count = 0usize;
+                let mut seen_new: Option<HashSet<&str>> = None;
+                for write in &writes {
+                    if let StoreWrite::Append { id, .. } = write {
+                        append_count += 1;
+                        if guard.ids.contains(id.as_str()) {
                             return Err(DurableStoreError::new(
                                 DurableStoreErrorCode::DuplicateRecordId,
                                 format!("record {id} exists"),
                             ));
                         }
-                        let seq = (records.len() as u64) + 1;
-                        records.push(StoreRecord {
-                            seq,
-                            id,
-                            kind,
-                            data,
-                        });
-                        seqs.push(seq);
-                    }
-                    StoreWrite::Put { key, data } => {
-                        documents.insert(key, data);
-                    }
-                    StoreWrite::Delete { key } => {
-                        documents.remove(&key);
+                        if append_count > 1 {
+                            let seen = seen_new.get_or_insert_with(|| {
+                                let mut set = HashSet::with_capacity(writes.len());
+                                for prev in &writes {
+                                    if std::ptr::eq(prev, write) {
+                                        break;
+                                    }
+                                    if let StoreWrite::Append { id: prev_id, .. } = prev {
+                                        set.insert(prev_id.as_str());
+                                    }
+                                }
+                                set
+                            });
+                            if !seen.insert(id.as_str()) {
+                                return Err(DurableStoreError::new(
+                                    DurableStoreErrorCode::DuplicateRecordId,
+                                    format!("record {id} exists"),
+                                ));
+                            }
+                        }
                     }
                 }
-            }
-            guard.records = records;
-            guard.documents = documents;
-            CommitResult {
-                seqs,
-                head: guard.records.len() as u64,
+                let mut seqs = Vec::with_capacity(append_count);
+                for write in writes {
+                    match write {
+                        StoreWrite::Append { id, kind, data } => {
+                            guard.ids.insert(id.clone());
+                            let seq = (guard.records.len() as u64) + 1;
+                            guard.records.push(StoreRecord {
+                                seq,
+                                id,
+                                kind,
+                                data,
+                            });
+                            seqs.push(seq);
+                        }
+                        StoreWrite::Put { key, data } => {
+                            guard.documents.insert(key, data);
+                        }
+                        StoreWrite::Delete { key } => {
+                            guard.documents.remove(&key);
+                        }
+                    }
+                }
+                CommitResult {
+                    seqs,
+                    head: guard.records.len() as u64,
+                }
+            } else {
+                let mut records = guard.records.clone();
+                let mut ids = guard.ids.clone();
+                let mut documents = guard.documents.clone();
+                let mut seqs = Vec::new();
+                for (index, write) in writes.into_iter().enumerate() {
+                    self.point(StoreWritePoint::Write {
+                        op: StoreOperation::Commit,
+                        index,
+                    })?;
+                    match write {
+                        StoreWrite::Append { id, kind, data } => {
+                            if !ids.insert(id.clone()) {
+                                return Err(DurableStoreError::new(
+                                    DurableStoreErrorCode::DuplicateRecordId,
+                                    format!("record {id} exists"),
+                                ));
+                            }
+                            let seq = (records.len() as u64) + 1;
+                            records.push(StoreRecord {
+                                seq,
+                                id,
+                                kind,
+                                data,
+                            });
+                            seqs.push(seq);
+                        }
+                        StoreWrite::Put { key, data } => {
+                            documents.insert(key, data);
+                        }
+                        StoreWrite::Delete { key } => {
+                            documents.remove(&key);
+                        }
+                    }
+                }
+                guard.records = records;
+                guard.ids = ids;
+                guard.documents = documents;
+                CommitResult {
+                    seqs,
+                    head: guard.records.len() as u64,
+                }
             }
         };
         self.point(StoreWritePoint::Durable {
@@ -345,6 +420,7 @@ impl DurableStore for MemoryStore {
                 }
                 let tail = imported_tail(&guard, &snapshot)?;
                 let mut records = guard.records.clone();
+                let mut ids = guard.ids.clone();
                 let mut documents = BTreeMap::new();
                 let mut index = 0usize;
                 for record in tail {
@@ -353,6 +429,7 @@ impl DurableStore for MemoryStore {
                         index,
                     })?;
                     index += 1;
+                    ids.insert(record.id.clone());
                     records.push(record.clone());
                 }
                 for document in &snapshot.documents {
@@ -364,6 +441,7 @@ impl DurableStore for MemoryStore {
                     documents.insert(document.key.clone(), document.data.clone());
                 }
                 guard.records = records;
+                guard.ids = ids;
                 guard.documents = documents;
             }
             self.point(StoreWritePoint::Durable {
@@ -371,5 +449,280 @@ impl DurableStore for MemoryStore {
             })?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use serde_json::json;
+
+    use super::*;
+
+    /// Legacy O(N) full-clone commit implementation kept for before/after benchmarking.
+    fn commit_sync_legacy(
+        store: &MemoryStore,
+        epoch: u64,
+        writes: Vec<StoreWrite>,
+        adopt: &mut dyn FnMut(&CommitResult),
+    ) -> Result<CommitResult, DurableStoreError> {
+        store.point(StoreWritePoint::Before {
+            op: StoreOperation::Commit,
+        })?;
+        let result = {
+            let mut guard = store.lock_state();
+            require_owner(&guard, epoch)?;
+            let mut records = guard.records.clone();
+            let mut ids: HashSet<String> = records.iter().map(|record| record.id.clone()).collect();
+            let mut documents = guard.documents.clone();
+            let mut seqs = Vec::new();
+            for (index, write) in writes.into_iter().enumerate() {
+                store.point(StoreWritePoint::Write {
+                    op: StoreOperation::Commit,
+                    index,
+                })?;
+                match write {
+                    StoreWrite::Append { id, kind, data } => {
+                        if !ids.insert(id.clone()) {
+                            return Err(DurableStoreError::new(
+                                DurableStoreErrorCode::DuplicateRecordId,
+                                format!("record {id} exists"),
+                            ));
+                        }
+                        let seq = (records.len() as u64) + 1;
+                        records.push(StoreRecord {
+                            seq,
+                            id,
+                            kind,
+                            data,
+                        });
+                        seqs.push(seq);
+                    }
+                    StoreWrite::Put { key, data } => {
+                        documents.insert(key, data);
+                    }
+                    StoreWrite::Delete { key } => {
+                        documents.remove(&key);
+                    }
+                }
+            }
+            guard.records = records;
+            guard.ids = ids;
+            guard.documents = documents;
+            CommitResult {
+                seqs,
+                head: guard.records.len() as u64,
+            }
+        };
+        store.point(StoreWritePoint::Durable {
+            op: StoreOperation::Commit,
+        })?;
+        adopt(&result);
+        Ok(result)
+    }
+
+    #[tokio::test]
+    async fn memory_store_duplicate_id_in_same_commit_is_atomic() {
+        let store = open_memory_store(create_memory_store_medium(), DurableStoreOptions::default());
+        store.claim(0, 1).await.expect("claim");
+        let err = store
+            .commit_sync(
+                1,
+                vec![
+                    StoreWrite::Put {
+                        key: "k".to_owned(),
+                        data: json!(1),
+                    },
+                    StoreWrite::Append {
+                        id: "dup".to_owned(),
+                        kind: "t".to_owned(),
+                        data: json!(1),
+                    },
+                    StoreWrite::Append {
+                        id: "dup".to_owned(),
+                        kind: "t".to_owned(),
+                        data: json!(2),
+                    },
+                ],
+                &mut |_| {},
+            )
+            .expect_err("duplicate id in same commit must fail");
+        assert_eq!(err.code(), Some(DurableStoreErrorCode::DuplicateRecordId));
+        assert_eq!(store.read_head().await.expect("head"), 0);
+        assert_eq!(store.get_document("k").await.expect("doc"), None);
+    }
+
+    #[tokio::test]
+    async fn memory_store_duplicate_existing_id_is_atomic() {
+        let store = open_memory_store(create_memory_store_medium(), DurableStoreOptions::default());
+        store.claim(0, 1).await.expect("claim");
+        store
+            .commit_sync(
+                1,
+                vec![StoreWrite::Append {
+                    id: "existing".to_owned(),
+                    kind: "t".to_owned(),
+                    data: json!(1),
+                }],
+                &mut |_| {},
+            )
+            .expect("first commit");
+        let err = store
+            .commit_sync(
+                1,
+                vec![
+                    StoreWrite::Put {
+                        key: "k".to_owned(),
+                        data: json!(1),
+                    },
+                    StoreWrite::Append {
+                        id: "existing".to_owned(),
+                        kind: "t".to_owned(),
+                        data: json!(2),
+                    },
+                ],
+                &mut |_| {},
+            )
+            .expect_err("duplicate existing id must fail");
+        assert_eq!(err.code(), Some(DurableStoreErrorCode::DuplicateRecordId));
+        assert_eq!(store.read_head().await.expect("head"), 1);
+        assert_eq!(store.get_document("k").await.expect("doc"), None);
+    }
+
+    #[tokio::test]
+    async fn memory_store_import_snapshot_updates_ids() {
+        let src = open_memory_store(create_memory_store_medium(), DurableStoreOptions::default());
+        src.claim(0, 1).await.expect("claim src");
+        src.commit_sync(
+            1,
+            vec![StoreWrite::Append {
+                id: "rec-1".to_owned(),
+                kind: "k".to_owned(),
+                data: json!({"v": 1}),
+            }],
+            &mut |_| {},
+        )
+        .expect("commit src");
+        let snap = src.export_snapshot().await.expect("export");
+
+        let dst = open_memory_store(create_memory_store_medium(), DurableStoreOptions::default());
+        dst.claim(0, 1).await.expect("claim 1");
+        dst.claim(1, 2).await.expect("claim 2");
+        dst.import_snapshot(2, snap).await.expect("import");
+
+        let err = dst
+            .commit_sync(
+                2,
+                vec![StoreWrite::Append {
+                    id: "rec-1".to_owned(),
+                    kind: "k".to_owned(),
+                    data: json!({"v": 2}),
+                }],
+                &mut |_| {},
+            )
+            .expect_err("imported id must be tracked as duplicate");
+        assert_eq!(err.code(), Some(DurableStoreErrorCode::DuplicateRecordId));
+    }
+
+    #[tokio::test]
+    async fn memory_store_scan_documents_prefix_range() {
+        let store = open_memory_store(create_memory_store_medium(), DurableStoreOptions::default());
+        store.claim(0, 1).await.expect("claim");
+        store
+            .commit_sync(
+                1,
+                vec![
+                    StoreWrite::Put {
+                        key: "a:1".to_owned(),
+                        data: json!(1),
+                    },
+                    StoreWrite::Put {
+                        key: "b:1".to_owned(),
+                        data: json!(2),
+                    },
+                    StoreWrite::Put {
+                        key: "b:2".to_owned(),
+                        data: json!(3),
+                    },
+                    StoreWrite::Put {
+                        key: "c:1".to_owned(),
+                        data: json!(4),
+                    },
+                ],
+                &mut |_| {},
+            )
+            .expect("put");
+        let b_docs = store.scan_documents("b:").await.expect("scan b:");
+        let b_keys: Vec<&str> = b_docs.iter().map(|d| d.key.as_str()).collect();
+        assert_eq!(b_keys, vec!["b:1", "b:2"]);
+        let all_docs = store.scan_documents("").await.expect("scan all");
+        assert_eq!(all_docs.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn memory_store_commit_benchmark_before_and_after() {
+        for n in [1usize, 5, 50, 100] {
+            let commits = 3 * n + 2;
+
+            let legacy_store =
+                open_memory_store(create_memory_store_medium(), DurableStoreOptions::default());
+            legacy_store.claim(0, 1).await.expect("claim");
+            let t0 = Instant::now();
+            for i in 0..commits {
+                commit_sync_legacy(
+                    &legacy_store,
+                    1,
+                    vec![
+                        StoreWrite::Append {
+                            id: format!("rec-{i}"),
+                            kind: "execution.batch".to_owned(),
+                            data: json!({"step": "s", "i": i}),
+                        },
+                        StoreWrite::Put {
+                            key: format!("doc:{i}"),
+                            data: json!({"i": i, "payload": "ok"}),
+                        },
+                    ],
+                    &mut |_| {},
+                )
+                .expect("legacy commit");
+            }
+            let legacy_us = t0.elapsed().as_micros();
+
+            let new_store =
+                open_memory_store(create_memory_store_medium(), DurableStoreOptions::default());
+            new_store.claim(0, 1).await.expect("claim");
+            let t1 = Instant::now();
+            for i in 0..commits {
+                new_store
+                    .commit_sync(
+                        1,
+                        vec![
+                            StoreWrite::Append {
+                                id: format!("rec-{i}"),
+                                kind: "execution.batch".to_owned(),
+                                data: json!({"step": "s", "i": i}),
+                            },
+                            StoreWrite::Put {
+                                key: format!("doc:{i}"),
+                                data: json!({"i": i, "payload": "ok"}),
+                            },
+                        ],
+                        &mut |_| {},
+                    )
+                    .expect("new commit");
+            }
+            let new_us = t1.elapsed().as_micros();
+
+            assert_eq!(
+                legacy_store.export_snapshot().await.expect("snap legacy"),
+                new_store.export_snapshot().await.expect("snap new"),
+                "snapshot mismatch for n={n}"
+            );
+            eprintln!(
+                "BENCH memory_store n={n:3} commits={commits:3} legacy={legacy_us}us new={new_us}us"
+            );
+        }
     }
 }

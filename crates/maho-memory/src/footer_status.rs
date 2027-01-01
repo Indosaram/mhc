@@ -52,6 +52,14 @@ pub fn apply_in_order(session: &str, ticket: u64, apply: impl FnOnce()) -> bool 
     true
 }
 
+/// Drops the last-published ticket for `session` when it shuts down.
+pub fn forget(session: &str) {
+    APPLIED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(session);
+}
+
 /// `just now`, `<n>m ago`, `<n>h ago` or `<n>d ago`, floored.
 pub fn format_age(secs: i64) -> String {
     let secs = secs.max(0);
@@ -266,7 +274,7 @@ mod tests {
             .git_ok(&store.paths.repo, &["init", "-q"])
             .expect("init");
         assert_eq!(
-            status_value(&store, "s1", chrono::Utc::now().timestamp_millis(), None),
+            status_value(&store, "s1", jiff::Timestamp::now().as_millisecond(), None),
             Ok(None)
         );
     }
@@ -276,7 +284,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let store = MemoryStore::new(dir.path(), "proj-12345678");
         store.open().expect("open");
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         assert_eq!(
             status_value(&store, "s1", now, None),
             Ok(Some("mem:proj-12345678 just now".to_owned()))

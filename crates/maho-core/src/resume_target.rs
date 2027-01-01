@@ -180,7 +180,7 @@ mod tests {
         fn new() -> Self {
             Self(
                 crate::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
-                    chrono::Utc::now().timestamp_millis().max(0) as u64
+                    jiff::Timestamp::now().as_millisecond().max(0) as u64
                 }))
                 .expect("native probes"),
             )

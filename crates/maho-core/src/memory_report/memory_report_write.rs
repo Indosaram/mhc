@@ -41,8 +41,8 @@ pub fn memory_report_dir(session_file: Option<&str>, session_id: Option<&str>) -
 pub async fn write_memory_reports(
     sources: &[std::sync::Arc<dyn MemoryReportSessionSource>],
 ) -> Vec<MemoryReportOutcome> {
-    let now = chrono::Utc::now();
-    let taken_at = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now = jiff::Timestamp::now();
+    let taken_at = now.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
     let stamp = taken_at.replace(':', "-");
     let mut outcomes = Vec::new();
     for source in sources {

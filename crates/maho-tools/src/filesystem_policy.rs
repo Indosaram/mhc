@@ -47,6 +47,26 @@ pub async fn canonicalize_filesystem_path(path: &Path) -> Result<PathBuf, ToolEr
         .map_err(crate::fs_error_code::tool_error_from_machine)
 }
 
+pub async fn check_canonical_filesystem_policy(
+    checker: Option<&FilesystemPolicyChecker>,
+    canonical_path: PathBuf,
+    operation: FilesystemOperation,
+    tool: &str,
+) -> Result<(), ToolError> {
+    if let Some(check) = checker {
+        let request = FilesystemPolicyRequest {
+            operation,
+            canonical_path,
+            tool_name: tool.into(),
+        };
+        match check(request).await? {
+            FilesystemPolicyDecision::Allow => {}
+            FilesystemPolicyDecision::Deny { reason } => return Err(ToolError::Message(reason)),
+        }
+    }
+    Ok(())
+}
+
 pub async fn check_filesystem_policy(
     checker: Option<&FilesystemPolicyChecker>,
     path: &Path,
@@ -54,15 +74,8 @@ pub async fn check_filesystem_policy(
     tool: &str,
 ) -> Result<(), ToolError> {
     if let Some(check) = checker {
-        let request = FilesystemPolicyRequest {
-            operation,
-            canonical_path: canonicalize_filesystem_path(path).await?,
-            tool_name: tool.into(),
-        };
-        match check(request).await? {
-            FilesystemPolicyDecision::Allow => {}
-            FilesystemPolicyDecision::Deny { reason } => return Err(ToolError::Message(reason)),
-        }
+        let canonical_path = canonicalize_filesystem_path(path).await?;
+        check_canonical_filesystem_policy(Some(check), canonical_path, operation, tool).await?;
     }
     Ok(())
 }

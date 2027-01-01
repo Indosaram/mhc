@@ -707,7 +707,7 @@ impl McpClient {
         let auth = self.auth.try_read().ok()?.clone()?;
         let tokens = auth
             .provider()
-            .tokens(chrono::Utc::now().timestamp_millis() as f64)
+            .tokens(jiff::Timestamp::now().as_millisecond() as f64)
             .ok()
             .flatten();
         crate::modern::transport::modern_credential_snapshot(tokens.as_ref())

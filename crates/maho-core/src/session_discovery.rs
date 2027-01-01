@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 
 use crate::paths::SameCwd;
@@ -32,8 +32,8 @@ pub struct SessionInfo {
     pub cwd: String,
     pub name: Option<String>,
     pub parent_session_path: Option<String>,
-    pub created: DateTime<Utc>,
-    pub modified: DateTime<Utc>,
+    pub created: Timestamp,
+    pub modified: Timestamp,
     pub message_count: usize,
     pub first_message: String,
     pub all_messages_text: String,
@@ -43,19 +43,14 @@ pub struct SessionInfo {
     pub moved: bool,
 }
 
-fn resolve_modified(
-    activity_time: Option<i64>,
-    header: &Value,
-    mtime: DateTime<Utc>,
-) -> DateTime<Utc> {
+fn resolve_modified(activity_time: Option<i64>, header: &Value, mtime: Timestamp) -> Timestamp {
     if let Some(activity) = activity_time.filter(|activity| *activity > 0) {
-        return DateTime::<Utc>::from_timestamp_millis(activity).unwrap_or(mtime);
+        return Timestamp::from_millisecond(activity).ok().unwrap_or(mtime);
     }
     let header_time = header
         .get("timestamp")
         .and_then(Value::as_str)
-        .and_then(|stamp| DateTime::parse_from_rfc3339(stamp).ok())
-        .map(|parsed| parsed.with_timezone(&Utc));
+        .and_then(|stamp| stamp.parse::<Timestamp>().ok());
     header_time.unwrap_or(mtime)
 }
 
@@ -82,8 +77,7 @@ fn build_session_info_with_text_and_index(
     let created = header
         .get("timestamp")
         .and_then(Value::as_str)
-        .and_then(|stamp| DateTime::parse_from_rfc3339(stamp).ok())
-        .map(|parsed| parsed.with_timezone(&Utc))
+        .and_then(|stamp| stamp.parse::<Timestamp>().ok())
         .unwrap_or(cached.mtime);
     Some(SessionInfo {
         path: file_path.to_owned(),
@@ -466,7 +460,7 @@ pub fn find_session_by_id_in_scopes(
 
     // Multiple candidates tie in the winning tier: resolve exact `SessionInfo.modified` (activity
     // time -> header timestamp -> mtime) only for those colliding files.
-    let mut ranked: Vec<(DateTime<Utc>, String, String)> = winning
+    let mut ranked: Vec<(Timestamp, String, String)> = winning
         .into_iter()
         .map(|candidate| {
             let modified = build_session_info_with_text(&candidate.path, false)
@@ -475,9 +469,9 @@ pub fn find_session_by_id_in_scopes(
                     std::fs::metadata(&candidate.path)
                         .and_then(|meta| meta.modified())
                         .ok()
-                        .map(DateTime::<Utc>::from)
+                        .and_then(|modified| Timestamp::try_from(modified).ok())
                 })
-                .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+                .unwrap_or(Timestamp::UNIX_EPOCH);
             (modified, candidate.path, candidate.cwd)
         })
         .collect();

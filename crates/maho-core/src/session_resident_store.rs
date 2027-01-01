@@ -12,7 +12,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use indexmap::IndexMap;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -54,14 +53,257 @@ pub struct ResidentStringStore {
     blobs_dir: Option<BlobsDirProvider>,
 }
 
+struct LruNode {
+    id: String,
+    value: Arc<String>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// PERF-DIVERGENCE(senpi session-resident-store.ts): upstream uses JS `Map` whose delete+set
+/// and oldest-key removal are O(1); `IndexMap::shift_remove_index(0)` and `move_index` are O(N),
+/// making budget eviction quadratic across tens of thousands of strings. An intrusive doubly-linked
+/// slab keyed by a `HashMap` restores O(1) touch, insert, and front eviction with identical LRU
+/// order.
+#[derive(Default)]
+struct ResidentLruMap {
+    index: HashMap<String, usize>,
+    nodes: Vec<Option<LruNode>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl ResidentLruMap {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    fn unlink(&mut self, slot: usize) {
+        let (prev, next) = {
+            let Some(node) = self.nodes.get(slot).and_then(Option::as_ref) else {
+                return;
+            };
+            (node.prev, node.next)
+        };
+        match prev {
+            Some(prev_slot) => {
+                if let Some(prev_node) = self.nodes.get_mut(prev_slot).and_then(Option::as_mut) {
+                    prev_node.next = next;
+                }
+            }
+            None => self.head = next,
+        }
+        match next {
+            Some(next_slot) => {
+                if let Some(next_node) = self.nodes.get_mut(next_slot).and_then(Option::as_mut) {
+                    next_node.prev = prev;
+                }
+            }
+            None => self.tail = prev,
+        }
+        if let Some(node) = self.nodes.get_mut(slot).and_then(Option::as_mut) {
+            node.prev = None;
+            node.next = None;
+        }
+    }
+
+    fn link_tail(&mut self, slot: usize) {
+        let old_tail = self.tail;
+        if let Some(node) = self.nodes.get_mut(slot).and_then(Option::as_mut) {
+            node.prev = old_tail;
+            node.next = None;
+        }
+        match old_tail {
+            Some(tail_slot) => {
+                if let Some(tail_node) = self.nodes.get_mut(tail_slot).and_then(Option::as_mut) {
+                    tail_node.next = Some(slot);
+                }
+            }
+            None => self.head = Some(slot),
+        }
+        self.tail = Some(slot);
+    }
+
+    fn link_head(&mut self, slot: usize) {
+        let old_head = self.head;
+        if let Some(node) = self.nodes.get_mut(slot).and_then(Option::as_mut) {
+            node.prev = None;
+            node.next = old_head;
+        }
+        match old_head {
+            Some(head_slot) => {
+                if let Some(head_node) = self.nodes.get_mut(head_slot).and_then(Option::as_mut) {
+                    head_node.prev = Some(slot);
+                }
+            }
+            None => self.tail = Some(slot),
+        }
+        self.head = Some(slot);
+    }
+
+    fn alloc_slot(&mut self, node: LruNode) -> usize {
+        if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        }
+    }
+
+    fn touch(&mut self, id: &str) -> bool {
+        let Some(&slot) = self.index.get(id) else {
+            return false;
+        };
+        if self.tail != Some(slot) {
+            self.unlink(slot);
+            self.link_tail(slot);
+        }
+        true
+    }
+
+    fn touch_and_get(&mut self, id: &str) -> Option<Arc<String>> {
+        let &slot = self.index.get(id)?;
+        if self.tail != Some(slot) {
+            self.unlink(slot);
+            self.link_tail(slot);
+        }
+        self.nodes
+            .get(slot)
+            .and_then(Option::as_ref)
+            .map(|node| Arc::clone(&node.value))
+    }
+
+    fn insert_back(&mut self, id: String, value: Arc<String>) {
+        let slot = self.alloc_slot(LruNode {
+            id: id.clone(),
+            value,
+            prev: None,
+            next: None,
+        });
+        self.index.insert(id, slot);
+        self.link_tail(slot);
+    }
+
+    fn push_front(&mut self, id: String, value: Arc<String>) {
+        let slot = self.alloc_slot(LruNode {
+            id: id.clone(),
+            value,
+            prev: None,
+            next: None,
+        });
+        self.index.insert(id, slot);
+        self.link_head(slot);
+    }
+
+    fn pop_front(&mut self) -> Option<(String, Arc<String>)> {
+        let slot = self.head?;
+        self.unlink(slot);
+        let node = self.nodes.get_mut(slot).and_then(Option::take)?;
+        self.index.remove(&node.id);
+        self.free.push(slot);
+        Some((node.id, node.value))
+    }
+
+    fn iter_oldest_first(&self) -> impl Iterator<Item = (&str, &Arc<String>)> {
+        let mut cursor = self.head;
+        std::iter::from_fn(move || {
+            let slot = cursor?;
+            let node = self.nodes.get(slot).and_then(Option::as_ref)?;
+            cursor = node.next;
+            Some((node.id.as_str(), &node.value))
+        })
+    }
+
+    #[cfg(test)]
+    fn keys(&self) -> impl Iterator<Item = &String> {
+        let mut cursor = self.head;
+        std::iter::from_fn(move || {
+            let slot = cursor?;
+            let node = self.nodes.get(slot).and_then(Option::as_ref)?;
+            cursor = node.next;
+            Some(&node.id)
+        })
+    }
+
+    fn drain_oldest_first(&mut self) -> Vec<(String, Arc<String>)> {
+        let mut drained = Vec::with_capacity(self.len());
+        while let Some(pair) = self.pop_front() {
+            drained.push(pair);
+        }
+        self.nodes.clear();
+        self.free.clear();
+        drained
+    }
+
+    fn retain_by_id(&mut self, mut keep: impl FnMut(&str, &Arc<String>) -> bool) {
+        let mut cursor = self.head;
+        while let Some(slot) = cursor {
+            let (next, should_keep) = match self.nodes.get(slot).and_then(Option::as_ref) {
+                Some(node) => (node.next, keep(node.id.as_str(), &node.value)),
+                None => break,
+            };
+            if !should_keep {
+                self.unlink(slot);
+                if let Some(node) = self.nodes.get_mut(slot).and_then(Option::take) {
+                    self.index.remove(&node.id);
+                    self.free.push(slot);
+                }
+            }
+            cursor = next;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResidentStringMeta {
+    pub utf16_len: usize,
+    pub weighted_chars: usize,
+    pub may_have_reply_language_directive_or_note: bool,
+}
+
+impl ResidentStringMeta {
+    fn of(text: &str) -> Self {
+        let utf16_len = if text.is_ascii() {
+            text.len()
+        } else {
+            text.encode_utf16().count()
+        };
+        let weighted_chars = crate::compaction::compaction::weighted_chars(text);
+        let trimmed = text.trim();
+        let may_have_reply_language_directive_or_note = text.contains("Reply language: ")
+            || text.contains('<')
+            || text.contains("```")
+            || (!trimmed.contains('\n') && trimmed.len() <= 480);
+        Self {
+            utf16_len,
+            weighted_chars,
+            may_have_reply_language_directive_or_note,
+        }
+    }
+}
+
 struct ResidentStoreInner {
     // PERF-DIVERGENCE(senpi session-resident-store.ts): upstream keeps plain strings; the port
     // shares each text behind an Arc so a spill can write it outside the store lock while it stays
     // resident for concurrent readers. Same texts.
-    strings: IndexMap<String, Arc<String>>,
+    strings: ResidentLruMap,
     bytes: usize,
     evicted_count: usize,
     evicted_bytes: usize,
+    /// Lightweight per-hash metadata captured when a string is externalized so token estimates and
+    /// reply-language scans do not have to re-read spilled `.blob` files from disk.
+    meta: HashMap<String, ResidentStringMeta>,
     /// Ids whose blob file this store wrote, or found already written, in `spilled_dir`. Reset
     /// with the directory: by `clear`, `release_blobs`, a different resolved directory, or a
     /// directory that no longer exists when a spill or absorb starts.
@@ -120,10 +362,11 @@ impl ResidentStringStore {
     pub fn new(options: ResidentStringStoreOptions) -> Self {
         Self {
             inner: Arc::new(Mutex::new(ResidentStoreInner {
-                strings: IndexMap::new(),
+                strings: ResidentLruMap::new(),
                 bytes: 0,
                 evicted_count: 0,
                 evicted_bytes: 0,
+                meta: HashMap::new(),
                 spilled: HashSet::new(),
                 spilled_dir: None,
                 epoch: 0,
@@ -156,10 +399,11 @@ impl ResidentStringStore {
 
     fn reset_in_memory(&self) {
         let mut inner = self.inner.lock().expect("resident store lock");
-        inner.strings = IndexMap::new();
+        inner.strings = ResidentLruMap::new();
         inner.bytes = 0;
         inner.evicted_count = 0;
         inner.evicted_bytes = 0;
+        inner.meta.clear();
         forget_spilled(&mut inner);
     }
 
@@ -223,10 +467,10 @@ impl ResidentStringStore {
         validate_spilled(&mut inner, &dir);
         let pending: Vec<(String, Option<Arc<String>>)> = inner
             .strings
-            .iter()
+            .iter_oldest_first()
             .map(|(id, text)| {
                 let on_disk = inner.spilled.contains(id);
-                (id.clone(), (!on_disk).then(|| Arc::clone(text)))
+                (id.to_owned(), (!on_disk).then(|| Arc::clone(text)))
             })
             .collect();
         drop(inner);
@@ -267,7 +511,7 @@ impl ResidentStringStore {
             evicted_bytes,
             ..
         } = &mut *inner;
-        strings.retain(|id, text| {
+        strings.retain_by_id(|id, text| {
             if !written.contains(id) {
                 return true;
             }
@@ -285,20 +529,22 @@ impl ResidentStringStore {
         if Arc::ptr_eq(&self.inner, &other.inner) {
             return;
         }
-        let drained: Vec<(String, Arc<String>)> = {
+        let (drained, drained_meta) = {
             let mut source = other.inner.lock().expect("resident store lock");
             source.bytes = 0;
-            source.strings.drain(..).collect()
+            (
+                source.strings.drain_oldest_first(),
+                std::mem::take(&mut source.meta),
+            )
         };
         let dir = self.resolved_blobs_dir();
         let mut inner = self.inner.lock().expect("resident store lock");
+        inner.meta.extend(drained_meta);
         if let Some(dir) = dir.as_deref() {
             validate_spilled(&mut inner, dir);
         }
         for (id, text) in drained {
-            if let Some(index) = inner.strings.get_index_of(&id) {
-                let last = inner.strings.len() - 1;
-                inner.strings.move_index(index, last);
+            if inner.strings.touch(&id) {
                 continue;
             }
             // PERF-DIVERGENCE(senpi session-resident-store.ts): upstream makes the string resident
@@ -310,9 +556,14 @@ impl ResidentStringStore {
                 continue;
             }
             inner.bytes += text.len();
-            inner.strings.insert(id, text);
+            inner.strings.insert_back(id, text);
         }
         self.enforce_budget(&mut inner);
+    }
+
+    pub(crate) fn string_meta(&self, id: &str) -> Option<ResidentStringMeta> {
+        let inner = self.inner.lock().expect("resident store lock");
+        inner.meta.get(id).copied()
     }
 
     pub fn stats(&self) -> ResidentStoreStats {
@@ -404,13 +655,15 @@ impl ResidentStringStore {
         let token = format!("{RESIDENT_STRING_PREFIX}{id}");
         let owned = std::mem::replace(text, token);
         let mut inner = self.inner.lock().expect("resident store lock");
-        if let Some(index) = inner.strings.get_index_of(&id) {
-            let last = inner.strings.len() - 1;
-            inner.strings.move_index(index, last);
+        if inner.strings.touch(&id) {
             return;
         }
+        inner
+            .meta
+            .entry(id.clone())
+            .or_insert_with(|| ResidentStringMeta::of(&owned));
         inner.bytes += owned.len();
-        inner.strings.insert(id, Arc::new(owned));
+        inner.strings.insert_back(id, Arc::new(owned));
         self.enforce_budget(&mut inner);
     }
 
@@ -421,13 +674,17 @@ impl ResidentStringStore {
         let id = content_hash(text);
         let token = format!("{RESIDENT_STRING_PREFIX}{id}");
         let mut inner = self.inner.lock().expect("resident store lock");
-        // PERF-DIVERGENCE(senpi session-resident-store.ts): upstream's Map delete+set is O(1); we move the hit to the most-recent slot in place instead of shift_remove + re-insert with a fresh String copy. Same LRU order, same stored text (the id is the content hash).
-        if let Some(index) = inner.strings.get_index_of(&id) {
-            let last = inner.strings.len() - 1;
-            inner.strings.move_index(index, last);
+        // PERF-DIVERGENCE(senpi session-resident-store.ts): upstream's Map delete+set is O(1); our
+        // intrusive LRU moves hits to the tail in O(1) without copying key/text. Same LRU order and
+        // stored text (the id is the content hash).
+        if inner.strings.touch(&id) {
             return token;
         }
-        inner.strings.insert(id, Arc::new(text.to_owned()));
+        inner
+            .meta
+            .entry(id.clone())
+            .or_insert_with(|| ResidentStringMeta::of(text));
+        inner.strings.insert_back(id, Arc::new(text.to_owned()));
         inner.bytes += text.len();
         self.enforce_budget(&mut inner);
         token
@@ -443,13 +700,10 @@ impl ResidentStringStore {
         };
         {
             let mut inner = self.inner.lock().expect("resident store lock");
-            // PERF-DIVERGENCE(senpi session-resident-store.ts): upstream's Map delete+set is O(1); we move the hit to the most-recent slot in place instead of shift_remove + re-insert with key/text copies. Same LRU order and returned text.
-            if let Some(index) = inner.strings.get_index_of(id) {
-                let last = inner.strings.len() - 1;
-                inner.strings.move_index(index, last);
-                if let Some((_, resident)) = inner.strings.get_index(last) {
-                    return resident.as_ref().clone();
-                }
+            // PERF-DIVERGENCE(senpi session-resident-store.ts): upstream's Map delete+set is O(1);
+            // our intrusive LRU moves hits to the tail in O(1). Same LRU order and returned text.
+            if let Some(resident) = inner.strings.touch_and_get(id) {
+                return resident.as_ref().clone();
             }
         }
         if let Some(hydrated) = self.read_blob(id) {
@@ -462,12 +716,14 @@ impl ResidentStringStore {
 
     fn enforce_budget(&self, inner: &mut ResidentStoreInner) {
         while inner.bytes > self.max_bytes && !inner.strings.is_empty() {
-            // PERF-DIVERGENCE(senpi session-resident-store.ts): upstream deletes the oldest Map key after writing it; we take ownership of the oldest entry and put it back at the front only if the write fails, instead of cloning its text first. Eviction order and byte accounting are identical.
-            let Some((oldest_id, oldest)) = inner.strings.shift_remove_index(0) else {
+            // PERF-DIVERGENCE(senpi session-resident-store.ts): upstream deletes the oldest Map key
+            // after writing it; we pop the head of the O(1) intrusive LRU and push it back to the
+            // front only if the write fails. Eviction order and byte accounting are identical.
+            let Some((oldest_id, oldest)) = inner.strings.pop_front() else {
                 return;
             };
             if !self.write_blob(&oldest_id, &oldest, inner) {
-                inner.strings.shift_insert(0, oldest_id, oldest);
+                inner.strings.push_front(oldest_id, oldest);
                 return;
             }
             inner.bytes = inner.bytes.saturating_sub(oldest.len());
@@ -734,6 +990,13 @@ fn unpack_in_place(value: &mut Value) {
 fn packed_json(text: &str) -> Option<&str> {
     text.strip_prefix(RESIDENT_STRING_PREFIX)?
         .strip_prefix(PACKED_JSON_MARK)
+}
+
+pub(crate) fn unpack_value_if_packed(value: &Value) -> Cow<'_, Value> {
+    match value.as_str().and_then(unpack_json) {
+        Some(unpacked) => Cow::Owned(unpacked),
+        None => Cow::Borrowed(value),
+    }
 }
 
 fn unpack_json(text: &str) -> Option<Value> {
@@ -1406,6 +1669,101 @@ mod tests {
                 { "type": "text", "text": LOST_RESIDENT_TEXT },
                 { "type": "text", "text": LOST_RESIDENT_TEXT },
             ])
+        );
+    }
+
+    #[test]
+    fn lru_map_preserves_eviction_order_and_rollback_on_push_front() {
+        let mut lru = ResidentLruMap::new();
+        for key in ["a", "b", "c", "d"] {
+            lru.insert_back(key.to_owned(), Arc::new(key.to_owned()));
+        }
+        assert!(lru.touch("b"));
+        assert_eq!(
+            lru.touch_and_get("a").as_deref().map(String::as_str),
+            Some("a")
+        );
+        // Order should now be: c, d, b, a
+        let (first_id, first_val) = lru.pop_front().expect("first");
+        assert_eq!(first_id, "c");
+        // Rollback puts it back at the front.
+        lru.push_front(first_id, first_val);
+        let order: Vec<String> = lru
+            .iter_oldest_first()
+            .map(|(id, _)| id.to_owned())
+            .collect();
+        assert_eq!(order, vec!["c", "d", "b", "a"]);
+        lru.retain_by_id(|id, _| id != "d" && id != "a");
+        let remaining: Vec<String> = lru
+            .drain_oldest_first()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(remaining, vec!["c", "b"]);
+        assert!(lru.is_empty());
+    }
+
+    #[test]
+    fn bench_lru_eviction_before_indexmap_vs_after_intrusive() {
+        use indexmap::IndexMap;
+        use std::time::Instant;
+
+        let total = 4_000usize;
+        let cap = 1_000usize;
+        let keys: Vec<String> = (0..total).map(|i| format!("k{i:06}")).collect();
+        let val = Arc::new("v".to_owned());
+
+        let t0 = Instant::now();
+        let mut old_map: IndexMap<String, Arc<String>> = IndexMap::new();
+        let mut old_evicted = Vec::with_capacity(total - cap);
+        for (i, key) in keys.iter().enumerate() {
+            if let Some(idx) = old_map.get_index_of(key) {
+                let last = old_map.len() - 1;
+                old_map.move_index(idx, last);
+            } else {
+                old_map.insert(key.clone(), Arc::clone(&val));
+            }
+            if i >= 2 && i % 5 == 0 {
+                let touch_key = &keys[i - 2];
+                if let Some(idx) = old_map.get_index_of(touch_key) {
+                    let last = old_map.len() - 1;
+                    old_map.move_index(idx, last);
+                }
+            }
+            while old_map.len() > cap {
+                let (evicted, _) = old_map.shift_remove_index(0).expect("evict");
+                old_evicted.push(evicted);
+            }
+        }
+        let before_us = t0.elapsed().as_micros();
+
+        let t1 = Instant::now();
+        let mut new_map = ResidentLruMap::new();
+        let mut new_evicted = Vec::with_capacity(total - cap);
+        for (i, key) in keys.iter().enumerate() {
+            if !new_map.touch(key) {
+                new_map.insert_back(key.clone(), Arc::clone(&val));
+            }
+            if i >= 2 && i % 5 == 0 {
+                let _ = new_map.touch(&keys[i - 2]);
+            }
+            while new_map.len() > cap {
+                let (evicted, _) = new_map.pop_front().expect("evict");
+                new_evicted.push(evicted);
+            }
+        }
+        let after_us = t1.elapsed().as_micros();
+
+        assert_eq!(old_evicted, new_evicted);
+        let old_rem: Vec<String> = old_map.into_keys().collect();
+        let new_rem: Vec<String> = new_map
+            .drain_oldest_first()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(old_rem, new_rem);
+        eprintln!(
+            "BENCH_LRU_EVICTION n={total} cap={cap} before_indexmap_us={before_us} after_intrusive_us={after_us}"
         );
     }
 }

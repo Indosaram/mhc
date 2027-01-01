@@ -7,6 +7,7 @@ use std::{path::PathBuf, sync::Arc};
 use tokio::io::AsyncWriteExt;
 
 pub const ARTIFACT_DEFAULT_HEAD_BYTES: usize = 3 * 1024 * 1024;
+const ARTIFACT_WRITE_BUFFER_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputSummary {
@@ -70,7 +71,11 @@ pub struct OutputSink {
     last_chunk_time: u64,
     pending_chunk: String,
     before_spill: String,
-    file: Option<tokio::fs::File>,
+    // PERF-DIVERGENCE(senpi streaming-output): upstream writes spilled chunks through a buffered
+    // Node WriteStream; wrapping `tokio::fs::File` in a 64 KiB `BufWriter` avoids dispatching a
+    // `spawn_blocking` write syscall per chunk while `dump()` flushes and shuts down before any
+    // reader receives `artifact_id`. Byte-for-byte artifact contents and `OutputSummary` match.
+    file: Option<tokio::io::BufWriter<tokio::fs::File>>,
     summary: Option<OutputSummary>,
 }
 
@@ -158,7 +163,10 @@ impl OutputSink {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let mut file = tokio::fs::File::create(path).await?;
+        let mut file = tokio::io::BufWriter::with_capacity(
+            ARTIFACT_WRITE_BUFFER_BYTES,
+            tokio::fs::File::create(path).await?,
+        );
         file.write_all(self.before_spill.as_bytes()).await?;
         self.before_spill.clear();
         file.write_all(chunk.as_bytes()).await?;

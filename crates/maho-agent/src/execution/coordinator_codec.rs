@@ -2,7 +2,9 @@
 
 use crate::durable::store::StoreValue;
 
-use super::coordinator_types::BatchRecord;
+use super::coordinator_types::{
+    BatchDecision, BatchRecord, CallOutcome, ConsentRecord, PrepareReply,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("invalid durable batch record")]
@@ -152,6 +154,43 @@ fn valid_record(value: &StoreValue) -> bool {
 /// Stored JSON crosses its schema boundary once, on read. A corrupt record must never look like a missing batch.
 pub fn decode_batch_record(value: &StoreValue) -> Result<BatchRecord, BatchRecordCorruptError> {
     if !valid_record(value) {
+        return Err(BatchRecordCorruptError);
+    }
+    serde_json::from_value(value.clone()).map_err(|_| BatchRecordCorruptError)
+}
+
+pub(crate) fn decode_batch_decision(
+    value: &StoreValue,
+) -> Result<BatchDecision, BatchRecordCorruptError> {
+    match value.as_str() {
+        Some("RELEASE") => Ok(BatchDecision::Release),
+        Some("ABORT") => Ok(BatchDecision::Abort),
+        _ => Err(BatchRecordCorruptError),
+    }
+}
+
+pub(crate) fn decode_prepare_reply(
+    value: &StoreValue,
+) -> Result<PrepareReply, BatchRecordCorruptError> {
+    if !valid_prepare_reply(value) {
+        return Err(BatchRecordCorruptError);
+    }
+    serde_json::from_value(value.clone()).map_err(|_| BatchRecordCorruptError)
+}
+
+pub(crate) fn decode_call_outcome(
+    value: &StoreValue,
+) -> Result<CallOutcome, BatchRecordCorruptError> {
+    if !valid_call_outcome(value) {
+        return Err(BatchRecordCorruptError);
+    }
+    serde_json::from_value(value.clone()).map_err(|_| BatchRecordCorruptError)
+}
+
+pub(crate) fn decode_consent_record(
+    value: &StoreValue,
+) -> Result<ConsentRecord, BatchRecordCorruptError> {
+    if !valid_consent_record(value) {
         return Err(BatchRecordCorruptError);
     }
     serde_json::from_value(value.clone()).map_err(|_| BatchRecordCorruptError)

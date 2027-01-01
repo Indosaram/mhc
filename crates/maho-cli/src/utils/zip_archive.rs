@@ -7,7 +7,7 @@
 use std::io::{Cursor, Write};
 use std::path::Path;
 
-use chrono::{Datelike, Local, Timelike};
+use jiff::Zoned;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipWriter};
 
@@ -19,9 +19,9 @@ pub struct ZipEntry<'a> {
 
 /// senpi `dosDateTime(new Date())`: local time, with the year clamped to the DOS epoch.
 fn dos_now() -> DateTime {
-    let now = Local::now();
-    let year = u16::try_from(now.year().max(1980)).unwrap_or(1980);
-    let field = |value: u32| u8::try_from(value).unwrap_or(0);
+    let now = Zoned::now();
+    let year = u16::try_from(i32::from(now.year()).max(1980)).unwrap_or(1980);
+    let field = |value: i8| u8::try_from(value).unwrap_or(0);
     DateTime::from_date_and_time(
         year,
         field(now.month()),

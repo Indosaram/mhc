@@ -11,7 +11,7 @@ autotests = false
 maho-ext-api = { path = "../maho-ext-api" }
 maho-config = { path = "../maho-config" }
 maho-support = { path = "../maho-support" }
-chrono = { workspace = true, features = ["clock", "std"] }
+jiff = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 uuid = { workspace = true, features = ["v4"] }

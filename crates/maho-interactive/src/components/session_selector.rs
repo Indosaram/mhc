@@ -81,6 +81,27 @@ fn loaded_sessions(sessions: Vec<SessionInfo>) -> Vec<LoadedSession> {
     sessions.into_iter().map(LoadedSession::new).collect()
 }
 
+/// UI-thread shared handle to a loaded row so cloning between the selector cache and `SessionList`
+/// bumps `Rc` counts instead of deep-cloning every session's text on each progressive update.
+#[derive(Clone)]
+struct UiLoadedSession {
+    info: Rc<SessionInfo>,
+    search_text: Rc<SessionSearchText>,
+}
+
+impl From<LoadedSession> for UiLoadedSession {
+    fn from(session: LoadedSession) -> Self {
+        Self {
+            info: Rc::new(session.info),
+            search_text: Rc::new(session.search_text),
+        }
+    }
+}
+
+fn ui_loaded_sessions(sessions: Vec<LoadedSession>) -> Vec<UiLoadedSession> {
+    sessions.into_iter().map(UiLoadedSession::from).collect()
+}
+
 fn idle_loader() -> SessionsLoader {
     Box::new(|_progress| Vec::new())
 }
@@ -490,15 +511,22 @@ fn flatten_session_tree_owned(roots: Vec<SessionTreeNode>) -> Vec<FlatSessionNod
 
 fn canonical_session_paths(sessions: &[Rc<SessionInfo>]) -> HashMap<String, String> {
     let mut canonical = HashMap::new();
+    extend_canonical_session_paths(&mut canonical, sessions);
+    canonical
+}
+
+fn extend_canonical_session_paths(
+    canonical: &mut HashMap<String, String>,
+    sessions: &[Rc<SessionInfo>],
+) {
     let paths = sessions.iter().flat_map(|session| {
         std::iter::once(&session.path).chain(session.parent_session_path.as_ref())
     });
     for path in paths {
-        canonical
-            .entry(path.clone())
-            .or_insert_with(|| canonicalize_path(path));
+        if !canonical.contains_key(path.as_str()) {
+            canonical.insert(path.clone(), canonicalize_path(path));
+        }
     }
-    canonical
 }
 
 /// senpi's buildTreePrefix.
@@ -524,7 +552,7 @@ pub struct SessionList {
     canonical_paths: HashMap<String, String>,
     /// Search text carrier of each session in `all_sessions`: built by the loader thread for
     /// loaded rows, else on the first non-empty query.
-    search_texts: Option<Vec<SessionSearchText>>,
+    search_texts: Option<Vec<Rc<SessionSearchText>>>,
     filtered_sessions: Vec<FlatSessionNode>,
     selected_index: usize,
     search_input: Input,
@@ -639,21 +667,38 @@ impl SessionList {
     }
 
     /// [`Self::set_sessions`] with the search texts the loader thread already built.
-    fn set_loaded_sessions(&mut self, sessions: Vec<LoadedSession>, show_cwd: bool) {
-        let (sessions, search_texts): (Vec<Rc<SessionInfo>>, Vec<SessionSearchText>) = sessions
+    fn set_loaded_sessions(&mut self, sessions: Vec<UiLoadedSession>, show_cwd: bool) {
+        let (sessions, search_texts): (Vec<Rc<SessionInfo>>, Vec<Rc<SessionSearchText>>) = sessions
             .into_iter()
-            .map(|session| (Rc::new(session.info), session.search_text))
+            .map(|session| (session.info, session.search_text))
             .unzip();
         self.install_sessions(sessions, Some(search_texts), show_cwd);
+    }
+
+    #[cfg(test)]
+    fn set_loaded_sessions_legacy(&mut self, sessions: Vec<LoadedSession>, show_cwd: bool) {
+        let (sessions, search_texts): (Vec<Rc<SessionInfo>>, Vec<Rc<SessionSearchText>>) = sessions
+            .into_iter()
+            .map(|session| (Rc::new(session.info), Rc::new(session.search_text)))
+            .unzip();
+        self.canonical_paths = canonical_session_paths(&sessions);
+        self.search_texts = Some(search_texts);
+        self.all_sessions = sessions;
+        self.show_cwd = show_cwd;
+        let query = self.search_input.get_value().to_owned();
+        self.filter_sessions(&query);
     }
 
     fn install_sessions(
         &mut self,
         sessions: Vec<Rc<SessionInfo>>,
-        search_texts: Option<Vec<SessionSearchText>>,
+        search_texts: Option<Vec<Rc<SessionSearchText>>>,
         show_cwd: bool,
     ) {
-        self.canonical_paths = canonical_session_paths(&sessions);
+        // PERF-DIVERGENCE(components/session-selector.ts): reuse canonical path resolutions across
+        // progressive updates and scope switches instead of re-canonicalizing every path on each
+        // batch.
+        extend_canonical_session_paths(&mut self.canonical_paths, &sessions);
         self.search_texts = search_texts;
         self.all_sessions = sessions;
         self.show_cwd = show_cwd;
@@ -685,7 +730,9 @@ impl SessionList {
                 self.search_texts = Some(
                     self.all_sessions
                         .iter()
-                        .map(|session| SessionSearchText::new(get_session_search_text(session)))
+                        .map(|session| {
+                            Rc::new(SessionSearchText::new(get_session_search_text(session)))
+                        })
                         .collect(),
                 );
             }
@@ -700,6 +747,7 @@ impl SessionList {
                         session,
                         search_texts
                             .and_then(|texts| texts.get(index))
+                            .map(Rc::as_ref)
                             .unwrap_or_else(|| SessionSearchText::empty()),
                     )
                 })
@@ -1070,8 +1118,8 @@ pub struct SessionSelectorComponent {
     scope: SessionScope,
     sort_mode: SortMode,
     name_filter: NameFilter,
-    current_sessions: Option<Vec<LoadedSession>>,
-    all_sessions: Option<Vec<LoadedSession>>,
+    current_sessions: Option<Vec<UiLoadedSession>>,
+    all_sessions: Option<Vec<UiLoadedSession>>,
     current_sessions_loader: SessionsLoader,
     all_sessions_loader: SessionsLoader,
     all_load_seq: u64,
@@ -1387,12 +1435,31 @@ impl SessionSelectorComponent {
     }
 
     /// Apply loader progress and results that arrived since the last frame. Does not run the loader.
+    // PERF-DIVERGENCE(components/session-selector.ts): upstream applies every progress callback
+    // directly to the list, sorting, cloning and rebuilding the tree per batch (quadratic in the
+    // number of published batches). Here we coalesce all queued updates per scope in one drain
+    // pass, skipping superseded progress batches when `Finished` is already queued, and update the
+    // list at most once per scope per drain. Result order, search matches, selection and the final
+    // list are identical.
     fn drain_load_updates(&mut self) {
         let updates: Vec<LoadUpdate> = self.load_rx.try_iter().collect();
         if updates.is_empty() {
             return;
         }
-        let mut changed = false;
+        self.apply_load_updates(updates);
+    }
+
+    fn apply_load_updates(&mut self, updates: Vec<LoadUpdate>) {
+        #[derive(Default)]
+        struct ScopeLoadBatch {
+            progress_rows: Vec<LoadedSession>,
+            latest_progress: Option<(usize, usize)>,
+            finished: Option<(Option<u64>, Vec<LoadedSession>)>,
+        }
+
+        let mut current = ScopeLoadBatch::default();
+        let mut all = ScopeLoadBatch::default();
+
         for update in updates {
             match update {
                 LoadUpdate::Progress {
@@ -1405,16 +1472,122 @@ impl SessionSelectorComponent {
                     if seq.is_some_and(|seq| seq != self.all_load_seq) {
                         continue;
                     }
-                    // senpi publishes partial lists while the load runs. The loaders start
-                    // files newest first (intentional mhc divergence, see
-                    // maho_core::session_discovery::session_files_newest_first), so the first
-                    // rows painted are the sessions most likely to be resumed.
+                    let batch = match scope {
+                        SessionScope::Current => &mut current,
+                        SessionScope::All => &mut all,
+                    };
+                    if batch.finished.is_some() {
+                        continue;
+                    }
+                    if let Some(rows) = rows {
+                        batch.progress_rows.extend(rows);
+                    }
+                    if self.load_update_applies(scope, seq) {
+                        batch.latest_progress = Some((loaded, total));
+                    }
+                }
+                LoadUpdate::Finished {
+                    scope,
+                    seq,
+                    sessions,
+                } => {
+                    let batch = match scope {
+                        SessionScope::Current => &mut current,
+                        SessionScope::All => &mut all,
+                    };
+                    batch.progress_rows.clear();
+                    batch.latest_progress = None;
+                    batch.finished = Some((seq, sessions));
+                }
+            }
+        }
+
+        let mut changed = false;
+        for (scope, batch) in [(SessionScope::Current, current), (SessionScope::All, all)] {
+            if let Some((seq, sessions)) = batch.finished {
+                self.set_load_inflight(scope, false);
+                let ui_sessions = ui_loaded_sessions(sessions);
+                match scope {
+                    SessionScope::Current => self.current_sessions = Some(ui_sessions.clone()),
+                    SessionScope::All => self.all_sessions = Some(ui_sessions.clone()),
+                }
+                if self.load_update_applies(scope, seq) {
+                    self.header.set_loading(false);
+                    self.session_list
+                        .borrow_mut()
+                        .set_loaded_sessions(ui_sessions, scope == SessionScope::All);
+                    changed = true;
+                }
+                continue;
+            }
+            if !batch.progress_rows.is_empty() {
+                // senpi publishes partial lists while the load runs. The loaders start files
+                // newest first (intentional mhc divergence, see
+                // maho_core::session_discovery::session_files_newest_first), so the first rows
+                // painted are the sessions most likely to be resumed.
+                let partial = match scope {
+                    SessionScope::Current => self.current_sessions.get_or_insert_with(Vec::new),
+                    SessionScope::All => self.all_sessions.get_or_insert_with(Vec::new),
+                };
+                partial.extend(ui_loaded_sessions(batch.progress_rows));
+                partial.sort_by_key(|session| std::cmp::Reverse(session.info.modified_ms));
+                if scope == self.scope {
+                    let sessions = partial.clone();
+                    self.session_list
+                        .borrow_mut()
+                        .set_loaded_sessions(sessions, scope == SessionScope::All);
+                }
+            }
+            if let Some((loaded, total)) = batch.latest_progress {
+                self.header.set_progress(loaded, total);
+                changed = true;
+            }
+        }
+        if changed {
+            (self.request_render)();
+        }
+    }
+
+    /// Previous uncoalesced progress drain retained for parity checks and in-process benchmarks.
+    #[cfg(test)]
+    fn apply_load_updates_legacy(&mut self, updates: Vec<LoadUpdate>) {
+        if updates.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        let mut current_legacy: Option<Vec<LoadedSession>> =
+            self.current_sessions.as_ref().map(|rows| {
+                rows.iter()
+                    .map(|row| LoadedSession {
+                        info: (*row.info).clone(),
+                        search_text: (*row.search_text).clone(),
+                    })
+                    .collect()
+            });
+        let mut all_legacy: Option<Vec<LoadedSession>> = self.all_sessions.as_ref().map(|rows| {
+            rows.iter()
+                .map(|row| LoadedSession {
+                    info: (*row.info).clone(),
+                    search_text: (*row.search_text).clone(),
+                })
+                .collect()
+        });
+        for update in updates {
+            match update {
+                LoadUpdate::Progress {
+                    scope,
+                    seq,
+                    loaded,
+                    total,
+                    rows,
+                } => {
+                    if seq.is_some_and(|seq| seq != self.all_load_seq) {
+                        continue;
+                    }
                     if let Some(rows) = rows {
                         let partial = match scope {
-                            SessionScope::Current => {
-                                self.current_sessions.get_or_insert_with(Vec::new)
-                            }
-                            SessionScope::All => self.all_sessions.get_or_insert_with(Vec::new),
+                            SessionScope::Current => current_legacy.get_or_insert_with(Vec::new),
+                            SessionScope::All => all_legacy.get_or_insert_with(Vec::new),
                         };
                         partial.extend(rows);
                         partial.sort_by_key(|session| std::cmp::Reverse(session.info.modified_ms));
@@ -1422,7 +1595,7 @@ impl SessionSelectorComponent {
                             let sessions = partial.clone();
                             self.session_list
                                 .borrow_mut()
-                                .set_loaded_sessions(sessions, scope == SessionScope::All);
+                                .set_loaded_sessions_legacy(sessions, scope == SessionScope::All);
                         }
                     }
                     if self.load_update_applies(scope, seq) {
@@ -1437,19 +1610,21 @@ impl SessionSelectorComponent {
                 } => {
                     self.set_load_inflight(scope, false);
                     match scope {
-                        SessionScope::Current => self.current_sessions = Some(sessions.clone()),
-                        SessionScope::All => self.all_sessions = Some(sessions.clone()),
+                        SessionScope::Current => current_legacy = Some(sessions.clone()),
+                        SessionScope::All => all_legacy = Some(sessions.clone()),
                     }
                     if self.load_update_applies(scope, seq) {
                         self.header.set_loading(false);
                         self.session_list
                             .borrow_mut()
-                            .set_loaded_sessions(sessions, scope == SessionScope::All);
+                            .set_loaded_sessions_legacy(sessions, scope == SessionScope::All);
                         changed = true;
                     }
                 }
             }
         }
+        self.current_sessions = current_legacy.map(ui_loaded_sessions);
+        self.all_sessions = all_legacy.map(ui_loaded_sessions);
         if changed {
             (self.request_render)();
         }
@@ -1947,7 +2122,7 @@ mod tests {
         let list = component.session_list();
         assert_eq!(
             list.borrow().search_texts.as_deref(),
-            Some(&[SessionSearchText::new(expected)][..]),
+            Some(&[Rc::new(SessionSearchText::new(expected))][..]),
             "loaded rows must arrive with their search text carrier"
         );
         list.borrow_mut().filter_sessions("needle");
@@ -1957,5 +2132,311 @@ mod tests {
         );
         list.borrow_mut().filter_sessions("absent-token");
         assert!(list.borrow().filtered_session_paths().is_empty());
+    }
+
+    fn synthetic_session(index: usize, modified_ms: i64, parent: Option<String>) -> SessionInfo {
+        SessionInfo {
+            path: format!("/s/session-{index:04}.jsonl"),
+            id: format!("sess-{index:04}"),
+            cwd: "/work".to_owned(),
+            name: index.is_multiple_of(7).then(|| format!("named-{index:04}")),
+            parent_session_path: parent,
+            modified_ms,
+            message_count: (index % 5) + 1,
+            first_message: format!("first-message-{index:04}"),
+            all_messages_text: format!(
+                "body-{index:04} {} {}",
+                if index == 100 { "needle-mid" } else { "common" },
+                "x".repeat(400)
+            ),
+        }
+    }
+
+    fn build_progress_and_finish_updates(
+        sessions: &[SessionInfo],
+        batch_size: usize,
+        include_finish: bool,
+    ) -> Vec<LoadUpdate> {
+        let total = sessions.len();
+        let mut updates = Vec::new();
+        for (chunk_idx, chunk) in sessions.chunks(batch_size).enumerate() {
+            let loaded = ((chunk_idx + 1) * batch_size).min(total);
+            updates.push(LoadUpdate::Progress {
+                scope: SessionScope::Current,
+                seq: None,
+                loaded,
+                total,
+                rows: Some(loaded_sessions(chunk.to_vec())),
+            });
+        }
+        if include_finish {
+            updates.push(LoadUpdate::Finished {
+                scope: SessionScope::Current,
+                seq: None,
+                sessions: loaded_sessions(sessions.to_vec()),
+            });
+        }
+        updates
+    }
+
+    fn idle_selector() -> SessionSelectorComponent {
+        let mut component = SessionSelectorComponent::new(
+            &theme(),
+            keybindings(),
+            idle_loader(),
+            idle_loader(),
+            Box::new(|_| {}),
+            Box::new(|| {}),
+            Box::new(|| {}),
+            Box::new(|| {}),
+            None,
+            None,
+            None,
+            None,
+        );
+        component.wait_for_load();
+        component.render(120);
+        component
+    }
+
+    #[test]
+    fn drain_load_updates_coalesces_progress_to_match_legacy_order_and_search() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let _entered = runtime.enter();
+
+        // Include timestamp ties and parent-child links so stable sorting and tree flattening are exercised.
+        let sessions: Vec<SessionInfo> = (0usize..200)
+            .map(|i| {
+                let parent = (i > 0 && i.is_multiple_of(11))
+                    .then(|| format!("/s/session-{:04}.jsonl", i - 1));
+                let modified_ms = 1_000_000 - ((i / 3) as i64) * 1_000;
+                synthetic_session(i, modified_ms, parent)
+            })
+            .collect();
+
+        let mut legacy = idle_selector();
+        let mut coalesced = idle_selector();
+
+        // Phase 1: mid-load progress batch without Finished.
+        let first_half = build_progress_and_finish_updates(&sessions[..100], 10, false);
+        let first_half_for_coalesced =
+            build_progress_and_finish_updates(&sessions[..100], 10, false);
+        legacy.apply_load_updates_legacy(first_half);
+        coalesced.apply_load_updates(first_half_for_coalesced);
+
+        assert_eq!(
+            coalesced.session_list().borrow().filtered_session_paths(),
+            legacy.session_list().borrow().filtered_session_paths(),
+            "mid-load row order must match legacy"
+        );
+        assert_eq!(
+            coalesced.session_list().borrow().selected_session_path(),
+            legacy.session_list().borrow().selected_session_path(),
+        );
+
+        // Move selection down while loading.
+        legacy.handle_input("\x1b[B");
+        legacy.handle_input("\x1b[B");
+        coalesced.handle_input("\x1b[B");
+        coalesced.handle_input("\x1b[B");
+        assert_eq!(
+            coalesced.session_list().borrow().selected_index(),
+            legacy.session_list().borrow().selected_index(),
+        );
+        assert_eq!(
+            coalesced.session_list().borrow().selected_session_path(),
+            legacy.session_list().borrow().selected_session_path(),
+        );
+
+        // Type a search query while loading, then deliver the remaining progress + Finished.
+        for ch in "needle-mid".chars() {
+            let s = ch.to_string();
+            legacy.handle_input(&s);
+            coalesced.handle_input(&s);
+        }
+        assert!(
+            coalesced
+                .session_list()
+                .borrow()
+                .filtered_session_paths()
+                .is_empty()
+        );
+
+        let mut second_half_legacy = build_progress_and_finish_updates(&sessions[100..], 10, false);
+        second_half_legacy.push(LoadUpdate::Finished {
+            scope: SessionScope::Current,
+            seq: None,
+            sessions: loaded_sessions(sessions.clone()),
+        });
+        let mut second_half_coalesced =
+            build_progress_and_finish_updates(&sessions[100..], 10, false);
+        second_half_coalesced.push(LoadUpdate::Finished {
+            scope: SessionScope::Current,
+            seq: None,
+            sessions: loaded_sessions(sessions.clone()),
+        });
+
+        legacy.apply_load_updates_legacy(second_half_legacy);
+        coalesced.apply_load_updates(second_half_coalesced);
+
+        assert_eq!(
+            coalesced.session_list().borrow().filtered_session_paths(),
+            legacy.session_list().borrow().filtered_session_paths(),
+            "search matches after finish must match legacy"
+        );
+        assert_eq!(
+            coalesced.session_list().borrow().filtered_session_paths(),
+            vec!["/s/session-0100.jsonl".to_owned()]
+        );
+
+        // Clear search and confirm final list order and selection match legacy.
+        legacy.handle_input("\x15");
+        coalesced.handle_input("\x15");
+        assert_eq!(
+            coalesced.session_list().borrow().filtered_session_paths(),
+            legacy.session_list().borrow().filtered_session_paths(),
+            "final unfiltered list must match legacy"
+        );
+        assert_eq!(
+            coalesced.session_list().borrow().selected_session_path(),
+            legacy.session_list().borrow().selected_session_path(),
+        );
+    }
+
+    #[test]
+    fn typing_and_moving_selection_while_loading_stays_correct() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let _entered = runtime.enter();
+
+        let (step_tx, step_rx) = mpsc::sync_channel::<&'static str>(0);
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let selected_path: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let selected_sink = Rc::clone(&selected_path);
+
+        let batch1: Vec<SessionInfo> = (0..5)
+            .map(|i| synthetic_session(i, 50_000 - (i as i64) * 1_000, None))
+            .collect();
+        let batch2 = vec![synthetic_session(100, 10_000, None)];
+        let mut final_list = batch1.clone();
+        final_list.extend(batch2.clone());
+
+        let loader: SessionsLoader = Box::new(move |on_progress| {
+            let progress = on_progress.expect("progress callback");
+            progress(5, 6, Some(batch1.clone()));
+            step_tx.send("batch1").expect("step1");
+            go_rx.recv().expect("go1");
+            progress(6, 6, Some(batch2.clone()));
+            step_tx.send("batch2").expect("step2");
+            go_rx.recv().expect("go2");
+            final_list.clone()
+        });
+
+        let mut component = SessionSelectorComponent::new(
+            &theme(),
+            keybindings(),
+            loader,
+            idle_loader(),
+            Box::new(move |path| *selected_sink.borrow_mut() = Some(path.to_owned())),
+            Box::new(|| {}),
+            Box::new(|| {}),
+            Box::new(|| {}),
+            None,
+            None,
+            None,
+            None,
+        );
+
+        assert_eq!(step_rx.recv().expect("batch1"), "batch1");
+        component.render(120);
+        assert_eq!(
+            component
+                .session_list()
+                .borrow()
+                .filtered_session_paths()
+                .len(),
+            5
+        );
+
+        // Move selection down twice while still loading.
+        component.handle_input("\x1b[B");
+        component.handle_input("\x1b[B");
+        assert_eq!(component.session_list().borrow().selected_index(), 2);
+        assert_eq!(
+            component.session_list().borrow().selected_session_path(),
+            Some("/s/session-0002.jsonl")
+        );
+
+        // Type a query that only matches a row arriving in batch2.
+        for ch in "needle-mid".chars() {
+            component.handle_input(&ch.to_string());
+        }
+        assert!(
+            component
+                .session_list()
+                .borrow()
+                .filtered_session_paths()
+                .is_empty()
+        );
+
+        go_tx.send(()).expect("go1");
+        assert_eq!(step_rx.recv().expect("batch2"), "batch2");
+        component.render(120);
+        assert_eq!(
+            component.session_list().borrow().filtered_session_paths(),
+            vec!["/s/session-0100.jsonl".to_owned()]
+        );
+
+        go_tx.send(()).expect("go2");
+        component.wait_for_load();
+        component.render(120);
+        assert_eq!(
+            component.session_list().borrow().filtered_session_paths(),
+            vec!["/s/session-0100.jsonl".to_owned()]
+        );
+
+        // Confirm selection fires for the matched session.
+        component.handle_input("\r");
+        assert_eq!(
+            selected_path.borrow().as_deref(),
+            Some("/s/session-0100.jsonl")
+        );
+    }
+
+    #[test]
+    fn bench_drain_load_updates_legacy_vs_coalesced() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let _entered = runtime.enter();
+
+        let count = 500;
+        let sessions: Vec<SessionInfo> = (0..count)
+            .map(|i| synthetic_session(i, 1_000_000 - (i as i64) * 1_000, None))
+            .collect();
+
+        let legacy_updates = build_progress_and_finish_updates(&sessions, 10, true);
+        let coalesced_updates = build_progress_and_finish_updates(&sessions, 10, true);
+
+        let mut legacy = idle_selector();
+        let t0 = std::time::Instant::now();
+        legacy.apply_load_updates_legacy(legacy_updates);
+        let legacy_elapsed = t0.elapsed();
+
+        let mut coalesced = idle_selector();
+        let t1 = std::time::Instant::now();
+        coalesced.apply_load_updates(coalesced_updates);
+        let coalesced_elapsed = t1.elapsed();
+
+        assert_eq!(
+            coalesced.session_list().borrow().filtered_session_paths(),
+            legacy.session_list().borrow().filtered_session_paths(),
+        );
+        eprintln!(
+            "session_selector drain benchmark ({count} sessions, 50 batches + finish): legacy={legacy_elapsed:?}, coalesced={coalesced_elapsed:?}"
+        );
     }
 }

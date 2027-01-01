@@ -1534,20 +1534,24 @@ async fn handle_session_command_with_sink(
         },
         RpcCommandBody::GetEntries{since,before,limit,tail,max_bytes}=>{
             // senpi `answerGetEntries`: one answer for every surface, forward (`limit`) or backward (`tail`) pages.
+            // PERF-DIVERGENCE(senpi connection-handler.ts): passes `SessionManager` directly as `EntrySliceSource`
+            // so only the requested page is materialized instead of cloning all N entries.
             let args=crate::get_entries_command::GetEntriesArgs{since:since.clone(),before:before.clone(),page:crate::get_entries_page::EntryPageRequest{limit:limit.clone(),tail:tail.clone(),max_bytes:max_bytes.clone()}};
-            match session.with_session_manager(|manager|crate::get_entries_command::answer_get_entries(&manager.entries(),manager.leaf_id(),&args)){
+            match session.with_session_manager(|manager|crate::get_entries_command::answer_get_entries(manager,manager.leaf_id(),&args)){
                 Ok(data)=>("get_entries",Ok(Some(data))),
                 Err(refusal)=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"get_entries".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:refusal.message,error_code:Some(refusal.code.into()),error_data:default_error_data(session,"get_entries")}}),
             }
         },
         RpcCommandBody::GetSnapshot{tail,max_bytes}=>{
             // Capture and mark on this loop, before any response-writing await (senpi `getSnapshot`).
+            // PERF-DIVERGENCE(senpi connection-handler.ts): passes `SessionManager` directly as `EntrySliceSource`
+            // so `get_snapshot` materializes only the newest `tail` entries within `max_bytes`.
             let (tail,max_bytes)=match crate::get_snapshot::snapshot_bounds(tail.as_ref(),max_bytes.as_ref()){
                 Ok(bounds)=>bounds,
                 Err(error)=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"get_snapshot".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error,error_code:Some(crate::rpc_types::RPC_ERROR_INVALID_ARGUMENT.into()),error_data:default_error_data(session,"get_snapshot")}}),
             };
             let state=build_rpc_session_state_with_dialogs(session,current_abort_source(session,last_abort_source),Vec::new());
-            let (data,marker_id)=session.with_session_manager(|manager|crate::get_snapshot::build_snapshot(state,&manager.entries(),tail,max_bytes));
+            let (data,marker_id)=session.with_session_manager(|manager|crate::get_snapshot::build_snapshot(state,manager,tail,max_bytes));
             if command.session_id.is_some()&&let Some(sink)=sink.as_ref(){sink(serde_json::json!({"type":crate::get_snapshot::SNAPSHOT_MARKER,"markerId":marker_id}));}
             ("get_snapshot",Ok(Some(data)))
         },
@@ -3308,6 +3312,7 @@ impl RpcConnectionHandler {
     pub async fn release(&self) {
         // senpi `sessionControl?.dispose()`: every control edge source stops here.
         self.session_control.dispose();
+        self.session.set_control_endpoint_host(None);
         self.grant_presentation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3352,11 +3357,13 @@ impl RpcConnectionHandler {
     /// would share one total budget; the session hook that arms it is not exposed by `AgentSession` yet.
     pub async fn dispose_with(&self, process_exit: bool) {
         let _ = process_exit;
+        let session_id = self.session.session_id();
         self.release().await;
         self.session
             .emit_session_shutdown(maho_ext_api::SessionReason::Quit)
             .await;
         self.session.dispose().await;
+        crate::ui_answer_ledger::forget_session_ui_answer_ledger(&session_id);
     }
 }
 

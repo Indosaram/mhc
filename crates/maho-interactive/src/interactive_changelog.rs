@@ -43,7 +43,10 @@ pub fn entries(path: &str) -> Vec<(String, String)> {
             lines.clear();
             version = header.and_then(|capture| {
                 if capture.get(3).is_some_and(|date| {
-                    chrono::NaiveDate::parse_from_str(date.as_str(), "%Y-%m-%d").is_err()
+                    jiff::fmt::strtime::parse("%Y-%m-%d", date.as_str())
+                        .ok()
+                        .and_then(|tm| tm.to_date().ok())
+                        .is_none()
                 }) {
                     return None;
                 }

@@ -793,7 +793,7 @@ pub fn adopt_for_cwd(root: &Path, view: &serde_json::Value, cwd: &Path, target: 
         return;
     }
     let sources = same_origin_sources(root, cwd, &key.canonical, &target.identity);
-    let date = chrono::Utc::now().format("%Y%m%d").to_string();
+    let date = jiff::Timestamp::now().strftime("%Y%m%d").to_string();
     if let Err(error) = adopt(
         root,
         target,

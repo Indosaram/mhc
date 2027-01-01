@@ -110,7 +110,7 @@ pub fn fetch_usage_json() -> UsageFetch {
 }
 
 fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    jiff::Timestamp::now().as_millisecond()
 }
 
 pub fn retry_after_ms(value: Option<&str>, now: i64) -> Option<i64> {
@@ -121,9 +121,10 @@ pub fn retry_after_ms(value: Option<&str>, now: i64) -> Option<i64> {
     {
         return Some((seconds * 1000.0) as i64);
     }
-    let delay = chrono::DateTime::parse_from_rfc2822(value)
+    let delay = jiff::fmt::rfc2822::parse(value)
         .ok()?
-        .timestamp_millis()
+        .timestamp()
+        .as_millisecond()
         - now;
     (delay > 0).then_some(delay)
 }
@@ -158,13 +159,8 @@ fn finite(value: Option<&Value>) -> Option<f64> {
 }
 
 fn iso_instant(value: Option<&Value>) -> Option<String> {
-    let parsed = chrono::DateTime::parse_from_rfc3339(value?.as_str()?).ok()?;
-    Some(
-        parsed
-            .with_timezone(&chrono::Utc)
-            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string(),
-    )
+    let parsed: jiff::Timestamp = value?.as_str()?.parse().ok()?;
+    Some(parsed.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
 }
 
 fn claude_window(id: &str, label: &str, percent: f64, resets_at: Option<String>) -> LimitWindow {
@@ -261,8 +257,8 @@ pub fn codex_usage(payload: &Value) -> UsageReading {
         let minutes = finite(window.get("limit_window_seconds"))
             .map(|seconds| (seconds / 60.0).round() as u64);
         let resets_at = finite(window.get("reset_at"))
-            .and_then(|seconds| chrono::DateTime::from_timestamp_millis((seconds * 1000.0) as i64))
-            .map(|instant| instant.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
+            .and_then(|seconds| jiff::Timestamp::from_millisecond((seconds * 1000.0) as i64).ok())
+            .map(|instant| instant.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
         windows.push(LimitWindow {
             id: format!("codex:{slot}"),
             label: window_label(minutes, slot),

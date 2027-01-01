@@ -92,18 +92,21 @@ mod tests {
             "/explicit"
         );
         let dir = tempfile::tempdir().expect("tempdir");
+        let from_header = dir.path().join("from-header");
+        let from_header_str = from_header.to_string_lossy().into_owned();
         let file = dir.path().join("sess.jsonl");
         let mut f = std::fs::File::create(&file).expect("create");
-        writeln!(
-            f,
-            "{{\"type\":\"session\",\"id\":\"s1\",\"cwd\":\"/from-header\"}}"
-        )
-        .expect("write");
+        let header = serde_json::json!({
+            "type": "session",
+            "id": "s1",
+            "cwd": from_header_str,
+        });
+        writeln!(f, "{header}").expect("write");
         assert_eq!(
             open_session_folder(None, Some(&file.to_string_lossy()), "/host")
                 .await
                 .expect("header"),
-            "/from-header"
+            from_header_str
         );
         let err = open_session_folder_with_probe(
             None,

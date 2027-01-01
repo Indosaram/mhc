@@ -333,6 +333,7 @@ impl SessionRepo for SqliteSessionRepo {
             }
             let path = repository_path_for_metadata(&self.path(&metadata.id), &metadata)?;
             let db = Self::writable(Path::new(&path), false)?;
+            super::ensure_branch_entry_index(&db).map_err(error)?;
             let metadata = session_row::metadata_from_row(
                 &path,
                 session_row::read_session(&db, &metadata.id).map_err(error)?,

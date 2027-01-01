@@ -46,21 +46,13 @@ pub enum FlockClass {
 /// and `ENOSYS` mean no lock is possible here and the run falls back to the pre-lock behaviour;
 /// anything else is a typed failure, never idle.
 pub fn classify_flock_errno(errno: i32) -> FlockClass {
-    #[cfg(unix)]
-    {
-        if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
-            return FlockClass::Busy;
-        }
-        if errno == libc::ENOLCK || errno == libc::EOPNOTSUPP || errno == libc::ENOSYS {
-            return FlockClass::NoLock;
-        }
-        FlockClass::Failed
+    if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
+        return FlockClass::Busy;
     }
-    #[cfg(not(unix))]
-    {
-        let _ = errno;
-        FlockClass::NoLock
+    if errno == libc::ENOLCK || errno == libc::EOPNOTSUPP || errno == libc::ENOSYS {
+        return FlockClass::NoLock;
     }
+    FlockClass::Failed
 }
 
 /// `<root>/agents/<id>/repo` -> `<root>/agents/<id>/runtime/locks`; any other directory has no
@@ -149,6 +141,14 @@ pub async fn hold_activity_lock(
             FlockBackend::Std => match file.try_lock_shared() {
                 Ok(()) => return Ok(ActivityHold { file: Some(file) }),
                 Err(std::fs::TryLockError::WouldBlock) => {}
+                // A Windows volume without locks (some network drives) answers with
+                // ERROR_NOT_SUPPORTED or ERROR_INVALID_FUNCTION, not with an errno.
+                Err(std::fs::TryLockError::Error(err))
+                    if err.kind() == std::io::ErrorKind::Unsupported
+                        || (cfg!(windows) && err.raw_os_error() == Some(1)) =>
+                {
+                    return Ok(ActivityHold::none());
+                }
                 Err(std::fs::TryLockError::Error(err)) => {
                     let errno = err.raw_os_error().unwrap_or(0);
                     match classify_flock_errno(errno) {

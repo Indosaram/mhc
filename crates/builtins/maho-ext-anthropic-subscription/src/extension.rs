@@ -199,33 +199,37 @@ impl Extension for AnthropicSubscriptionExtension {
         .expect("Anthropic Subscription provider registration");
         // The lane re-registers whenever the 1M window is refused or offered again, so the session's current model,
         // and compaction with it, plans against the window the requests get.
-        // deviation: the listener registry has no unsubscribe; session_shutdown turns this listener into a no-op.
-        let following = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let runtime = api.runtime.clone();
         let path = api.registered.identity.path.clone();
-        let listening = following.clone();
-        crate::long_context::on_long_context_availability_change(move |available| {
-            if !listening.load(std::sync::atomic::Ordering::SeqCst)
-                || runtime.assert_active().is_err()
-            {
-                return;
-            }
-            if let Err(error) = runtime.register_provider(
-                maho_ext_api::types::ProviderRegistration::Config {
-                    name: crate::auth_lane::PROVIDER_ID.into(),
-                    config: Box::new(provider_config(available)),
-                },
-                &path,
-            ) {
-                maho_ext_api::diagnostic(&format!(
-                    "Anthropic Subscription long-context registration failed: {error}"
-                ));
-            }
-        });
+        let unsubscribe =
+            crate::long_context::on_long_context_availability_change(move |available| {
+                if runtime.assert_active().is_err() {
+                    return;
+                }
+                if let Err(error) = runtime.register_provider(
+                    maho_ext_api::types::ProviderRegistration::Config {
+                        name: crate::auth_lane::PROVIDER_ID.into(),
+                        config: Box::new(provider_config(available)),
+                    },
+                    &path,
+                ) {
+                    maho_ext_api::diagnostic(&format!(
+                        "Anthropic Subscription long-context registration failed: {error}"
+                    ));
+                }
+            });
+        let unsubscribe = api.runtime.track_subscription(unsubscribe);
+        let unsubscribe = Arc::new(std::sync::Mutex::new(Some(unsubscribe)));
         api.on(
             maho_ext_api::EventKind::SessionShutdown,
             Arc::new(move |_, _| {
-                following.store(false, std::sync::atomic::Ordering::SeqCst);
+                if let Some(unsubscribe) = unsubscribe
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    unsubscribe();
+                }
                 Box::pin(async { Ok(maho_ext_api::EventResult::None) })
             }),
         );

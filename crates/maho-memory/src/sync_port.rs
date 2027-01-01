@@ -64,7 +64,7 @@ const MAX_MERGED: usize = 32;
 pub const BANK_FILE: &str = "bank.json";
 
 fn now_ms() -> u64 {
-    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default()
+    u64::try_from(jiff::Timestamp::now().as_millisecond()).unwrap_or_default()
 }
 
 /// Token prefixes of credentials, the rule of Ferryx `ferryx-hub` `memory_import::looks_like_secret`.
@@ -1542,7 +1542,7 @@ fn apply_group(
     let mut seen = Vec::new();
     let mut applied = 0usize;
     let mut recall: Option<Result<RecallBanks, String>> = None;
-    let date = chrono::Utc::now().format("%Y%m%d").to_string();
+    let date = jiff::Timestamp::now().strftime("%Y%m%d").to_string();
     for row in group {
         state.observe(&row.hlc);
         let outcome = |name: &str, holds: Option<String>, contains: bool| RowOutcome {

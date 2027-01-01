@@ -1171,7 +1171,7 @@ mod tests {
             Style::Lime,
             Some(IntentTag::Creative),
         );
-        assert!(candidates[0].ends_with("claude/sonnet-4.creative.md"));
+        assert!(Path::new(&candidates[0]).ends_with("claude/sonnet-4.creative.md"));
         let found = match_spell_file(&paths, "anthropic/claude-sonnet-4", Some(Style::Lime), None)
             .expect("match");
         assert!(found.ends_with("claude/sonnet.lime.md"), "{found:?}");

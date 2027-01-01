@@ -155,7 +155,7 @@ fn legacy_cache(config_hash: &str, credential_identity: &str) -> McpCatalogCache
                 modern: false,
                 config_hash: config_hash.into(),
                 credential_identity: Some(credential_identity.into()),
-                fetched_at: chrono::Utc::now().timestamp_millis() as f64,
+                fetched_at: jiff::Timestamp::now().as_millisecond() as f64,
                 tools: vec![json!({"name":"offline","inputSchema":{"type":"object"}})],
                 resources: vec![],
                 prompts: vec![],
@@ -201,7 +201,7 @@ fn adopt(
                 legacy_mcp_cache_identity(&config, "fx", Some(root.path()), Some(&env))
             }),
         },
-        chrono::Utc::now().timestamp_millis() as f64,
+        jiff::Timestamp::now().as_millisecond() as f64,
     );
     (root, adopted, legacy_hash, legacy_identity)
 }

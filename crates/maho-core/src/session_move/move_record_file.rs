@@ -84,7 +84,9 @@ impl<'a> MoveRecordFile<'a> {
     ) -> Result<String, MoveLedgerError> {
         let file = self.path(move_id)?;
         let temp = PathBuf::from(format!("{}.{}.tmp", file.display(), std::process::id()));
-        let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let at = jiff::Timestamp::now()
+            .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
         self.locks
             .assert_held(&file)
             .map_err(MoveLedgerError::Failed)?;

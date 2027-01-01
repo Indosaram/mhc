@@ -15,8 +15,9 @@ use maho_ext_api::ChildPermissions;
 use serde_json::Value;
 
 use crate::cursor::{
-    ReflectionTranscriptState, TranscriptEntry, capture_cursor_snapshot_with_max_bytes,
-    count_completed_steps, derive_state, initial_reflection_state, parse_state,
+    ReflectionTranscriptState, SessionFileStamp, TranscriptEntry,
+    capture_cursor_snapshot_with_max_bytes, count_completed_steps, derive_state,
+    initial_reflection_state, parse_state,
 };
 use crate::engine::{
     EngineConfig, LANE_ENV, MemoryStore, Turn, acquire_lock, now_iso, read_session_file,
@@ -361,7 +362,7 @@ fn dream_too_recent(store: &MemoryStore, config: &EngineConfig) -> bool {
     else {
         return false;
     };
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     now - last
         < i64::try_from(hours)
             .unwrap_or(i64::MAX)
@@ -411,9 +412,238 @@ fn dream_conversations(
     )
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static NEWEST_UNREFLECTED_SESSION_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NEWEST_RECORD_FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct CleanSessionIndexEntry {
+    conversation_id: String,
+    session: SessionFileStamp,
+    journal: SessionFileStamp,
+}
+
+fn clean_sessions_index_path(store: &MemoryStore) -> PathBuf {
+    store.paths.reflection.join("clean-sessions.json")
+}
+
+fn read_clean_sessions_index(store: &MemoryStore) -> BTreeMap<String, CleanSessionIndexEntry> {
+    std::fs::read_to_string(clean_sessions_index_path(store))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn write_clean_sessions_index(
+    store: &MemoryStore,
+    index: &BTreeMap<String, CleanSessionIndexEntry>,
+) {
+    let path = clean_sessions_index_path(store);
+    let written = serde_json::to_vec(index)
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| write_atomic(&path, &bytes));
+    if let Err(error) = written {
+        crate::engine::warn(&format!("memory reflection clean index: {error}"));
+    }
+}
+
+fn candidate_session_ids(path: &Path) -> [Option<&str>; 2] {
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return [None, None];
+    };
+    match stem.split_once('_') {
+        Some((_, id)) if !id.is_empty() => [Some(id), Some(stem)],
+        _ => [Some(stem), None],
+    }
+}
+
+fn is_fully_reflected(state: &ReflectionTranscriptState) -> bool {
+    state.reflected_through_message_id.is_some()
+        && state.unreflected_bytes == Some(0)
+        && state.steps_since_last_successful_reflection == 0
+}
+
+fn file_stamp(path: &Path) -> Option<SessionFileStamp> {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| SessionFileStamp::from_metadata(&meta))
+}
+
 /// Up to `limit` conversations other than `current` that still have unreflected text, newest
 /// first, whose text fits `max_chars` together.
+///
+/// Sessions whose recorded length and modification time match both the session file and its
+/// reflection journal (with zero unreflected bytes) are skipped without reading the `.jsonl` file.
+/// Whenever metadata is missing, mismatched, or unsure, the session file is read in full.
 fn newest_unreflected(
+    store: &MemoryStore,
+    sessions_dir: Option<&Path>,
+    current: &str,
+    limit: usize,
+    max_chars: usize,
+) -> Vec<CapturedConversation> {
+    let Some(dir) = sessions_dir else {
+        return Vec::new();
+    };
+    let Ok(listing) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(std::time::SystemTime, std::fs::Metadata, PathBuf)> = listing
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .filter_map(|path| {
+            let meta = std::fs::metadata(&path).ok()?;
+            let modified = meta.modified().ok()?;
+            Some((modified, meta, path))
+        })
+        .collect();
+    files.sort_by_key(|(modified, _, _)| std::cmp::Reverse(*modified));
+    let mut clean_index = read_clean_sessions_index(store);
+    let mut index_dirty = false;
+    let present_names: BTreeSet<String> = files
+        .iter()
+        .filter_map(|(_, _, path)| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        })
+        .collect();
+    let before_prune = clean_index.len();
+    clean_index.retain(|name, _| present_names.contains(name));
+    if clean_index.len() != before_prune {
+        index_dirty = true;
+    }
+
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for (_, meta, path) in files {
+        if out.len() >= limit {
+            break;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned);
+        let session_stamp = SessionFileStamp::from_metadata(&meta);
+
+        // Fast path 1: verified clean-index entry matching both session and journal (len, mtime).
+        if let (Some(name), Some(s_stamp)) = (file_name.as_deref(), session_stamp)
+            && let Some(entry) = clean_index.get(name)
+            && entry.conversation_id != current
+            && entry.session == s_stamp
+            && file_stamp(&journal_path(store, &entry.conversation_id)) == Some(entry.journal)
+        {
+            continue;
+        }
+
+        // Fast path 2: per-session journal carries matching session (len, mtime) and 0 unreflected.
+        if let Some(s_stamp) = session_stamp {
+            let mut matched_clean = false;
+            for cand_id in candidate_session_ids(&path).into_iter().flatten() {
+                if cand_id == current {
+                    continue;
+                }
+                let jpath = journal_path(store, cand_id);
+                let Some(j_stamp) = file_stamp(&jpath) else {
+                    continue;
+                };
+                let Some(stored) = std::fs::read_to_string(&jpath)
+                    .ok()
+                    .and_then(|text| parse_state(&text).ok())
+                else {
+                    continue;
+                };
+                if is_fully_reflected(&stored) && stored.session_file_stamp == Some(s_stamp) {
+                    if let Some(name) = file_name.clone() {
+                        clean_index.insert(
+                            name,
+                            CleanSessionIndexEntry {
+                                conversation_id: cand_id.to_owned(),
+                                session: s_stamp,
+                                journal: j_stamp,
+                            },
+                        );
+                        index_dirty = true;
+                    }
+                    matched_clean = true;
+                    break;
+                }
+            }
+            if matched_clean {
+                continue;
+            }
+        }
+
+        #[cfg(test)]
+        NEWEST_UNREFLECTED_SESSION_READS.with(|reads| reads.set(reads.get() + 1));
+        let Some((id, entries)) = read_session_file(&path) else {
+            continue;
+        };
+        if id == current {
+            continue;
+        }
+        let transcript = transcript_entries(&entries);
+        let stored = read_journal_state(store, &id);
+        let mut state = derive_state(&stored, &transcript);
+        let Some(snapshot) =
+            capture_cursor_snapshot_with_max_bytes(&transcript, &state, Some(SNAPSHOT_MAX_BYTES))
+        else {
+            // Confirm file did not change while we read it before recording its stamp.
+            if is_fully_reflected(&state)
+                && let Some(s_stamp) = session_stamp
+                && file_stamp(&path) == Some(s_stamp)
+            {
+                state.session_file_stamp = Some(s_stamp);
+                if stored.session_file_stamp != Some(s_stamp) || stored.unreflected_bytes != Some(0)
+                {
+                    write_journal_state(store, &id, &state);
+                }
+                if let (Some(name), Some(j_stamp)) =
+                    (file_name, file_stamp(&journal_path(store, &id)))
+                {
+                    clean_index.insert(
+                        name,
+                        CleanSessionIndexEntry {
+                            conversation_id: id,
+                            session: s_stamp,
+                            journal: j_stamp,
+                        },
+                    );
+                    index_dirty = true;
+                }
+            }
+            continue;
+        };
+        if let Some(name) = file_name.as_deref()
+            && clean_index.remove(name).is_some()
+        {
+            index_dirty = true;
+        }
+        let size: usize = snapshot
+            .entries
+            .iter()
+            .map(|entry| entry.text.as_deref().map_or(0, str::len))
+            .sum();
+        if used + size > max_chars {
+            continue;
+        }
+        used += size;
+        out.push(CapturedConversation {
+            conversation_id: id,
+            snapshot,
+        });
+    }
+    if index_dirty {
+        write_clean_sessions_index(store, &clean_index);
+    }
+    out
+}
+
+#[cfg(test)]
+fn newest_unreflected_full_scan(
     store: &MemoryStore,
     sessions_dir: Option<&Path>,
     current: &str,
@@ -607,7 +837,7 @@ pub fn on_settled(
     sessions_dir: Option<&Path>,
 ) -> Result<Option<ReservationResult>, String> {
     let snapshot = journal(store, session, entries);
-    if crate::cursor::backing_off(&snapshot.state, chrono::Utc::now().timestamp_millis()) {
+    if crate::cursor::backing_off(&snapshot.state, jiff::Timestamp::now().as_millisecond()) {
         return Ok(None);
     }
     let reservation = {
@@ -1531,8 +1761,44 @@ fn previous_streak(store: &MemoryStore) -> usize {
     newest_record(store).map_or(0, |record| record.consecutive_failures)
 }
 
+const NEWEST_RECORD_SKEW_BUFFER: Duration = Duration::from_secs(60);
+
 /// The newest run record of this identity.
+///
+/// Only opens completion files modified within [`NEWEST_RECORD_SKEW_BUFFER`] of the newest
+/// completion file's `mtime` (plus any file whose `mtime` cannot be read), so growing completion
+/// history does not force opening every historical completion record on every status refresh.
 pub fn newest_record(store: &MemoryStore) -> Option<RunRecord> {
+    let dir = store.paths.reflection.join("completions");
+    let entries: Vec<(Option<std::time::SystemTime>, PathBuf)> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| {
+            let modified = entry.metadata().ok().and_then(|meta| meta.modified().ok());
+            (modified, entry.path())
+        })
+        .collect();
+    let cutoff = entries
+        .iter()
+        .filter_map(|(modified, _)| *modified)
+        .max()
+        .and_then(|newest| newest.checked_sub(NEWEST_RECORD_SKEW_BUFFER));
+    entries
+        .into_iter()
+        .filter(|(modified, _)| match (modified, cutoff) {
+            (Some(modified), Some(cutoff)) => *modified >= cutoff,
+            _ => true,
+        })
+        .filter_map(|(_, path)| {
+            #[cfg(test)]
+            NEWEST_RECORD_FILE_READS.with(|reads| reads.set(reads.get() + 1));
+            RunRecord::parse(&std::fs::read_to_string(path).ok()?).ok()
+        })
+        .max_by(|left, right| left.finished_at.cmp(&right.finished_at))
+}
+
+#[cfg(test)]
+fn newest_record_full_scan(store: &MemoryStore) -> Option<RunRecord> {
     let dir = store.paths.reflection.join("completions");
     std::fs::read_dir(dir)
         .ok()?
@@ -1555,6 +1821,7 @@ fn finalize_journals(store: &MemoryStore, run: &ReservedRun, at: &str) {
         state.last_reflection_succeeded_at = Some(at.to_owned());
         state.consecutive_failures = Some(0);
         state.next_eligible_at = None;
+        state.session_file_stamp = None;
         if run.request.trigger == ReflectionTrigger::Compaction {
             state.pending_compaction = Some(false);
         }
@@ -3592,6 +3859,308 @@ mod tests {
         assert_eq!(
             child_model(&store, &unconfigured).as_deref(),
             Some("big/opus")
+        );
+    }
+
+    fn write_synthetic_session(dir: &Path, file_name: &str, id: &str, turns: usize) -> PathBuf {
+        let mut lines = vec![
+            serde_json::json!({"type": "session", "version": 3, "id": id, "timestamp": "2025-01-01T00:00:00.000Z"})
+                .to_string(),
+        ];
+        for i in 0..turns {
+            lines.push(
+                serde_json::json!({
+                    "type": "message",
+                    "id": format!("u{i}"),
+                    "timestamp": "2025-01-01T00:00:01.000Z",
+                    "message": {"role": "user", "content": [{"type": "text", "text": format!("user turn {i}")}]}
+                })
+                .to_string(),
+            );
+            lines.push(
+                serde_json::json!({
+                    "type": "message",
+                    "id": format!("a{i}"),
+                    "timestamp": "2025-01-01T00:00:02.000Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": format!("assistant reply {i}")}]}
+                })
+                .to_string(),
+            );
+        }
+        let path = dir.join(file_name);
+        std::fs::write(&path, format!("{}\n", lines.join("\n"))).expect("write session");
+        path
+    }
+
+    fn mark_reflected_journal(
+        store: &MemoryStore,
+        id: &str,
+        last_msg: &str,
+        steps: usize,
+        stamp: Option<SessionFileStamp>,
+    ) {
+        let mut state = initial_reflection_state();
+        state.reflected_through_message_id = Some(last_msg.to_owned());
+        state.unreflected_bytes = Some(0);
+        state.total_completed_steps = steps;
+        state.reflected_completed_steps = steps;
+        state.steps_since_last_successful_reflection = 0;
+        state.last_reflection_succeeded_at = Some("2025-01-02T00:00:00.000Z".to_owned());
+        state.session_file_stamp = stamp;
+        write_journal_state(store, id, &state);
+    }
+
+    fn set_mtime(path: &Path, secs: u64, nanos: u32) {
+        let when = std::time::UNIX_EPOCH + Duration::new(secs, nanos);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open for mtime")
+            .set_modified(when)
+            .expect("set_modified");
+    }
+
+    #[test]
+    fn newest_unreflected_skips_reading_unchanged_reflected_sessions() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).expect("sessions");
+        for i in 0..40 {
+            let id = format!("sess-{i:04}");
+            let path = write_synthetic_session(
+                &sessions,
+                &format!("2025-01-01T00-00-00-000Z_{id}.jsonl"),
+                &id,
+                3,
+            );
+            let stamp = file_stamp(&path);
+            mark_reflected_journal(&store, &id, "a2", 3, stamp);
+        }
+
+        // First scan populates the clean index from journal stamps without reading any .jsonl.
+        NEWEST_UNREFLECTED_SESSION_READS.with(|c| c.set(0));
+        let first = newest_unreflected(&store, Some(&sessions), "current", 4, 150_000);
+        assert!(first.is_empty());
+        assert_eq!(NEWEST_UNREFLECTED_SESSION_READS.with(|c| c.get()), 0);
+
+        // Second scan hits the clean index without reading any .jsonl.
+        NEWEST_UNREFLECTED_SESSION_READS.with(|c| c.set(0));
+        let second = newest_unreflected(&store, Some(&sessions), "current", 4, 150_000);
+        assert!(second.is_empty());
+        assert_eq!(NEWEST_UNREFLECTED_SESSION_READS.with(|c| c.get()), 0);
+    }
+
+    #[test]
+    fn newest_unreflected_never_skips_same_second_clock_jump_sync_or_unsure_sessions() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).expect("sessions");
+
+        // 1. Same-second modification (same mtime_secs, different length).
+        let p_same_sec = write_synthetic_session(
+            &sessions,
+            "2025-01-01T00-00-00-000Z_s-same.jsonl",
+            "s-same",
+            1,
+        );
+        set_mtime(&p_same_sec, 1_735_689_600, 123_000_000);
+        let stamp_same = file_stamp(&p_same_sec);
+        mark_reflected_journal(&store, "s-same", "a0", 1, stamp_same);
+        // Prime clean index while unchanged.
+        assert!(newest_unreflected(&store, Some(&sessions), "current", 10, 150_000).is_empty());
+        // Now append a turn and keep the exact same mtime (coarse 1s filesystem / same second).
+        write_synthetic_session(
+            &sessions,
+            "2025-01-01T00-00-00-000Z_s-same.jsonl",
+            "s-same",
+            2,
+        );
+        set_mtime(&p_same_sec, 1_735_689_600, 123_000_000);
+
+        // 2. Clock jumped backwards (new mtime earlier than journal and recorded mtime, even if length equal).
+        let p_clock = write_synthetic_session(
+            &sessions,
+            "2025-01-01T00-00-00-000Z_s-clock.jsonl",
+            "s-clock",
+            1,
+        );
+        set_mtime(&p_clock, 1_735_689_700, 0);
+        let stamp_clock = file_stamp(&p_clock);
+        mark_reflected_journal(&store, "s-clock", "a0", 1, stamp_clock);
+        set_mtime(&journal_path(&store, "s-clock"), 1_735_689_800, 0);
+        // Rewrite with new turn and set mtime far earlier than both recorded and journal mtime.
+        write_synthetic_session(
+            &sessions,
+            "2025-01-01T00-00-00-000Z_s-clock.jsonl",
+            "s-clock",
+            2,
+        );
+        set_mtime(&p_clock, 1_700_000_000, 0);
+
+        // 3. Sync tool copied journal later (journal mtime > session mtime), but session changed.
+        let p_sync = write_synthetic_session(
+            &sessions,
+            "2025-01-01T00-00-00-000Z_s-sync.jsonl",
+            "s-sync",
+            1,
+        );
+        set_mtime(&p_sync, 1_735_689_600, 0);
+        let stamp_sync = file_stamp(&p_sync);
+        mark_reflected_journal(&store, "s-sync", "a0", 1, stamp_sync);
+        // Session modified, then sync tool touches journal to a newer mtime.
+        write_synthetic_session(
+            &sessions,
+            "2025-01-01T00-00-00-000Z_s-sync.jsonl",
+            "s-sync",
+            2,
+        );
+        set_mtime(&p_sync, 1_735_689_605, 0);
+        set_mtime(&journal_path(&store, "s-sync"), 1_735_699_999, 0);
+
+        // 4. Legacy / unsure journal (no session_file_stamp recorded), even if journal is newer.
+        let p_unsure = write_synthetic_session(
+            &sessions,
+            "2025-01-01T00-00-00-000Z_s-unsure.jsonl",
+            "s-unsure",
+            2,
+        );
+        set_mtime(&p_unsure, 1_735_689_600, 0);
+        mark_reflected_journal(&store, "s-unsure", "a0", 1, None);
+        set_mtime(&journal_path(&store, "s-unsure"), 1_735_699_999, 0);
+
+        // 5. Journal edited/reset while session file itself stayed unchanged (clean index must invalidate).
+        let p_jedit = write_synthetic_session(
+            &sessions,
+            "2025-01-01T00-00-00-000Z_s-jedit.jsonl",
+            "s-jedit",
+            2,
+        );
+        set_mtime(&p_jedit, 1_735_689_610, 0);
+        let stamp_jedit = file_stamp(&p_jedit);
+        mark_reflected_journal(&store, "s-jedit", "a1", 2, stamp_jedit);
+        // Prime clean index for s-jedit.
+        let _ = newest_unreflected(&store, Some(&sessions), "current", 1, 150_000);
+        // Now roll back the journal cursor while leaving p_jedit untouched.
+        mark_reflected_journal(&store, "s-jedit", "a0", 1, None);
+        set_mtime(&journal_path(&store, "s-jedit"), 1_735_700_000, 0);
+
+        let found = newest_unreflected(&store, Some(&sessions), "current", 10, 150_000);
+        let ids: BTreeSet<String> = found.into_iter().map(|c| c.conversation_id).collect();
+        for expected in ["s-same", "s-clock", "s-sync", "s-unsure", "s-jedit"] {
+            assert!(
+                ids.contains(expected),
+                "modified or unsure session {expected} must never be skipped; got {ids:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn newest_record_skips_old_completions_and_keeps_clock_skew_window() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let completions = store.paths.reflection.join("completions");
+        std::fs::create_dir_all(&completions).expect("completions");
+        for i in 0..30 {
+            let rec = RunRecord {
+                schema_version: 1,
+                run_id: format!("old-{i:04}"),
+                identity: store.identity.clone(),
+                category: "quick".to_owned(),
+                model: "m".to_owned(),
+                conversation_ids: vec!["s".to_owned()],
+                trigger: ReflectionTrigger::Dream,
+                origin: Some(DreamOrigin::Idle),
+                outcome: ReflectionOutcome::Merged,
+                started_at: "2025-01-01T00:00:00.000Z".to_owned(),
+                finished_at: format!("2025-01-01T00:00:{i:02}.000Z"),
+                duration_ms: 100,
+                files_changed: 0,
+                consecutive_failures: 0,
+                sandboxed: false,
+                detail: None,
+            };
+            let path = completions.join(format!("{}.json", rec.run_id));
+            std::fs::write(&path, rec.render().expect("render")).expect("write");
+            set_mtime(&path, 1_735_689_600 + i as u64, 0);
+        }
+        // Two recent records within 30s of each other where the slightly earlier mtime has a newer finished_at.
+        let skew_a = RunRecord {
+            schema_version: 1,
+            run_id: "recent-newer-iso".to_owned(),
+            identity: store.identity.clone(),
+            category: "quick".to_owned(),
+            model: "m".to_owned(),
+            conversation_ids: vec!["s".to_owned()],
+            trigger: ReflectionTrigger::Dream,
+            origin: Some(DreamOrigin::Idle),
+            outcome: ReflectionOutcome::Failed,
+            started_at: "2026-01-01T00:00:00.000Z".to_owned(),
+            finished_at: "2026-01-01T00:00:30.000Z".to_owned(),
+            duration_ms: 100,
+            files_changed: 0,
+            consecutive_failures: 2,
+            sandboxed: false,
+            detail: None,
+        };
+        let skew_b = RunRecord {
+            run_id: "recent-newer-mtime".to_owned(),
+            finished_at: "2026-01-01T00:00:10.000Z".to_owned(),
+            consecutive_failures: 1,
+            ..skew_a.clone()
+        };
+        let path_a = completions.join("recent-newer-iso.json");
+        let path_b = completions.join("recent-newer-mtime.json");
+        std::fs::write(&path_a, skew_a.render().expect("render")).expect("write");
+        std::fs::write(&path_b, skew_b.render().expect("render")).expect("write");
+        set_mtime(&path_a, 1_767_225_600, 0);
+        set_mtime(&path_b, 1_767_225_620, 0);
+
+        NEWEST_RECORD_FILE_READS.with(|c| c.set(0));
+        let fast = newest_record(&store).expect("newest");
+        let reads = NEWEST_RECORD_FILE_READS.with(|c| c.get());
+        let full = newest_record_full_scan(&store).expect("full");
+        assert_eq!(fast, full);
+        assert_eq!(fast.run_id, "recent-newer-iso");
+        assert_eq!(reads, 2, "only files within skew window should be opened");
+    }
+
+    #[test]
+    fn benchmark_newest_unreflected_before_and_after() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).expect("sessions");
+        for i in 0..200 {
+            let id = format!("bench-{i:04}");
+            let path = write_synthetic_session(
+                &sessions,
+                &format!("2025-01-01T00-00-00-000Z_{id}.jsonl"),
+                &id,
+                5,
+            );
+            let stamp = file_stamp(&path);
+            mark_reflected_journal(&store, &id, "a4", 5, stamp);
+        }
+        // Prime clean index once.
+        let _ = newest_unreflected(&store, Some(&sessions), "current", 4, 150_000);
+
+        let t0 = Instant::now();
+        let before = newest_unreflected_full_scan(&store, Some(&sessions), "current", 4, 150_000);
+        let before_elapsed = t0.elapsed();
+
+        NEWEST_UNREFLECTED_SESSION_READS.with(|c| c.set(0));
+        let t1 = Instant::now();
+        let after = newest_unreflected(&store, Some(&sessions), "current", 4, 150_000);
+        let after_elapsed = t1.elapsed();
+        let reads = NEWEST_UNREFLECTED_SESSION_READS.with(|c| c.get());
+
+        assert_eq!(before, after);
+        assert_eq!(reads, 0);
+        assert!(
+            after_elapsed < before_elapsed,
+            "indexed scan ({after_elapsed:?}) should beat full scan ({before_elapsed:?})"
         );
     }
 }

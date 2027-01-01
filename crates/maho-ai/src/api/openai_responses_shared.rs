@@ -1144,42 +1144,7 @@ fn parse_sse_event(raw: &str) -> Result<Option<ResponsesEvent>, ResponsesStreamE
     Ok(Some(ResponsesEvent { value }))
 }
 
-/// Longest alternative in the SSE boundary pattern (`\r\n\r\n`).
-const MAX_SSE_BOUNDARY_LEN: usize = 4;
-
-/// Length of the SSE boundary starting at the head of `bytes`, trying the alternatives of
-/// `\r\n\r\n|\r\n\r|\r\n\n|\r\r\n|\n\r\n|\r\r|\n\r|\n\n` in that order.
-fn sse_boundary_len_at(bytes: &[u8]) -> Option<usize> {
-    match bytes {
-        [b'\r', b'\n', b'\r', b'\n', ..] => Some(4),
-        [b'\r', b'\n', b'\r', ..] | [b'\r', b'\n', b'\n', ..] | [b'\r', b'\r', b'\n', ..] => {
-            Some(3)
-        }
-        [b'\n', b'\r', b'\n', ..] => Some(3),
-        [b'\r', b'\r', ..] | [b'\n', b'\r', ..] | [b'\n', b'\n', ..] => Some(2),
-        _ => None,
-    }
-}
-
-/// Finds the first SSE boundary at or after `from`; returns the absolute index and length.
-/// The pattern has no anchors or lookaround, so a match starting at `from` or later is the
-/// same as a full-buffer search when no match starts before `from`.
-// PERF-DIVERGENCE(senpi openai-responses-shared.ts): upstream splits frames with a regex; this port scans bytes, trying the same alternatives in the same order at each position; output is identical.
-fn find_sse_boundary(buffer: &str, from: usize) -> Option<(usize, usize)> {
-    let bytes = buffer.as_bytes();
-    (from..bytes.len())
-        .find_map(|index| sse_boundary_len_at(&bytes[index..]).map(|length| (index, length)))
-}
-
-/// Where to resume the boundary search after a miss over the whole of `buffer`: no match can
-/// start earlier than `MAX_SSE_BOUNDARY_LEN` bytes before the end, aligned down to a char boundary.
-fn sse_boundary_resume_offset(buffer: &str) -> usize {
-    let mut offset = buffer.len().saturating_sub(MAX_SSE_BOUNDARY_LEN);
-    while !buffer.is_char_boundary(offset) {
-        offset -= 1;
-    }
-    offset
-}
+use crate::utils::sse_framing::{find_sse_boundary, sse_boundary_resume_offset};
 
 struct StreamState {
     output_slots: HashMap<usize, Slot>,
@@ -1249,11 +1214,14 @@ pub async fn process_responses_stream(
     while let Some(chunk) = read_chunk(&mut body, &state).await? {
         // DIVERGENCE(senpi openai-responses-shared.ts): a multibyte character split across two network chunks is carried to the next chunk instead of becoming two U+FFFD; Node's TextDecoder in stream mode keeps split characters, so this matches upstream behavior. A truncated tail at stream end is never framed (the buffer tail is dropped), so no flush is needed.
         utf8.push(&chunk, &mut buffer);
-        while let Some((index, length)) = find_sse_boundary(&buffer, search_from) {
-            let raw: String = buffer[..index].to_owned();
-            buffer.drain(..index + length);
-            search_from = 0;
-            let Some(event) = parse_sse_event(&raw)? else {
+        // PERF-DIVERGENCE(senpi openai-responses-shared.ts): upstream slices the remaining buffer per event; this port advances a read cursor over the chunk, borrows each frame for parsing, and drains the consumed prefix once after the loop. Output is identical.
+        let mut pos = 0;
+        let mut scan_from = search_from;
+        while let Some((index, length)) = find_sse_boundary(&buffer, scan_from) {
+            let parsed = parse_sse_event(&buffer[pos..index]);
+            pos = index + length;
+            scan_from = pos;
+            let Some(event) = parsed? else {
                 continue;
             };
             if let Some(hook) = options.async_on_provider_stream_event {
@@ -1262,6 +1230,9 @@ pub async fn process_responses_stream(
                     .map_err(ResponsesStreamError::new)?;
             }
             handle_event(event, output, stream, model, options, &mut state)?;
+        }
+        if pos > 0 {
+            buffer.drain(..pos);
         }
         search_from = sse_boundary_resume_offset(&buffer);
     }
@@ -2770,5 +2741,152 @@ mod tests {
         assert_eq!(multi.expect("event").value, json!({"a": 1}));
         assert!(parse_sse_event("data: [DONE]").expect("parse").is_none());
         assert!(parse_sse_event(": keep-alive").expect("parse").is_none());
+    }
+
+    #[tokio::test]
+    async fn responses_sse_trickle_all_delimiters_utf8_and_12k_burst() {
+        let delims = [
+            "\r\n\r\n", "\r\n\r", "\r\n\n", "\r\r\n", "\n\r\n", "\r\r", "\n\r", "\n\n",
+        ];
+        let pieces = [
+            "a",
+            "\u{e9}",
+            "\u{d55c}",
+            "\u{ae00}",
+            "\u{1f600}",
+            "x",
+            "y",
+            "z",
+        ];
+        let mut wire = String::new();
+        wire.push_str(
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}\n\n",
+        );
+        wire.push_str(
+            "data: {\"type\":\"response.content_part.added\",\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\n",
+        );
+        for (piece, delim) in pieces.iter().zip(delims.iter()) {
+            let ev = json!({
+                "type": "response.output_text.delta",
+                "delta": piece,
+            });
+            wire.push_str("data: ");
+            wire.push_str(&ev.to_string());
+            wire.push_str(delim);
+        }
+        wire.push_str(
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"a\u{e9}\u{d55c}\u{ae00}\u{1f600}xyz\"}]}}\r\n\r\n",
+        );
+        wire.push_str(
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\r\n\r\n",
+        );
+
+        let expected_text: String = pieces.iter().copied().collect();
+        let model = test_model("openai-responses", "gpt-5", None);
+        let new_output = || -> AssistantMessage {
+            serde_json::from_value(json!({
+                "content": [],
+                "api": model.api,
+                "provider": model.provider,
+                "model": model.id,
+                "usage": Usage::default(),
+                "stopReason": "pending",
+                "timestamp": 0
+            }))
+            .expect("output")
+        };
+        for chunk_len in [1usize, 2, 3, 64] {
+            let mut output = new_output();
+            let sink = crate::utils::event_stream::create_assistant_message_event_stream();
+            let chunks: Vec<Result<Bytes, reqwest::Error>> = wire
+                .as_bytes()
+                .chunks(chunk_len)
+                .map(|c| Ok(Bytes::copy_from_slice(c)))
+                .collect();
+            process_responses_stream(
+                Box::pin(futures::stream::iter(chunks)),
+                &mut output,
+                &sink,
+                &model,
+                &ResponsesStreamOptions::default(),
+            )
+            .await
+            .expect("responses trickle stream");
+            assert_eq!(
+                output.stop_reason,
+                StopReason::Stop,
+                "chunk_len={chunk_len}"
+            );
+            assert!(
+                output
+                    .content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::Text(t) if t.text == expected_text)),
+                "chunk_len={chunk_len}"
+            );
+        }
+
+        // Burst: 12,000 delta events in a single chunk.
+        let mut burst = String::with_capacity(12_000 * 64);
+        burst.push_str(
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}\n\n",
+        );
+        burst.push_str(
+            "data: {\"type\":\"response.content_part.added\",\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\n",
+        );
+        for _ in 0..12_000 {
+            burst.push_str("data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n");
+        }
+        burst.push_str(
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":12000,\"total_tokens\":12001}}}\n\n",
+        );
+        let mut output = new_output();
+        let sink = crate::utils::event_stream::create_assistant_message_event_stream();
+        process_responses_stream(
+            Box::pin(futures::stream::iter([Ok::<_, reqwest::Error>(
+                Bytes::from(burst),
+            )])),
+            &mut output,
+            &sink,
+            &model,
+            &ResponsesStreamOptions::default(),
+        )
+        .await
+        .expect("responses burst stream");
+        assert_eq!(output.stop_reason, StopReason::Stop);
+        assert!(
+            output
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Text(t) if t.text.len() == 12_000))
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_sse_truncated_mid_frame_eof_errors() {
+        let model = test_model("openai-responses", "gpt-5", None);
+        let mut output: AssistantMessage = serde_json::from_value(json!({
+            "content": [],
+            "api": model.api,
+            "provider": model.provider,
+            "model": model.id,
+            "usage": Usage::default(),
+            "stopReason": "pending",
+            "timestamp": 0
+        }))
+        .expect("output");
+        let sink = crate::utils::event_stream::create_assistant_message_event_stream();
+        let wire = "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"cut";
+        let err = process_responses_stream(
+            Box::pin(futures::stream::iter([Ok::<_, reqwest::Error>(
+                Bytes::from(wire),
+            )])),
+            &mut output,
+            &sink,
+            &model,
+            &ResponsesStreamOptions::default(),
+        )
+        .await;
+        assert!(err.is_err());
     }
 }

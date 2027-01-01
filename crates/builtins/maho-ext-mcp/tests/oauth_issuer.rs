@@ -487,7 +487,7 @@ fn does_not_declare_a_redirect_application_type_without_redirects() {
 const OTHER_AS: &str = "https://other-authorization-server.invalid";
 
 fn now_ms() -> f64 {
-    chrono::Utc::now().timestamp_millis() as f64
+    jiff::Timestamp::now().as_millisecond() as f64
 }
 fn token_hits(fixture: &Fixture) -> usize {
     fixture

@@ -117,23 +117,47 @@ async fn plain_git_dir(dir: &Path) -> Result<(), DeviceFileError> {
     Ok(())
 }
 
+/// Strip Windows' `\\?\` verbatim drive prefix (returned by `canonicalize`) before passing a path
+/// to `git`, whose MinGW/MSYS2 path layer rejects verbatim drive prefixes.
+fn git_cli_path(file: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(text) = file.to_str()
+        && let Some(stripped) = text.strip_prefix(r"\\?\")
+        && stripped.as_bytes().get(1) == Some(&b':')
+    {
+        return PathBuf::from(stripped);
+    }
+    file.to_path_buf()
+}
+
 /// `git config --list` of one file, includes NOT followed, under a fixed environment the caller
 /// cannot shape.
 async fn git_config(file: &Path) -> Result<Vec<(String, String)>, DeviceFileError> {
     let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
+    let config_file = git_cli_path(file);
+    #[cfg(windows)]
+    let null_config = "NUL";
+    #[cfg(not(windows))]
+    let null_config = "/dev/null";
     let mut cmd = Command::new("git");
     cmd.arg("config")
         .arg("--file")
-        .arg(file)
+        .arg(&config_file)
         .arg("--no-includes")
         .arg("--list")
         .arg("-z")
         .env_clear()
         .env("PATH", path_env)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", null_config)
         .env("LANG", "C")
         .kill_on_drop(true);
+    #[cfg(windows)]
+    for key in ["SYSTEMROOT", "WINDIR", "TEMP", "TMP", "COMSPEC"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
     let output = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
         .await
         .map_err(|_| refuse("target config is unreadable"))?

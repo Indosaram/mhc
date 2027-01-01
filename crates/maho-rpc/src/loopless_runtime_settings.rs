@@ -359,7 +359,10 @@ mod tests {
     #[test]
     fn resolve_cli_paths_resolves_local_and_preserves_non_local() {
         let resolved = resolve_cli_paths("/workspace", &["./ext.ts".into(), "npm:pkg".into()]);
-        assert_eq!(resolved[0], "/workspace/ext.ts");
+        assert_eq!(
+            std::path::Path::new(&resolved[0]),
+            std::path::Path::new("/workspace").join("ext.ts")
+        );
         assert_eq!(resolved[1], "npm:pkg");
     }
 }

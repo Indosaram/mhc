@@ -16,7 +16,7 @@ pub struct FileStamp {
 pub struct SummaryEntry {
     pub stamp: FileStamp,
     pub summary: Arc<SessionSummary>,
-    pub mtime: chrono::DateTime<chrono::Utc>,
+    pub mtime: jiff::Timestamp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,7 +124,7 @@ mod tests {
                 all_messages_text: text.to_owned(),
                 repository_identity: None,
             }),
-            mtime: chrono::Utc::now(),
+            mtime: jiff::Timestamp::now(),
         }
     }
 

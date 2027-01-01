@@ -7,7 +7,10 @@
 
 use serde_json::{Map, Value};
 
-use crate::user_language::{ReplyLanguage, recorded_reply_language, reply_language_of};
+use crate::session_resident_store::ResidentStringStore;
+use crate::user_language::{
+    ReplyLanguage, recorded_reply_language, reply_language_of, reply_language_of_resident,
+};
 
 /// senpi `CompactionReplyLanguageFields`: the `userLanguage` / `userLanguageRequested` pair of a
 /// compaction entry, both absent when the replaced context established no reply language.
@@ -30,6 +33,39 @@ impl CompactionReplyLanguageFields {
 
 pub fn compaction_reply_language_fields(context: &[Value]) -> CompactionReplyLanguageFields {
     match reply_language_of(context) {
+        None => CompactionReplyLanguageFields::default(),
+        Some(ReplyLanguage {
+            language,
+            requested,
+        }) => CompactionReplyLanguageFields {
+            user_language: Some(language.to_owned()),
+            user_language_requested: Some(requested),
+        },
+    }
+}
+
+pub(crate) fn compaction_reply_language_fields_resident(
+    context: &[Value],
+    store: &ResidentStringStore,
+) -> CompactionReplyLanguageFields {
+    match reply_language_of_resident(context, store) {
+        None => CompactionReplyLanguageFields::default(),
+        Some(ReplyLanguage {
+            language,
+            requested,
+        }) => CompactionReplyLanguageFields {
+            user_language: Some(language.to_owned()),
+            user_language_requested: Some(requested),
+        },
+    }
+}
+
+/// Legacy forward-scan oracle matching `main` (`26a63f665`) for differential tests.
+#[cfg(test)]
+pub(crate) fn compaction_reply_language_fields_base(
+    context: &[Value],
+) -> CompactionReplyLanguageFields {
+    match crate::user_language::reply_language_of_forward(context) {
         None => CompactionReplyLanguageFields::default(),
         Some(ReplyLanguage {
             language,

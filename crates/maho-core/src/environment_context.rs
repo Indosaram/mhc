@@ -30,7 +30,7 @@ fn pinned_current_date() -> Option<String> {
     if value.is_empty() {
         return None;
     }
-    if chrono::NaiveDate::parse_from_str(&value, "%Y-%m-%d").is_ok()
+    if value.parse::<jiff::civil::Date>().is_ok()
         && value.len() == 10
         && value.bytes().enumerate().all(|(i, b)| match i {
             4 | 7 => b == b'-',
@@ -46,13 +46,10 @@ fn pinned_current_date() -> Option<String> {
     }
 }
 
-pub fn resolve_environment_context(
-    cwd: &str,
-    now: chrono::DateTime<chrono::Utc>,
-) -> EnvironmentContext {
+pub fn resolve_environment_context(cwd: &str, now: jiff::Timestamp) -> EnvironmentContext {
     EnvironmentContext {
         cwd: cwd.replace('\\', "/"),
-        current_date: pinned_current_date().unwrap_or_else(|| now.format("%Y-%m-%d").to_string()),
+        current_date: pinned_current_date().unwrap_or_else(|| now.strftime("%Y-%m-%d").to_string()),
     }
 }
 
@@ -172,7 +169,7 @@ mod tests {
 
     #[test]
     fn resolves_and_formats_the_context() {
-        let Some(now) = chrono::DateTime::from_timestamp(1_791_996_420, 0) else {
+        let Ok(now) = jiff::Timestamp::from_second(1_791_996_420) else {
             panic!("timestamp")
         };
         let resolved = resolve_environment_context("C:\\work\\repo", now);

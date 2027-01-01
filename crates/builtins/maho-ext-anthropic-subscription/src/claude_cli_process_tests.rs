@@ -135,10 +135,12 @@ async fn copy_code_discards_automatic_url_and_pastes_only_to_stdin() {
     assert!(!login.codes.submit_code("too-late"));
     let record = fixture.record();
     let dir = fixture.run().config_dir;
+    let cwd = fs::canonicalize(&dir).expect("canonical config_dir");
     let dir = dir.to_str().unwrap();
+    let cwd = cwd.to_str().unwrap();
     assert_eq!(
         record.lines().skip(1).collect::<Vec<_>>(),
-        ["auth", "login", "--claudeai", dir, dir, "pasted#fixture"]
+        ["auth", "login", "--claudeai", dir, cwd, "pasted#fixture"]
     );
 }
 

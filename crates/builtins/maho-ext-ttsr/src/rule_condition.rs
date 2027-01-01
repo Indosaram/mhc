@@ -3,31 +3,102 @@ pub struct CompiledCondition {
     pub flags: String,
     pub warning: Option<String>,
 }
-pub fn compile_rule_condition(condition: &str) -> CompiledCondition {
+fn parse_inline_flags(condition: &str) -> Result<(String, &str), String> {
     let mut flags = String::new();
-    let mut pattern = condition.to_owned();
+    let mut pattern = condition;
     if let Some(rest) = condition.strip_prefix("(?")
         && let Some(end) = rest.find(')')
     {
         let prefix = &rest[..end];
         if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_lowercase()) {
             if !prefix.bytes().all(|b| matches!(b, b'i' | b'm' | b's')) {
-                return CompiledCondition {
-                    regex: None,
-                    flags,
-                    warning: Some(format!(
-                        "invalid condition \"{condition}\": unsupported inline flags"
-                    )),
-                };
+                return Err(format!(
+                    "invalid condition \"{condition}\": unsupported inline flags"
+                ));
             }
             for flag in prefix.chars() {
                 if !flags.contains(flag) {
                     flags.push(flag);
                 }
             }
-            pattern = rest[end + 1..].to_owned();
+            pattern = &rest[end + 1..];
         }
     }
+    Ok((flags, pattern))
+}
+pub(crate) fn prefilter_pattern(condition: &str) -> Option<String> {
+    let (flags, pattern) = parse_inline_flags(condition).ok()?;
+    // JS multiline `^`/`$` also matches standalone `\r`, which Rust `regex` `(?m)` does not.
+    if flags.contains('m') && (pattern.contains('^') || pattern.contains('$')) {
+        return None;
+    }
+    if has_rust_regex_divergence(pattern) {
+        return None;
+    }
+    if flags.is_empty() {
+        Some(pattern.to_owned())
+    } else {
+        Some(format!("(?{flags}){pattern}"))
+    }
+}
+fn has_rust_regex_divergence(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    let mut in_class = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            let Some(&next) = bytes.get(i + 1) else {
+                return true;
+            };
+            if matches!(next, b'p' | b'P' | b'A' | b'z' | b'Z') {
+                return true;
+            }
+            if matches!(next, b'u' | b'x') && bytes.get(i + 2) == Some(&b'{') {
+                return true;
+            }
+            if in_class && next == b'b' {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if !in_class {
+            if b == b'[' {
+                // JS `[]` / `[^]` are empty/any classes; Rust `regex` treats leading `]` as literal.
+                if bytes.get(i + 1) == Some(&b']')
+                    || (bytes.get(i + 1) == Some(&b'^') && bytes.get(i + 2) == Some(&b']'))
+                {
+                    return true;
+                }
+                in_class = true;
+            }
+        } else {
+            if b == b']' {
+                in_class = false;
+            } else if b == b'[' {
+                // Rust `regex` treats unescaped `[` inside `[...]` as nested/POSIX class.
+                return true;
+            } else if matches!(b, b'&' | b'-' | b'~') && bytes.get(i + 1) == Some(&b) {
+                // Rust `regex` treats `&&`, `--`, `~~` inside `[...]` as class set operators.
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+pub fn compile_rule_condition(condition: &str) -> CompiledCondition {
+    let (flags, pattern) = match parse_inline_flags(condition) {
+        Ok(parsed) => parsed,
+        Err(warning) => {
+            return CompiledCondition {
+                regex: None,
+                flags: String::new(),
+                warning: Some(warning),
+            };
+        }
+    };
     match regress::Regex::from_unicode(pattern.encode_utf16().map(u32::from), flags.as_str()) {
         Ok(regex) => CompiledCondition {
             regex: Some(regex),

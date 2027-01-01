@@ -2145,3 +2145,246 @@ fn a_console_watch_ends_while_it_waits_for_input() {
         .expect("the watch ended without input");
     drop(key);
 }
+
+struct DrainRecordingIo {
+    writes: Writes,
+    clock: Arc<ManualClock>,
+    chunks: std::collections::VecDeque<Option<Vec<u8>>>,
+    timeouts: Rc<RefCell<Vec<u64>>>,
+    real_sleep: bool,
+}
+
+impl DrainRecordingIo {
+    fn new(
+        writes: &Writes,
+        clock: &Arc<ManualClock>,
+        chunks: Vec<Option<Vec<u8>>>,
+        timeouts: &Rc<RefCell<Vec<u64>>>,
+        real_sleep: bool,
+    ) -> Self {
+        Self {
+            writes: Rc::clone(writes),
+            clock: Arc::clone(clock),
+            chunks: chunks.into(),
+            timeouts: Rc::clone(timeouts),
+            real_sleep,
+        }
+    }
+}
+
+impl TerminalIo for DrainRecordingIo {
+    fn write(&mut self, data: &str) {
+        self.writes.borrow_mut().push(data.to_string());
+    }
+    fn is_raw(&self) -> bool {
+        false
+    }
+    fn set_raw_mode(&mut self, _raw: bool) -> Result<(), TerminalError> {
+        Ok(())
+    }
+    fn size(&self) -> Option<(u16, u16)> {
+        Some((80, 24))
+    }
+    fn read_input(&mut self, timeout_ms: u64) -> Result<Option<Vec<u8>>, TerminalError> {
+        self.timeouts.borrow_mut().push(timeout_ms);
+        if let Some(chunk) = self.chunks.pop_front() {
+            if chunk.is_none() {
+                if self.real_sleep && timeout_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(timeout_ms));
+                }
+                self.clock.advance(timeout_ms);
+            }
+            return Ok(chunk);
+        }
+        if self.real_sleep && timeout_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(timeout_ms));
+        }
+        self.clock.advance(timeout_ms);
+        Ok(None)
+    }
+    fn refresh_dimensions(&mut self) {}
+}
+
+#[test]
+fn drain_input_skips_idle_wait_when_no_enhanced_keyboard_protocol_active() {
+    with_env(&[], || {
+        set_kitty_protocol_active(false);
+        let writes: Writes = Rc::new(RefCell::new(Vec::new()));
+        let clock = Arc::new(ManualClock::default());
+        let timeouts = Rc::new(RefCell::new(Vec::new()));
+        let mut terminal = ProcessTerminal::new(ProcessTerminalOptions {
+            io: Some(Box::new(DrainRecordingIo::new(
+                &writes,
+                &clock,
+                Vec::new(),
+                &timeouts,
+                false,
+            ))),
+            clock: Some(Arc::clone(&clock) as Arc<dyn Clock>),
+            ..ProcessTerminalOptions::default()
+        });
+        terminal.start(Box::new(|_| {}), Box::new(|| {}));
+        assert!(!terminal.kitty_protocol_active());
+        assert!(!terminal.modify_other_keys_active());
+
+        terminal.drain_input(1000, 50);
+
+        assert_eq!(*timeouts.borrow(), vec![0]);
+        assert_eq!(clock.now_ms(), 0);
+        assert!(contains(&writes, "\x1b[<u"));
+        terminal.stop().expect("stop");
+    });
+}
+
+#[test]
+fn drain_input_drains_all_pending_input_without_leaking_when_no_enhanced_protocol() {
+    with_env(&[], || {
+        set_kitty_protocol_active(false);
+        let writes: Writes = Rc::new(RefCell::new(Vec::new()));
+        let clock = Arc::new(ManualClock::default());
+        let timeouts = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::new(RefCell::new(Vec::<String>::new()));
+        let seen_clone = Rc::clone(&seen);
+        let pending = vec![
+            Some(b"echo leaked_one\n".to_vec()),
+            Some(vec![b'x'; 4096]),
+            Some(b"echo leaked_two\n".to_vec()),
+            None,
+        ];
+        let mut terminal = ProcessTerminal::new(ProcessTerminalOptions {
+            io: Some(Box::new(DrainRecordingIo::new(
+                &writes, &clock, pending, &timeouts, false,
+            ))),
+            clock: Some(Arc::clone(&clock) as Arc<dyn Clock>),
+            ..ProcessTerminalOptions::default()
+        });
+        terminal.start(
+            Box::new(move |chunk| seen_clone.borrow_mut().push(chunk.to_string())),
+            Box::new(|| {}),
+        );
+
+        terminal.drain_input(1000, 50);
+
+        assert_eq!(*timeouts.borrow(), vec![0, 0, 0, 0]);
+        assert_eq!(clock.now_ms(), 0);
+        assert!(
+            seen.borrow().is_empty(),
+            "drained input must not reach the input handler"
+        );
+        terminal.stop().expect("stop");
+    });
+}
+
+#[test]
+fn drain_input_keeps_idle_wait_when_kitty_protocol_active() {
+    with_env(&[], || {
+        set_kitty_protocol_active(false);
+        let writes: Writes = Rc::new(RefCell::new(Vec::new()));
+        let clock = Arc::new(ManualClock::default());
+        let timeouts = Rc::new(RefCell::new(Vec::new()));
+        let mut terminal = ProcessTerminal::new(ProcessTerminalOptions {
+            io: Some(Box::new(DrainRecordingIo::new(
+                &writes,
+                &clock,
+                vec![Some(b"\x1b[100;5:3u".to_vec()), None],
+                &timeouts,
+                false,
+            ))),
+            clock: Some(Arc::clone(&clock) as Arc<dyn Clock>),
+            ..ProcessTerminalOptions::default()
+        });
+        terminal.start(Box::new(|_| {}), Box::new(|| {}));
+        terminal.feed("\x1b[?7u");
+        assert!(terminal.kitty_protocol_active());
+
+        terminal.drain_input(1000, 50);
+
+        assert_eq!(*timeouts.borrow(), vec![50, 50]);
+        assert_eq!(clock.now_ms(), 50);
+        assert!(!terminal.kitty_protocol_active());
+        terminal.stop().expect("stop");
+        set_kitty_protocol_active(false);
+    });
+}
+
+#[test]
+fn drain_input_keeps_idle_wait_when_modify_other_keys_active() {
+    with_env(&[("TMUX", Some("/tmp/tmux-1000/default,1,0"))], || {
+        set_kitty_protocol_active(false);
+        let writes: Writes = Rc::new(RefCell::new(Vec::new()));
+        let clock = Arc::new(ManualClock::default());
+        let timeouts = Rc::new(RefCell::new(Vec::new()));
+        let mut terminal = ProcessTerminal::new(ProcessTerminalOptions {
+            io: Some(Box::new(DrainRecordingIo::new(
+                &writes,
+                &clock,
+                Vec::new(),
+                &timeouts,
+                false,
+            ))),
+            clock: Some(Arc::clone(&clock) as Arc<dyn Clock>),
+            ..ProcessTerminalOptions::default()
+        });
+        terminal.start(Box::new(|_| {}), Box::new(|| {}));
+        assert!(terminal.modify_other_keys_active());
+
+        terminal.drain_input(1000, 50);
+
+        assert_eq!(*timeouts.borrow(), vec![50]);
+        assert_eq!(clock.now_ms(), 50);
+        assert!(!terminal.modify_other_keys_active());
+        terminal.stop().expect("stop");
+    });
+}
+
+#[test]
+fn bench_drain_input_before_and_after() {
+    with_env(&[], || {
+        set_kitty_protocol_active(false);
+        let run_once = |use_old: bool| -> std::time::Duration {
+            let writes: Writes = Rc::new(RefCell::new(Vec::new()));
+            let clock = Arc::new(ManualClock::default());
+            let timeouts = Rc::new(RefCell::new(Vec::new()));
+            let mut terminal = ProcessTerminal::new(ProcessTerminalOptions {
+                io: Some(Box::new(DrainRecordingIo::new(
+                    &writes,
+                    &clock,
+                    Vec::new(),
+                    &timeouts,
+                    true,
+                ))),
+                clock: Some(Arc::clone(&clock) as Arc<dyn Clock>),
+                ..ProcessTerminalOptions::default()
+            });
+            terminal.start(Box::new(|_| {}), Box::new(|| {}));
+            let started = std::time::Instant::now();
+            if use_old {
+                terminal.drain_input_unconditional_for_test(1000, 50);
+            } else {
+                terminal.drain_input(1000, 50);
+            }
+            let elapsed = started.elapsed();
+            terminal.stop().expect("stop");
+            elapsed
+        };
+
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for _ in 0..3 {
+            before.push(run_once(true));
+            after.push(run_once(false));
+        }
+        before.sort();
+        after.sort();
+        let before_med = before[1];
+        let after_med = after[1];
+        assert!(
+            before_med >= std::time::Duration::from_millis(45),
+            "old unconditional drain should wait ~50 ms, got {before_med:?}"
+        );
+        assert!(
+            after_med < std::time::Duration::from_millis(10),
+            "new drain without enhanced keyboard protocol should skip the 50 ms wait, got {after_med:?}"
+        );
+    });
+}

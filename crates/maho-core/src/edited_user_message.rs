@@ -104,7 +104,7 @@ pub fn build_edited_user_message(
     Ok(UserMessage {
         details: None,
         content: UserContent::Blocks(content),
-        timestamp: chrono::Utc::now().timestamp_millis(),
+        timestamp: jiff::Timestamp::now().as_millisecond(),
     })
 }
 

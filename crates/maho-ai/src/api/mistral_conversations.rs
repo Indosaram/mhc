@@ -1189,49 +1189,7 @@ async fn drive(
         partial: output.clone(),
     });
 
-    let mut body = response.bytes_stream();
-    use futures::StreamExt;
-    let mut buffer = String::new();
-    let mut decoder = crate::utils::utf8_stream::Utf8ChunkDecoder::default();
-    let mut saw_done = false;
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(|error| MistralError::Message(error.to_string()))?;
-        decoder.push(&chunk, &mut buffer);
-
-        while let Some((index, length)) = find_mistral_event_boundary(&buffer) {
-            let raw: String = buffer[..index].to_owned();
-            buffer = buffer[index + length..].to_owned();
-            match parse_mistral_event(&raw)? {
-                MistralEvent::Done => {
-                    saw_done = true;
-                    break;
-                }
-                MistralEvent::Chunk(chunk) => {
-                    options
-                        .observe_provider_stream_event(&chunk, model)
-                        .await
-                        .map_err(MistralError::Message)?;
-                    consume_chunk(state, model, &chunk, sink);
-                }
-                MistralEvent::Empty => {}
-            }
-        }
-        if saw_done {
-            break;
-        }
-    }
-
-    decoder.finish(&mut buffer);
-    if !saw_done
-        && !buffer.trim().is_empty()
-        && let MistralEvent::Chunk(chunk) = parse_mistral_event(&buffer)?
-    {
-        options
-            .observe_provider_stream_event(&chunk, model)
-            .await
-            .map_err(MistralError::Message)?;
-        consume_chunk(state, model, &chunk, sink);
-    }
+    read_mistral_events(response.bytes_stream(), model, options, state, sink).await?;
 
     if let Some(index) = state.current_block.take() {
         finish_current_block(state, sink, Some(index));
@@ -1294,19 +1252,82 @@ async fn drive(
     Ok(())
 }
 
+async fn read_mistral_events<S, E>(
+    mut body: S,
+    model: &Model,
+    options: &StreamOptions,
+    state: &mut StreamState,
+    sink: &AssistantMessageEventStream,
+) -> Result<(), MistralError>
+where
+    S: futures::Stream<Item = Result<bytes::Bytes, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    use futures::StreamExt;
+    let mut buffer = String::new();
+    let mut decoder = crate::utils::utf8_stream::Utf8ChunkDecoder::default();
+    let mut search_from = 0;
+    let mut saw_done = false;
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|error| MistralError::Message(error.to_string()))?;
+        decoder.push(&chunk, &mut buffer);
+
+        // PERF-DIVERGENCE(senpi mistral-conversations.ts): upstream scans from byte 0 with a regex and copies the remaining buffer per event; this port scans bytes from an offset cursor, borrows each frame for parsing, and drains the consumed prefix once per chunk. Events and EOF handling are identical.
+        let mut pos = 0;
+        let mut scan_from = search_from;
+        while let Some((index, length)) =
+            crate::utils::sse_framing::find_sse_boundary(&buffer, scan_from)
+        {
+            let parsed = parse_mistral_event(&buffer[pos..index]);
+            pos = index + length;
+            scan_from = pos;
+            match parsed? {
+                MistralEvent::Done => {
+                    saw_done = true;
+                    break;
+                }
+                MistralEvent::Chunk(chunk) => {
+                    options
+                        .observe_provider_stream_event(&chunk, model)
+                        .await
+                        .map_err(MistralError::Message)?;
+                    consume_chunk(state, model, &chunk, sink);
+                }
+                MistralEvent::Empty => {}
+            }
+        }
+        if pos > 0 {
+            buffer.drain(..pos);
+        }
+        if saw_done {
+            break;
+        }
+        search_from = crate::utils::sse_framing::sse_boundary_resume_offset(&buffer);
+    }
+
+    decoder.finish(&mut buffer);
+    if !saw_done
+        && !buffer.trim().is_empty()
+        && let MistralEvent::Chunk(chunk) = parse_mistral_event(&buffer)?
+    {
+        options
+            .observe_provider_stream_event(&chunk, model)
+            .await
+            .map_err(MistralError::Message)?;
+        consume_chunk(state, model, &chunk, sink);
+    }
+    Ok(())
+}
+
 enum MistralEvent {
     Chunk(Value),
     Done,
     Empty,
 }
 
+#[cfg(test)]
 fn find_mistral_event_boundary(buffer: &str) -> Option<(usize, usize)> {
-    static BOUNDARY_RE: std::sync::LazyLock<Option<fancy_regex::Regex>> =
-        std::sync::LazyLock::new(|| {
-            fancy_regex::Regex::new("\r\n\r\n|\r\n\r|\r\n\n|\r\r\n|\n\r\n|\r\r|\n\r|\n\n").ok()
-        });
-    let found = BOUNDARY_RE.as_ref()?.find(buffer).ok()??;
-    Some((found.start(), found.end() - found.start()))
+    crate::utils::sse_framing::find_sse_boundary(buffer, 0)
 }
 
 fn parse_mistral_event(raw: &str) -> Result<MistralEvent, MistralError> {
@@ -1730,5 +1751,193 @@ mod tests {
         let formatted = format_mistral_error(&error);
         assert!(formatted.contains("Mistral API error (400):"));
         assert!(formatted.contains("[truncated"));
+    }
+
+    #[tokio::test]
+    async fn sse_trickle_all_delimiters_utf8_and_done() {
+        let delims = [
+            "\r\n\r\n", "\r\n\r", "\r\n\n", "\r\r\n", "\n\r\n", "\r\r", "\n\r", "\n\n",
+        ];
+        let pieces = [
+            "a",
+            "\u{e9}",
+            "\u{d55c}",
+            "\u{ae00}",
+            "\u{1f600}",
+            "x",
+            "y",
+            "z",
+        ];
+        let mut wire = String::new();
+        for (piece, delim) in pieces.iter().zip(delims.iter()) {
+            let chunk = json!({
+                "id": "r1",
+                "choices": [{ "delta": { "content": piece } }]
+            });
+            wire.push_str("data: ");
+            wire.push_str(&chunk.to_string());
+            wire.push_str(delim);
+        }
+        wire.push_str(
+            "data: {\"id\":\"r1\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\n",
+        );
+        wire.push_str("data: [DONE]\r\n\r\n");
+        wire.push_str(
+            "data: {\"id\":\"r1\",\"choices\":[{\"delta\":{\"content\":\"IGNORED\"}}]}\n\n",
+        );
+
+        let expected_text: String = pieces.iter().copied().collect();
+        for chunk_len in [1usize, 2, 3, 64] {
+            let model = model();
+            let sink = create_assistant_message_event_stream();
+            let mut state = StreamState {
+                output: create_output(&model),
+                current_block: None,
+                tool_blocks_by_key: std::collections::HashMap::new(),
+                partial_args: std::collections::HashMap::new(),
+                partial_args_parsed_len: std::collections::HashMap::new(),
+            };
+            let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = wire
+                .as_bytes()
+                .chunks(chunk_len)
+                .map(|c| Ok(bytes::Bytes::copy_from_slice(c)))
+                .collect();
+            if let Err(error) = read_mistral_events(
+                futures::stream::iter(chunks),
+                &model,
+                &StreamOptions::default(),
+                &mut state,
+                &sink,
+            )
+            .await
+            {
+                panic!("trickle stream failed: {}", format_mistral_error(&error));
+            }
+            assert_eq!(
+                state.output.content,
+                vec![ContentBlock::text(&expected_text)],
+                "chunk_len={chunk_len}"
+            );
+            assert_eq!(
+                state.output.stop_reason,
+                StopReason::Stop,
+                "chunk_len={chunk_len}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_12k_single_chunk_burst() {
+        let mut wire = String::with_capacity(12_000 * 64);
+        for _ in 0..12_000 {
+            wire.push_str(
+                "data: {\"id\":\"r1\",\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n",
+            );
+        }
+        wire.push_str(
+            "data: {\"id\":\"r1\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        );
+        wire.push_str("data: [DONE]\n\n");
+
+        let model = model();
+        let sink = create_assistant_message_event_stream();
+        let mut state = StreamState {
+            output: create_output(&model),
+            current_block: None,
+            tool_blocks_by_key: std::collections::HashMap::new(),
+            partial_args: std::collections::HashMap::new(),
+            partial_args_parsed_len: std::collections::HashMap::new(),
+        };
+        let body = futures::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from(wire))]);
+        if let Err(error) =
+            read_mistral_events(body, &model, &StreamOptions::default(), &mut state, &sink).await
+        {
+            panic!("burst stream failed: {}", format_mistral_error(&error));
+        }
+        assert_eq!(
+            state.output.content,
+            vec![ContentBlock::text("x".repeat(12_000))]
+        );
+        assert_eq!(state.output.stop_reason, StopReason::Stop);
+    }
+
+    #[tokio::test]
+    async fn sse_truncated_eof_trailing_flush_and_dropped_connection() {
+        let model = model();
+
+        // 1) Valid trailing event without trailing delimiter flushes at EOF.
+        let sink = create_assistant_message_event_stream();
+        let mut state = StreamState {
+            output: create_output(&model),
+            current_block: None,
+            tool_blocks_by_key: std::collections::HashMap::new(),
+            partial_args: std::collections::HashMap::new(),
+            partial_args_parsed_len: std::collections::HashMap::new(),
+        };
+        let wire = "data: {\"id\":\"r1\",\"choices\":[{\"delta\":{\"content\":\"tail\"},\"finish_reason\":\"stop\"}]}";
+        if let Err(error) = read_mistral_events(
+            futures::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from(wire))]),
+            &model,
+            &StreamOptions::default(),
+            &mut state,
+            &sink,
+        )
+        .await
+        {
+            panic!(
+                "trailing eof flush failed: {}",
+                format_mistral_error(&error)
+            );
+        }
+        assert_eq!(state.output.content, vec![ContentBlock::text("tail")]);
+        assert_eq!(state.output.stop_reason, StopReason::Stop);
+
+        // 2) Truncated mid-frame JSON at EOF returns an error.
+        let sink = create_assistant_message_event_stream();
+        let mut state = StreamState {
+            output: create_output(&model),
+            current_block: None,
+            tool_blocks_by_key: std::collections::HashMap::new(),
+            partial_args: std::collections::HashMap::new(),
+            partial_args_parsed_len: std::collections::HashMap::new(),
+        };
+        let err = read_mistral_events(
+            futures::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from(
+                "data: {\"id\":\"r1\",\"choices\":[",
+            ))]),
+            &model,
+            &StreamOptions::default(),
+            &mut state,
+            &sink,
+        )
+        .await;
+        assert!(matches!(err, Err(MistralError::Message(_))));
+
+        // 3) Dropped connection mid-stream returns an error.
+        let sink = create_assistant_message_event_stream();
+        let mut state = StreamState {
+            output: create_output(&model),
+            current_block: None,
+            tool_blocks_by_key: std::collections::HashMap::new(),
+            partial_args: std::collections::HashMap::new(),
+            partial_args_parsed_len: std::collections::HashMap::new(),
+        };
+        let err = read_mistral_events(
+            futures::stream::iter([
+                Ok(bytes::Bytes::from(
+                    "data: {\"id\":\"r1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                )),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "dropped",
+                )),
+            ]),
+            &model,
+            &StreamOptions::default(),
+            &mut state,
+            &sink,
+        )
+        .await;
+        assert!(matches!(err, Err(MistralError::Message(msg)) if msg.contains("dropped")));
     }
 }

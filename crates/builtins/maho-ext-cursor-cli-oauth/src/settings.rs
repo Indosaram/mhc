@@ -62,8 +62,7 @@ fn iso(value: &str) -> bool {
     static ISO: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$").ok()
     });
-    ISO.as_ref().is_some_and(|r| r.is_match(value))
-        && chrono::DateTime::parse_from_rfc3339(value).is_ok()
+    ISO.as_ref().is_some_and(|r| r.is_match(value)) && value.parse::<jiff::Timestamp>().is_ok()
 }
 fn apply_disk(settings: &mut CursorCliOauthProviderSettings, value: &Value) {
     if let Some(enabled) = value["enabled"].as_bool() {

@@ -671,6 +671,77 @@ fn prepared_repos() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Vec<u8>>
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Whether a local `.git/config` already carries every key [`MemoryStore::prepare`] checks.
+/// Falls back (`false`) on includes, bare/worktree repos, or any missing/ambiguous key.
+fn git_config_is_prepared(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut section = String::new();
+    let mut has_user_name = false;
+    let mut has_user_email = false;
+    let mut has_commit_gpgsign = false;
+    let mut autocrlf_false = false;
+    let mut eol_lf = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[')
+            && let Some(header) = rest.strip_suffix(']')
+        {
+            let name = header
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if name == "include" || name == "includeif" {
+                return false;
+            }
+            section = if header.contains('"') {
+                String::new()
+            } else {
+                name
+            };
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let value = value.split(['#', ';']).next().unwrap_or("").trim();
+        match (section.as_str(), key.as_str()) {
+            ("core", "bare") if value.eq_ignore_ascii_case("true") => return false,
+            ("core", "worktree") => return false,
+            ("core", "autocrlf") => autocrlf_false = value == "false",
+            ("core", "eol") => eol_lf = value == "lf",
+            ("user", "name") => has_user_name = !value.is_empty(),
+            ("user", "email") => has_user_email = !value.is_empty(),
+            ("commit", "gpgsign") => has_commit_gpgsign = !value.is_empty(),
+            _ => {}
+        }
+    }
+    has_user_name && has_user_email && has_commit_gpgsign && autocrlf_false && eol_lf
+}
+
+fn git_config_may_have_upstream(text: &str) -> bool {
+    text.lines().any(|raw| {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix('[') {
+            let name = rest
+                .trim_end_matches(']')
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            name == "branch" || name == "include" || name == "includeif"
+        } else {
+            false
+        }
+    })
+}
+
 /// A file on disk that differs from `HEAD` only by line endings.
 pub(crate) struct LineEndingChange {
     target: PathBuf,
@@ -689,11 +760,84 @@ impl LineEndingChange {
     }
 }
 
+/// Fast, allocation-free 128-bit streaming fingerprint for in-memory corpus cache validation.
+///
+/// Covers every byte of every path and content string with explicit length framing so any edit
+/// (including same-length, same-mtime edits), addition, deletion, or rename produces a distinct
+/// fingerprint without spawning `git` or running cryptographic hashing on every warm recall.
+pub(crate) struct CorpusHasher {
+    h1: u64,
+    h2: u64,
+}
+
+impl CorpusHasher {
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K2: u64 = 0xbf58_476d_1ce4_e5b9;
+    const M1: u64 = 0x517c_c1b7_2722_0a95;
+    const M2: u64 = 0x94d0_49bb_1331_11eb;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            h1: 0x243f_6a88_85a3_08d3,
+            h2: 0x1319_8a2e_0370_7344,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn write_u64(&mut self, value: u64) {
+        self.h1 = (self.h1 ^ value).wrapping_mul(Self::M1).rotate_left(27) ^ Self::K1;
+        self.h2 = self
+            .h2
+            .wrapping_add(value)
+            .wrapping_mul(Self::M2)
+            .rotate_left(31)
+            ^ Self::K2;
+    }
+
+    pub(crate) fn write_bytes(&mut self, bytes: &[u8]) {
+        self.write_u64(bytes.len() as u64);
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            self.write_u64(word);
+        }
+        let remainder = chunks.remainder();
+        if !remainder.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..remainder.len()].copy_from_slice(remainder);
+            self.write_u64(u64::from_le_bytes(tail));
+        }
+    }
+
+    pub(crate) fn finish(self) -> [u64; 2] {
+        let mix = |mut x: u64| {
+            x ^= x >> 30;
+            x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x ^= x >> 27;
+            x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^ (x >> 31)
+        };
+        [
+            mix(self.h1 ^ self.h2.rotate_left(17)),
+            mix(self.h2 ^ self.h1.rotate_left(23)),
+        ]
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedRecallCorpus {
+    fingerprint: [u64; 2],
+    corpus: Arc<crate::select::PreparedRecallCorpus>,
+}
+
 /// One identity's store: `repo/` plus its `runtime/` directories.
 #[derive(Clone, Debug)]
 pub struct MemoryStore {
     pub identity: String,
     pub paths: MemoryIdentityPaths,
+    recall_cache: Arc<Mutex<Option<CachedRecallCorpus>>>,
 }
 
 impl MemoryStore {
@@ -701,7 +845,36 @@ impl MemoryStore {
         Self {
             identity: identity.to_owned(),
             paths: build_identity_paths(root, identity),
+            recall_cache: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Return a cached [`crate::select::PreparedRecallCorpus`] matching `fingerprint`,
+    /// or build and cache a fresh one when any note path or content changed.
+    // PERF-DIVERGENCE(memory-engine.md §5.2, §6): caches the lazily-built inverted BM25 index and
+    // pre-normalized haystacks per content/path fingerprint so repeated recall/search turns
+    // against an unchanged corpus skip full re-indexing without spawning `git`, while any commit
+    // or uncommitted edit invalidates the cache immediately.
+    pub(crate) fn cached_recall_corpus(
+        &self,
+        fingerprint: [u64; 2],
+        build: impl FnOnce() -> crate::select::PreparedRecallCorpus,
+    ) -> Arc<crate::select::PreparedRecallCorpus> {
+        let mut cache = self
+            .recall_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = cache.as_ref()
+            && entry.fingerprint == fingerprint
+        {
+            return Arc::clone(&entry.corpus);
+        }
+        let corpus = Arc::new(build());
+        *cache = Some(CachedRecallCorpus {
+            fingerprint,
+            corpus: Arc::clone(&corpus),
+        });
+        corpus
     }
 
     pub(crate) fn hooks_dir(&self) -> PathBuf {
@@ -815,13 +988,21 @@ impl MemoryStore {
         std::fs::create_dir_all(self.hooks_dir()).map_err(|error| error.to_string())?;
         // PERF-DIVERGENCE(memory store open): every open re-checks the repository and its local
         // identity with five git calls; this port skips them while `.git/config` still holds the
-        // bytes it had when this process last finished preparing the same repository.
+        // bytes it had when this process last finished preparing the same repository, or when
+        // `.git/HEAD` and `.git/config` already carry every required local key on cold start.
         let config = self.paths.repo.join(".git").join("config");
         let config_bytes = std::fs::read(&config).ok();
         if prepared_repos()
             .get(&self.paths.repo)
             .is_some_and(|prepared| Some(prepared) == config_bytes.as_ref())
         {
+            return Ok(());
+        }
+        if let Some(bytes) = config_bytes.as_deref()
+            && self.paths.repo.join(".git").join("HEAD").is_file()
+            && git_config_is_prepared(bytes)
+        {
+            prepared_repos().insert(self.paths.repo.clone(), bytes.to_vec());
             return Ok(());
         }
         let inside = self
@@ -1240,6 +1421,11 @@ impl MemoryStore {
 
     /// Commits on the current branch the upstream does not have; 0 without an upstream.
     pub fn ahead_count(&self) -> usize {
+        if let Ok(config) = std::fs::read_to_string(self.paths.repo.join(".git").join("config"))
+            && !git_config_may_have_upstream(&config)
+        {
+            return 0;
+        }
         self.git(&["rev-list", "--count", "@{upstream}..HEAD"])
             .ok()
             .filter(|output| output.success)
@@ -1408,8 +1594,8 @@ pub fn warn(message: &str) {
 
 /// The current instant as `2026-11-11T10:00:00.000Z`.
 pub fn now_iso() -> String {
-    chrono::Utc::now()
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+    jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string()
 }
 
@@ -1756,7 +1942,15 @@ mod tests {
     #[test]
     fn auto_identity_path_keeps_a_linked_worktree_apart_and_git_joins_it_to_main() {
         let dir = tempfile::tempdir().expect("dir");
-        let main = dir.path().join("main");
+        // Resolve platform temp-dir aliases (macOS `/var -> /private/var`, Windows 8.3 short
+        // names) without keeping a Windows `\\?\` verbatim prefix, matching the real path `git
+        // worktree add` records in `.git`.
+        let canon = dir.path().canonicalize().expect("dir");
+        let base = canon
+            .to_str()
+            .and_then(|text| text.strip_prefix(r"\\?\"))
+            .map_or(canon.clone(), PathBuf::from);
+        let main = base.join("main");
         std::fs::create_dir_all(&main).expect("main");
         git(&main, &["init", "-q"]);
         git(
@@ -1773,7 +1967,7 @@ mod tests {
                 "init",
             ],
         );
-        let feat = dir.path().join("feat");
+        let feat = base.join("feat");
         git(
             &main,
             &[
@@ -1796,8 +1990,7 @@ mod tests {
         assert_ne!(on_feat_path, on_feat_git);
         // An unset key keeps the identity existing stores were created under: the main checkout
         // path with the trailing separator `Path::join("")` leaves.
-        let real_main = main.canonicalize().expect("main");
-        let legacy_hash: String = sha256_hex(&real_main.join("").to_string_lossy())
+        let legacy_hash: String = sha256_hex(&main.join("").to_string_lossy())
             .chars()
             .take(8)
             .collect();
@@ -2471,5 +2664,26 @@ mod tests {
                 .expect("noop"),
             None
         );
+    }
+
+    #[test]
+    fn git_config_fast_paths_handle_normal_and_fallback_cases() {
+        let prepared = b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tautocrlf = false\n\teol = lf\n[user]\n\tname = mhc memory\n\temail = id@mhc.local\n[commit]\n\tgpgsign = false\n";
+        assert!(git_config_is_prepared(prepared));
+        assert!(!git_config_may_have_upstream(
+            std::str::from_utf8(prepared).expect("utf8")
+        ));
+
+        let with_include = b"[include]\n\tpath = extra\n[core]\n\tautocrlf = false\n\teol = lf\n[user]\n\tname = a\n\temail = b\n[commit]\n\tgpgsign = false\n";
+        assert!(!git_config_is_prepared(with_include));
+        assert!(git_config_may_have_upstream(
+            std::str::from_utf8(with_include).expect("utf8")
+        ));
+
+        let with_branch = "[branch \"main\"]\n\tremote = origin\n";
+        assert!(git_config_may_have_upstream(with_branch));
+
+        let wrong_autocrlf = b"[core]\n\tautocrlf = true\n\teol = lf\n[user]\n\tname = a\n\temail = b\n[commit]\n\tgpgsign = false\n";
+        assert!(!git_config_is_prepared(wrong_autocrlf));
     }
 }

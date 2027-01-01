@@ -268,18 +268,39 @@ mod relay {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
 
         #[test]
         fn only_a_sender_outside_the_session_counts_as_the_terminal() {
             let own = std::process::id() as libc::pid_t;
+            // Spawn a child in its own session rather than relying on pid 1 (launchd): headless
+            // macOS hosts (such as LaunchAgent CI runners) run tests inside session 1 themselves.
+            let mut command = Command::new("/bin/cat");
+            command.stdin(Stdio::piped()).stdout(Stdio::null());
+            // SAFETY: `setsid` is async-signal-safe and takes no pointers.
+            #[allow(unsafe_code)]
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let mut child = command.spawn().expect("spawn outside-session child");
+            let outside = child.id() as libc::pid_t;
+
             TERMINAL.store(true, Ordering::SeqCst);
             assert!(!typed_in_terminal(own));
-            // launchd leads a session of its own, as every terminal app does.
-            assert!(typed_in_terminal(1));
+            assert!(typed_in_terminal(outside));
             assert!(typed_in_terminal(0));
             TERMINAL.store(false, Ordering::SeqCst);
-            assert!(!typed_in_terminal(1));
+            assert!(!typed_in_terminal(outside));
             assert!(!typed_in_terminal(0));
+
+            drop(child.stdin.take());
+            let _ = child.wait();
         }
     }
 }

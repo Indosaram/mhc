@@ -1,9 +1,10 @@
 //! The `/dag` command text (spec §5).
 use crate::now_ms;
 use crate::scheduler::WorkflowScheduler;
+use crate::scheduler_ops::{NodeView, Snapshot};
 use crate::state::NodeState;
 use crate::tool::Caller;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// Most runs `/dag` lists.
@@ -44,9 +45,12 @@ pub fn render(scheduler: &Arc<WorkflowScheduler>, caller: &Caller, args: &str) -
             warning: false,
         };
     }
+    // PERF-DIVERGENCE(docs/cleanroom/specs/workflow-dag.md §5): previous implementation called
+    // `scheduler.snapshot()` once to check existence and again inside `detail()`, recomputing
+    // `GraphInfo::of` twice per `/dag <run id>` render; this reuses the single snapshot.
     match scheduler.snapshot(caller, Some(args)) {
-        Ok(_) => DagOutput {
-            text: detail(scheduler, caller, args),
+        Ok(snapshot) => DagOutput {
+            text: detail(&snapshot),
             warning: false,
         },
         Err(_) => DagOutput {
@@ -83,10 +87,7 @@ fn list(scheduler: &Arc<WorkflowScheduler>, caller: &Caller) -> String {
         .join("\n")
 }
 
-fn detail(scheduler: &Arc<WorkflowScheduler>, caller: &Caller, run_id: &str) -> String {
-    let Ok(snapshot) = scheduler.snapshot(caller, Some(run_id)) else {
-        return String::new();
-    };
+fn detail(snapshot: &Snapshot) -> String {
     let mut lines = Vec::new();
     let mut header = format!(
         "{} ({}) {} - {} nodes in {} waves",
@@ -106,11 +107,15 @@ fn detail(scheduler: &Arc<WorkflowScheduler>, caller: &Caller, run_id: &str) -> 
         .iter()
         .map(String::as_str)
         .collect();
+    let mut nodes_by_id: HashMap<&str, &NodeView> = HashMap::with_capacity(snapshot.nodes.len());
+    for node in &snapshot.nodes {
+        nodes_by_id.entry(node.id.as_str()).or_insert(node);
+    }
     let now = now_ms();
     for (index, wave) in snapshot.graph.waves.iter().enumerate() {
         lines.push(format!("Wave {}:", index + 1));
         for id in wave {
-            let Some(node) = snapshot.nodes.iter().find(|n| &n.id == id) else {
+            let Some(&node) = nodes_by_id.get(id.as_str()) else {
                 continue;
             };
             let mut line = format!(

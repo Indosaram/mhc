@@ -312,7 +312,7 @@ pub struct RevisionRecord {
 
 /// Current time as RFC 3339 UTC with milliseconds and `Z`.
 pub fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    format!("{:.3}", jiff::Timestamp::now())
 }
 
 /// Serializes an on-disk document; the failure is reported with its stable code.

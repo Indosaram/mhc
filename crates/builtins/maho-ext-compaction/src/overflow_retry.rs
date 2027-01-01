@@ -1,4 +1,5 @@
-use maho_core::compaction::compaction::estimate_tokens;
+use maho_ai::types::{ContentBlock, Message, UserContent};
+use maho_core::compaction::compaction::{ESTIMATED_IMAGE_CHARS, estimate_tokens, weighted_chars};
 use serde_json::Value;
 use std::collections::HashSet;
 pub const MAX_SUMMARIZATION_OVERFLOW_RETRIES: u32 = 3;
@@ -33,6 +34,176 @@ fn estimate_wire_tokens(message: &Value) -> u64 {
 }
 pub fn estimate_total_tokens(messages: &[Value]) -> u64 {
     messages.iter().map(estimate_wire_tokens).sum()
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        u32::from(ch),
+        0x1100..=0x11ff
+            | 0x2e80..=0x9fff
+            | 0xac00..=0xd7af
+            | 0xf900..=0xfaff
+            | 0xff00..=0xffef
+            | 0x20000..=0x2fa1f
+    )
+}
+
+fn cjk_extra_str(text: &str) -> usize {
+    if text.is_ascii() {
+        return 0;
+    }
+    text.chars()
+        .filter(|ch| is_cjk_char(*ch))
+        .map(|ch| ch.len_utf16() * 2)
+        .sum()
+}
+
+fn cjk_extra_opt_str(text: Option<&str>) -> usize {
+    text.map_or(0, cjk_extra_str)
+}
+
+fn cjk_extra_value(value: &Value) -> usize {
+    match value {
+        Value::String(text) => cjk_extra_str(text),
+        Value::Array(items) => items.iter().map(cjk_extra_value).sum(),
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, val)| cjk_extra_str(key) + cjk_extra_value(val))
+            .sum(),
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+    }
+}
+
+/// Exact equivalent of [`estimate_wire_tokens`] on `serde_json::to_value(message)` without
+/// serializing the message to JSON. Returns `None` for unusual message kinds, blocks, or optional
+/// metadata so callers fall back to the JSON path.
+pub(crate) fn try_estimate_wire_tokens_typed(message: &Message) -> Option<u64> {
+    let (base_chars, cjk_extra) = match message {
+        Message::User(user) => {
+            let mut extra = user.details.as_ref().map_or(0, cjk_extra_value);
+            let chars = match &user.content {
+                UserContent::Text(text) => {
+                    extra += cjk_extra_str(text);
+                    weighted_chars(text)
+                }
+                UserContent::Blocks(blocks) => {
+                    let mut sum = 0usize;
+                    for block in blocks {
+                        match block {
+                            ContentBlock::Text(text) => {
+                                sum += weighted_chars(&text.text);
+                                extra += cjk_extra_str(&text.text)
+                                    + cjk_extra_opt_str(text.text_signature.as_deref());
+                            }
+                            ContentBlock::Image(image) => {
+                                sum += ESTIMATED_IMAGE_CHARS;
+                                extra +=
+                                    cjk_extra_str(&image.data) + cjk_extra_str(&image.mime_type);
+                            }
+                            _ => return None,
+                        }
+                    }
+                    sum
+                }
+            };
+            (chars, extra)
+        }
+        Message::Assistant(assistant) => {
+            if assistant.stop_details.is_some()
+                || assistant.deferred.is_some()
+                || assistant.error_message.is_some()
+                || assistant.error_cause.is_some()
+                || assistant.provider_diagnostic.is_some()
+                || assistant.diagnostics.is_some()
+                || assistant.prompt_cache_diagnostics.is_some()
+                || assistant.raw_stop_reason.is_some()
+            {
+                return None;
+            }
+            let mut chars = 0usize;
+            let mut extra = cjk_extra_str(&assistant.api)
+                + cjk_extra_str(&assistant.provider)
+                + cjk_extra_str(&assistant.model)
+                + cjk_extra_opt_str(assistant.response_model.as_deref())
+                + cjk_extra_opt_str(assistant.response_id.as_deref());
+            for block in &assistant.content {
+                match block {
+                    ContentBlock::Text(text) => {
+                        chars += text.text.encode_utf16().count();
+                        extra += cjk_extra_str(&text.text)
+                            + cjk_extra_opt_str(text.text_signature.as_deref());
+                    }
+                    ContentBlock::Thinking(thinking) => {
+                        chars += thinking.thinking.encode_utf16().count();
+                        extra += cjk_extra_str(&thinking.thinking)
+                            + cjk_extra_opt_str(thinking.thinking_signature.as_deref());
+                    }
+                    ContentBlock::ToolCall(call) => {
+                        let arguments = serde_json::to_string(&call.arguments).unwrap_or_default();
+                        chars += call.name.encode_utf16().count() + weighted_chars(&arguments);
+                        extra += cjk_extra_str(&call.id)
+                            + cjk_extra_str(&call.name)
+                            + cjk_extra_str(&arguments)
+                            + cjk_extra_opt_str(call.error_message.as_deref())
+                            + cjk_extra_opt_str(call.thought_signature.as_deref())
+                            + cjk_extra_opt_str(call.namespace.as_deref());
+                    }
+                    _ => return None,
+                }
+            }
+            (chars, extra)
+        }
+        Message::ToolResult(result) => {
+            if result.nested_calls.is_some() {
+                return None;
+            }
+            let mut chars = 0usize;
+            let mut extra = cjk_extra_str(&result.tool_call_id)
+                + cjk_extra_str(&result.tool_name)
+                + result.details.as_ref().map_or(0, cjk_extra_value)
+                + result
+                    .added_tool_names
+                    .iter()
+                    .flatten()
+                    .map(|name| cjk_extra_str(name))
+                    .sum::<usize>();
+            for block in &result.content {
+                match block {
+                    ContentBlock::Text(text) => {
+                        chars += weighted_chars(&text.text);
+                        extra += cjk_extra_str(&text.text)
+                            + cjk_extra_opt_str(text.text_signature.as_deref());
+                    }
+                    ContentBlock::Image(image) => {
+                        chars += ESTIMATED_IMAGE_CHARS;
+                        extra += cjk_extra_str(&image.data) + cjk_extra_str(&image.mime_type);
+                    }
+                    _ => return None,
+                }
+            }
+            (chars, extra)
+        }
+        Message::System(_) | Message::ConfigurationUpdate(_) => return None,
+    };
+    let base = base_chars.div_ceil(4) as u64;
+    Some(base.saturating_add(u64::try_from(cjk_extra.div_ceil(4)).unwrap_or(u64::MAX)))
+}
+
+pub(crate) fn try_estimate_total_tokens_typed(messages: &[Message]) -> Option<u64> {
+    messages.iter().try_fold(0u64, |acc, message| {
+        Some(acc.saturating_add(try_estimate_wire_tokens_typed(message)?))
+    })
+}
+
+pub(crate) fn try_estimate_total_tokens_agent_messages(
+    messages: &[maho_ext_api::AgentMessage],
+) -> Option<u64> {
+    messages.iter().try_fold(0u64, |acc, message| {
+        let maho_ext_api::AgentMessage::Llm(llm) = message else {
+            return None;
+        };
+        Some(acc.saturating_add(try_estimate_wire_tokens_typed(llm)?))
+    })
 }
 fn role(message: &Value) -> Option<&str> {
     message.get("role").and_then(Value::as_str)

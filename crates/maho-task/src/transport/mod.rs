@@ -128,6 +128,10 @@ impl SettledBatcher {
             .clone()
     }
 
+    pub(crate) fn clear_outlet(&self) {
+        *self.outlet.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
     fn held(&self) -> bool {
         // A dropped sender (the manager is gone) never releases: treat it as not held.
         self.hold.has_changed().is_ok() && self.hold.borrow().is_some()

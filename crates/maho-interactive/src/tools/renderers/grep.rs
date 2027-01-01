@@ -1,5 +1,6 @@
 //! Port of `core/tools/renderers/grep.ts`.
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use maho_tools::definition::ToolResult;
@@ -129,63 +130,80 @@ fn no_match_text(details: &Value) -> String {
     }
 }
 
-struct Group {
-    path: String,
+struct Group<'a> {
+    path: &'a str,
     count: Option<u64>,
-    rows: Vec<Value>,
+    rows: Vec<&'a Value>,
 }
 
-fn groups_from_details(details: &Value) -> Vec<Group> {
+fn groups_from_details<'a>(
+    details: &'a Value,
+    max_groups: Option<usize>,
+) -> (Vec<Group<'a>>, usize) {
     let file_matches = details
         .get("fileMatches")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let matches = details
         .get("matches")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     if !file_matches.is_empty() {
-        return file_matches
-            .iter()
-            .map(|file| {
-                let path = file
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                Group {
-                    count: file.get("count").and_then(Value::as_u64),
-                    rows: matches
-                        .iter()
-                        .filter(|row| {
-                            row.get("path").and_then(Value::as_str) == Some(path.as_str())
-                        })
-                        .cloned()
-                        .collect(),
-                    path,
-                }
-            })
-            .collect();
-    }
-    let mut groups: Vec<Group> = Vec::new();
-    for row in &matches {
-        let path = row
-            .get("path")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        match groups.last_mut() {
-            Some(last) if last.path == path => last.rows.push(row.clone()),
-            _ => groups.push(Group {
+        let total_groups = file_matches.len();
+        let cap = max_groups.map_or(total_groups, |limit| total_groups.min(limit));
+        let mut groups: Vec<Group<'a>> = Vec::with_capacity(cap);
+        let mut by_path: HashMap<&'a str, usize> = HashMap::with_capacity(cap);
+        let mut duplicate_groups: Vec<(usize, usize)> = Vec::new();
+        for (idx, file) in file_matches.iter().take(cap).enumerate() {
+            let path = file.get("path").and_then(Value::as_str).unwrap_or_default();
+            groups.push(Group {
                 path,
-                count: None,
-                rows: vec![row.clone()],
-            }),
+                count: file.get("count").and_then(Value::as_u64),
+                rows: Vec::new(),
+            });
+            by_path
+                .entry(path)
+                .and_modify(|&mut first_idx| duplicate_groups.push((first_idx, idx)))
+                .or_insert(idx);
+        }
+        for row in matches {
+            if let Some(row_path) = row.get("path").and_then(Value::as_str)
+                && let Some(&idx) = by_path.get(row_path)
+            {
+                groups[idx].rows.push(row);
+            }
+        }
+        for (first_idx, dup_idx) in duplicate_groups {
+            groups[dup_idx].rows = groups[first_idx].rows.clone();
+        }
+        return (groups, total_groups);
+    }
+    let mut groups: Vec<Group<'a>> = Vec::new();
+    let mut total_groups = 0usize;
+    let mut last_path: Option<&'a str> = None;
+    for row in matches {
+        let path = row.get("path").and_then(Value::as_str).unwrap_or_default();
+        if last_path == Some(path) {
+            if total_groups == groups.len()
+                && let Some(last) = groups.last_mut()
+            {
+                last.rows.push(row);
+            }
+        } else {
+            last_path = Some(path);
+            total_groups += 1;
+            if max_groups.is_none_or(|limit| groups.len() < limit) {
+                groups.push(Group {
+                    path,
+                    count: None,
+                    rows: vec![row],
+                });
+            }
         }
     }
-    groups
+    (groups, total_groups)
 }
 
 fn overflow_hint(remaining: usize, unit: &str, theme: &Theme) -> String {
@@ -207,49 +225,53 @@ fn format_grouped_result(
         .map(|headline| theme.fg(ThemeColor::Warning, &headline))
         .into_iter()
         .collect();
-    let groups = groups_from_details(details);
+    let max_groups = (!options.expanded).then_some(COLLAPSED_LINE_BUDGET + 1);
+    let (groups, total_groups) = groups_from_details(details, max_groups);
     if groups.is_empty() {
         lines.push(theme.fg(ThemeColor::ToolOutput, &no_match_text(details)));
     } else {
         let mut hidden_groups = 0;
         for (index, group) in groups.iter().enumerate() {
-            let rows: Vec<&Value> = if options.expanded {
-                group.rows.iter().collect()
-            } else {
-                group
-                    .rows
-                    .iter()
-                    .filter(|row| {
-                        !row.get("isContext")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false)
-                    })
-                    .collect()
-            };
             let mut block: Vec<String> = Vec::new();
             if !lines.is_empty() {
                 block.push(String::new());
             }
-            if rows.is_empty() && group.count.is_some() {
+            let has_visible_rows = if options.expanded {
+                !group.rows.is_empty()
+            } else {
+                group.rows.iter().any(|row| {
+                    !row.get("isContext")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
+            };
+            if !has_visible_rows && group.count.is_some() {
                 block.push(format!(
                     "{}{}",
-                    format_file_header(&group.path, theme, cwd),
+                    format_file_header(group.path, theme, cwd),
                     theme.fg(
                         ThemeColor::ToolOutput,
                         &format!(": {}", group.count.unwrap_or(0))
                     )
                 ));
             } else {
-                block.push(format_file_header(&group.path, theme, cwd));
-                for row in rows {
-                    block.push(format_match_row(row, theme));
+                block.push(format_file_header(group.path, theme, cwd));
+                for &row in &group.rows {
+                    if options.expanded
+                        || !row
+                            .get("isContext")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                    {
+                        block.push(format_match_row(row, theme));
+                    }
                 }
             }
             if !options.expanded
                 && !lines.is_empty()
                 && lines.len() + block.len() > COLLAPSED_LINE_BUDGET
             {
-                hidden_groups = groups.len() - index;
+                hidden_groups = total_groups - index;
                 break;
             }
             lines.extend(block);
@@ -312,9 +334,12 @@ fn format_grep_result(
     show_images: bool,
     cwd: &str,
 ) -> String {
-    let details = result.details.clone().unwrap_or(Value::Null);
-    if is_v1_details(&details) {
-        return format_grouped_result(&details, options, theme, cwd);
+    if let Some(details) = result
+        .details
+        .as_ref()
+        .filter(|details| is_v1_details(details))
+    {
+        return format_grouped_result(details, options, theme, cwd);
     }
     format_text_fallback(result, options, theme, show_images)
 }
@@ -400,5 +425,371 @@ mod tests {
             "No matches found"
         );
         assert_eq!(incomplete_headline(&resumed), None);
+    }
+
+    fn synthetic_grep_result(num_files: usize, matches_per_file: usize) -> ToolResult {
+        let mut file_matches = Vec::with_capacity(num_files);
+        let mut matches = Vec::with_capacity(num_files * matches_per_file);
+        for file_idx in 0..num_files {
+            let path = format!("crates/pkg_{:02}/src/mod_{:04}.rs", file_idx % 20, file_idx);
+            file_matches.push(json!({
+                "path": path,
+                "count": matches_per_file,
+            }));
+            for match_idx in 0..matches_per_file {
+                matches.push(json!({
+                    "path": path,
+                    "line": (match_idx + 1) * 10,
+                    "text": format!("let value_{match_idx} = compute_target_symbol({file_idx});"),
+                    "isContext": match_idx == 2,
+                }));
+            }
+        }
+        ToolResult {
+            details: Some(json!({
+                "version": 1,
+                "engine": "native",
+                "status": "complete",
+                "complete": true,
+                "resume": null,
+                "resumedAfter": null,
+                "timeoutMs": 30000,
+                "cwd": "/tmp/project",
+                "paths": ["/tmp/project"],
+                "matches": matches,
+                "fileMatches": file_matches,
+                "matchCount": num_files * matches_per_file,
+                "fileCount": num_files,
+                "skip": 0,
+                "nextSkip": null,
+            })),
+            ..ToolResult::default()
+        }
+    }
+
+    /// Exact pre-optimization baseline kept in tests for byte-for-byte parity assertions.
+    fn format_grep_result_baseline(
+        result: &ToolResult,
+        options: ToolRenderResultOptions,
+        theme: &Theme,
+        show_images: bool,
+        cwd: &str,
+    ) -> String {
+        let details = result.details.clone().unwrap_or(Value::Null);
+        if !is_v1_details(&details) {
+            return format_text_fallback(result, options, theme, show_images);
+        }
+        struct BaselineGroup {
+            path: String,
+            count: Option<u64>,
+            rows: Vec<Value>,
+        }
+        let file_matches = details
+            .get("fileMatches")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let matches = details
+            .get("matches")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let groups: Vec<BaselineGroup> = if !file_matches.is_empty() {
+            file_matches
+                .iter()
+                .map(|file| {
+                    let path = file
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    BaselineGroup {
+                        count: file.get("count").and_then(Value::as_u64),
+                        rows: matches
+                            .iter()
+                            .filter(|row| {
+                                row.get("path").and_then(Value::as_str) == Some(path.as_str())
+                            })
+                            .cloned()
+                            .collect(),
+                        path,
+                    }
+                })
+                .collect()
+        } else {
+            let mut groups: Vec<BaselineGroup> = Vec::new();
+            for row in &matches {
+                let path = row
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                match groups.last_mut() {
+                    Some(last) if last.path == path => last.rows.push(row.clone()),
+                    _ => groups.push(BaselineGroup {
+                        path,
+                        count: None,
+                        rows: vec![row.clone()],
+                    }),
+                }
+            }
+            groups
+        };
+
+        let mut lines: Vec<String> = incomplete_headline(&details)
+            .map(|headline| theme.fg(ThemeColor::Warning, &headline))
+            .into_iter()
+            .collect();
+        if groups.is_empty() {
+            lines.push(theme.fg(ThemeColor::ToolOutput, &no_match_text(&details)));
+        } else {
+            let mut hidden_groups = 0;
+            for (index, group) in groups.iter().enumerate() {
+                let rows: Vec<&Value> = if options.expanded {
+                    group.rows.iter().collect()
+                } else {
+                    group
+                        .rows
+                        .iter()
+                        .filter(|row| {
+                            !row.get("isContext")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                        })
+                        .collect()
+                };
+                let mut block: Vec<String> = Vec::new();
+                if !lines.is_empty() {
+                    block.push(String::new());
+                }
+                if rows.is_empty() && group.count.is_some() {
+                    block.push(format!(
+                        "{}{}",
+                        format_file_header(&group.path, theme, cwd),
+                        theme.fg(
+                            ThemeColor::ToolOutput,
+                            &format!(": {}", group.count.unwrap_or(0))
+                        )
+                    ));
+                } else {
+                    block.push(format_file_header(&group.path, theme, cwd));
+                    for row in rows {
+                        block.push(format_match_row(row, theme));
+                    }
+                }
+                if !options.expanded
+                    && !lines.is_empty()
+                    && lines.len() + block.len() > COLLAPSED_LINE_BUDGET
+                {
+                    hidden_groups = groups.len() - index;
+                    break;
+                }
+                lines.extend(block);
+            }
+            if hidden_groups > 0 {
+                lines.push(overflow_hint(
+                    hidden_groups,
+                    if hidden_groups == 1 { "file" } else { "files" },
+                    theme,
+                ));
+            }
+        }
+        format!("\n{}", lines.join("\n"))
+    }
+
+    fn assert_parity(result: &ToolResult, theme: &Theme) {
+        for expanded in [false, true] {
+            let options = ToolRenderResultOptions {
+                expanded,
+                is_partial: false,
+            };
+            let actual = format_grep_result(result, options, theme, false, "/tmp/project");
+            let expected =
+                format_grep_result_baseline(result, options, theme, false, "/tmp/project");
+            assert_eq!(actual, expected, "parity mismatch for expanded={expanded}");
+        }
+    }
+
+    #[test]
+    fn parity_large_1000_files_5000_matches_collapsed_and_expanded() {
+        let theme = theme();
+        let result = synthetic_grep_result(1000, 5);
+        assert_parity(&result, &theme);
+    }
+
+    #[test]
+    fn parity_empty_file_matches_fallback_grouping_and_truncation() {
+        let theme = theme();
+        // Non-consecutive repeated paths plus > COLLAPSED_LINE_BUDGET + 1 groups to exercise
+        // run-length grouping and exact total_groups overflow accounting.
+        let mut matches = Vec::new();
+        for group_idx in 0..30 {
+            let path = if group_idx % 5 == 0 {
+                "src/repeated.rs".to_owned()
+            } else {
+                format!("src/file_{group_idx:02}.rs")
+            };
+            matches.push(json!({
+                "path": path,
+                "line": group_idx * 10 + 1,
+                "text": format!("match in group {group_idx}"),
+                "isContext": false,
+            }));
+            matches.push(json!({
+                "path": path,
+                "line": group_idx * 10 + 2,
+                "text": format!("context in group {group_idx}"),
+                "isContext": true,
+            }));
+        }
+        let result = ToolResult {
+            details: Some(json!({
+                "version": 1,
+                "matches": matches,
+                "fileMatches": [],
+            })),
+            ..ToolResult::default()
+        };
+        assert_parity(&result, &theme);
+    }
+
+    #[test]
+    fn parity_is_context_rows_and_count_only_groups() {
+        let theme = theme();
+        let result = ToolResult {
+            details: Some(json!({
+                "version": 1,
+                "fileMatches": [
+                    {"path": "src/context_only_with_count.rs", "count": 4},
+                    {"path": "src/context_only_no_count.rs"},
+                    {"path": "src/mixed.rs", "count": 2},
+                    {"path": "src/no_rows_with_count.rs", "count": 7},
+                ],
+                "matches": [
+                    {"path": "src/context_only_with_count.rs", "line": 1, "text": "ctx", "isContext": true},
+                    {"path": "src/context_only_no_count.rs", "line": 2, "text": "ctx", "isContext": true},
+                    {"path": "src/mixed.rs", "line": 10, "text": "before", "isContext": true},
+                    {"path": "src/mixed.rs", "line": 11, "text": "hit", "isContext": false},
+                    {"path": "src/mixed.rs", "line": 12, "text": "after", "isContext": true},
+                ],
+            })),
+            ..ToolResult::default()
+        };
+        assert_parity(&result, &theme);
+    }
+
+    #[test]
+    fn parity_duplicate_and_missing_paths() {
+        let theme = theme();
+        let with_file_matches = ToolResult {
+            details: Some(json!({
+                "version": 1,
+                "fileMatches": [
+                    {"path": "src/dup.rs", "count": 2},
+                    {"path": "src/dup.rs", "count": 2},
+                    {"count": 1},
+                    {"path": "", "count": 1},
+                    {"path": "src/missing_in_matches.rs", "count": 3},
+                ],
+                "matches": [
+                    {"path": "src/dup.rs", "line": 1, "text": "first"},
+                    {"path": "src/dup.rs", "line": 2, "text": "second"},
+                    {"line": 3, "text": "no path field at all"},
+                    {"path": "", "line": 4, "text": "explicit empty path"},
+                    {"path": "src/unlisted.rs", "line": 5, "text": "not in fileMatches"},
+                ],
+            })),
+            ..ToolResult::default()
+        };
+        assert_parity(&with_file_matches, &theme);
+
+        // Fallback branch when fileMatches is empty and rows have missing or empty paths.
+        let fallback_missing = ToolResult {
+            details: Some(json!({
+                "version": 1,
+                "fileMatches": [],
+                "matches": [
+                    {"line": 1, "text": "missing path 1"},
+                    {"path": "", "line": 2, "text": "empty path merges with missing"},
+                    {"path": "src/a.rs", "line": 3, "text": "real path"},
+                    {"line": 4, "text": "missing path 2"},
+                ],
+            })),
+            ..ToolResult::default()
+        };
+        assert_parity(&fallback_missing, &theme);
+    }
+
+    #[test]
+    fn parity_unicode_paths_and_partial_headline_truncation() {
+        let theme = theme();
+        let result = ToolResult {
+            details: Some(json!({
+                "version": 1,
+                "status": "partial",
+                "timeoutMs": 30000,
+                "scan": {
+                    "timedOut": true,
+                    "filesSearched": 42,
+                    "filesTotal": 100,
+                    "resumeAfter": "crates/日本語/モジュール.rs",
+                },
+                "fileMatches": [
+                    {"path": "src/한글/파일_🦀.rs", "count": 2},
+                    {"path": "crates/日本語/モジュール.rs", "count": 2},
+                    {"path": "docs/café/naïve_résumé.md", "count": 1},
+                ],
+                "matches": [
+                    {"path": "src/한글/파일_🦀.rs", "line": 7, "text": "let 인사 = \"안녕\";"},
+                    {"path": "src/한글/파일_🦀.rs", "line": 8, "text": "// context", "isContext": true},
+                    {"path": "crates/日本語/モジュール.rs", "line": 12, "text": "fn テスト() {}"},
+                    {"path": "docs/café/naïve_résumé.md", "line": 3, "text": "über"},
+                ],
+            })),
+            ..ToolResult::default()
+        };
+        assert_parity(&result, &theme);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_format_grep_result() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        let theme = theme();
+        let cases = [
+            ("20x5_collapsed", 20usize, 5usize, false),
+            ("20x5_expanded", 20usize, 5usize, true),
+            ("1000x5_collapsed", 1000usize, 5usize, false),
+            ("1000x5_expanded", 1000usize, 5usize, true),
+        ];
+
+        for (label, num_files, matches_per_file, expanded) in cases {
+            let result = synthetic_grep_result(num_files, matches_per_file);
+            let options = ToolRenderResultOptions {
+                expanded,
+                is_partial: false,
+            };
+            // Warmup
+            black_box(format_grep_result(
+                &result,
+                options,
+                &theme,
+                false,
+                "/tmp/project",
+            ));
+
+            let mut iters: u64 = 0;
+            let start = Instant::now();
+            while iters < 5 || start.elapsed() < Duration::from_millis(300) {
+                let out = format_grep_result(&result, options, &theme, false, "/tmp/project");
+                black_box(out.len());
+                iters += 1;
+            }
+            let elapsed = start.elapsed();
+            let us_per_op = elapsed.as_secs_f64() * 1_000_000.0 / (iters as f64);
+            eprintln!("BENCH {label}: {us_per_op:.2} us/op ({iters} iters in {elapsed:?})");
+        }
     }
 }

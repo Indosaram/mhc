@@ -143,7 +143,6 @@ publish = false
 # Imported omo core crates (todo 2); package names are maho-<dir>, lib names unchanged.
 # Third-party deps of the imported crates, pinned to COMP 93b78ac Cargo.lock versions.
 base64 = "=0.22.1"
-chrono = { version = "=0.4.45", default-features = false }
 dirs = "=6.0.0"
 fancy-regex = "=0.16.2"
 filetime = "=0.2.27"
@@ -160,13 +159,13 @@ pretty_assertions = "=1.4.1"
 regex = "=1.12.3"
 reqwest = { version = "=0.12.28", default-features = false }
 serde = "=1.0.228"
-serde_json = "=1.0.149"
+serde_json = "=1.0.157"
 serde_yaml = "=0.9.34"
 sha2 = "=0.10.9"
 sys-locale = "=0.3.2"
 tempfile = "=3.27.0"
 thiserror = "=2.0.20"
-tokio = "=1.52.3"
+tokio = "=1.53.3"
 unicode-general-category = "=1.1.0"
 unicode-normalization = "=0.1.25"
 unicode-width = "=0.2.1"

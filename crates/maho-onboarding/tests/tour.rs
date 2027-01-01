@@ -28,6 +28,10 @@ use tokio::sync::mpsc;
 
 const WAIT: Duration = Duration::from_secs(20);
 const SKILLS: &str = "/opt/mhc/skills";
+#[cfg(windows)]
+const WORK_ALPHA: &str = r"C:\work\alpha";
+#[cfg(not(windows))]
+const WORK_ALPHA: &str = "/work/alpha";
 
 #[derive(Default)]
 struct Pids {
@@ -138,14 +142,14 @@ fn claude_transcript(home: &Path, cwd: &str, id: &str, request: &str, reply: &st
 fn two_sessions(home: &Path) {
     claude_transcript(
         home,
-        "/work/alpha",
+        WORK_ALPHA,
         "s-one",
         "add a retry flag to the fetcher",
         "Added --retry.",
     );
     claude_transcript(
         home,
-        "/work/alpha",
+        WORK_ALPHA,
         "s-two",
         "write tests for the fetcher",
         "Tests pass.",
@@ -605,7 +609,7 @@ async fn history_waits_for_consent_and_then_goes_to_the_next_turn() {
     let line = text_of(&message);
     assert!(line.contains("2 shown"));
     assert!(line.contains("onboarding_session_history"));
-    assert!(line.contains("/work/alpha"));
+    assert!(line.contains(WORK_ALPHA));
     assert!(line.contains("add a retry flag"));
 }
 
@@ -637,7 +641,7 @@ fn a_secret_cut_by_the_clip_is_still_redacted() {
     let home = tempfile::tempdir().expect("tmp");
     let key = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123";
     let request = format!("{} {key} tail", "a".repeat(990));
-    claude_transcript(home.path(), "/work/alpha", "s-key", &request, "Done.");
+    claude_transcript(home.path(), WORK_ALPHA, "s-key", &request, "Done.");
     let mut options = ScanOptions::new(
         vec![(Source::ClaudeAgent, home.path().to_path_buf())],
         Arc::new(redact_keys),
@@ -693,7 +697,10 @@ fn session_history_rejects_bad_parameters_and_lists_a_fixture_scan() {
     // then the digests file holds one line per session and the output names everything
     let file = state
         .path()
-        .join("onboarding/scans/tui-fixture/digests.jsonl");
+        .join("onboarding")
+        .join("scans")
+        .join("tui-fixture")
+        .join("digests.jsonl");
     assert_eq!(
         std::fs::read_to_string(&file)
             .expect("digests")
@@ -708,7 +715,7 @@ fn session_history_rejects_bad_parameters_and_lists_a_fixture_scan() {
     assert!(text.starts_with("scan tui-fixture"));
     assert!(text.contains("projects: found 1, read 1"));
     assert!(text.contains("sessions: found 2, read 2"));
-    assert!(text.contains("- /work/alpha (claudeAgent) 2 thread(s)"));
+    assert!(text.contains(&format!("- {WORK_ALPHA} (claudeAgent) 2 thread(s)")));
     assert!(text.contains(&format!("Digests (2) in {}:", file.display())));
     assert_eq!(result.details["digestCount"], 2);
 }
@@ -909,7 +916,7 @@ fn memory_apply_writes_exactly_the_selection_once() {
     };
     store.insert("u-1", vec![candidate("c1", "one"), candidate("c2", "two")]);
     let applier = RecordingApplier::default();
-    let cwd = Path::new("/work/alpha");
+    let cwd = Path::new(WORK_ALPHA);
     let call = |params: Value, applier: Option<&dyn FactApplier>| {
         tools::memory_apply(&params, &store, applier, "session", cwd)
     };
@@ -1185,7 +1192,7 @@ async fn desktop_sessions_tag_each_transcript() {
     let extension = extension(dir.path(), Vec::new());
     let (emit, mut rx) = emitter();
     let request = json!({
-        "workspaceRoot": "/work/alpha",
+        "workspaceRoot": WORK_ALPHA,
         "homes": [{"source": "claudeAgent", "homePath": home.path()}],
         "completed": [{"source": "claudeAgent", "sessionId": "s-one"}],
         "excludedDirectories": [],
@@ -1225,12 +1232,12 @@ async fn desktop_sessions_tag_each_transcript() {
         Arc::clone(extension.shared()),
         json!({
             "homes": [{"source": "claudeAgent", "homePath": home.path()}],
-            "importedProjects": [{"id": "p1", "workspaceRoot": "/work/alpha"}],
+            "importedProjects": [{"id": "p1", "workspaceRoot": WORK_ALPHA}],
             "excludedDirectories": [],
             "managedWorktreeDirectories": [],
         }),
     )
     .await;
-    assert_eq!(projects["projects"][0]["workspaceRoot"], "/work/alpha");
+    assert_eq!(projects["projects"][0]["workspaceRoot"], WORK_ALPHA);
     assert_eq!(projects["projects"][0]["importedProjectId"], "p1");
 }

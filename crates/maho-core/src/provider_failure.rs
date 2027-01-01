@@ -92,8 +92,8 @@ fn identifier(diagnostic: Option<&ProviderDiagnostic>) -> String {
 
 /// `toISOString()` of an epoch-ms instant; `None` outside the representable range.
 fn iso_string(epoch_ms: i64) -> Option<String> {
-    let instant = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(epoch_ms)?;
-    Some(instant.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+    let instant = jiff::Timestamp::from_millisecond(epoch_ms).ok()?;
+    Some(instant.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
 }
 
 /// An `auth` failure on a credential that served a response moments before: the request was refused, not the key.

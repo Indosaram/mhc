@@ -9,8 +9,8 @@ license = "MIT"
 maho-ext-api = { path = "../../maho-ext-api" }
 maho-comment-checker = { path = "../../maho-comment-checker" }
 futures.workspace = true
-serde_json = "=1.0.149"
-tokio = { version = "=1.52.3", features = ["process", "io-util", "time", "macros", "rt", "sync"] }
+serde_json = "=1.0.157"
+tokio = { version = "=1.53.3", features = ["process", "io-util", "time", "macros", "rt", "sync"] }
 
 [dev-dependencies]
 tempfile = "=3.27.0"

@@ -540,20 +540,6 @@ impl TaskManager {
         }))
     }
 
-    /// Saves `record`, keeping the pending list stored on disk (the pending list is only changed
-    /// through [`TaskManager::update`]).
-    fn persist(&self, record: &TaskRecord) {
-        let mut record = record.clone();
-        {
-            let _io = lock(&self.io);
-            if let Some(stored) = self.options.state.load(&record.id) {
-                record.pending_messages = stored.pending_messages;
-            }
-            let _ = self.options.state.save(&record);
-        }
-        self.changed(&record);
-    }
-
     /// Loads, changes and saves the record of `id` under the record lock.
     ///
     /// # Errors
@@ -687,6 +673,42 @@ impl TaskManager {
             lock(&self.batcher)
                 .get_or_insert_with(|| Arc::new(SettledBatcher::new(self.hold.subscribe()))),
         )
+    }
+
+    /// Detaches a shutting-down session's callbacks, sources, and listeners from this manager.
+    /// Returns `true` when the manager has no live tasks or pending deliveries and can be evicted
+    /// from the global `MANAGERS` table.
+    pub(crate) fn unbind_session(
+        &self,
+        session_id: &str,
+        spend_listener_key: &str,
+        updated_listener_key: &str,
+    ) -> bool {
+        lock(&self.permissions).remove(session_id);
+        lock(&self.allowed_providers).remove(session_id);
+        lock(&self.available_models).remove(session_id);
+        {
+            let mut listeners = lock(&self.listeners);
+            listeners.remove(spend_listener_key);
+            listeners.remove(updated_listener_key);
+        }
+        *lock(&self.on_stalled) = None;
+        *lock(&self.steer) = None;
+        if let Some(batcher) = lock(&self.batcher).as_ref() {
+            batcher.clear_outlet();
+        }
+        let idle = lock(&self.live).is_empty()
+            && lock(&self.held_notices).is_empty()
+            && lock(&self.returning).is_empty()
+            && lock(&self.refused).is_empty()
+            && lock(&self.busy).is_empty();
+        if idle {
+            *lock(&self.on_settled) = None;
+            *lock(&self.on_settled_ack) = None;
+            *lock(&self.batcher) = None;
+            lock(&self.listeners).clear();
+        }
+        idle
     }
 
     /// Holds the owning session at pause `sequence` (task-integration.md §6): queued runs do not
@@ -1043,14 +1065,33 @@ impl TaskManager {
     /// The record of `id`, reconciled against live processes.
     pub fn get(&self, id: &str) -> Option<TaskRecord> {
         // A task saves its final record before leaving `live`: checking before the load keeps a
-        // concurrently finishing task from being overwritten as interrupted, and checking after
-        // keeps the original guard for one that starts in between.
+        // concurrently finishing task from being overwritten as interrupted.
         let live_before = self.is_live(id);
-        let mut record = self.options.state.load(id)?;
-        if reconcile(&mut record, live_before || self.is_live(id)) {
-            self.persist(&record);
+        let record = self.options.state.load(id)?;
+        Some(self.reconciled(record, live_before))
+    }
+
+    /// `record` as loaded, or marked interrupted when nothing runs it. A start saves its record
+    /// before it is in `live`, both under the record lock, so what looks orphaned is judged again
+    /// under that lock.
+    fn reconciled(&self, record: TaskRecord, live_before: bool) -> TaskRecord {
+        let id = record.id.clone();
+        if !reconcile(&mut record.clone(), live_before || self.is_live(&id)) {
+            return record;
         }
-        Some(record)
+        let stored = {
+            let _io = lock(&self.io);
+            let Some(mut stored) = self.options.state.load(&id) else {
+                return record;
+            };
+            if !reconcile(&mut stored, self.is_live(&id)) {
+                return stored;
+            }
+            let _ = self.options.state.save(&stored);
+            stored
+        };
+        self.changed(&stored);
+        stored
     }
 
     /// Every task of this state directory, oldest first.
@@ -1060,12 +1101,9 @@ impl TaskManager {
             .state
             .load_all()
             .into_iter()
-            .map(|mut record| {
-                let owned = live.contains(&record.id) || self.is_live(&record.id);
-                if reconcile(&mut record, owned) {
-                    self.persist(&record);
-                }
-                record
+            .map(|record| {
+                let live_before = live.contains(&record.id);
+                self.reconciled(record, live_before)
             })
             .collect()
     }
@@ -1197,15 +1235,18 @@ impl TaskManager {
             isolation_apply: request.options.isolation.apply,
             isolation_merge: request.options.isolation.merge.clone(),
         };
-        state
-            .save(&record)
-            .map_err(|error| format!("cannot save the task record: {error}"))?;
         let prompt = format!(
             "{}{}",
             request.options.skill_prefix,
             compose_prompt(request.context.as_deref(), &request.task)
         );
-        self.launch(record.clone(), prompt, request.choice.fallback.clone());
+        {
+            let _io = lock(&self.io);
+            state
+                .save(&record)
+                .map_err(|error| format!("cannot save the task record: {error}"))?;
+            self.launch(record.clone(), prompt, request.choice.fallback.clone());
+        }
         self.changed(&record);
         Ok(record)
     }
@@ -2916,6 +2957,36 @@ mod tests {
         assert!(text.contains("status=\"interrupted\""));
     }
 
+    /// A reader between the save of a starting run and its entry in `live` used to mark the run
+    /// interrupted, and whoever was told so never heard of its real end.
+    #[tokio::test]
+    async fn a_run_that_starts_is_never_read_as_interrupted() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (manager, _runner) = manager(dir.path(), 1);
+        let mut record = crate::record::sample("Job");
+        record.pid = None;
+        record.status = TaskStatus::Queued;
+        let read = {
+            // What `start` and `resume` do, stopped between their two steps.
+            let _io = lock(&manager.io);
+            manager.state().save(&record).expect("save");
+            let (answer, read) = std::sync::mpsc::channel();
+            let reader = Arc::clone(&manager);
+            std::thread::spawn(move || {
+                answer.send(reader.get("Job")).expect("answer");
+                answer.send(reader.list().pop()).expect("answer");
+            });
+            read.recv_timeout(Duration::from_millis(200))
+                .expect_err("a start under way was judged");
+            manager.launch(record, "x".to_owned(), None);
+            read
+        };
+        for _ in 0..2 {
+            let seen = read.recv_timeout(Duration::from_secs(10)).expect("answer");
+            assert_ne!(seen.expect("record").status, TaskStatus::Interrupted);
+        }
+    }
+
     #[derive(Default)]
     struct Seen(Mutex<Vec<String>>);
 
@@ -3298,5 +3369,114 @@ mod tests {
             Some(&(TaskStatus::Interrupted, true, false)),
             "{seen:?}"
         );
+    }
+
+    #[test]
+    fn unbind_session_evicts_when_idle_and_drops_callbacks() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let manager = TaskManager::new(TaskManagerOptions {
+            state: StateDir::new(dir.path().join("state")),
+            settings: TaskSettings::default(),
+            runner: Arc::new(FakeRunner::default()),
+            isolation: None,
+            observers: Vec::new(),
+            hooks: HookChain::default(),
+            depth: 0,
+        });
+        let marker = Arc::new(1u8);
+        let weak = Arc::downgrade(&marker);
+        let m1 = Arc::clone(&marker);
+        manager.set_change_listener(
+            "updated:sess-1",
+            Some(Arc::new(move |_| {
+                let _keep = &m1;
+            })),
+        );
+        let m2 = Arc::clone(&marker);
+        manager.set_on_stalled(Arc::new(move |_, _| {
+            let _keep = &m2;
+            MessageDeliveryReceipt::delivered()
+        }));
+        drop(marker);
+        assert_eq!(weak.strong_count(), 2);
+        assert!(manager.unbind_session("sess-1", "spend", "updated:sess-1"));
+        assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn unbind_session_preserves_running_task_and_delivers_on_reopen() {
+        const LIMIT: Duration = Duration::from_secs(10);
+        struct GatedRunner {
+            started: tokio::sync::Semaphore,
+            release: tokio::sync::Semaphore,
+        }
+        impl TaskRunner for GatedRunner {
+            fn run<'a>(
+                &'a self,
+                _spec: &'a RunSpec,
+                _cancel: CancelToken,
+                on_start: Box<dyn FnOnce(Option<u32>) + Send + 'a>,
+            ) -> BoxFuture<'a, RunOutcome> {
+                Box::pin(async move {
+                    on_start(None);
+                    self.started.add_permits(1);
+                    let _ = self.release.acquire().await;
+                    RunOutcome {
+                        exit_code: Some(0),
+                        ..RunOutcome::default()
+                    }
+                })
+            }
+        }
+        let dir = tempfile::tempdir().expect("tmp");
+        let runner = Arc::new(GatedRunner {
+            started: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let manager = TaskManager::new(TaskManagerOptions {
+            state: StateDir::new(dir.path().join("state")),
+            settings: TaskSettings::default(),
+            runner: Arc::clone(&runner) as Arc<dyn TaskRunner>,
+            isolation: None,
+            observers: Vec::new(),
+            hooks: HookChain::default(),
+            depth: 0,
+        });
+        let old_marker = Arc::new(1u8);
+        let old_weak = Arc::downgrade(&old_marker);
+        let keep = Arc::clone(&old_marker);
+        manager.set_on_stalled(Arc::new(move |_, _| {
+            let _keep = &keep;
+            MessageDeliveryReceipt::delivered()
+        }));
+        drop(old_marker);
+
+        let mut req = request(dir.path(), "outlive", true);
+        req.owner_session = Some("sess-1".to_owned());
+        let id = manager.start(req).expect("start").id;
+        let _ = tokio::time::timeout(LIMIT, runner.started.acquire())
+            .await
+            .expect("started")
+            .expect("permit");
+
+        // Closing the session detaches old callbacks but keeps the manager alive while the task runs.
+        assert!(!manager.unbind_session("sess-1", "spend", "updated:sess-1"));
+        assert_eq!(old_weak.strong_count(), 0);
+
+        // Task finishes while session is closed; record persists undelivered.
+        runner.release.add_permits(1);
+        let finished = manager.wait(&id, Some(LIMIT)).await.expect("finished");
+        assert_eq!(finished.status, TaskStatus::Completed);
+        assert!(finished.delivered_at_ms.is_none());
+
+        // Reopen / resume recovers and delivers the undelivered result on the new callback.
+        let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&delivered);
+        manager.set_on_settled(Some(Arc::new(move |record, _| {
+            lock(&sink).push(record.id.clone());
+        })));
+        let recovered = manager.recover("sess-1");
+        assert_eq!(recovered, vec![id.clone()]);
+        assert_eq!(*lock(&delivered), vec![id]);
     }
 }

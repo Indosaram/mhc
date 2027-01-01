@@ -52,7 +52,7 @@ impl LifecycleLedger {
                     .partial_cmp(&b["seq"].as_f64())
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
-        let mut current=restored.clone().unwrap_or_else(||json!({"state":"done","seq":0,"epoch":0,"epochOrigin":"automatic","humanInputRevision":0,"selfSettleEligible":true,"restoring":true,"persisted":false,"runPaused":false,"since":chrono::Utc::now().to_rfc3339(),"role":if spawned_by.is_some(){"child"}else{"root"},"rootSessionId":spawned_by.map(|s|s["rootSessionId"].clone()).unwrap_or(json!(session_id))}));
+        let mut current=restored.clone().unwrap_or_else(||json!({"state":"done","seq":0,"epoch":0,"epochOrigin":"automatic","humanInputRevision":0,"selfSettleEligible":true,"restoring":true,"persisted":false,"runPaused":false,"since":maho_support::format_rfc3339_utc(jiff::Timestamp::now()),"role":if spawned_by.is_some(){"child"}else{"root"},"rootSessionId":spawned_by.map(|s|s["rootSessionId"].clone()).unwrap_or(json!(session_id))}));
         if restored.is_none()
             && let Some(s) = spawned_by
         {
@@ -279,7 +279,7 @@ impl LifecycleLedger {
         ] {
             n.as_object_mut().expect("object").remove(k);
         }
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = maho_support::format_rfc3339_utc(jiff::Timestamp::now());
         let standing = self.request.as_ref().is_some_and(|r| {
             r["epoch"] == n["epoch"]
                 && r["revision"] == n["humanInputRevision"]

@@ -15,7 +15,7 @@ fn to_picker_row(info: maho_core::session_discovery::SessionInfo) -> SessionInfo
         cwd: info.cwd,
         name: info.name,
         parent_session_path: info.parent_session_path,
-        modified_ms: info.modified.timestamp_millis(),
+        modified_ms: info.modified.as_millisecond(),
         message_count: info.message_count,
         first_message: info.first_message,
         all_messages_text: info.all_messages_text,

@@ -10,7 +10,7 @@ use crate::file_tool_host::{
     refuse_special_file, run_in_process_file_mutation_queue,
 };
 use crate::filesystem_policy::{
-    FilesystemOperation, FilesystemPolicyChecker, check_filesystem_policy,
+    FilesystemOperation, FilesystemPolicyChecker, check_canonical_filesystem_policy,
 };
 use crate::fs_error_code::{fs_error_code, io_error_fs_code, tool_error_from_machine};
 use crate::tool_machine::ToolMachine;
@@ -270,9 +270,9 @@ pub fn create_core_edit_tool_definition(
                         call.signal.check()?;
                         if let Some(checker) = policy.as_ref() {
                             let canonical = canonicalize_path(fut_path.clone()).await?;
-                            check_filesystem_policy(
+                            check_canonical_filesystem_policy(
                                 Some(checker),
-                                &canonical,
+                                canonical,
                                 FilesystemOperation::Write,
                                 "edit",
                             )

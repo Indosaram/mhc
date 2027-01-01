@@ -41,7 +41,7 @@ fn merge(
     })
 }
 fn flag_file(root: &Path, data: Value) -> std::path::PathBuf {
-    let file = root.join("session/mcp-config.json");
+    let file = root.join("session").join("mcp-config.json");
     write(&file, data);
     file
 }
@@ -146,7 +146,7 @@ fn flag_server_overrides_a_same_named_global_server() {
     let expected = format!(
         "MCP server 'x' from --mcp-config {} overrides global config at {}.",
         file.display(),
-        root.path().join("agent/mcp.json").display()
+        root.path().join("agent").join("mcp.json").display()
     );
     assert!(
         result.diagnostics.contains(&expected),

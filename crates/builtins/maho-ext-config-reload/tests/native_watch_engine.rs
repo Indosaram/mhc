@@ -267,3 +267,256 @@ async fn file_written_before_a_new_directory_watch_is_still_reported() {
     assert!(file.directories.is_empty());
     engine.close_async().await.unwrap();
 }
+
+#[tokio::test]
+async fn native_watch_catches_in_place_write_atomic_rename_delete_recreate_and_late_parent() {
+    let root = tempfile::tempdir().unwrap();
+    let user_dir = root.path().join("home").join(".omo");
+    let project_dir = root.path().join("project");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let user_cfg = user_dir.join("omo.jsonc");
+    std::fs::write(&user_cfg, "{\"v\":1}").unwrap();
+
+    let mut engine = NativeWatchEngine::with_source(
+        vec![
+            WatchTarget {
+                id: "user".into(),
+                kind: WatchKind::Dir,
+                path: user_dir.clone(),
+                allow_list: Some(vec!["omo.jsonc".into()]),
+                filter: None,
+            },
+            WatchTarget {
+                id: "project".into(),
+                kind: WatchKind::DirRecursive,
+                path: project_dir.clone(),
+                allow_list: Some(vec![".omo".into()]),
+                filter: None,
+            },
+        ],
+        Arc::new(|error, _| panic!("{error}")),
+        Duration::ZERO,
+        maho_ext_config_reload::watch_event_source::FsWatchEventSource::default(),
+    )
+    .unwrap();
+
+    // 1. In-place write on user config
+    std::fs::write(&user_cfg, "{\"v\":2}").unwrap();
+    let change = tokio::time::timeout(Duration::from_secs(5), engine.next_change_async())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(change.changed_paths, std::slice::from_ref(&user_cfg));
+
+    // 2. Atomic rename on user config
+    let tmp = user_dir.join(".omo.jsonc.tmp");
+    std::fs::write(&tmp, "{\"v\":3}").unwrap();
+    std::fs::rename(&tmp, &user_cfg).unwrap();
+    let change = tokio::time::timeout(Duration::from_secs(5), engine.next_change_async())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(change.changed_paths, std::slice::from_ref(&user_cfg));
+
+    // 3. Delete and recreate on user config
+    std::fs::remove_file(&user_cfg).unwrap();
+    let deleted = tokio::time::timeout(Duration::from_secs(5), engine.next_change_async())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(deleted.deleted, std::slice::from_ref(&user_cfg));
+
+    std::fs::write(&user_cfg, "{\"v\":4}").unwrap();
+    let recreated = tokio::time::timeout(Duration::from_secs(5), engine.next_change_async())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recreated.created, std::slice::from_ref(&user_cfg));
+
+    // 4. Parent directory that does not exist yet and appears later (project/.omo/omo.jsonc)
+    let project_omo = project_dir.join(".omo");
+    let project_cfg = project_omo.join("omo.jsonc");
+    std::fs::create_dir(&project_omo).unwrap();
+    let mut saw_project_cfg = false;
+    let first = tokio::time::timeout(Duration::from_secs(5), engine.next_change_async())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.changed_paths.contains(&project_omo));
+    std::fs::write(&project_cfg, "{\"project\":true}").unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(5), engine.next_change_async())
+        .await
+        .unwrap()
+        .unwrap();
+    if second.created.contains(&project_cfg) {
+        saw_project_cfg = true;
+    }
+    assert!(
+        saw_project_cfg,
+        "project config inside late parent must be detected"
+    );
+
+    engine.close_async().await.unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn native_watch_delivers_permission_change_and_symlinked_config_events() {
+    use maho_ext_config_reload::watch_event_source::FsWatchEventSource;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::mpsc;
+
+    let root = tempfile::tempdir().unwrap();
+    let real_dir = root.path().join("real");
+    let linked_dir = root.path().join("linked");
+    std::fs::create_dir(&real_dir).unwrap();
+    symlink(&real_dir, &linked_dir).unwrap();
+
+    let cfg = real_dir.join("omo.jsonc");
+    std::fs::write(&cfg, "{\"ok\":true}").unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let source = FsWatchEventSource::default();
+    let mut sub = source
+        .subscribe(
+            linked_dir.clone(),
+            false,
+            Arc::new(move |kind, name| {
+                let _ = tx.send((kind.to_owned(), name));
+            }),
+            Arc::new(|error, _| panic!("{error}")),
+        )
+        .unwrap();
+    sub.ready().unwrap();
+
+    // Permission change (chmod) must trigger an event via IN_ATTRIB.
+    std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut saw_attrib = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Ok((_, Some(name))) = rx.recv_timeout(Duration::from_millis(200))
+            && name == std::path::Path::new("omo.jsonc")
+        {
+            saw_attrib = true;
+            break;
+        }
+    }
+    assert!(saw_attrib, "permission change must trigger watch callback");
+
+    // Replacing a symlinked config file in the watched directory must trigger an event.
+    let target_a = root.path().join("target_a.jsonc");
+    let target_b = root.path().join("target_b.jsonc");
+    std::fs::write(&target_a, "{\"a\":1}").unwrap();
+    std::fs::write(&target_b, "{\"b\":2}").unwrap();
+    let link_cfg = real_dir.join("linked.jsonc");
+    symlink(&target_a, &link_cfg).unwrap();
+    let tmp_link = real_dir.join(".linked.tmp");
+    symlink(&target_b, &tmp_link).unwrap();
+    std::fs::rename(&tmp_link, &link_cfg).unwrap();
+
+    let mut saw_symlink_swap = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Ok((_, Some(name))) = rx.recv_timeout(Duration::from_millis(200))
+            && name == std::path::Path::new("linked.jsonc")
+        {
+            saw_symlink_swap = true;
+            break;
+        }
+    }
+    assert!(
+        saw_symlink_swap,
+        "atomic symlink replacement must trigger watch callback"
+    );
+
+    sub.close().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn opens_alone_cause_no_callback_and_subsequent_config_creation_is_noticed() {
+    use maho_ext_config_reload::watch_event_source::FsWatchEventSource;
+    use std::sync::mpsc;
+
+    let root = tempfile::tempdir().unwrap();
+    let probe = root.path().join("probe.txt");
+    std::fs::write(&probe, "hello").unwrap();
+
+    // Part 1: Verify raw FsWatchEventSource callbacks receive zero events for thousands of opens
+    // before a sentinel file creation arrives in FIFO order on the same inotify watch.
+    let (tx, rx) = mpsc::channel();
+    let source = FsWatchEventSource::default();
+    let mut sub = source
+        .subscribe(
+            root.path().to_path_buf(),
+            false,
+            Arc::new(move |kind, name| {
+                let _ = tx.send((kind.to_owned(), name));
+            }),
+            Arc::new(|error, _| panic!("{error}")),
+        )
+        .unwrap();
+    sub.ready().unwrap();
+
+    for _ in 0..3_000 {
+        let _file = std::fs::File::open(&probe).unwrap();
+    }
+
+    let sentinel = root.path().join("sentinel.json");
+    std::fs::write(&sentinel, "{}").unwrap();
+
+    let mut saw_sentinel = false;
+    let mut probe_callbacks = 0usize;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok((_, Some(name))) if name == std::path::Path::new("sentinel.json") => {
+                saw_sentinel = true;
+                break;
+            }
+            Ok((_, Some(name))) if name == std::path::Path::new("probe.txt") => {
+                probe_callbacks += 1;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(saw_sentinel, "sentinel creation must be delivered");
+    assert_eq!(
+        probe_callbacks, 0,
+        "read-only opens alone must not trigger watch callbacks"
+    );
+    sub.close().unwrap();
+
+    // Part 2: Verify NativeWatchEngine still detects a newly created config after thousands of opens.
+    let mut engine = NativeWatchEngine::with_source(
+        vec![WatchTarget {
+            id: "fixture".into(),
+            kind: WatchKind::Dir,
+            path: root.path().into(),
+            allow_list: Some(vec!["settings.json".into()]),
+            filter: None,
+        }],
+        Arc::new(|error, _| panic!("{error}")),
+        Duration::ZERO,
+        FsWatchEventSource::default(),
+    )
+    .unwrap();
+
+    for _ in 0..3_000 {
+        let _file = std::fs::File::open(&probe).unwrap();
+    }
+
+    let config = root.path().join("settings.json");
+    std::fs::write(&config, "{\"ok\":true}").unwrap();
+
+    let change = tokio::time::timeout(Duration::from_secs(5), engine.next_change_async())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(change.created, [config]);
+    engine.close_async().await.unwrap();
+}

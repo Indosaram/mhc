@@ -32,9 +32,11 @@ async fn status_spawn_pins_dir_and_drops_inherited_host_secrets() {
         })
     );
     let dir = run.config_dir.to_str().unwrap();
+    let cwd = fs::canonicalize(&run.config_dir).unwrap();
+    let cwd = cwd.to_str().unwrap();
     assert_eq!(
         fixture.record().lines().skip(1).collect::<Vec<_>>(),
-        ["auth", "status", "--json", dir, dir]
+        ["auth", "status", "--json", dir, cwd]
     );
 }
 
@@ -56,6 +58,9 @@ async fn signs_out_exact_dir_even_when_missing_and_preserves_shared_files() {
             account.starts_with(fixture.root.path()),
             "override must not write outside fixture"
         );
+        let canonical_account = fs::canonicalize(fixture.root.path())
+            .unwrap()
+            .join(account.strip_prefix(fixture.root.path()).unwrap());
         let shared = fixture.root.path().join("shared");
         if existing {
             ensure_account_dir(fixture.root.path(), &id, &shared).unwrap();
@@ -76,9 +81,10 @@ async fn signs_out_exact_dir_even_when_missing_and_preserves_shared_files() {
         assert!(!account.exists());
         if executable {
             let dir = account.to_str().unwrap();
+            let cwd = canonical_account.to_str().unwrap();
             assert_eq!(
                 fixture.record().lines().skip(1).collect::<Vec<_>>(),
-                ["auth", "logout", dir, dir]
+                ["auth", "logout", dir, cwd]
             );
         } else {
             assert!(!fixture.root.path().join("record").exists());

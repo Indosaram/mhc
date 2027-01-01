@@ -372,7 +372,7 @@ mod tests {
 
     #[test]
     fn maps_unconfined_eacces_to_os_permission_denied() {
-        let io_err = std::io::Error::from_raw_os_error(libc::EACCES);
+        let io_err = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         let mop_err =
             MachineOpError::from_io(&io_err, Some("open"), Some(Path::new("/locked/x.txt")));
         let outcome = failure(&mop_err, false);

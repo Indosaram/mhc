@@ -1,5 +1,6 @@
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 pub fn fold_tool_name(name: &str) -> String {
     name.to_lowercase().replace(['-', '_'], "")
@@ -44,14 +45,14 @@ pub fn tool_name_forms(name: &str) -> Vec<&str> {
     forms
 }
 
-fn unique_match(names: &BTreeSet<String>, matches: impl Fn(&str) -> bool) -> Option<&str> {
-    let mut found = names.iter().filter(|name| matches(name));
-    let first = found.next()?;
-    if found.next().is_some() {
-        None
-    } else {
-        Some(first)
-    }
+fn insert_unique<'a>(map: &mut HashMap<String, Option<&'a str>>, key: String, name: &'a str) {
+    map.entry(key)
+        .and_modify(|slot| {
+            if *slot != Some(name) {
+                *slot = None;
+            }
+        })
+        .or_insert(Some(name));
 }
 
 /// Some OpenAI-compatible gateways rewrite a tool name to `<prefix>_<sha256(name)[..12]>` on the
@@ -68,39 +69,91 @@ fn digest_prefix(name: &str) -> String {
     hex::encode(Sha256::digest(name.as_bytes()))[..12].to_owned()
 }
 
-fn resolve_digest_alias(requested: &str, names: &BTreeSet<String>) -> Option<String> {
-    let suffix = digest_suffix(requested)?;
-    unique_match(names, |name| digest_prefix(name) == suffix).map(str::to_owned)
+/// Pre-indexed borrowed tool name matcher preserving exact `resolve_tool_name_match` specificity
+/// and ambiguity semantics: O(1) exact-match fast path (`HashSet<&'a str>`) with lazy `OnceLock`
+/// folded, subform, and 12-hex SHA-256 digest maps (`None` = ambiguous collision tombstone).
+pub struct ToolNameMatcher<'a> {
+    exact: HashSet<&'a str>,
+    folded: OnceLock<HashMap<String, Option<&'a str>>>,
+    subforms: OnceLock<HashMap<String, Option<&'a str>>>,
+    digests: OnceLock<HashMap<String, Option<&'a str>>>,
+}
+
+impl<'a> ToolNameMatcher<'a> {
+    pub fn new(available: impl IntoIterator<Item = &'a str>) -> Self {
+        Self {
+            exact: available.into_iter().collect(),
+            folded: OnceLock::new(),
+            subforms: OnceLock::new(),
+            digests: OnceLock::new(),
+        }
+    }
+
+    fn folded(&self) -> &HashMap<String, Option<&'a str>> {
+        self.folded.get_or_init(|| {
+            let mut map = HashMap::with_capacity(self.exact.len());
+            for &name in &self.exact {
+                insert_unique(&mut map, fold_tool_name(name), name);
+            }
+            map
+        })
+    }
+
+    fn subforms(&self) -> &HashMap<String, Option<&'a str>> {
+        self.subforms.get_or_init(|| {
+            let mut map = HashMap::new();
+            for &name in &self.exact {
+                for form in tool_name_forms(name).into_iter().skip(1) {
+                    insert_unique(&mut map, fold_tool_name(form), name);
+                }
+            }
+            map
+        })
+    }
+
+    fn digests(&self) -> &HashMap<String, Option<&'a str>> {
+        self.digests.get_or_init(|| {
+            let mut map = HashMap::with_capacity(self.exact.len());
+            for &name in &self.exact {
+                insert_unique(&mut map, digest_prefix(name), name);
+            }
+            map
+        })
+    }
+
+    pub fn resolve(&self, requested: &str) -> Option<&'a str> {
+        if let Some(&exact) = self.exact.get(requested) {
+            return Some(exact);
+        }
+        for form in tool_name_forms(requested) {
+            if let Some(&exact) = self.exact.get(form) {
+                return Some(exact);
+            }
+            let key = fold_tool_name(form);
+            if let Some(Some(name)) = self.folded().get(&key) {
+                return Some(name);
+            }
+            if let Some(Some(name)) = self.subforms().get(&key) {
+                return Some(name);
+            }
+        }
+        let suffix = digest_suffix(requested)?;
+        self.digests().get(&suffix).copied().flatten()
+    }
 }
 
 pub fn resolve_tool_name_match(
     requested: &str,
     available: impl IntoIterator<Item = String>,
 ) -> Option<String> {
-    let names: BTreeSet<String> = available.into_iter().collect();
-    for form in tool_name_forms(requested) {
-        if names.contains(form) {
-            return Some(form.to_owned());
-        }
-        let key = fold_tool_name(form);
-        if let Some(name) = unique_match(&names, |name| fold_tool_name(name) == key) {
-            return Some(name.to_owned());
-        }
-        if let Some(name) = unique_match(&names, |name| {
-            tool_name_forms(name)
-                .into_iter()
-                .skip(1)
-                .any(|form| fold_tool_name(form) == key)
-        }) {
-            return Some(name.to_owned());
-        }
-    }
-    resolve_digest_alias(requested, &names)
+    let owned: Vec<String> = available.into_iter().collect();
+    let matcher = ToolNameMatcher::new(owned.iter().map(String::as_str));
+    matcher.resolve(requested).map(str::to_owned)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_tool_name_match;
+    use super::{ToolNameMatcher, resolve_tool_name_match};
 
     #[test]
     fn resolves_gateway_suffixes_and_registered_server_forms() {
@@ -138,11 +191,38 @@ mod tests {
             ("clnt_1bbd174404e", vec!["eval"], None),
         ] {
             // Given: registered tools and a provider-emitted name.
-            let available = available.into_iter().map(str::to_owned);
-            // When: resolving the name through the shared matching algorithm.
-            let resolved = resolve_tool_name_match(requested, available);
-            // Then: use the most specific unique match, never a guessed suffix.
-            assert_eq!(resolved.as_deref(), expected, "{requested}");
+            let matcher = ToolNameMatcher::new(available.iter().copied());
+            let available_owned = available.into_iter().map(str::to_owned);
+            // When: resolving the name through both the pre-indexed matcher and thin wrapper.
+            let resolved_matcher = matcher.resolve(requested);
+            let resolved_wrapper = resolve_tool_name_match(requested, available_owned);
+            // Then: both agree and use the most specific unique match, never a guessed suffix.
+            assert_eq!(resolved_matcher, expected, "{requested}");
+            assert_eq!(resolved_wrapper.as_deref(), expected, "{requested}");
         }
+    }
+
+    #[test]
+    fn matcher_handles_single_tool_duplicate_subform_and_collisions() {
+        // A single tool whose multiple subforms fold to the same key ("b") is NOT ambiguous.
+        let matcher = ToolNameMatcher::new(["mcp__a__-__b"]);
+        assert_eq!(matcher.resolve("b"), Some("mcp__a__-__b"));
+        assert_eq!(
+            resolve_tool_name_match("b", vec!["mcp__a__-__b".to_owned()]).as_deref(),
+            Some("mcp__a__-__b")
+        );
+
+        // Two distinct tools folding to the same key collide to a tombstone (`None`) unless
+        // matched exactly.
+        let matcher = ToolNameMatcher::new(["my_tool", "my-tool", "MYTOOL"]);
+        assert_eq!(matcher.resolve("my_tool"), Some("my_tool"));
+        assert_eq!(matcher.resolve("my-tool"), Some("my-tool"));
+        assert_eq!(matcher.resolve("myTool"), None);
+
+        // Ambiguous subform collision yields None while exact match still succeeds.
+        let matcher = ToolNameMatcher::new(["mcp_a_search", "mcp_b_search", "mcp_c_other"]);
+        assert_eq!(matcher.resolve("search"), None);
+        assert_eq!(matcher.resolve("other"), Some("mcp_c_other"));
+        assert_eq!(matcher.resolve("mcp_a_search"), Some("mcp_a_search"));
     }
 }

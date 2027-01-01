@@ -114,6 +114,7 @@ impl Receiver {
 // this port also wakes on a file-system event in the inbox, running the same pass sooner.
 pub struct InboxWake {
     events: mpsc::Receiver<()>,
+    waker: mpsc::Sender<()>,
     watcher: Option<notify::RecommendedWatcher>,
 }
 
@@ -127,10 +128,11 @@ impl std::fmt::Debug for InboxWake {
 
 impl InboxWake {
     /// Watches `dir` (an existing inbox). Events after this returns wake [`InboxWake::wait`];
-    /// without a watcher every wait lasts the full fallback interval.
+    /// without a watcher every wait lasts the full fallback interval unless woken explicitly.
     pub fn watch(dir: &Path) -> Self {
         use notify::Watcher;
-        let (wake, events) = mpsc::channel();
+        let (waker, events) = mpsc::channel();
+        let wake = waker.clone();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             // The pass's own reads and removals are not new deliveries.
             if matches!(&event, Ok(event) if event.kind.is_access() || event.kind.is_remove()) {
@@ -143,15 +145,21 @@ impl InboxWake {
             Ok(watcher)
         })
         .ok();
-        Self { events, watcher }
+        Self {
+            events,
+            waker,
+            watcher,
+        }
     }
 
-    /// Blocks until the inbox changes or `fallback` elapses; wakes queued meanwhile are coalesced.
+    /// Returns a handle that wakes [`InboxWake::wait`] immediately without blocking.
+    pub fn waker(&self) -> mpsc::Sender<()> {
+        self.waker.clone()
+    }
+
+    /// Blocks until the inbox changes, an explicit wake arrives, or `fallback` elapses;
+    /// wakes queued meanwhile are coalesced.
     pub fn wait(&self, fallback: Duration) {
-        if self.watcher.is_none() {
-            std::thread::sleep(fallback);
-            return;
-        }
         if self.events.recv_timeout(fallback).is_ok() {
             while self.events.try_recv().is_ok() {}
         }

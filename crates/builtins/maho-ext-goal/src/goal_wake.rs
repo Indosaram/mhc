@@ -67,6 +67,25 @@ pub fn read_goal_wake_mode(entries: &[SessionEntry], session_id: &str) -> GoalWa
         .find(|data| data.version == 1 && data.session_id == session_id)
         .map_or(GoalWakeMode::Default, |data| data.mode)
 }
+/// PERF-DIVERGENCE(goal/goal-wake.ts): upstream reads `getEntries()` into a full slice; on large
+/// sessions that materializes every spilled transcript blob at startup just to find the latest
+/// `goal-wake-mode` custom entry. Using `find_latest_custom_data` scans newest-first without
+/// materializing unrelated entries and returns the exact same mode.
+pub fn read_goal_wake_mode_from_session(
+    session_manager: &dyn maho_ext_api::SessionManager,
+    session_id: &str,
+) -> GoalWakeMode {
+    let mut pick = |data: &serde_json::Value| {
+        let parsed = serde_json::from_value::<GoalWakeModeEntryData>(data.clone()).ok()?;
+        (parsed.version == 1 && parsed.session_id == session_id)
+            .then(|| serde_json::to_value(parsed.mode).ok())
+            .flatten()
+    };
+    session_manager
+        .find_latest_custom_data(GOAL_WAKE_MODE_ENTRY_TYPE, &mut pick)
+        .and_then(|value| serde_json::from_value::<GoalWakeMode>(value).ok())
+        .unwrap_or(GoalWakeMode::Default)
+}
 pub struct GoalWakeState {
     pub mode: GoalWakeMode,
     pub goal_active: bool,
@@ -216,5 +235,90 @@ mod tests {
         let entries = [entry];
         assert_eq!(read_goal_wake_mode(&entries, "parent"), GoalWakeMode::Lanes);
         assert_eq!(read_goal_wake_mode(&entries, "fork"), GoalWakeMode::Default);
+    }
+
+    #[test]
+    fn read_goal_wake_mode_from_session_matches_slice_scan() {
+        struct FakeSessionManager {
+            id: String,
+            entries: Vec<SessionEntry>,
+            get_entries_calls: std::sync::atomic::AtomicUsize,
+        }
+        impl maho_ext_api::ToolSessionManager for FakeSessionManager {
+            fn session_id(&self) -> &str {
+                &self.id
+            }
+            fn session_file(&self) -> Option<&std::path::Path> {
+                None
+            }
+        }
+        impl maho_ext_api::SessionManager for FakeSessionManager {
+            fn get_entries(&self) -> Vec<SessionEntry> {
+                self.get_entries_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.entries.clone()
+            }
+            fn get_branch(&self) -> Vec<SessionEntry> {
+                Vec::new()
+            }
+            fn get_leaf_id(&self) -> Option<String> {
+                None
+            }
+            fn get_session_name(&self) -> Option<String> {
+                None
+            }
+            fn find_latest_custom_data(
+                &self,
+                custom_type: &str,
+                pick: &mut maho_ext_api::CustomDataPick<'_>,
+            ) -> Option<serde_json::Value> {
+                self.entries.iter().rev().find_map(|entry| {
+                    (entry.kind == "custom" && entry.data["customType"] == custom_type)
+                        .then(|| entry.data.get("data").and_then(&mut *pick))
+                        .flatten()
+                })
+            }
+        }
+        let entries = vec![
+            SessionEntry {
+                id: "m1".into(),
+                parent_id: None,
+                timestamp: String::new(),
+                kind: "message".into(),
+                data: serde_json::json!({"type":"message","message":{"role":"user","content":"hi"}}),
+            },
+            SessionEntry {
+                id: "c1".into(),
+                parent_id: Some("m1".into()),
+                timestamp: String::new(),
+                kind: "custom".into(),
+                data: serde_json::json!({"customType":GOAL_WAKE_MODE_ENTRY_TYPE,"data":goal_wake_mode_entry_data(GoalWakeMode::Lanes, "s1")}),
+            },
+            SessionEntry {
+                id: "c2".into(),
+                parent_id: Some("c1".into()),
+                timestamp: String::new(),
+                kind: "custom".into(),
+                data: serde_json::json!({"customType":GOAL_WAKE_MODE_ENTRY_TYPE,"data":goal_wake_mode_entry_data(GoalWakeMode::Default, "other")}),
+            },
+        ];
+        let sm = FakeSessionManager {
+            id: "s1".into(),
+            entries: entries.clone(),
+            get_entries_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        assert_eq!(
+            read_goal_wake_mode_from_session(&sm, "s1"),
+            read_goal_wake_mode(&entries, "s1")
+        );
+        assert_eq!(
+            read_goal_wake_mode_from_session(&sm, "fork"),
+            read_goal_wake_mode(&entries, "fork")
+        );
+        assert_eq!(
+            sm.get_entries_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 }

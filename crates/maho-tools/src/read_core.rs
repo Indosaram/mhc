@@ -12,7 +12,7 @@ use crate::file_tool_host::{
     resolve_read_path_variants,
 };
 use crate::filesystem_policy::{
-    FilesystemOperation, FilesystemPolicyChecker, check_filesystem_policy,
+    FilesystemOperation, FilesystemPolicyChecker, check_canonical_filesystem_policy,
 };
 use crate::fs_error_code::tool_error_from_machine;
 use crate::model_only_text::model_only_text;
@@ -431,9 +431,9 @@ pub fn create_core_read_tool_definition(
 
                 if let Some(policy) = &filesystem_policy {
                     let canonical = canonicalize_path(absolute_path.clone()).await?;
-                    check_filesystem_policy(
+                    check_canonical_filesystem_policy(
                         Some(policy),
-                        &canonical,
+                        canonical,
                         FilesystemOperation::Read,
                         "read",
                     )

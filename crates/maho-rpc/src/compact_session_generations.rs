@@ -41,13 +41,23 @@ fn generations_dir(agent_dir: &Path) -> PathBuf {
 }
 
 async fn sync_directory(path: &Path) -> Result<(), CompactError> {
-    let path = path.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let dir = std::fs::File::open(&path).map_err(|e| CompactError::Io(e.to_string()))?;
-        dir.sync_all().map_err(|e| CompactError::Io(e.to_string()))
-    })
-    .await
-    .map_err(|e| CompactError::Io(e.to_string()))?
+    #[cfg(unix)]
+    {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let dir = std::fs::File::open(&path).map_err(|e| CompactError::Io(e.to_string()))?;
+            dir.sync_all().map_err(|e| CompactError::Io(e.to_string()))
+        })
+        .await
+        .map_err(|e| CompactError::Io(e.to_string()))?
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows does not allow opening a directory with `File::open` or calling `FlushFileBuffers`
+        // on a directory handle; NTFS metadata updates are journaled by the filesystem.
+        let _ = path;
+        Ok(())
+    }
 }
 
 fn parse_floor(text: &str) -> Result<u64, CompactError> {

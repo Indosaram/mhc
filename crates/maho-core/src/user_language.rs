@@ -131,6 +131,18 @@ static READINGS: LazyLock<Mutex<HashMap<(u64, usize), UserMessageReading>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 const READING_CACHE_LIMIT: usize = 4096;
 
+fn read_noted_language(text: &str) -> Option<ReplyLanguage> {
+    if !text.contains("Reply language: ") {
+        return None;
+    }
+    NOTED_LANGUAGE.captures(text).and_then(|captures| {
+        Some(ReplyLanguage {
+            language: known_language(captures.get(1)?.as_str())?,
+            requested: captures.get(2).map(|source| source.as_str()) == Some(REQUESTED),
+        })
+    })
+}
+
 fn read_user_text(text: &str) -> UserMessageReading {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut hasher);
@@ -142,12 +154,7 @@ fn read_user_text(text: &str) -> UserMessageReading {
     {
         return cached.clone();
     }
-    let noted = NOTED_LANGUAGE.captures(text).and_then(|captures| {
-        Some(ReplyLanguage {
-            language: known_language(captures.get(1)?.as_str())?,
-            requested: captures.get(2).map(|source| source.as_str()) == Some(REQUESTED),
-        })
-    });
+    let noted = read_noted_language(text);
     let reading = match noted {
         Some(noted) => UserMessageReading {
             noted: Some(noted),
@@ -258,9 +265,17 @@ fn role_of(message: &Value) -> &str {
         .unwrap_or_default()
 }
 
-/// The reply language a context establishes, oldest to newest: a compaction summary carries the
-/// language of the turns it replaced, and each later user message advances it.
-pub fn reply_language_of<'a>(
+/// `text_of` borrowing when `content` is a plain JSON string.
+fn text_cow<'a>(content: Option<&'a Value>) -> Cow<'a, str> {
+    match content {
+        Some(Value::String(text)) => Cow::Borrowed(text.as_str()),
+        _ => Cow::Owned(text_of(content)),
+    }
+}
+
+/// Legacy forward scan kept callable for tests and before/after benchmarks.
+#[cfg(test)]
+pub(crate) fn reply_language_of_forward<'a>(
     messages: impl IntoIterator<Item = &'a Value>,
 ) -> Option<ReplyLanguage> {
     let mut state = ReplyLanguageState::default();
@@ -272,6 +287,156 @@ pub fn reply_language_of<'a>(
         }
     }
     current(&state)
+}
+
+/// The reply language a context establishes, oldest to newest: a compaction summary carries the
+/// language of the turns it replaced, and each later user message advances it.
+// PERF-DIVERGENCE(senpi user-language.ts): upstream scans forward from the oldest message and runs
+// `read_reply_language` (regexes + `without_quoted_spans`) on every user turn. Because `advance`
+// is last-writer-wins and `compactionSummary` resets state, walking newest-to-oldest stops at the
+// first compaction summary, explicit directive, or non-requested note, and runs `read_reply_language`
+// only until the newest prose-bearing user turn decides `written`. Output is identical.
+pub fn reply_language_of<'a>(
+    messages: impl IntoIterator<Item = &'a Value>,
+) -> Option<ReplyLanguage> {
+    let collected: Vec<&'a Value> = messages.into_iter().collect();
+    reply_language_of_rev_with(collected.into_iter().rev(), None)
+}
+
+/// `reply_language_of` over resident (possibly tokenized) messages in reverse order, consulting
+/// `store` so older user turns whose spilled string cannot hold a note or one-line directive are
+/// never read from disk once `written` is decided.
+pub(crate) fn reply_language_of_resident<'a>(
+    messages: impl IntoIterator<Item = &'a Value>,
+    store: &crate::session_resident_store::ResidentStringStore,
+) -> Option<ReplyLanguage> {
+    let collected: Vec<&'a Value> = messages.into_iter().collect();
+    reply_language_of_rev_with(collected.into_iter().rev(), Some(store))
+}
+
+fn content_can_skip_older_user(
+    content: Option<&Value>,
+    store: &crate::session_resident_store::ResidentStringStore,
+) -> bool {
+    let check_str = |s: &str| -> bool {
+        if let Some(id) = s.strip_prefix(crate::session_resident_store::RESIDENT_STRING_PREFIX) {
+            store
+                .string_meta(id)
+                .is_some_and(|meta| !meta.may_have_reply_language_directive_or_note)
+        } else {
+            // Short inline string: only skippable if it is clearly not a note or directive.
+            !s.contains("Reply language: ")
+                && !s.contains('<')
+                && !s.contains("```")
+                && (s.trim().contains('\n') || s.trim().len() > 360)
+        }
+    };
+    match content {
+        Some(Value::String(text)) => check_str(text),
+        Some(Value::Array(blocks)) => {
+            // Only skip when at least one text block is a long non-directive/non-note resident
+            // string and NO block can contain a note or directive; joining multiple blocks with
+            // '\n' can never turn a >360-byte plain line into a <=120-char single line.
+            let mut has_long = false;
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) != Some("text") {
+                    continue;
+                }
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    if let Some(id) =
+                        text.strip_prefix(crate::session_resident_store::RESIDENT_STRING_PREFIX)
+                    {
+                        match store.string_meta(id) {
+                            Some(meta) if !meta.may_have_reply_language_directive_or_note => {
+                                has_long = true;
+                            }
+                            _ => return false,
+                        }
+                    } else if text.contains("Reply language: ")
+                        || text.contains('<')
+                        || text.contains("```")
+                    {
+                        return false;
+                    }
+                }
+            }
+            has_long
+        }
+        _ => false,
+    }
+}
+
+fn reply_language_of_rev_with<'a>(
+    messages: impl Iterator<Item = &'a Value>,
+    resident_store: Option<&crate::session_resident_store::ResidentStringStore>,
+) -> Option<ReplyLanguage> {
+    // None = not yet decided; Some(None) = decided as Latin; Some(Some(lang)) = decided as lang.
+    let mut written: Option<Option<&'static str>> = None;
+    for message in messages {
+        match role_of(message) {
+            "compactionSummary" => {
+                let state = summary_state(message);
+                if let Some(language) = state.requested {
+                    return Some(ReplyLanguage {
+                        language,
+                        requested: true,
+                    });
+                }
+                if written.is_none() {
+                    written = Some(state.written);
+                }
+                break;
+            }
+            "user" => {
+                let content = message.get("content");
+                if written.is_some()
+                    && let Some(store) = resident_store
+                    && content_can_skip_older_user(content, store)
+                {
+                    continue;
+                }
+                let materialized;
+                let text = match resident_store {
+                    Some(store)
+                        if content.is_some_and(
+                            crate::session_resident_store::contains_resident_token,
+                        ) =>
+                    {
+                        materialized = store.materialize(content.unwrap_or(&Value::Null));
+                        Cow::Owned(text_of(Some(&materialized)))
+                    }
+                    _ => text_cow(content),
+                };
+                if let Some(noted) = read_noted_language(&text) {
+                    if noted.requested {
+                        return Some(noted);
+                    }
+                    if written.is_none() {
+                        written = Some(Some(noted.language));
+                    }
+                    break;
+                }
+                if let Some(request) = read_reply_language_request(&text) {
+                    return Some(ReplyLanguage {
+                        language: request,
+                        requested: true,
+                    });
+                }
+                if written.is_none() {
+                    match read_reply_language(&text) {
+                        ReplyLanguageReading::None => {}
+                        ReplyLanguageReading::Latin => written = Some(None),
+                        ReplyLanguageReading::Language(language) => written = Some(Some(language)),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    written.flatten().map(|language| ReplyLanguage {
+        language,
+        requested: false,
+    })
 }
 
 /// What the note pass reads from one message, from its JSON or its typed form alike, so the typed
@@ -636,5 +801,98 @@ mod tests {
             })
         );
         assert_eq!(recorded_reply_language(Some(&json!("Klingon")), None), None);
+    }
+
+    #[test]
+    fn reverse_and_resident_scans_match_forward_scan() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blobs = dir.path().join("blobs").to_string_lossy().into_owned();
+        let store = crate::session_resident_store::ResidentStringStore::new(
+            crate::session_resident_store::ResidentStringStoreOptions {
+                max_bytes: Some(4 * 1024),
+                blobs_dir: Some(std::sync::Arc::new(move || Some(blobs.clone()))),
+            },
+        );
+        let long_en = "This is a long English paragraph for testing. ".repeat(80);
+        let long_ko = "이것은 테스트를 위한 긴 한국어 문단입니다. ".repeat(60);
+        let padded_directive = format!(
+            "{}Please reply in Japanese{}",
+            " ".repeat(1100),
+            " ".repeat(200)
+        );
+
+        let cases: Vec<Vec<Value>> = vec![
+            vec![user(&long_en), user(&long_ko), user(&long_en)],
+            vec![user(&padded_directive), user(&long_en), user(&long_en)],
+            vec![
+                user(&long_ko),
+                json!({"role": "compactionSummary", "summary": "s", "tokensBefore": 1, "timestamp": 0, "userLanguage": "Japanese", "userLanguageRequested": true}),
+                user(&long_en),
+            ],
+            vec![
+                user("Reply language: Korean (explicitly requested by the user)."),
+                user(&long_en),
+            ],
+            vec![
+                user("Reply language: Korean (the language of the user's messages)."),
+                user(&long_en),
+            ],
+        ];
+
+        for case in cases {
+            let expected = reply_language_of_forward(&case);
+            assert_eq!(reply_language_of(&case), expected);
+            let mut resident: Vec<Value> = case.clone();
+            for msg in &mut resident {
+                store.externalize_in_place_with_min(
+                    msg,
+                    crate::session_resident_store::SMALLEST_RESIDENT_STRING_BYTES,
+                );
+            }
+            store.spill_resident();
+            assert_eq!(reply_language_of_resident(&resident, &store), expected);
+        }
+    }
+
+    #[test]
+    fn benchmark_reply_language_before_vs_after() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blobs = dir.path().join("blobs").to_string_lossy().into_owned();
+        let store = crate::session_resident_store::ResidentStringStore::new(
+            crate::session_resident_store::ResidentStringStoreOptions {
+                max_bytes: Some(64 * 1024),
+                blobs_dir: Some(std::sync::Arc::new(move || Some(blobs.clone()))),
+            },
+        );
+        let messages: Vec<Value> = (0..1000)
+            .map(|i| {
+                user(&format!(
+                    "Turn {i}: {}",
+                    "detailed session discussion text without directives ".repeat(40)
+                ))
+            })
+            .collect();
+        let mut resident = messages.clone();
+        for msg in &mut resident {
+            store.externalize_in_place_with_min(
+                msg,
+                crate::session_resident_store::SMALLEST_RESIDENT_STRING_BYTES,
+            );
+        }
+        store.spill_resident();
+
+        let t0 = std::time::Instant::now();
+        let before = reply_language_of_forward(&messages);
+        let before_us = t0.elapsed().as_micros();
+
+        let t1 = std::time::Instant::now();
+        let after = reply_language_of_resident(&resident, &store);
+        let after_us = t1.elapsed().as_micros();
+
+        assert_eq!(before, after);
+        assert!(
+            after_us <= before_us + 50_000,
+            "before={before_us}us after={after_us}us"
+        );
     }
 }

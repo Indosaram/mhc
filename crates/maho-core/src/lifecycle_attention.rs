@@ -68,7 +68,7 @@ impl LifecycleAttention {
         requests.iter().map(|(key,kind)| {
             if let Some(wait) = self.open.get(key).filter(|w| w["kind"].as_str() == Some(kind.as_str())) { return wait.clone(); }
             self.sequence += 1;
-            let wait = json!({"kind":kind,"originSessionId":self.session_id,"requestId":format!("{key}:{}", self.sequence),"revision":1,"since":chrono::Utc::now().to_rfc3339()});
+            let wait = json!({"kind":kind,"originSessionId":self.session_id,"requestId":format!("{key}:{}", self.sequence),"revision":1,"since":maho_support::format_rfc3339_utc(jiff::Timestamp::now())});
             self.open.insert(key.clone(),wait.clone()); wait
         }).collect()
     }

@@ -267,10 +267,7 @@ fn rotate_after<'a>(
 }
 
 fn record_pass_failure(agent_dir: &Path, error: &std::io::Error) {
-    let line = format!(
-        "{} gc pass failed: {error}\n",
-        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-    );
+    let line = format!("{:.3} gc pass failed: {error}\n", jiff::Timestamp::now());
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]

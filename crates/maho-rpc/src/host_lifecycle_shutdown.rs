@@ -203,7 +203,7 @@ pub async fn stop_child(
     }
     let now = crate::host_stalled_evidence::now_ms;
     let outer = read_stop_intent(generation, now(), None);
-    let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let at = format!("{:.3}", jiff::Timestamp::now());
     let intent = layered_supervisor_intent(
         outer.as_ref(),
         supervisor_sender(instance_id),

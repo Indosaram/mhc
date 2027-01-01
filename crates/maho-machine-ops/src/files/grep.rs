@@ -1,7 +1,7 @@
 //! Port of `packages/machine-ops/src/files/grep.ts`.
 
 use crate::errors::{MachineOpError, OpErrorCode};
-use crate::files::identity_access::{check_identity_access, open_tool_file};
+use crate::files::identity_access::{ToolOpenOptions, check_identity_access, open_tool_file};
 use crate::files::identity_walk::identity_walk;
 use crate::types::{AbortSignal, GrepMatch, GrepResult};
 use regex::Regex;
@@ -139,9 +139,7 @@ async fn read_grep_file(
     root: &Path,
     read_max_bytes: Option<usize>,
 ) -> Result<Option<Vec<u8>>, MachineOpError> {
-    let mut options = tokio::fs::OpenOptions::new();
-    options.read(true);
-    let mut handle = open_tool_file(file, &options, None).await?;
+    let mut handle = open_tool_file(file, ToolOpenOptions::read_only(), None).await?;
     if file != root
         && let Some(max_bytes) = read_max_bytes
     {

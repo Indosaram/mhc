@@ -1,6 +1,113 @@
 use maho_ai::types::{ContentBlock, Message, StopReason, ToolResultMessage};
 use std::collections::HashSet;
 pub const TOOL_RESULT_PLACEHOLDER: &str = "Tool output unavailable (context compacted)";
+
+pub(crate) fn has_orphaned_tool_results(messages: &[Message]) -> bool {
+    let mut calls = HashSet::new();
+    let mut results = HashSet::new();
+    for message in messages {
+        match message {
+            Message::Assistant(assistant) => {
+                for block in &assistant.content {
+                    if let ContentBlock::ToolCall(call) = block {
+                        calls.insert(call.id.as_str());
+                    }
+                }
+            }
+            Message::ToolResult(result) => {
+                results.insert(result.tool_call_id.as_str());
+            }
+            Message::User(_) | Message::System(_) | Message::ConfigurationUpdate(_) => {}
+        }
+    }
+    for message in messages {
+        match message {
+            Message::ToolResult(result) => {
+                if !calls.contains(result.tool_call_id.as_str()) {
+                    return true;
+                }
+            }
+            Message::Assistant(assistant) => {
+                if matches!(
+                    assistant.stop_reason,
+                    StopReason::Error | StopReason::Aborted
+                ) {
+                    continue;
+                }
+                for block in &assistant.content {
+                    if let ContentBlock::ToolCall(call) = block
+                        && !results.contains(call.id.as_str())
+                    {
+                        return true;
+                    }
+                }
+            }
+            Message::User(_) | Message::System(_) | Message::ConfigurationUpdate(_) => {}
+        }
+    }
+    false
+}
+
+pub(crate) fn has_orphaned_tool_results_agent_messages(
+    messages: &[maho_ext_api::AgentMessage],
+) -> bool {
+    let mut calls = HashSet::new();
+    let mut results = HashSet::new();
+    for message in messages {
+        let maho_ext_api::AgentMessage::Llm(llm) = message else {
+            continue;
+        };
+        match llm {
+            Message::Assistant(assistant) => {
+                for block in &assistant.content {
+                    if let ContentBlock::ToolCall(call) = block {
+                        calls.insert(call.id.as_str());
+                    }
+                }
+            }
+            Message::ToolResult(result) => {
+                results.insert(result.tool_call_id.as_str());
+            }
+            Message::User(_) | Message::System(_) | Message::ConfigurationUpdate(_) => {}
+        }
+    }
+    for message in messages {
+        let maho_ext_api::AgentMessage::Llm(llm) = message else {
+            continue;
+        };
+        match llm {
+            Message::ToolResult(result) => {
+                if !calls.contains(result.tool_call_id.as_str()) {
+                    return true;
+                }
+            }
+            Message::Assistant(assistant) => {
+                if matches!(
+                    assistant.stop_reason,
+                    StopReason::Error | StopReason::Aborted
+                ) {
+                    continue;
+                }
+                for block in &assistant.content {
+                    if let ContentBlock::ToolCall(call) = block
+                        && !results.contains(call.id.as_str())
+                    {
+                        return true;
+                    }
+                }
+            }
+            Message::User(_) | Message::System(_) | Message::ConfigurationUpdate(_) => {}
+        }
+    }
+    false
+}
+
+pub(crate) fn repair_orphaned_tool_results_owned(messages: Vec<Message>, now: i64) -> Vec<Message> {
+    if !has_orphaned_tool_results(&messages) {
+        return messages;
+    }
+    repair_orphaned_tool_results(&messages, now)
+}
 pub fn repair_orphaned_tool_results(messages: &[Message], now: i64) -> Vec<Message> {
     let mut calls = HashSet::new();
     let mut results = HashSet::new();

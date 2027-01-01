@@ -225,10 +225,10 @@ pub(crate) fn recorded_process_liveness(
 
 fn started_long_after(started_ms: Option<u64>, recorded_at: Option<&str>) -> bool {
     let started = started_ms.and_then(|ms| i64::try_from(ms).ok());
-    let recorded = recorded_at.and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+    let recorded = recorded_at.and_then(|at| at.parse::<jiff::Timestamp>().ok());
     match (started, recorded) {
         (Some(started), Some(recorded)) => {
-            started > recorded.timestamp_millis() + REUSED_PID_SLACK_MS
+            started > recorded.as_millisecond() + REUSED_PID_SLACK_MS
         }
         _ => false,
     }

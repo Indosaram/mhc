@@ -99,7 +99,13 @@ fn path_from_line(line: &[u8]) -> std::io::Result<PathBuf> {
 #[cfg(not(unix))]
 fn path_from_line(line: &[u8]) -> std::io::Result<PathBuf> {
     std::str::from_utf8(line)
-        .map(PathBuf::from)
+        .map(|text| {
+            if cfg!(windows) {
+                PathBuf::from(text.replace('/', "\\"))
+            } else {
+                PathBuf::from(text)
+            }
+        })
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 
@@ -118,6 +124,12 @@ async fn run_fd_glob(
     signal: &AbortSignal,
 ) -> Result<GlobResult, MachineOpError> {
     let mut args: Vec<String> = vec!["--color=never".to_owned(), "--hidden".to_owned()];
+    if cfg!(windows) {
+        // Under MSYS/Git Bash (`MSYSTEM` set), `fd` defaults to `/` as its path separator, turning
+        // verbatim prefixes like `\\?\C:\...` into invalid `//?/C:/...` paths. Force native `\`.
+        args.push("--path-separator".to_owned());
+        args.push("\\".to_owned());
+    }
     let walk = identity_walk(search_path).await?;
     // Preserve ENOENT for a missing search root rather than reporting a missing fd executable.
     tokio::fs::metadata(&walk.start)

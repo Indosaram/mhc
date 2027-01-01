@@ -20,11 +20,13 @@ impl ToolSearchExtension {
         service: std::sync::Arc<tokio::sync::Mutex<crate::service::ToolSearchService>>,
     ) {
         use std::sync::Arc;
-        let registration = Arc::new(std::sync::Mutex::new(maho_ext_api::ExtensionApi::new(
-            api.registered.clone(),
-            api.profile.clone(),
-            api.events.clone(),
-            api.runtime.clone(),
+        let registration = Arc::new(std::sync::Mutex::new(Some(
+            maho_ext_api::ExtensionApi::new(
+                api.registered.clone(),
+                api.profile.clone(),
+                api.events.clone(),
+                api.runtime.clone(),
+            ),
         )));
         let weak = Arc::downgrade(&service);
         let registered = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -42,13 +44,19 @@ impl ToolSearchExtension {
                 let service = weak.upgrade().ok_or_else(|| {
                     maho_ext_api::ExtensionFailure::new("Tool-search service disposed")
                 })?;
-                registration
+                let mut guard = registration
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .register_tool_with_renderers(
-                        crate::tool::create_tool_search_tool(service),
-                        crate::tool::renderers(),
-                    )?;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(mut reg) = guard.take() else {
+                    return Ok(());
+                };
+                if let Err(error) = reg.register_tool_with_renderers(
+                    crate::tool::create_tool_search_tool(service),
+                    crate::tool::renderers(),
+                ) {
+                    *guard = Some(reg);
+                    return Err(error);
+                }
                 registered.store(true, std::sync::atomic::Ordering::SeqCst);
                 Ok(())
             }));

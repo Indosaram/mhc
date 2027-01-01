@@ -93,7 +93,7 @@ fn read_json_object(path: &Path) -> Option<Map<String, Value>> {
     crate::host_daemon_state::parse_json(std::fs::read_to_string(path).ok().as_deref())
 }
 fn now_iso() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    format!("{:.3}", jiff::Timestamp::now())
 }
 
 /// An intent older than this describes some earlier stop, not the death being recorded now.
@@ -158,8 +158,8 @@ fn parse_stop_intent(raw: &Map<String, Value>) -> Option<HostStopIntent> {
     })
 }
 fn age_of(at: Option<&Value>, now_ms: i64) -> Option<i64> {
-    let at = chrono::DateTime::parse_from_rfc3339(at?.as_str()?).ok()?;
-    Some(now_ms - at.timestamp_millis())
+    let at = at?.as_str()?.parse::<jiff::Timestamp>().ok()?;
+    Some(now_ms - at.as_millisecond())
 }
 
 /// Best-effort: a failed write is logged and never blocks the signal it precedes.
@@ -383,9 +383,7 @@ mod tests {
         let generation = generation(temp.path());
         std::fs::create_dir_all(&generation.dir).unwrap();
         let at = "2026-10-30T00:00:00.000Z";
-        let now = chrono::DateTime::parse_from_rfc3339(at)
-            .unwrap()
-            .timestamp_millis();
+        let now = at.parse::<jiff::Timestamp>().unwrap().as_millisecond();
         let intent = layered_supervisor_intent(None, sender(), 42, "idle", at);
         write_stop_intent(&generation, &intent, |_| panic!("write failed"));
         assert_eq!(
@@ -401,9 +399,7 @@ mod tests {
         let generation = generation(temp.path());
         std::fs::create_dir_all(&generation.dir).unwrap();
         let at = "2026-10-30T00:00:00.000Z";
-        let now = chrono::DateTime::parse_from_rfc3339(at)
-            .unwrap()
-            .timestamp_millis();
+        let now = at.parse::<jiff::Timestamp>().unwrap().as_millisecond();
         write_stop_intent(
             &generation,
             &layered_supervisor_intent(None, sender(), 1, "x", at),

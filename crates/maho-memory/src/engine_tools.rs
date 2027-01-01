@@ -11,10 +11,11 @@ use maho_apply_patch::types::ParsedPatch;
 
 use crate::bm25::RecallDocument;
 use crate::engine::{
-    EngineConfig, MemoryStore, WriterGuard, is_content_path, restore_snapshot, snapshot_files,
+    CorpusHasher, EngineConfig, MemoryStore, WriterGuard, is_content_path, restore_snapshot,
+    snapshot_files,
 };
 use crate::paths::{ValidateMemoryPathOptions, validate_memory_path, validate_repository_path};
-use crate::select::{SelectOptions, select_candidates};
+use crate::select::{PreparedRecallCorpus, SelectOptions, select_candidates_prepared};
 use crate::soul_paths::{MEMORY_SOUL_EDIT_RESULT_TOKEN, touches_soul_path};
 
 pub const APPLY_PATCH_TOOL: &str = "memory_apply_patch";
@@ -341,11 +342,29 @@ pub fn documents(files: &[(String, String)]) -> Vec<RecallDocument> {
         .collect()
 }
 
+fn working_files_fingerprint(files: &[(String, String)]) -> [u64; 2] {
+    let mut hasher = CorpusHasher::new();
+    hasher.write_u64(files.len() as u64);
+    for (path, text) in files {
+        hasher.write_bytes(path.as_bytes());
+        hasher.write_bytes(text.as_bytes());
+    }
+    hasher.finish()
+}
+
 /// `memory_search` (§5.2).
+// PERF-DIVERGENCE(memory-engine.md §5.2): reuses the store's cached `PreparedRecallCorpus` when
+// `working_files_fingerprint` is unchanged without spawning `git`; any uncommitted edit (including
+// same-length, same-mtime edits), addition, deletion, or rename changes the fingerprint and
+// rebuilds immediately.
 pub fn search(store: &MemoryStore, query: &str, limit: usize) -> String {
-    let documents = documents(&store.working_files());
-    let hits = select_candidates(
-        &documents,
+    let working = store.working_files();
+    let fingerprint = working_files_fingerprint(&working);
+    let corpus = store.cached_recall_corpus(fingerprint, || {
+        PreparedRecallCorpus::new(documents(&working), None)
+    });
+    let hits = select_candidates_prepared(
+        &corpus,
         &[query.to_owned()],
         &SelectOptions {
             max_items: limit.clamp(1, 20),
@@ -578,5 +597,69 @@ mod tests {
         )
         .expect("write");
         assert!(search(&store, "stable cluster deploy", 5).contains("notes/deploy.md"));
+    }
+
+    #[test]
+    fn search_reflects_dirty_uncommitted_note_edits_immediately() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        std::fs::create_dir_all(store.paths.repo.join("notes")).expect("dir");
+        std::fs::write(
+            store.paths.repo.join("notes/deploy.md"),
+            "---\ndescription: deploy target\n---\nInitial deploy target uses argocd.\n",
+        )
+        .expect("write");
+        store
+            .commit_paths(&["notes/deploy.md".to_owned()], "initial")
+            .expect("commit");
+
+        assert!(search(&store, "argocd", 5).contains("notes/deploy.md"));
+        assert!(search(&store, "fluxcd", 5).starts_with("No memory file matches"));
+
+        // Edit the note in the working tree WITHOUT committing: search must see it immediately.
+        std::fs::write(
+            store.paths.repo.join("notes/deploy.md"),
+            "---\ndescription: deploy target\n---\nUpdated deploy target uses fluxcd.\n",
+        )
+        .expect("dirty write");
+        assert!(search(&store, "fluxcd", 5).contains("notes/deploy.md"));
+
+        // Add a brand-new untracked note WITHOUT committing: search must see it immediately.
+        std::fs::write(
+            store.paths.repo.join("notes/untracked.md"),
+            "---\ndescription: canary\n---\nCanary rollout uses istio traffic splitting.\n",
+        )
+        .expect("untracked write");
+        assert!(search(&store, "istio traffic", 5).contains("notes/untracked.md"));
+
+        // Edit with the exact same byte length and exact same mtime: search must see it immediately.
+        let path = store.paths.repo.join("notes/untracked.md");
+        let mtime = std::fs::metadata(&path)
+            .expect("meta")
+            .modified()
+            .expect("mtime");
+        let before =
+            "---\ndescription: canary\n---\nCanary rollout uses istio traffic splitting.\n";
+        let after = "---\ndescription: canary\n---\nCanary rollout uses envoy traffic splitting.\n";
+        assert_eq!(before.len(), after.len());
+        std::fs::write(&path, after).expect("same-len write");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open")
+            .set_modified(mtime)
+            .expect("set_modified");
+        assert!(search(&store, "envoy", 5).contains("notes/untracked.md"));
+        assert!(search(&store, "istio", 5).starts_with("No memory file matches"));
+
+        // Rename and delete without committing: search must reflect both immediately.
+        let renamed = store.paths.repo.join("notes/renamed.md");
+        std::fs::rename(&path, &renamed).expect("rename");
+        let renamed_hit = search(&store, "envoy", 5);
+        assert!(renamed_hit.contains("notes/renamed.md"));
+        assert!(!renamed_hit.contains("notes/untracked.md"));
+
+        std::fs::remove_file(&renamed).expect("delete");
+        assert!(search(&store, "envoy", 5).starts_with("No memory file matches"));
     }
 }

@@ -17,7 +17,7 @@ use maho_rpc::session_held::HostGenerationProbes;
 
 pub(crate) fn native_holder_probes() -> Option<NativeProbes> {
     NativeProbes::new(std::sync::Arc::new(|| {
-        chrono::Utc::now().timestamp_millis().max(0) as u64
+        jiff::Timestamp::now().as_millisecond().max(0) as u64
     }))
     .ok()
 }

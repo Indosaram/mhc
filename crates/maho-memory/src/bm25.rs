@@ -230,63 +230,223 @@ pub struct QueryExpansions {
     pub note_line: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Terms {
-    counts: BTreeMap<String, u32>,
-    length: usize,
+/// Inverted posting-list BM25 index over a fixed corpus of [`RecallDocument`]s.
+// PERF-DIVERGENCE(memory-bm25.md): instead of rebuilding per-document `BTreeMap` term counts and
+// scanning every document on every query, this stores inverted posting lists so queries only
+// touch documents that contain at least one query or expansion term.
+#[derive(Clone, Debug)]
+pub struct InvertedBm25Index {
+    postings: HashMap<String, Vec<(usize, u32)>>,
+    doc_lens: Vec<usize>,
+    doc_paths: Vec<String>,
+    avg_doc_len: f64,
+    doc_count: usize,
 }
 
-struct Index {
-    documents: Vec<Terms>,
-    document_frequency: HashMap<String, u32>,
-    average_length: f64,
-}
+impl InvertedBm25Index {
+    /// Build an inverted BM25 index for `documents`.
+    pub fn build(documents: &[RecallDocument]) -> Self {
+        let doc_count = documents.len();
+        let mut postings: HashMap<String, Vec<(usize, u32)>> = HashMap::new();
+        let mut doc_lens = Vec::with_capacity(doc_count);
+        let mut doc_paths = Vec::with_capacity(doc_count);
+        let mut term_counts: HashMap<String, u32> = HashMap::new();
+        let mut total_len = 0usize;
 
-fn build_index(documents: &[RecallDocument]) -> Index {
-    let mut index = Index {
-        documents: Vec::with_capacity(documents.len()),
-        document_frequency: HashMap::new(),
-        average_length: 0.0,
-    };
-    let mut total = 0usize;
-    for document in documents {
-        let input = recall_document_terms(document);
-        let mut counts: BTreeMap<String, u32> = BTreeMap::new();
-        for term in input.terms {
-            *counts.entry(term).or_insert(0) += 1;
+        for (doc_idx, document) in documents.iter().enumerate() {
+            let input = recall_document_terms(document);
+            term_counts.clear();
+            for term in input.terms {
+                *term_counts.entry(term).or_insert(0) += 1;
+            }
+            for (term, count) in term_counts.drain() {
+                postings.entry(term).or_default().push((doc_idx, count));
+            }
+            total_len += input.length;
+            doc_lens.push(input.length);
+            doc_paths.push(document.path.clone());
         }
-        for term in counts.keys() {
-            *index.document_frequency.entry(term.clone()).or_insert(0) += 1;
+
+        let avg_doc_len = if doc_count == 0 {
+            0.0
+        } else {
+            total_len as f64 / doc_count as f64
+        };
+
+        Self {
+            postings,
+            doc_lens,
+            doc_paths,
+            avg_doc_len,
+            doc_count,
         }
-        total += input.length;
-        index.documents.push(Terms {
-            counts,
-            length: input.length,
-        });
     }
-    index.average_length = if documents.is_empty() {
-        0.0
-    } else {
-        total as f64 / documents.len() as f64
-    };
-    index
+
+    /// Number of indexed documents.
+    pub fn doc_count(&self) -> usize {
+        self.doc_count
+    }
+
+    /// Average BM25 document length across the indexed corpus.
+    pub fn avg_doc_len(&self) -> f64 {
+        self.avg_doc_len
+    }
+
+    /// Per-document BM25 lengths, aligned with the input document slice.
+    pub fn doc_lens(&self) -> &[usize] {
+        &self.doc_lens
+    }
+
+    /// Inverted posting lists: stemmed term -> `(doc_idx, term_frequency)` pairs in ascending
+    /// `doc_idx` order.
+    pub fn postings(&self) -> &HashMap<String, Vec<(usize, u32)>> {
+        &self.postings
+    }
+
+    fn idf(&self, term: &str, document_count: f64) -> f64 {
+        let Some(posting) = self.postings.get(term) else {
+            return 0.0;
+        };
+        let frequency = posting.len() as f64;
+        (1.0 + (document_count - frequency + 0.5) / (frequency + 0.5)).ln()
+    }
+
+    /// Rank the indexed documents for `queries` and optional `expansions`, best first.
+    ///
+    /// Produces identical scores, full-match lifts, and tie-breaking (`score desc`, then
+    /// [`RecallDocument::path`] asc) as [`rank_documents`].
+    pub fn rank(
+        &self,
+        queries: &[String],
+        expansions: Option<&QueryExpansions>,
+    ) -> Vec<RankedDocument> {
+        let mut query_terms: Vec<String> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for term in queries.iter().flat_map(|query| recall_terms(query)) {
+            if seen.insert(term.clone()) {
+                query_terms.push(term);
+            }
+        }
+        if query_terms.is_empty() || self.doc_count == 0 {
+            return Vec::new();
+        }
+
+        let average_length = if self.avg_doc_len > 0.0 {
+            self.avg_doc_len
+        } else {
+            1.0
+        };
+        let document_count = self.doc_count as f64;
+        let query_set: BTreeSet<String> = query_terms.iter().cloned().collect();
+        let added: Vec<(String, f64, f64)> = expansion_weights(expansions, &query_set)
+            .into_iter()
+            .map(|(term, weight)| {
+                let idf = self.idf(&term, document_count);
+                (term, weight, idf)
+            })
+            .collect();
+        let query_idf: Vec<(String, f64)> = query_terms
+            .iter()
+            .map(|term| (term.clone(), self.idf(term, document_count)))
+            .collect();
+        let units: Vec<String> = if added.is_empty() {
+            Vec::new()
+        } else {
+            query_units(queries)
+        };
+
+        let mut full_match_mask: Vec<bool> = Vec::new();
+        if !units.is_empty() && units.iter().all(|unit| self.postings.contains_key(unit)) {
+            let mut unit_hits = vec![0usize; self.doc_count];
+            for unit in &units {
+                if let Some(posting) = self.postings.get(unit) {
+                    for &(doc_idx, _) in posting {
+                        unit_hits[doc_idx] += 1;
+                    }
+                }
+            }
+            let needed = units.len();
+            full_match_mask = unit_hits.into_iter().map(|hits| hits == needed).collect();
+        }
+
+        let mut scores = vec![0.0f64; self.doc_count];
+        let mut touched: Vec<usize> = Vec::new();
+
+        for (term, idf) in &query_idf {
+            let Some(posting) = self.postings.get(term) else {
+                continue;
+            };
+            for &(doc_idx, frequency) in posting {
+                let delta =
+                    bm25_term_score(frequency, self.doc_lens[doc_idx], *idf, average_length);
+                if scores[doc_idx] == 0.0 && delta > 0.0 {
+                    touched.push(doc_idx);
+                }
+                scores[doc_idx] += delta;
+            }
+        }
+
+        for (term, weight, idf) in &added {
+            let Some(posting) = self.postings.get(term) else {
+                continue;
+            };
+            for &(doc_idx, frequency) in posting {
+                if full_match_mask.get(doc_idx).copied().unwrap_or(false) {
+                    continue;
+                }
+                let delta = weight
+                    * bm25_term_score(frequency, self.doc_lens[doc_idx], *idf, average_length);
+                if scores[doc_idx] == 0.0 && delta > 0.0 {
+                    touched.push(doc_idx);
+                }
+                scores[doc_idx] += delta;
+            }
+        }
+
+        let mut ranked: Vec<RankedDocument> = Vec::new();
+        let mut full_matches: Vec<RankedDocument> = Vec::new();
+        for position in touched {
+            let score = scores[position];
+            if full_match_mask.get(position).copied().unwrap_or(false) {
+                full_matches.push(RankedDocument {
+                    position,
+                    score,
+                    full_match: true,
+                });
+            } else if score > 0.0 {
+                ranked.push(RankedDocument {
+                    position,
+                    score,
+                    full_match: false,
+                });
+            }
+        }
+
+        let by_score = |left: &RankedDocument, right: &RankedDocument| {
+            right
+                .score
+                .partial_cmp(&left.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| self.doc_paths[left.position].cmp(&self.doc_paths[right.position]))
+        };
+        ranked.sort_by(by_score);
+        if full_matches.is_empty() {
+            return ranked;
+        }
+        let lift = ranked.first().map(|entry| entry.score).unwrap_or(0.0);
+        full_matches.sort_by(by_score);
+        for entry in &mut full_matches {
+            entry.score += lift;
+        }
+        full_matches.extend(ranked);
+        full_matches
+    }
 }
 
-fn idf(index: &Index, term: &str, document_count: f64) -> f64 {
-    let Some(&frequency) = index.document_frequency.get(term) else {
-        return 0.0;
-    };
-    let frequency = f64::from(frequency);
-    (1.0 + (document_count - frequency + 0.5) / (frequency + 0.5)).ln()
-}
-
-fn term_score(terms: &Terms, term: &str, idf: f64, average_length: f64) -> f64 {
-    let Some(&frequency) = terms.counts.get(term) else {
-        return 0.0;
-    };
+fn bm25_term_score(frequency: u32, doc_len: usize, idf: f64, average_length: f64) -> f64 {
     let frequency = f64::from(frequency);
     (idf * frequency * (K1 + 1.0))
-        / (frequency + K1 * (1.0 - B + B * terms.length as f64 / average_length))
+        / (frequency + K1 * (1.0 - B + B * doc_len as f64 / average_length))
 }
 
 /// One ranked document: its position in the input slice, its score, and whether it matched every
@@ -361,95 +521,10 @@ pub fn rank_documents(
     queries: &[String],
     expansions: Option<&QueryExpansions>,
 ) -> Vec<RankedDocument> {
-    let mut query_terms: Vec<String> = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    for term in queries.iter().flat_map(|query| recall_terms(query)) {
-        if seen.insert(term.clone()) {
-            query_terms.push(term);
-        }
-    }
-    if query_terms.is_empty() || documents.is_empty() {
+    if documents.is_empty() || queries.iter().all(|query| recall_terms(query).is_empty()) {
         return Vec::new();
     }
-
-    let index = build_index(documents);
-    let average_length = if index.average_length > 0.0 {
-        index.average_length
-    } else {
-        1.0
-    };
-    let document_count = documents.len() as f64;
-    let query_set: BTreeSet<String> = query_terms.iter().cloned().collect();
-    let added: Vec<(String, f64, f64)> = expansion_weights(expansions, &query_set)
-        .into_iter()
-        .map(|(term, weight)| {
-            let idf = idf(&index, &term, document_count);
-            (term, weight, idf)
-        })
-        .collect();
-    let query_idf: Vec<(String, f64)> = query_terms
-        .iter()
-        .map(|term| (term.clone(), idf(&index, term, document_count)))
-        .collect();
-    let units: Vec<String> = if added.is_empty() {
-        Vec::new()
-    } else {
-        query_units(queries)
-    };
-
-    let mut ranked: Vec<RankedDocument> = Vec::new();
-    let mut full_matches: Vec<RankedDocument> = Vec::new();
-    for (position, terms) in index.documents.iter().enumerate() {
-        let mut score = 0.0;
-        for (term, idf) in &query_idf {
-            score += term_score(terms, term, *idf, average_length);
-        }
-        if !units.is_empty()
-            && units
-                .iter()
-                .all(|unit| terms.counts.get(unit).copied().unwrap_or(0) > 0)
-        {
-            full_matches.push(RankedDocument {
-                position,
-                score,
-                full_match: true,
-            });
-            continue;
-        }
-        for (term, weight, idf) in &added {
-            score += weight * term_score(terms, term, *idf, average_length);
-        }
-        if score > 0.0 {
-            ranked.push(RankedDocument {
-                position,
-                score,
-                full_match: false,
-            });
-        }
-    }
-
-    let by_score = |left: &RankedDocument, right: &RankedDocument| {
-        right
-            .score
-            .partial_cmp(&left.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                documents[left.position]
-                    .path
-                    .cmp(&documents[right.position].path)
-            })
-    };
-    ranked.sort_by(by_score);
-    if full_matches.is_empty() {
-        return ranked;
-    }
-    let lift = ranked.first().map(|entry| entry.score).unwrap_or(0.0);
-    full_matches.sort_by(by_score);
-    for entry in &mut full_matches {
-        entry.score += lift;
-    }
-    full_matches.extend(ranked);
-    full_matches
+    InvertedBm25Index::build(documents).rank(queries, expansions)
 }
 
 #[cfg(test)]
@@ -649,5 +724,213 @@ mod tests {
         ];
         let ranked = rank_documents(&documents, &["recording".to_owned()], None);
         assert_eq!(ranked.len(), 1);
+    }
+
+    fn baseline_rank_documents(
+        documents: &[RecallDocument],
+        queries: &[String],
+        expansions: Option<&QueryExpansions>,
+    ) -> Vec<RankedDocument> {
+        let mut query_terms: Vec<String> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for term in queries.iter().flat_map(|query| recall_terms(query)) {
+            if seen.insert(term.clone()) {
+                query_terms.push(term);
+            }
+        }
+        if query_terms.is_empty() || documents.is_empty() {
+            return Vec::new();
+        }
+        let mut doc_counts: Vec<(BTreeMap<String, u32>, usize)> =
+            Vec::with_capacity(documents.len());
+        let mut document_frequency: HashMap<String, u32> = HashMap::new();
+        let mut total = 0usize;
+        for document in documents {
+            let input = recall_document_terms(document);
+            let mut counts: BTreeMap<String, u32> = BTreeMap::new();
+            for term in input.terms {
+                *counts.entry(term).or_insert(0) += 1;
+            }
+            for term in counts.keys() {
+                *document_frequency.entry(term.clone()).or_insert(0) += 1;
+            }
+            total += input.length;
+            doc_counts.push((counts, input.length));
+        }
+        let average_length = if total == 0 {
+            1.0
+        } else {
+            total as f64 / documents.len() as f64
+        };
+        let document_count = documents.len() as f64;
+        let idf_of = |term: &str| -> f64 {
+            let Some(&frequency) = document_frequency.get(term) else {
+                return 0.0;
+            };
+            let frequency = f64::from(frequency);
+            (1.0 + (document_count - frequency + 0.5) / (frequency + 0.5)).ln()
+        };
+        let query_set: BTreeSet<String> = query_terms.iter().cloned().collect();
+        let added: Vec<(String, f64, f64)> = expansion_weights(expansions, &query_set)
+            .into_iter()
+            .map(|(term, weight)| {
+                let idf = idf_of(&term);
+                (term, weight, idf)
+            })
+            .collect();
+        let query_idf: Vec<(String, f64)> = query_terms
+            .iter()
+            .map(|term| (term.clone(), idf_of(term)))
+            .collect();
+        let units: Vec<String> = if added.is_empty() {
+            Vec::new()
+        } else {
+            query_units(queries)
+        };
+        let mut ranked = Vec::new();
+        let mut full_matches = Vec::new();
+        for (position, (counts, length)) in doc_counts.iter().enumerate() {
+            let mut score = 0.0;
+            for (term, idf) in &query_idf {
+                if let Some(&frequency) = counts.get(term) {
+                    score += bm25_term_score(frequency, *length, *idf, average_length);
+                }
+            }
+            if !units.is_empty()
+                && units
+                    .iter()
+                    .all(|unit| counts.get(unit).copied().unwrap_or(0) > 0)
+            {
+                full_matches.push(RankedDocument {
+                    position,
+                    score,
+                    full_match: true,
+                });
+                continue;
+            }
+            for (term, weight, idf) in &added {
+                if let Some(&frequency) = counts.get(term) {
+                    score += weight * bm25_term_score(frequency, *length, *idf, average_length);
+                }
+            }
+            if score > 0.0 {
+                ranked.push(RankedDocument {
+                    position,
+                    score,
+                    full_match: false,
+                });
+            }
+        }
+        let by_score = |left: &RankedDocument, right: &RankedDocument| {
+            right
+                .score
+                .partial_cmp(&left.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    documents[left.position]
+                        .path
+                        .cmp(&documents[right.position].path)
+                })
+        };
+        ranked.sort_by(by_score);
+        if full_matches.is_empty() {
+            return ranked;
+        }
+        let lift = ranked.first().map(|entry| entry.score).unwrap_or(0.0);
+        full_matches.sort_by(by_score);
+        for entry in &mut full_matches {
+            entry.score += lift;
+        }
+        full_matches.extend(ranked);
+        full_matches
+    }
+
+    #[test]
+    fn inverted_bm25_matches_baseline_on_1500_mixed_en_cjk_corpus() {
+        let topics = [
+            "kubernetes",
+            "argocd",
+            "deployment",
+            "sqlite",
+            "postgres",
+            "redis",
+            "kafka",
+            "terraform",
+            "prometheus",
+            "failover",
+        ];
+        let cjk = [
+            "메모리 시스템은 검색 속도와 정확도를 보장한다",
+            "记忆系统支持中英文混合检索与快速缓存",
+            "日本語のメモリ検索はバイグラム展開を使う",
+        ];
+        let docs: Vec<RecallDocument> = (0..1500)
+            .map(|i| {
+                let t1 = topics[i % topics.len()];
+                let t2 = topics[(i * 7 + 3) % topics.len()];
+                let body = if i % 5 == 0 {
+                    format!(
+                        "Runbook {i} for {t1} and {t2}. {} latency rollback canary.",
+                        cjk[i % cjk.len()]
+                    )
+                } else {
+                    format!("Runbook {i} covers {t1}, {t2}, retry backoff, and cluster failover.")
+                };
+                RecallDocument {
+                    // Deliberately non-monotonic path order to exercise path tie-breaking.
+                    path: format!("notes/{:04}-{}.md", 1500 - i, t1),
+                    description: format!("Guide {i} {t1}"),
+                    body,
+                }
+            })
+            .collect();
+
+        let index = InvertedBm25Index::build(&docs);
+        assert_eq!(index.doc_count(), 1500);
+        assert!(index.avg_doc_len() > 0.0);
+
+        let queries = vec![
+            "kubernetes deployment rollback".to_owned(),
+            "메모리 검색".to_owned(),
+        ];
+        let expansions = QueryExpansions {
+            synonyms: Some(vec!["argocd".to_owned(), "canary".to_owned()]),
+            keywords: Some(vec!["failover".to_owned()]),
+            related: Some(vec!["prometheus".to_owned()]),
+            note_line: Some("cluster retry backoff".to_owned()),
+        };
+
+        for exp in [None, Some(&expansions)] {
+            let expected = baseline_rank_documents(&docs, &queries, exp);
+            let actual = index.rank(&queries, exp);
+            assert_eq!(actual.len(), expected.len());
+            for (left, right) in actual.iter().zip(expected.iter()) {
+                assert_eq!(left.position, right.position);
+                assert_eq!(left.full_match, right.full_match);
+                assert!(
+                    (left.score - right.score).abs() < 1e-12,
+                    "score mismatch at pos {}: {} vs {}",
+                    left.position,
+                    left.score,
+                    right.score
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inverted_bm25_handles_empty_and_single_note_corpus() {
+        let empty = InvertedBm25Index::build(&[]);
+        assert_eq!(empty.doc_count(), 0);
+        assert_eq!(empty.avg_doc_len(), 0.0);
+        assert!(empty.rank(&["memory".to_owned()], None).is_empty());
+
+        let single_docs = [document("notes/only.md", "single note memory")];
+        let single = InvertedBm25Index::build(&single_docs);
+        assert_eq!(single.doc_count(), 1);
+        let ranked = single.rank(&["memory".to_owned()], None);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].position, 0);
+        assert!(ranked[0].score > 0.0);
     }
 }

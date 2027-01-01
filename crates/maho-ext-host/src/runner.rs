@@ -456,7 +456,7 @@ struct ContextSessionManager {
     runtime: ExtensionRuntime,
     reload: ReloadState,
     models_reload: ReloadState,
-    provider_runner: Option<ExtensionRunner>,
+    provider_runner: Option<Arc<std::sync::Mutex<Option<ExtensionRunner>>>>,
     /// The runner's error listeners, for failures raised outside a dispatch (`runner.emitError`).
     errors: ErrorListener,
 }
@@ -934,7 +934,12 @@ impl ExtensionContextActions for ContextSessionManager {
                 .try_with(|path| path.clone())
                 .ok()
                 .flatten();
-            let result = match &self.provider_runner {
+            let runner = self.provider_runner.as_ref().and_then(|slot| {
+                slot.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            });
+            let result = match runner {
                 Some(runner) => runner.prepare_provider_request(messages, exclude).await?,
                 None => self.actions.prepare_provider_request(messages).await?,
             };
@@ -986,15 +991,25 @@ impl ExtensionContextActions for ContextSessionManager {
         self.active();
         self.provider_runner
             .as_ref()
-            .map(ExtensionRunner::get_registered_mcp_servers)
+            .and_then(|slot| {
+                slot.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .map(ExtensionRunner::get_registered_mcp_servers)
+            })
             .or_else(|| self.actions.get_registered_mcp_servers())
     }
     fn extension_connects_mcp_servers(&self) -> bool {
         self.active();
-        self.provider_runner.as_ref().map_or_else(
-            || self.actions.extension_connects_mcp_servers(),
-            ExtensionRunner::extension_connects_mcp_servers,
-        )
+        self.provider_runner
+            .as_ref()
+            .and_then(|slot| {
+                slot.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .map(ExtensionRunner::extension_connects_mcp_servers)
+            })
+            .unwrap_or_else(|| self.actions.extension_connects_mcp_servers())
     }
     fn is_loop_remote(&self) -> bool {
         self.active();
@@ -1106,6 +1121,10 @@ pub struct ExtensionRunner {
     /// One stable `ctx.session_manager` adapter per runner (session/generation); see
     /// `create_context_for_extension`. Cleared whenever the bound context/actions change.
     context_session_manager: Arc<std::sync::Mutex<Option<Arc<dyn SessionManager>>>>,
+    /// Shared slot holding the detached `provider_runner` clone used by `ContextSessionManager`.
+    /// Cleared in `invalidate()` so cached `ExtensionContext`s held by extensions cannot pin this
+    /// runner or its `LoadedExtension`s in a strong reference cycle.
+    provider_runner_slot: Arc<std::sync::Mutex<Option<ExtensionRunner>>>,
     /// The host-bound UI and mode, shared by every clone of this runner. Upstream `createContext`
     /// reads `runner.uiContext` / `runner.mode` through live getters, so a clone taken before the
     /// host binds (e.g. the tool context factory) must still observe the later binding.
@@ -1239,6 +1258,7 @@ impl ExtensionRunner {
             process_exit_requested_at: Arc::new(std::sync::Mutex::new(None)),
             runtime_factory: None,
             context_session_manager: Arc::new(std::sync::Mutex::new(None)),
+            provider_runner_slot: Arc::new(std::sync::Mutex::new(None)),
             live_bindings,
             session_error_listener: None,
             event_handler_budget: None,
@@ -1409,10 +1429,10 @@ impl ExtensionRunner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let mcp_hook = build_mcp_change_hook(
-            Arc::clone(&self.extensions),
-            Arc::clone(&self.live_bindings),
-            Arc::clone(&self.shared_base_context),
-            Arc::clone(&self.shared_context_actions),
+            Arc::downgrade(&self.extensions),
+            Arc::downgrade(&self.live_bindings),
+            Arc::downgrade(&self.shared_base_context),
+            Arc::downgrade(&self.shared_context_actions),
             Arc::clone(&self.reload),
             Arc::clone(&self.models_reload),
             self.handle_ledgers.clone(),
@@ -1454,6 +1474,10 @@ impl ExtensionRunner {
             .context_session_manager
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .provider_runner_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Ok(())
     }
     pub fn bind_providers(
@@ -1479,7 +1503,7 @@ impl ExtensionRunner {
                         *wait
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
-                            serde_json::json!({"kind": if matches!(kind, UiPromptKind::Confirm) { "approval" } else { "question" }, "requestId": uuid::Uuid::new_v4().to_string(), "revision": 1, "since": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)}),
+                            serde_json::json!({"kind": if matches!(kind, UiPromptKind::Confirm) { "approval" } else { "question" }, "requestId": uuid::Uuid::new_v4().to_string(), "revision": 1, "since": format!("{:.3}", jiff::Timestamp::now())}),
                         );
                     }
                     ExtensionEvent::UiPromptEnd { .. } => {
@@ -1800,20 +1824,31 @@ impl ExtensionRunner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get_or_insert_with(|| {
-                    // The adapter reaches the runner to re-run the nested provider dispatch, but that
-                    // clone must NOT reach this cache through `context_session_manager` or the pair forms
-                    // a strong cycle (`cache -> adapter -> runner -> cache`) that keeps the runner and its
-                    // runtime alive forever. Detach the clone's cache so the edge never closes; the
-                    // adapter still owns the clone, preserving its lifetime.
-                    let mut provider_runner = self.clone();
-                    provider_runner.context_session_manager = Arc::new(std::sync::Mutex::new(None));
+                    // The adapter reaches the runner to re-run the nested provider dispatch, through
+                    // `provider_runner_slot` cleared in `invalidate()`. Detach both the cache and
+                    // slot on the cloned runner so the pair never closes a cycle on its own, and
+                    // clearing the slot on invalidation breaks any cycle through extensions that
+                    // retain `ctx: ExtensionContext`.
+                    let mut slot = self
+                        .provider_runner_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if slot.is_none() && self.runtime.assert_active().is_ok() {
+                        let mut provider_runner = self.clone();
+                        provider_runner.context_session_manager =
+                            Arc::new(std::sync::Mutex::new(None));
+                        provider_runner.provider_runner_slot =
+                            Arc::new(std::sync::Mutex::new(None));
+                        *slot = Some(provider_runner);
+                    }
+                    drop(slot);
                     Arc::new(ContextSessionManager {
                         session: Arc::clone(&self.context.session_manager),
                         actions: Arc::clone(actions),
                         runtime: self.runtime.clone(),
                         reload: Arc::clone(&self.reload),
                         models_reload: Arc::clone(&self.models_reload),
-                        provider_runner: Some(provider_runner),
+                        provider_runner: Some(Arc::clone(&self.provider_runner_slot)),
                         errors: self.error_sink(),
                     }) as Arc<dyn SessionManager>
                 })
@@ -1844,6 +1879,14 @@ impl ExtensionRunner {
     pub fn invalidate(&self, message: &str) {
         self.runtime.invalidate(message);
         self.events.clear();
+        *self
+            .provider_runner_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .context_session_manager
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *self
             .login_start_guard
             .lock()
@@ -3831,10 +3874,10 @@ fn build_provider_login_start_hook(
 
 #[allow(clippy::too_many_arguments)]
 fn build_mcp_change_hook(
-    extensions: Arc<Vec<LoadedExtension>>,
-    live_bindings: Arc<std::sync::Mutex<LiveBindings>>,
-    base_context: Arc<std::sync::Mutex<ExtensionContext>>,
-    context_actions: Arc<std::sync::Mutex<Option<Arc<dyn ExtensionContextActions>>>>,
+    extensions: std::sync::Weak<Vec<LoadedExtension>>,
+    live_bindings: std::sync::Weak<std::sync::Mutex<LiveBindings>>,
+    base_context: std::sync::Weak<std::sync::Mutex<ExtensionContext>>,
+    context_actions: std::sync::Weak<std::sync::Mutex<Option<Arc<dyn ExtensionContextActions>>>>,
     reload: ReloadState,
     models_reload: ReloadState,
     handle_ledgers: crate::extension_handle_ledger::RunnerHandleLedgers,
@@ -3847,6 +3890,14 @@ fn build_mcp_change_hook(
     let send_errors = Arc::clone(&error_sinks);
     let worker = async move {
         while let Some((runtime, servers)) = receiver.recv().await {
+            let (Some(extensions), Some(live_bindings), Some(base_context), Some(context_actions)) = (
+                extensions.upgrade(),
+                live_bindings.upgrade(),
+                base_context.upgrade(),
+                context_actions.upgrade(),
+            ) else {
+                break;
+            };
             let mut ext_event = ExtensionEvent::McpServersChange(McpServersChangeEvent { servers });
             for (path, handler) in
                 raw_handlers_for_extensions(&extensions, &runtime, EventKind::McpServersChange)
@@ -4226,5 +4277,366 @@ mod tests {
             1
         );
         assert_eq!(receipt.outcome(), Some(Ok(())));
+    }
+
+    struct StubContextActions;
+    impl ExtensionSessionSettings for StubContextActions {
+        fn get_retry_fallback_settings(&self) -> RetryFallbackSettings {
+            unimplemented!()
+        }
+        fn set_fallback_chain<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [String],
+        ) -> ExtensionFuture<'a, ()> {
+            unimplemented!()
+        }
+        fn remove_fallback_chain<'a>(&'a self, _: &'a str) -> ExtensionFuture<'a, ()> {
+            unimplemented!()
+        }
+        fn set_model_fallback_enabled(&self, _: bool) -> ExtensionFuture<'_, ()> {
+            unimplemented!()
+        }
+        fn set_fallback_revert_policy(&self, _: FallbackRevertPolicy) -> ExtensionFuture<'_, ()> {
+            unimplemented!()
+        }
+        fn reload(&self) -> ExtensionFuture<'_, ()> {
+            unimplemented!()
+        }
+        fn get_fallback_status(&self) -> Option<RetryFallbackStatus> {
+            None
+        }
+    }
+    impl ExtensionContextActions for StubContextActions {
+        fn get_model(&self) -> Option<Model> {
+            None
+        }
+        fn get_service_tier(&self) -> Option<ServiceTier> {
+            None
+        }
+        fn get_scoped_models(&self) -> Vec<ScopedModel> {
+            Vec::new()
+        }
+        fn get_agent_dir(&self) -> std::path::PathBuf {
+            std::path::PathBuf::new()
+        }
+        fn is_idle(&self) -> bool {
+            true
+        }
+        fn is_project_trusted(&self) -> bool {
+            false
+        }
+        fn get_signal(&self) -> Option<AbortSignal> {
+            None
+        }
+        fn abort(&self, _: Option<AbortSource>) {}
+        fn has_pending_messages(&self) -> bool {
+            false
+        }
+        fn request_reload(&self) -> ExtensionFuture<'_, ()> {
+            unimplemented!()
+        }
+        fn is_compacting(&self) -> bool {
+            false
+        }
+        fn check_reload_veto(&self) -> ExtensionFuture<'_, ReloadVetoDecision> {
+            unimplemented!()
+        }
+        fn shutdown(&self) {}
+        fn get_context_usage(&self) -> Option<ContextUsage> {
+            None
+        }
+        fn get_compaction_settings(&self) -> CompactionSettings {
+            unimplemented!()
+        }
+        fn get_prompt_cache_safe_wait_seconds(&self) -> Option<f64> {
+            None
+        }
+        fn get_prompt_cache_goal_backstop_max_seconds(&self) -> f64 {
+            0.0
+        }
+        fn get_prompt_cache_keep_alive_settings(&self) -> PromptCacheKeepAliveSettings {
+            unimplemented!()
+        }
+        fn get_look_at_settings(&self) -> LookAtSettings {
+            unimplemented!()
+        }
+        fn get_ask_user_settings(&self) -> AskUserSettings {
+            unimplemented!()
+        }
+        fn get_image_settings(&self) -> ImageSettings {
+            unimplemented!()
+        }
+        fn session_settings(&self) -> &dyn ExtensionSessionSettings {
+            self
+        }
+        fn compact(&self, _: CompactOptions) {}
+        fn prepare_provider_request(
+            &self,
+            _: Vec<AgentMessage>,
+        ) -> ExtensionFuture<'_, ProviderRequestPreparation> {
+            unimplemented!()
+        }
+        fn begin_compaction(&self, _: BeginCompactionOptions) -> Option<AbortSignal> {
+            None
+        }
+        fn update_compaction(&self, _: UpdateCompactionOptions) {}
+        fn end_compaction(&self, _: EndCompactionOptions) {}
+        fn get_message_revision(&self) -> u64 {
+            0
+        }
+        fn apply_compaction(
+            &self,
+            _: CompactionResult,
+            _: ApplyCompactionOptions,
+        ) -> ExtensionFuture<'_, ApplyCompactionResult> {
+            unimplemented!()
+        }
+        fn get_system_prompt(&self) -> String {
+            String::new()
+        }
+        fn get_system_prompt_options(&self) -> BuildSystemPromptOptions {
+            unimplemented!()
+        }
+        fn get_loaded_hook_sources(&self) -> LoadedHookSources {
+            unimplemented!()
+        }
+        fn kernel_tools(&self) -> Option<&dyn ExtensionKernelTools> {
+            None
+        }
+    }
+
+    fn invalidate_legacy_without_clearing_provider_runner(runner: &ExtensionRunner, message: &str) {
+        runner.runtime.invalidate(message);
+        runner.events.clear();
+        *runner
+            .login_start_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *runner
+            .mcp_change_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    struct StubSession;
+    impl ToolSessionManager for StubSession {
+        fn session_id(&self) -> &str {
+            "bench-session"
+        }
+        fn session_file(&self) -> Option<&std::path::Path> {
+            None
+        }
+    }
+    impl SessionManager for StubSession {
+        fn get_entries(&self) -> Vec<SessionEntry> {
+            Vec::new()
+        }
+        fn get_branch(&self) -> Vec<SessionEntry> {
+            Vec::new()
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            None
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
+    }
+    struct StubRegistry;
+    impl ModelRegistry for StubRegistry {
+        fn get_all(&self) -> Vec<Model> {
+            Vec::new()
+        }
+        fn get_available(&self) -> Vec<Model> {
+            Vec::new()
+        }
+        fn find(&self, _: &str, _: &str) -> Option<Model> {
+            None
+        }
+        fn has_configured_auth(&self, _: &Model) -> bool {
+            false
+        }
+        fn get_api_key_for_provider<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> ExtensionFuture<'a, Option<String>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+    struct StubUi;
+    impl ExtensionUi for StubUi {
+        fn select<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [String],
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, Option<String>> {
+            Box::pin(async { None })
+        }
+        fn confirm<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+        fn input<'a>(
+            &'a self,
+            _: &'a str,
+            _: Option<&'a str>,
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, Option<String>> {
+            Box::pin(async { None })
+        }
+        fn notify(&self, _: &str, _: NotificationType) {}
+        fn set_status(&self, _: &str, _: Option<&str>) {}
+        fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {}
+        fn set_header(&self, _: Option<ComponentFactory>) {}
+        fn set_footer(&self, _: Option<ComponentFactory>) {}
+        fn set_title(&self, _: &str) {}
+        fn paste_to_editor(&self, _: &str) {}
+        fn set_editor_text(&self, _: &str) {}
+        fn get_editor_text(&self) -> String {
+            String::new()
+        }
+        fn custom(
+            &self,
+            _: ComponentFactory,
+            _: CustomUiOptions,
+        ) -> ExtensionFuture<'_, JsonValue> {
+            Box::pin(async { Ok(JsonValue::Null) })
+        }
+        fn theme(&self) -> Theme {
+            Theme::default()
+        }
+    }
+    fn stub_context() -> ExtensionContext {
+        ExtensionContext {
+            ui: Arc::new(StubUi),
+            mode: ExtensionMode::Print,
+            has_ui: false,
+            cwd: "/tmp".into(),
+            agent_dir: "/tmp/agent".into(),
+            session_manager: Arc::new(StubSession),
+            model_registry: Arc::new(StubRegistry),
+            model: None,
+            thinking_level: None,
+            service_tier: None,
+            effective_service_tier: None,
+            scoped_models: Vec::new(),
+            goal_store_file: None,
+            loaded_extension_paths: Vec::new(),
+            signal: None,
+            steering_signal: None,
+            is_idle_fn: Arc::new(|| true),
+            wait_for_idle_fn: Arc::new(|| Box::pin(async {})),
+            is_project_trusted_fn: Arc::new(|| true),
+            is_compacting_fn: Arc::new(|| false),
+            get_system_prompt_fn: Arc::new(String::new),
+            get_system_prompt_options_fn: Arc::new(BuildSystemPromptOptions::default),
+            registered_mcp_servers: Vec::new(),
+            update_tool_hook_status: None,
+            idle_coordinator: None,
+            logger: None,
+            defer_macrotask: None,
+            compaction_signal: Default::default(),
+        }
+    }
+
+    #[test]
+    fn bench_invalidate_releases_runner_cycle_before_vs_after() {
+        const ITERATIONS: usize = 200;
+        let actions: Arc<dyn ExtensionContextActions> = Arc::new(StubContextActions);
+
+        let build_runner_with_cached_context = |index: usize| {
+            let name = format!("bench-ext-{index}");
+            let mut ext = LoadedExtension::new(&name, name.as_str().into(), SourceInfo::default());
+            let cached_ctx: Arc<std::sync::Mutex<Option<ExtensionContext>>> = Arc::default();
+            let slot = Arc::clone(&cached_ctx);
+            ext.handlers
+                .entry(EventKind::SessionStart)
+                .or_default()
+                .push(Arc::new(move |_event, ctx| {
+                    *slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ctx.clone());
+                    Box::pin(async { Ok(EventResult::None) })
+                }));
+            let mut runner = ExtensionRunner::new(
+                vec![ext],
+                ExtensionRuntime::default(),
+                EventBus::default(),
+                stub_context(),
+            );
+            runner
+                .bind_context_actions(Arc::clone(&actions))
+                .expect("bind context actions");
+            let ctx = runner
+                .create_context_for_extension(None)
+                .expect("create context");
+            *cached_ctx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ctx);
+            runner
+        };
+
+        let legacy_start = std::time::Instant::now();
+        let mut legacy_weaks = Vec::with_capacity(ITERATIONS);
+        let mut legacy_cleanup_slots = Vec::with_capacity(ITERATIONS);
+        for index in 0..ITERATIONS {
+            let runner = build_runner_with_cached_context(index);
+            legacy_weaks.push(Arc::downgrade(&runner.extensions));
+            legacy_cleanup_slots.push((
+                Arc::clone(&runner.provider_runner_slot),
+                Arc::clone(&runner.context_session_manager),
+            ));
+            invalidate_legacy_without_clearing_provider_runner(&runner, "session closed");
+            drop(runner);
+        }
+        let legacy_elapsed = legacy_start.elapsed();
+        let legacy_leaked = legacy_weaks
+            .iter()
+            .filter(|weak| weak.upgrade().is_some())
+            .count();
+
+        // Break the intentionally retained legacy cycles before measuring the fixed path.
+        for (provider_slot, manager_slot) in legacy_cleanup_slots {
+            *provider_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            *manager_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+
+        let fixed_start = std::time::Instant::now();
+        let mut fixed_weaks = Vec::with_capacity(ITERATIONS);
+        for index in 0..ITERATIONS {
+            let runner = build_runner_with_cached_context(index);
+            fixed_weaks.push(Arc::downgrade(&runner.extensions));
+            runner.invalidate("session closed");
+            drop(runner);
+        }
+        let fixed_elapsed = fixed_start.elapsed();
+        let fixed_leaked = fixed_weaks
+            .iter()
+            .filter(|weak| weak.upgrade().is_some())
+            .count();
+
+        eprintln!(
+            "bench_invalidate_releases_runner_cycle_before_vs_after: iterations={ITERATIONS} legacy_ms={:.2} legacy_leaked={legacy_leaked} fixed_ms={:.2} fixed_leaked={fixed_leaked}",
+            legacy_elapsed.as_secs_f64() * 1000.0,
+            fixed_elapsed.as_secs_f64() * 1000.0,
+        );
+
+        assert_eq!(
+            legacy_leaked, ITERATIONS,
+            "legacy invalidate without clearing provider_runner_slot must reproduce the cycle leak"
+        );
+        assert_eq!(
+            fixed_leaked, 0,
+            "fixed invalidate must release every ExtensionRunner cycle"
+        );
     }
 }

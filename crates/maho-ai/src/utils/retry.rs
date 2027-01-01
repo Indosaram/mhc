@@ -105,14 +105,9 @@ static RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         "currently experiencing high demand",
         "rate.?limit",
         "too many requests",
-        "429",
-        "500",
-        "502",
-        "503",
-        "504",
-        "520",
-        "522",
-        "524",
+        // DIVERGENCE(status digits): upstream matches a code anywhere, also inside the port of a
+        // URL in the message (`127.0.0.1:52257`), which made such a request retryable by chance.
+        r"(?:^|[^0-9])(?:429|50[0234]|52[024])(?:[^0-9]|$)",
         "service.?unavailable",
         "server.?error",
         "internal.?error",
@@ -127,6 +122,7 @@ static RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         "getaddrinfo",
         "ENOTFOUND",
         "EAI_AGAIN",
+        "ETIMEDOUT",
         "upstream.?connect",
         "upstream.?unavailable",
         "reset before headers",
@@ -803,6 +799,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_status_code_inside_a_longer_number_is_not_a_status() {
+        for text in [
+            "error sending request for url (http://127.0.0.1:52257/v1/messages)",
+            "error sending request for url (http://127.0.0.1:15000/v1/messages)",
+        ] {
+            assert_eq!(
+                classify_error_message(text),
+                ErrorMessageClass::Unknown,
+                "{text}"
+            );
+        }
+        for text in ["429", "HTTP503", "status_522: no answer", "failed (500)"] {
+            assert_eq!(
+                classify_error_message(text),
+                ErrorMessageClass::Retryable,
+                "{text}"
+            );
+        }
+    }
+
     /// "keeps provider retry hints above the jittered schedule"
     #[test]
     fn keeps_provider_retry_hints_above_the_jittered_schedule() {
@@ -1132,6 +1149,36 @@ mod tests {
                 "a refused connection is not a stream stall: {message}"
             );
         }
+    }
+
+    #[test]
+    fn classifies_connect_timeouts_as_retryable_and_leaves_ambiguous_send_errors_unclassified() {
+        for message in [
+            "error sending request for url (https://api.example.com/v1/messages): connection timed out",
+            "error sending request for url (https://api.example.com/v1/messages) through the proxy http://127.0.0.1:8080: operation timed out",
+            "ETIMEDOUT",
+        ] {
+            let assistant = error_message(message);
+            assert!(
+                is_retryable_error_message(message),
+                "connect timeout must be retryable: {message}"
+            );
+            assert!(
+                is_retryable_assistant_error(&assistant),
+                "assistant connect timeout must be retryable: {message}"
+            );
+            assert!(
+                !is_provider_stream_stall_error(&assistant),
+                "connect timeout is not a stream stall: {message}"
+            );
+        }
+        assert_eq!(
+            classify_error_message(
+                "error sending request for url (https://api.example.com/v1/messages)"
+            ),
+            ErrorMessageClass::Unknown,
+            "bare send error (which may happen after the body went out) must not be blindly retried"
+        );
     }
 
     /// "matches Claude Agent SDK session lock contention"

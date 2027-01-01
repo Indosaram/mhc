@@ -111,10 +111,10 @@ fn spent_window(
         if window.used_percent < 100.0 {
             continue;
         }
-        let Ok(resets_at) = chrono::DateTime::parse_from_rfc3339(resets_at) else {
+        let Ok(resets_at) = resets_at.parse::<jiff::Timestamp>() else {
             continue;
         };
-        let resets_at = resets_at.timestamp_millis();
+        let resets_at = resets_at.as_millisecond();
         if resets_at <= now {
             continue;
         }
@@ -183,9 +183,8 @@ mod tests {
     const NOW: i64 = 1_700_000_000_000;
 
     fn iso(ms: i64) -> String {
-        chrono::DateTime::from_timestamp_millis(ms)
-            .unwrap()
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        let ts = jiff::Timestamp::from_millisecond(ms).unwrap();
+        format!("{ts:.3}")
     }
 
     #[test]
@@ -267,7 +266,7 @@ mod tests {
                     resets_at: Some(iso(NOW + 100 * HOUR_MS)),
                 },
             ],
-            chrono::DateTime::from_timestamp_millis(NOW).unwrap(),
+            jiff::Timestamp::from_millisecond(NOW).unwrap(),
         );
         assert_eq!(
             usage_limit_block_ms_in(&store, "You've hit your limit", "a", NOW),

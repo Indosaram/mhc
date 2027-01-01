@@ -1133,11 +1133,12 @@ impl MonitorRegistry {
         for event in events {
             (self.emit)(event);
         }
-        self.delivery
-            .lock()
-            .expect("monitor routing")
-            .pending
-            .clear();
+        {
+            let mut delivery = self.delivery.lock().expect("monitor routing");
+            delivery.sink = None;
+            delivery.pending.clear();
+        }
+        self.ended = std::sync::Arc::new(|_| {});
     }
 }
 impl Drop for MonitorRegistry {

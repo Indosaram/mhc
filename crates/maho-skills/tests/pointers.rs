@@ -49,7 +49,7 @@ fn loop_mention_points_at_the_skill_file_and_session_state() {
     let blocks = pointer_blocks("ulw loop the flaky test", Some(root.path()), STATE);
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].custom_type, LOOP_POINTER_TYPE);
-    let file = root.path().join("ulw-loop/SKILL.md");
+    let file = root.path().join("ulw-loop").join("SKILL.md");
     assert!(blocks[0].text.contains(&file.display().to_string()));
     assert!(blocks[0].text.contains(STATE));
 }

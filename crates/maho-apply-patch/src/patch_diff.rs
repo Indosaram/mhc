@@ -5,6 +5,21 @@ pub struct PatchDiff {
     pub removed: usize,
 }
 pub fn create_patch_diff(old: &str, new: &str) -> PatchDiff {
+    let rows = maho_tools::edit_diff::diff_lines(old, new);
+    create_patch_diff_from_rows(&rows, old, new)
+}
+
+/// [`create_patch_diff`] over rows already computed by [`maho_tools::edit_diff::diff_lines`]
+/// for the same `(old, new)` pair.
+pub(crate) fn create_patch_diff_from_rows(
+    rows: &[(char, &str)],
+    old: &str,
+    new: &str,
+) -> PatchDiff {
+    // PERF-DIVERGENCE(senpi gpt-apply-patch/preview.ts): upstream builds a full-context unified
+    // patch string and re-parses it line by line; this port formats directly from the already
+    // computed `diff_lines` rows, avoiding both the redundant diff pass and intermediate string.
+    // Output and added/removed counts are identical.
     let width = old
         .split('\n')
         .count()
@@ -12,44 +27,26 @@ pub fn create_patch_diff(old: &str, new: &str) -> PatchDiff {
         .to_string()
         .len();
     let (mut old_line, mut new_line, mut added, mut removed) = (1, 1, 0, 0);
-    let mut output = Vec::new();
-    if old == new {
-        for line in old.split_inclusive('\n') {
-            output.push(format!(
-                " {old_line:>width$} {}",
-                line.strip_suffix('\n').unwrap_or(line)
-            ));
-            old_line += 1;
-        }
-    } else {
-        let context = old.split('\n').count() + new.split('\n').count();
-        let patch = maho_tools::unified_diff::create_unified_patch("old", "new", old, new, context);
-        for line in patch.split('\n').skip(2) {
-            if line.starts_with("@@") || line.starts_with("\\ No newline") {
-                continue;
+    let mut output = Vec::with_capacity(rows.len());
+    for &(kind, line) in rows {
+        let value = line.strip_suffix('\n').unwrap_or(line);
+        match kind {
+            '+' => {
+                output.push(format!("+{new_line:>width$} {value}"));
+                new_line += 1;
+                added += 1;
             }
-            let Some(kind) = line.chars().next() else {
-                continue;
-            };
-            let value = &line[1..];
-            match kind {
-                '+' => {
-                    output.push(format!("+{new_line:>width$} {value}"));
-                    new_line += 1;
-                    added += 1;
-                }
-                '-' => {
-                    output.push(format!("-{old_line:>width$} {value}"));
-                    old_line += 1;
-                    removed += 1;
-                }
-                ' ' => {
-                    output.push(format!(" {old_line:>width$} {value}"));
-                    old_line += 1;
-                    new_line += 1;
-                }
-                _ => {}
+            '-' => {
+                output.push(format!("-{old_line:>width$} {value}"));
+                old_line += 1;
+                removed += 1;
             }
+            ' ' => {
+                output.push(format!(" {old_line:>width$} {value}"));
+                old_line += 1;
+                new_line += 1;
+            }
+            _ => {}
         }
     }
     PatchDiff {
